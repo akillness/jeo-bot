@@ -20,8 +20,8 @@ pub enum ChannelPolicyError {
     InvalidChannelName(String),
     #[error("raw secret or URL rejected for '{field}': pass an environment variable name instead (e.g. {hint})")]
     RawSecretNotAllowed { field: String, hint: &'static str },
-    #[error("invalid env var name '{value}' for '{field}': must match ^[A-Z][A-Z0-9_]{{1,63}}$")]
-    InvalidEnvVarName { field: String, value: String },
+    #[error("invalid env var name for '{field}': must match ^[A-Z][A-Z0-9_]{{1,63}}$ (pass an environment variable name, not a secret value)")]
+    InvalidEnvVarName { field: String },
     #[error("invalid {kind} channel id '{value}'")]
     InvalidChannelId { kind: String, value: String },
     #[error("invalid cursor or timestamp: {0}")]
@@ -95,7 +95,6 @@ pub fn validate_env_var_name(field: &str, value: &str) -> Result<(), ChannelPoli
     if bytes.len() < 2 || bytes.len() > 64 || !bytes[0].is_ascii_uppercase() {
         return Err(ChannelPolicyError::InvalidEnvVarName {
             field: field.to_string(),
-            value: value.to_string(),
         });
     }
     if !bytes[1..]
@@ -104,10 +103,35 @@ pub fn validate_env_var_name(field: &str, value: &str) -> Result<(), ChannelPoli
     {
         return Err(ChannelPolicyError::InvalidEnvVarName {
             field: field.to_string(),
-            value: value.to_string(),
         });
     }
     Ok(())
+}
+
+pub fn validate_discord_application_id(id: &str) -> Result<(), ChannelPolicyError> {
+    if (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(ChannelPolicyError::InvalidChannelId {
+            kind: "discord-application".to_string(),
+            value: "[invalid]".to_string(),
+        })
+    }
+}
+
+pub fn validate_discord_interaction_token(token: &str) -> Result<(), ChannelPolicyError> {
+    let valid = (1..=256).contains(&token.len())
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(ChannelPolicyError::InvalidCursorOrTs(
+            "invalid discord interaction token".to_string(),
+        ))
+    }
 }
 
 pub fn validate_channel_id(kind: ChannelKind, id: &str) -> Result<(), ChannelPolicyError> {
@@ -392,9 +416,10 @@ pub fn verify_discord_signature(
     verify_ed25519_raw(public_key_hex, signature_hex, &message)
 }
 
-/// Neutralize Slack broadcast mentions (`<!everyone>`, `<!channel>`, `<!here>`,
-/// including labeled forms like `<!here|here>`) using HTML entity escaping without
-/// introducing invisible zero-width unicode characters.
+/// Neutralize Slack broadcast and user-group mentions (`<!everyone>`, `<!channel>`,
+/// `<!here>`, `<!subteam^...>`, `<!group>`, including labeled forms like `<!here|here>`
+/// or `<!subteam^S123|@oncall>`) using HTML entity escaping without introducing
+/// invisible zero-width unicode characters.
 pub fn neutralize_slack_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -406,7 +431,9 @@ pub fn neutralize_slack_mentions(text: &str) -> String {
         if let Some(gt_rel) = text[after_bang..].find('>') {
             let inner = &text[after_bang..after_bang + gt_rel];
             let token = inner.split('|').next().unwrap_or("").to_ascii_lowercase();
-            if matches!(token.as_str(), "everyone" | "channel" | "here") {
+            if matches!(token.as_str(), "everyone" | "channel" | "here" | "group")
+                || token.starts_with("subteam^")
+            {
                 out.push_str("&lt;!");
                 out.push_str(inner);
                 out.push_str("&gt;");
@@ -713,6 +740,26 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+
+        // R2-L9: rejected alphanumeric secret must NEVER be echoed back in error output
+        let alpha_secret = "MyRawAlphanumericSecret987654321";
+        let err = validate_env_var_name("token_env", alpha_secret).unwrap_err();
+        assert!(!err.to_string().contains(alpha_secret));
+
+        // R2-M2: Discord application_id and interaction token validation
+        assert!(validate_discord_application_id("123456789012345678").is_ok());
+        assert!(validate_discord_application_id("").is_err());
+        assert!(validate_discord_application_id("123abc").is_err());
+        assert!(validate_discord_application_id(&"1".repeat(33)).is_err());
+        assert!(validate_discord_interaction_token("abc_DEF-123.xyz").is_ok());
+        assert!(validate_discord_interaction_token("").is_err());
+        assert!(validate_discord_interaction_token("abc..def").is_err());
+        assert!(validate_discord_interaction_token("abc/def").is_err());
+        assert!(validate_discord_interaction_token(&"a".repeat(257)).is_err());
+        assert!(validate_discord_api_url(
+            "https://discord.com/api/v10/webhooks/12345/tok_1/messages/@original"
+        )
+        .is_ok());
     }
 
     #[test]
@@ -734,20 +781,26 @@ mod tests {
         assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
         assert_eq!(payload["message_reference"]["message_id"], json!("999"));
 
-        // Slack mention neutralization (case-insensitive + labeled forms)
+        // Slack mention neutralization (case-insensitive + labeled + subteam/group forms)
         let slack_prep = prepare_outbound_chunks(
             ChannelKind::Slack,
-            "ping <!everyone> and <!channel> and <!here> and <!HERE|here> and <@U123>",
+            "ping <!everyone> and <!channel> and <!here> and <!HERE|here> and <!subteam^S123456> and <!subteam^S999|@oncall> and <!group> and <@U123>",
         );
         let s = &slack_prep.chunks[0];
         assert!(!s.contains("<!everyone>"));
         assert!(!s.contains("<!channel>"));
         assert!(!s.contains("<!here>"));
         assert!(!s.contains("<!HERE|here>"));
+        assert!(!s.contains("<!subteam^S123456>"));
+        assert!(!s.contains("<!subteam^S999|@oncall>"));
+        assert!(!s.contains("<!group>"));
         assert!(s.contains("&lt;!everyone&gt;"));
         assert!(s.contains("&lt;!channel&gt;"));
         assert!(s.contains("&lt;!here&gt;"));
         assert!(s.contains("&lt;!HERE|here&gt;"));
+        assert!(s.contains("&lt;!subteam^S123456&gt;"));
+        assert!(s.contains("&lt;!subteam^S999|@oncall&gt;"));
+        assert!(s.contains("&lt;!group&gt;"));
         assert!(s.contains("<@U123>"));
 
         // Korean Hangul + 4-byte emoji UTF-8 chunking for Discord (2000) and Slack (3500)

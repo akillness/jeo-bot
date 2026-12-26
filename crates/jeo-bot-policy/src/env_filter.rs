@@ -329,6 +329,9 @@ fn has_secret_token_shape(line: &str) -> bool {
     }
 
     let lower = line.to_ascii_lowercase();
+    if has_webhook_secret_url(&lower) {
+        return true;
+    }
     let mut cursor = 0;
     while let Some(rel) = lower[cursor..].find("bearer ") {
         let pos = cursor + rel + 7;
@@ -347,8 +350,44 @@ fn has_secret_token_shape(line: &str) -> bool {
     false
 }
 
+fn has_webhook_secret_url(lower: &str) -> bool {
+    const PATTERNS: &[(&str, usize, usize)] = &[
+        ("discord.com/api/webhooks/", 2, 4),
+        ("discordapp.com/api/webhooks/", 2, 4),
+        ("hooks.slack.com/services/", 3, 1),
+    ];
+    for &(marker, min_segments, min_last_len) in PATTERNS {
+        let mut cursor = 0;
+        while let Some(rel) = lower[cursor..].find(marker) {
+            let abs = cursor + rel;
+            let scheme_ok = lower[..abs].ends_with("https://") || lower[..abs].ends_with("http://");
+            let tail_start = abs + marker.len();
+            if scheme_ok {
+                let tail_end = lower[tail_start..]
+                    .find(|c: char| {
+                        c.is_ascii_whitespace()
+                            || matches!(c, '?' | '#' | ')' | ']' | '"' | '\'' | '>')
+                    })
+                    .map_or(lower.len(), |off| tail_start + off);
+                let tail = &lower[tail_start..tail_end];
+                let segs: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= min_segments
+                    && segs.last().is_some_and(|last| last.len() >= min_last_len)
+                {
+                    return true;
+                }
+            }
+            cursor = tail_start;
+        }
+    }
+    false
+}
+
 fn has_jwt_shape(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
+    if has_webhook_secret_url(&lower) {
+        return true;
+    }
     let mut cursor = 0;
     while let Some(rel) = lower[cursor..].find("eyj") {
         let start = cursor + rel;
@@ -943,5 +982,35 @@ https://example.com/cb#access_token=xyz
         let rm = redact_secrets(mixed);
         assert_eq!(rm.redacted_lines, 1);
         assert!(!rm.text.contains("sk-1234567890abcdef1234"));
+    }
+
+    #[test]
+    fn redact_secrets_redacts_discord_and_slack_webhook_urls() {
+        for secret_url in [
+            "https://discord.com/api/webhooks/123456789/abc_DEF-secret",
+            "https://discordapp.com/api/webhooks/123456789/token12345?wait=true",
+            "https://hooks.slack.com/services/T0001/B0002/SECRETTOKEN",
+        ] {
+            let report = redact_secrets(&format!("webhook: {secret_url}"));
+            assert_eq!(
+                report.redacted_lines, 1,
+                "expected redaction for {secret_url}"
+            );
+            assert!(!report.text.contains("abc_DEF-secret"));
+            assert!(!report.text.contains("token12345"));
+            assert!(!report.text.contains("SECRETTOKEN"));
+        }
+        for safe_url in [
+            "https://discord.com/developers/docs",
+            "https://hooks.slack.com/",
+            "https://example.com/api/webhooks/123/abc",
+        ] {
+            let report = redact_secrets(safe_url);
+            assert_eq!(
+                report.redacted_lines, 0,
+                "unexpected redaction for {safe_url}"
+            );
+            assert_eq!(report.text, safe_url);
+        }
     }
 }

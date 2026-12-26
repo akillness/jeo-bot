@@ -4,7 +4,7 @@ use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, clamp_max_hops, clamp_max_turns, compute_stop_cutoff,
     decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced, redact_secrets,
-    validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
+    sha256_hex, validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
     validate_env_var_name, validate_workspace_path, ChannelPolicyError, HandoffDecision,
     PolicyGateError, SKILL_TOON_MAX_BYTES,
 };
@@ -524,7 +524,7 @@ impl BotHome {
     pub fn record_forgotten_tombstone(&self, slug: &str, key: &str) -> Result<(), StoreError> {
         validate_bot_slug(slug)?;
         let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
-        let mut map: BTreeMap<String, i64> = if path.exists() {
+        let existing: BTreeMap<String, i64> = if path.exists() {
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(StoreError::InvalidArg(
@@ -536,9 +536,23 @@ impl BotHome {
             BTreeMap::new()
         };
         let now = now_ms();
-        map.retain(|_, ts| now - *ts < BOT_READD_GUARD_MS);
-        map.insert(key.to_string(), now);
-        write_private_file(&path, &serde_json::to_vec_pretty(&map)?)
+        let mut migrated = BTreeMap::new();
+        for (k, ts) in existing {
+            if now - ts >= BOT_READD_GUARD_MS {
+                continue;
+            }
+            let hashed = if k.starts_with("sha256:") {
+                k
+            } else {
+                tombstone_hash_key(&k)
+            };
+            let entry = migrated.entry(hashed).or_insert(ts);
+            if ts > *entry {
+                *entry = ts;
+            }
+        }
+        migrated.insert(tombstone_hash_key(key), now);
+        write_private_file(&path, &serde_json::to_vec_pretty(&migrated)?)
     }
 
     pub fn is_recently_forgotten(&self, slug: &str, key: &str) -> Result<bool, StoreError> {
@@ -556,9 +570,12 @@ impl BotHome {
         }
         let raw = fs::read_to_string(&path)?;
         let map: BTreeMap<String, i64> = serde_json::from_str(&raw)?;
+        let now = now_ms();
+        let hashed = tombstone_hash_key(key);
         Ok(map
-            .get(key)
-            .is_some_and(|ts| now_ms() - *ts < BOT_READD_GUARD_MS))
+            .get(&hashed)
+            .or_else(|| map.get(key))
+            .is_some_and(|ts| now - *ts < BOT_READD_GUARD_MS))
     }
 
     /// Atomically remove all lines matching `normalized_key` from both Core `MEMORY.md`
@@ -1192,7 +1209,8 @@ impl StateDb {
         }
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
         let db = Self { conn };
         db.migrate()?;
@@ -1203,7 +1221,8 @@ impl StateDb {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 10000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
         let db = Self { conn };
         db.migrate()?;
@@ -1448,7 +1467,15 @@ impl StateDb {
     pub fn is_lease_held_in_proc(lease_key: &str) -> bool {
         in_proc_leases()
             .lock()
-            .map(|held| held.contains(lease_key))
+            .map(|held| held.contains_key(lease_key))
+            .unwrap_or(false)
+    }
+
+    pub fn is_lease_held_by_current_thread(lease_key: &str) -> bool {
+        let me = std::thread::current().id();
+        in_proc_leases()
+            .lock()
+            .map(|held| held.get(lease_key).copied() == Some(me))
             .unwrap_or(false)
     }
 
@@ -1526,7 +1553,7 @@ impl StateDb {
                 }
             }
             if let Ok(mut held) = in_proc_leases().lock() {
-                if held.contains(&lease_key) {
+                if held.contains_key(&lease_key) {
                     if existing.is_some_and(|(_, exp)| exp > now_ms_val) {
                         return Ok(None);
                     }
@@ -1538,7 +1565,7 @@ impl StateDb {
                      ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
                     params![lease_key, pid, now_ms_val + ttl_ms],
                 )?;
-                held.insert(lease_key);
+                held.insert(lease_key, std::thread::current().id());
                 return Ok(Some(rule));
             }
             conn.execute(
@@ -1567,9 +1594,9 @@ impl StateDb {
                     return Ok(false);
                 }
             }
-            // Reject same-PID concurrent double acquisition via in-process mutex set.
+            // Reject concurrent double acquisition in the same process via mutex map.
             if let Ok(mut held) = in_proc_leases().lock() {
-                if held.contains(lease_key) {
+                if held.contains_key(lease_key) {
                     if existing.is_some_and(|(_, exp)| exp > now) {
                         return Ok(false);
                     }
@@ -1581,7 +1608,7 @@ impl StateDb {
                      ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
                     params![lease_key, pid, now + ttl_ms],
                 )?;
-                held.insert(lease_key.to_string());
+                held.insert(lease_key.to_string(), std::thread::current().id());
                 return Ok(true);
             }
             conn.execute(
@@ -1597,14 +1624,21 @@ impl StateDb {
 
     pub fn release_lease(&self, lease_key: &str) -> Result<(), StoreError> {
         let pid = std::process::id() as i64;
-        self.conn.execute(
-            "DELETE FROM bot_leases WHERE lease_key = ?1 AND owner_pid = ?2",
-            params![lease_key, pid],
-        )?;
-        if let Ok(mut held) = in_proc_leases().lock() {
-            held.remove(lease_key);
-        }
-        Ok(())
+        let me = std::thread::current().id();
+        self.with_savepoint("sp_release_lease", |conn| {
+            let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&owner_tid) = held.get(lease_key) {
+                if owner_tid != me {
+                    return Ok(());
+                }
+                held.remove(lease_key);
+            }
+            conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1 AND owner_pid = ?2",
+                params![lease_key, pid],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn create_room(
@@ -2199,6 +2233,17 @@ impl StateDb {
         pause_reason: Option<&str>,
         max_failures: u32,
     ) -> Result<ScheduleRule, StoreError> {
+        if matches!(delivery_mode, DeliveryMode::Discord | DeliveryMode::Slack)
+            && delivery_target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(StoreError::InvalidArg(format!(
+                "delivery mode '{}' requires a channel name or webhook env var target",
+                delivery_mode.as_str()
+            )));
+        }
         let id = format!("sch-{}", random_hex(5)?);
         let ts = now_iso();
         self.conn.execute(
@@ -2577,7 +2622,7 @@ impl StateDb {
     }
 
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
-        self.with_savepoint("sp_forget_mem", |conn| {
+        let res = self.with_savepoint("sp_forget_mem", |conn| {
             let found: Option<(String, String)> = conn
                 .query_row(
                     "SELECT bot_slug, normalized_key FROM bot_memories WHERE id = ?1",
@@ -2590,8 +2635,16 @@ impl StateDb {
             };
             conn.execute("DELETE FROM bot_memories WHERE id = ?1", params![id])?;
             conn.execute("DELETE FROM bot_memories_fts WHERE id = ?1", params![id])?;
+            conn.execute_batch(
+                "INSERT INTO bot_memories_fts(bot_memories_fts) VALUES('optimize');",
+            )?;
             Ok(Some((slug, norm_key)))
-        })
+        })?;
+        if res.is_some() {
+            // Overwrite freed pages and truncate WAL frames best-effort so forgotten text does not linger.
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(res)
     }
 
     pub fn append_audit_event(
@@ -2797,6 +2850,83 @@ impl StateDb {
         })
     }
 
+    pub fn has_channel_event(
+        &self,
+        channel_name: &str,
+        event_id: &str,
+    ) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM channel_events WHERE channel_name = ?1 AND event_id = ?2 LIMIT 1",
+                params![channel_name, event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn record_channel_events_if_all_new(
+        &self,
+        channel_name: &str,
+        event_ids: &[String],
+        max_events: usize,
+    ) -> Result<bool, StoreError> {
+        let clean: Vec<&str> = event_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(true);
+        }
+        let ts = now_iso();
+        self.with_savepoint("sp_channel_events_multi", |conn| {
+            for ev in &clean {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM channel_events WHERE channel_name = ?1 AND event_id = ?2 LIMIT 1",
+                        params![channel_name, ev],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_some() {
+                    return Ok(false);
+                }
+            }
+            for ev in &clean {
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_events(channel_name, event_id, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![channel_name, ev, ts],
+                )?;
+            }
+            if max_events > 0 {
+                prune_channel_events_in_conn(conn, channel_name, max_events)?;
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn delete_channel_events(
+        &self,
+        channel_name: &str,
+        event_ids: &[String],
+    ) -> Result<(), StoreError> {
+        self.with_savepoint("sp_del_channel_evts", |conn| {
+            for ev in event_ids {
+                let trimmed = ev.trim();
+                if !trimmed.is_empty() {
+                    conn.execute(
+                        "DELETE FROM channel_events WHERE channel_name = ?1 AND event_id = ?2",
+                        params![channel_name, trimmed],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_channel_cursor(&self, channel_name: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
@@ -2965,10 +3095,16 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn in_proc_leases() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
-    static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-        std::sync::OnceLock::new();
-    HELD.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+fn tombstone_hash_key(normalized_key: &str) -> String {
+    format!("sha256:{}", sha256_hex(normalized_key.as_bytes()))
+}
+
+fn in_proc_leases(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<String, std::thread::ThreadId>> {
+    static HELD: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::thread::ThreadId>>,
+    > = std::sync::OnceLock::new();
+    HELD.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRule> {
@@ -3367,6 +3503,106 @@ mod tests {
         assert!(db.remove_channel("ops-slack").unwrap());
         assert!(!db.remove_channel("ops-slack").unwrap());
         assert!(db.get_channel_cursor("ops-slack").unwrap().is_none());
+
+        // R2-L6 & R2-M1: dual-key atomic dedupe + event deletion for retry recovery
+        db.add_channel(&ch).unwrap();
+        let keys = vec!["EvA".to_string(), "slack_msg:C01234567:1700.1".to_string()];
+        assert!(db
+            .record_channel_events_if_all_new("ops-slack", &keys, 10)
+            .unwrap());
+        assert!(!db
+            .record_channel_events_if_all_new(
+                "ops-slack",
+                &["EvB".to_string(), "slack_msg:C01234567:1700.1".to_string()],
+                10,
+            )
+            .unwrap());
+        assert!(db.has_channel_event("ops-slack", "EvA").unwrap());
+        assert!(!db.has_channel_event("ops-slack", "EvB").unwrap());
+        db.delete_channel_events("ops-slack", &keys).unwrap();
+        assert!(db
+            .record_channel_events_if_all_new("ops-slack", &keys, 10)
+            .unwrap());
+        db.remove_channel("ops-slack").unwrap();
+
+        // R2-L10: store rejects Discord/Slack schedule rule with no target
+        assert!(db
+            .add_schedule_rule(
+                "ops",
+                "no-target-disc",
+                ScheduleKind::Interval,
+                None,
+                Some(1000),
+                None,
+                "ping",
+                DeliveryMode::Discord,
+                None,
+                true,
+                None,
+                5,
+            )
+            .is_err());
+        assert!(db
+            .add_schedule_rule(
+                "ops",
+                "no-target-slack",
+                ScheduleKind::Interval,
+                None,
+                Some(1000),
+                None,
+                "ping",
+                DeliveryMode::Slack,
+                Some("   "),
+                true,
+                None,
+                5,
+            )
+            .is_err());
+
+        // R2-L11: hashed tombstones + PRAGMA secure_delete = ON remove forgotten plaintext
+        let secret_fact = "FORGOTTEN_MARKER_991188 secret phrase";
+        let mem = db.add_memory("ops", "user", secret_fact, &[]).unwrap();
+        let (slug, norm_key) = db.forget_memory(&mem.id).unwrap().unwrap();
+        home.record_forgotten_tombstone(&slug, &norm_key).unwrap();
+        assert!(home.is_recently_forgotten("ops", &norm_key).unwrap());
+        let fg_raw =
+            fs::read_to_string(home.bot_dir("ops").join("memory").join(".forgotten.json")).unwrap();
+        assert!(fg_raw.contains("sha256:"));
+        assert!(!fg_raw.contains("forgotten_marker_991188"));
+        assert!(!fg_raw.contains("FORGOTTEN_MARKER_991188"));
+        // Drop db so any page cache flushes, then inspect raw bytes of state.db and state.db-wal
+        drop(db);
+        let db_bytes = fs::read(home.db_path()).unwrap();
+        assert!(
+            !db_bytes
+                .windows(b"FORGOTTEN_MARKER_991188".len())
+                .any(|w| w == b"FORGOTTEN_MARKER_991188"),
+            "forgotten fact plaintext leaked in state.db raw bytes"
+        );
+        let wal_path = home.db_path().with_extension("db-wal");
+        if wal_path.exists() {
+            let wal_bytes = fs::read(&wal_path).unwrap();
+            assert!(
+                !wal_bytes
+                    .windows(b"FORGOTTEN_MARKER_991188".len())
+                    .any(|w| w == b"FORGOTTEN_MARKER_991188"),
+                "forgotten fact plaintext leaked in state.db-wal raw bytes"
+            );
+        }
+        // Backward-compatible read + migration of legacy plaintext .forgotten.json entry
+        let legacy_path = home.bot_dir("ops").join("memory").join(".forgotten.json");
+        let legacy_json = format!(r#"{{"legacy plain fact":{}}}"#, now_ms());
+        fs::write(&legacy_path, legacy_json).unwrap();
+        assert!(home
+            .is_recently_forgotten("ops", "legacy plain fact")
+            .unwrap());
+        home.record_forgotten_tombstone("ops", "new fact").unwrap();
+        let migrated_raw = fs::read_to_string(&legacy_path).unwrap();
+        assert!(!migrated_raw.contains("legacy plain fact"));
+        assert!(home
+            .is_recently_forgotten("ops", "legacy plain fact")
+            .unwrap());
+
         home.remove_bot("ops").unwrap();
 
         let _ = fs::remove_dir_all(&dir);

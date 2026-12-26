@@ -69,6 +69,8 @@ impl FromStr for ProviderKind {
 pub enum AiError {
     #[error("missing API key env var '{0}' for provider '{1}'")]
     MissingApiKey(&'static str, &'static str),
+    #[error("no LLM provider configured for bot '{0}': set --provider on the bot or export a provider API key env var")]
+    NoProviderConfigured(String),
     #[error("http error from provider '{provider}': {message}")]
     Http {
         provider: &'static str,
@@ -120,6 +122,8 @@ pub struct ChatRequest {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub fail_on_unconfigured_provider: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,8 +148,13 @@ impl Default for AiRouter {
     }
 }
 
+const STALE_PROMPT_FILE_MAX_AGE: Duration = Duration::from_secs(3600);
+const MAX_SWEEP_PID_PROBES: usize = 32;
+
 /// RAII `0600` temporary system prompt file stored inside a `0700` private dir.
-/// Removed automatically on normal return, error, or timeout.
+/// Filenames embed the owning PID (`prompt-<pid>-<nonce>.txt`) and stale files
+/// from older or exited runs are swept on creation. Removed automatically on
+/// normal return, error, or timeout.
 struct PrivatePromptFile {
     path: PathBuf,
 }
@@ -165,12 +174,17 @@ impl PrivatePromptFile {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
+        sweep_stale_prompt_files(&dir, STALE_PROMPT_FILE_MAX_AGE);
         let mut rand_bytes = [0u8; 8];
         getrandom::getrandom(&mut rand_bytes).map_err(|e| AiError::Cli {
             provider: "claude-cli",
             message: format!("failed to generate temp prompt filename: {e}"),
         })?;
-        let name = format!("sys-{}.txt", jeo_bot_policy::hex_encode(&rand_bytes));
+        let name = format!(
+            "prompt-{}-{}.txt",
+            std::process::id(),
+            jeo_bot_policy::hex_encode(&rand_bytes)
+        );
         let path = dir.join(name);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -209,6 +223,87 @@ impl PrivatePromptFile {
 impl Drop for PrivatePromptFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn parse_prompt_file_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("prompt-")?.strip_suffix(".txt")?;
+    let (pid_s, nonce) = rest.split_once('-')?;
+    if nonce.is_empty() {
+        return None;
+    }
+    pid_s.parse::<u32>().ok().filter(|p| *p > 0)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let proc_dir = Path::new("/proc");
+        if proc_dir.is_dir() {
+            return proc_dir.join(pid.to_string()).exists();
+        }
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn sweep_stale_prompt_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    let mut probed_pids = std::collections::BTreeMap::<u32, bool>::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".txt") || (!name.starts_with("prompt-") && !name.starts_with("sys-")) {
+            continue;
+        }
+        let pid_opt = parse_prompt_file_pid(name);
+        if pid_opt == Some(my_pid) {
+            continue;
+        }
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if expired {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if let Some(pid) = pid_opt {
+            let alive = if let Some(&cached) = probed_pids.get(&pid) {
+                cached
+            } else if probed_pids.len() < MAX_SWEEP_PID_PROBES {
+                let is_alive = is_pid_alive(pid);
+                probed_pids.insert(pid, is_alive);
+                is_alive
+            } else {
+                true
+            };
+            if !alive {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -276,30 +371,52 @@ impl AiRouter {
         }
     }
 
-    pub fn resolve_provider(req: &ChatRequest) -> ProviderKind {
+    pub fn has_any_provider_env() -> bool {
+        has_env("ANTHROPIC_API_KEY")
+            || has_env("OPENAI_API_KEY")
+            || has_env("GEMINI_API_KEY")
+            || has_env("GOOGLE_API_KEY")
+            || has_env("OLLAMA_HOST")
+    }
+
+    pub fn resolve_provider_checked(req: &ChatRequest) -> Result<ProviderKind, AiError> {
+        Self::resolve_provider_checked_with_env(req, has_env)
+    }
+
+    pub fn resolve_provider_checked_with_env(
+        req: &ChatRequest,
+        check_env: fn(&str) -> bool,
+    ) -> Result<ProviderKind, AiError> {
         if req.dry_run {
-            return ProviderKind::Mock;
+            return Ok(ProviderKind::Mock);
         }
         if let Some(p) = req.provider {
-            return p;
+            return Ok(p);
         }
-        if has_env("ANTHROPIC_API_KEY") {
-            return ProviderKind::Anthropic;
+        if check_env("ANTHROPIC_API_KEY") {
+            return Ok(ProviderKind::Anthropic);
         }
-        if has_env("OPENAI_API_KEY") {
-            return ProviderKind::OpenAi;
+        if check_env("OPENAI_API_KEY") {
+            return Ok(ProviderKind::OpenAi);
         }
-        if has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY") {
-            return ProviderKind::Gemini;
+        if check_env("GEMINI_API_KEY") || check_env("GOOGLE_API_KEY") {
+            return Ok(ProviderKind::Gemini);
         }
-        if has_env("OLLAMA_HOST") {
-            return ProviderKind::Ollama;
+        if check_env("OLLAMA_HOST") {
+            return Ok(ProviderKind::Ollama);
         }
-        ProviderKind::Mock
+        if req.fail_on_unconfigured_provider {
+            return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
+        }
+        Ok(ProviderKind::Mock)
+    }
+
+    pub fn resolve_provider(req: &ChatRequest) -> ProviderKind {
+        Self::resolve_provider_checked(req).unwrap_or(ProviderKind::Mock)
     }
 
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let provider = Self::resolve_provider(req);
+        let provider = Self::resolve_provider_checked(req)?;
         match provider {
             ProviderKind::Mock => Ok(self.complete_mock(req)),
             ProviderKind::Anthropic => self.complete_anthropic(req),
@@ -1441,5 +1558,67 @@ exit 3"#,
             cleanup(&err_script);
             cleanup(&script);
         }
+
+        #[test]
+        fn sweep_stale_prompt_files_removes_dead_pid_and_expired_keeps_current_pid() {
+            let dir = std::env::temp_dir().join(format!(
+                "jeo-bot-sweep-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let my_pid = std::process::id();
+            let dead_file = dir.join("prompt-999999-dead.txt");
+            let legacy_file = dir.join("sys-old123.txt");
+            let live_file = dir.join(format!("prompt-{my_pid}-live.txt"));
+            fs::write(&dead_file, "secret dead").unwrap();
+            fs::write(&legacy_file, "secret legacy").unwrap();
+            fs::write(&live_file, "secret live").unwrap();
+
+            // First sweep with 1h max_age removes dead-PID file while keeping legacy & current PID
+            sweep_stale_prompt_files(&dir, Duration::from_secs(3600));
+            assert!(!dead_file.exists(), "dead-PID prompt file must be swept");
+            assert!(live_file.exists(), "current-PID prompt file must be kept");
+
+            // Sweep with 0s max_age removes expired legacy sys-*.txt while keeping current PID
+            std::thread::sleep(Duration::from_millis(20));
+            sweep_stale_prompt_files(&dir, Duration::ZERO);
+            assert!(
+                !legacy_file.exists(),
+                "expired legacy sys-* file must be swept"
+            );
+            assert!(live_file.exists(), "current-PID prompt file must be kept");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unconfigured_provider_fails_closed_when_required() {
+        let no_env = |_: &str| false;
+        let req = ChatRequest {
+            bot_slug: "np".into(),
+            fail_on_unconfigured_provider: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            AiRouter::resolve_provider_checked_with_env(&req, no_env),
+            Err(AiError::NoProviderConfigured(ref slug)) if slug == "np"
+        ));
+        let dry = ChatRequest {
+            dry_run: true,
+            ..req.clone()
+        };
+        assert_eq!(
+            AiRouter::resolve_provider_checked_with_env(&dry, no_env).unwrap(),
+            ProviderKind::Mock
+        );
+        let explicit = ChatRequest {
+            provider: Some(ProviderKind::Mock),
+            ..req
+        };
+        assert_eq!(
+            AiRouter::resolve_provider_checked_with_env(&explicit, no_env).unwrap(),
+            ProviderKind::Mock
+        );
     }
 }
