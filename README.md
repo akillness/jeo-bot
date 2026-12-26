@@ -145,7 +145,8 @@ jeo-bot ask secretary "Hello" --provider anthropic
 jeo-bot ask secretary "Hello" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "Hello" --provider ollama
 
-# Interactive Secretary REPL
+# Interactive Secretary REPL (chats live with `secretary` when registered; dry-run REPL otherwise)
+# Remembers per-bot conversation until exit (up to 20 exchanges / ~16,000 tokens); type `/new` to reset
 jeo-bot
 jeo-bot chat --bot secretary --live --provider router
 ```
@@ -235,7 +236,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router & default bot |
 | `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login, orch backend, policy mirror |
 | `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jeo-bot chat [--bot <slug>] [--live]` | Interactive Secretary REPL (`/bots /room /schedule /memory /policy /doctor /help /exit`) |
+| `jeo-bot chat [--bot <slug>] [--live]` | Interactive Secretary REPL (`/new /bots /room /schedule /memory /policy /doctor /help /exit`); bare `jeo-bot` chats live with `secretary` when registered |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jeo-bot serve [--host 127.0.0.1] [--port 7878]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, and signed channel ingress |
 | `jeo-bot create\|list\|show\|edit\|rm` | Bot persona registry (`0700`/`0600`, readonly by default) |
@@ -272,7 +273,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` routing, fence escaping, loop guard, tool/CUA gate |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, atomic WAL room handoffs, isolated child env, scheduler tick loop, Discord/Slack channels, secret-redacted `import` |
 | `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`) + loopback HTTP/JSON-RPC daemon & compatible proxy |
-| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL |
+| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL (`/new`, `/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
 </details>
 

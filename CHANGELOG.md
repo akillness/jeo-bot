@@ -2,6 +2,11 @@
 
 All notable changes to `jeo-bot` are documented in this file.
 
+## [Unreleased]
+
+- Running `jeo-bot` with no arguments now chats live with the `secretary` bot when it exists; without it, the dry-run REPL opens as before.
+- The REPL now remembers the conversation with each bot until you exit (up to 20 exchanges or about 16,000 tokens, oldest dropped first). `/new` starts a new conversation.
+
 ## [0.3.0] - 2026-12-26
 
 - Added Smart Router (`task_auto`, `priority`, `cost`, `local_first`), deterministic task classifier, 6 routing profiles (`default`, `fast`, `coding`, `reasoning`, `cheap`, `local`), `0600` `router.json` persistence protected by the `router-config` write lease, SSRF host pinning and `OLLAMA_HOST` loopback guard, `router init|show|add|remove|test|status|reset-health` CLI subcommands, and `doctor` router telemetry.

@@ -111,6 +111,21 @@ pub struct AskOptions {
     pub skills_dirs: Vec<PathBuf>,
     pub fail_on_unconfigured_provider: bool,
     pub router_profile: Option<RouterProfile>,
+    /// Earlier turns of this conversation, oldest first; used by `ask` only.
+    pub history: Vec<ChatMessage>,
+}
+
+/// Earlier turns followed by the new prompt, or `None` for a one-shot request.
+fn messages_with_history(history: &[ChatMessage], prompt: &str) -> Option<Vec<ChatMessage>> {
+    if history.is_empty() {
+        return None;
+    }
+    let mut messages = history.to_vec();
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: prompt.to_string(),
+    });
+    Some(messages)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,7 +403,7 @@ impl BotOrchestrator {
             workspace: Some(bot.workspace.clone()),
             timeout_secs: opts.timeout_secs,
             fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
-            messages: None,
+            messages: messages_with_history(&opts.history, prompt),
             max_tokens: None,
             temperature: None,
             router_profile: opts.router_profile,
@@ -1462,6 +1477,24 @@ pub fn dispatch_webhook(url: &str, content: &str) -> Result<(), BotsError> {
 mod tests {
     use super::*;
     use jeo_bot_policy::has_ld_prefix;
+
+    #[test]
+    fn messages_with_history_appends_prompt_last() {
+        assert_eq!(messages_with_history(&[], "hi"), None);
+        let turn = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        };
+        let history = [turn("user", "I like blue"), turn("assistant", "Noted")];
+        assert_eq!(
+            messages_with_history(&history, "Which color?"),
+            Some(vec![
+                turn("user", "I like blue"),
+                turn("assistant", "Noted"),
+                turn("user", "Which color?"),
+            ])
+        );
+    }
 
     fn temp_orch() -> (PathBuf, PathBuf, BotOrchestrator) {
         let base = std::env::temp_dir().join(format!(

@@ -145,7 +145,8 @@ jeo-bot ask secretary "안녕하세요" --provider anthropic
 jeo-bot ask secretary "안녕하세요" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "안녕하세요" --provider ollama
 
-# 대화형 비서 REPL
+# 대화형 비서 REPL (`secretary` 봇이 있으면 바로 실연동 대화, 없으면 드라이런 REPL)
+# 종료 전까지 봇별 대화 기록을 메모리에 유지(최대 20회 왕복 / 약 16,000토큰), `/new`로 새 대화 시작
 jeo-bot
 jeo-bot chat --bot secretary --live --provider router
 ```
@@ -235,7 +236,7 @@ jeo-bot policy verify
 | `jeo-bot setup` | 스마트 라우터 및 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, Claude CLI 로그인, 오케스트레이션, 정책 미러 점검 |
 | `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--profile`, `--model`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jeo-bot chat [--bot <slug>] [--live]` | 대화형 비서 REPL (`/bots /room /schedule /memory /policy /doctor /help /exit`) |
+| `jeo-bot chat [--bot <slug>] [--live]` | 대화형 비서 REPL (`/new /bots /room /schedule /memory /policy /doctor /help /exit`); 인자 없는 `jeo-bot`은 `secretary` 봇이 있으면 바로 실연동 대화 |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jeo-bot serve [--host 127.0.0.1] [--port 7878]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시 및 서명 채널 인그레스 |
 | `jeo-bot create\|list\|show\|edit\|rm` | 봇 페르소나 레지스트리 (`0700`/`0600`, 기본 `readonly`) |
@@ -272,7 +273,7 @@ jeo-bot policy verify
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` 라우팅, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, Discord/Slack 채널, 시크릿 마스킹 `import` |
 | `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`) + 루프백 HTTP/JSON-RPC 데몬 및 호환 프록시 |
-| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 및 대화형 비서 REPL |
+| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 및 대화형 비서 REPL (`/new`, `/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
 </details>
 

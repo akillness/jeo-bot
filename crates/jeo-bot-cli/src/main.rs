@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use jeo_bot_bots::{
-    probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions, BotOrchestrator,
-    ChannelListenOptions, CreateBotParams, EditBotParams, ProviderKind,
+    estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
+    BotOrchestrator, ChannelListenOptions, ChatMessage, CreateBotParams, EditBotParams,
+    ProviderKind,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_forever, ServeConfig, DEFAULT_HOST, DEFAULT_PORT,
@@ -23,6 +24,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_REPL_BOT: &str = "secretary";
+/// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
+const REPL_HISTORY_MAX_MESSAGES: usize = 40;
+const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,14 +42,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let orch = BotOrchestrator::new(home.clone());
 
     let Some(cmd) = args.first().map(String::as_str) else {
-        return run_repl(
-            &orch,
-            None,
-            AskOptions {
-                dry_run: true,
-                ..Default::default()
-            },
-        );
+        let (bot, opts) = default_repl_target(&orch);
+        match bot {
+            Some(slug) => println!("Chatting live with @{slug}"),
+            None => println!(
+                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}` to create one."
+            ),
+        }
+        return run_repl(&orch, bot, opts);
     };
     let rest = &args[1..];
 
@@ -1439,6 +1444,78 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Bot and options for a bare `jeo-bot`: live chat with the default secretary when it is
+/// registered, otherwise a dry-run REPL with no bot selected.
+fn default_repl_target(orch: &BotOrchestrator) -> (Option<&'static str>, AskOptions) {
+    let bot = orch
+        .show_bot(DEFAULT_REPL_BOT)
+        .is_ok()
+        .then_some(DEFAULT_REPL_BOT);
+    let opts = AskOptions {
+        dry_run: bot.is_none(),
+        ..Default::default()
+    };
+    (bot, opts)
+}
+
+/// In-memory REPL conversation, kept separately for each bot and dropped on exit.
+#[derive(Default)]
+struct ReplHistory(BTreeMap<String, Vec<ChatMessage>>);
+
+impl ReplHistory {
+    fn turns(&self, slug: &str) -> Vec<ChatMessage> {
+        self.0.get(slug).cloned().unwrap_or_default()
+    }
+
+    /// Adds one exchange, then drops the oldest exchanges beyond the limits. The newest
+    /// exchange is always kept.
+    fn record(&mut self, slug: &str, prompt: &str, reply: &str) {
+        let turns = self.0.entry(slug.to_string()).or_default();
+        for (role, content) in [("user", prompt), ("assistant", reply)] {
+            turns.push(ChatMessage {
+                role: role.to_string(),
+                content: content.to_string(),
+            });
+        }
+        let mut tokens: usize = turns.iter().map(|m| estimate_tokens(&m.content)).sum();
+        let mut drop = 0;
+        while turns.len() - drop > 2
+            && (turns.len() - drop > REPL_HISTORY_MAX_MESSAGES || tokens > REPL_HISTORY_MAX_TOKENS)
+        {
+            tokens -= turns[drop..drop + 2]
+                .iter()
+                .map(|m| estimate_tokens(&m.content))
+                .sum::<usize>();
+            drop += 2;
+        }
+        turns.drain(..drop);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn repl_ask(
+    orch: &BotOrchestrator,
+    history: &mut ReplHistory,
+    slug: &str,
+    prompt: &str,
+    default_opts: &AskOptions,
+) {
+    let opts = AskOptions {
+        history: history.turns(slug),
+        ..default_opts.clone()
+    };
+    match orch.ask(slug, prompt, &opts) {
+        Ok(resp) => {
+            println!("{}", resp.text);
+            history.record(slug, prompt, &resp.text);
+        }
+        Err(e) => println!("error: {e}"),
+    }
+}
+
 fn run_repl(
     orch: &BotOrchestrator,
     default_bot: Option<&str>,
@@ -1448,6 +1525,7 @@ fn run_repl(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
+    let mut history = ReplHistory::default();
     loop {
         print!("jeo-bot> ");
         let _ = stdout.flush();
@@ -1464,9 +1542,14 @@ fn run_repl(
             "/exit" | "/quit" => break,
             "/help" => {
                 println!(
-                    "Slash commands: /bots /room /schedule /memory /policy /doctor /help /exit"
+                    "Slash commands: /new /bots /room /schedule /memory /policy /doctor /help /exit"
                 );
                 println!("Route message:  @<bot> <message>");
+                println!("/new forgets this conversation and starts a new one");
+            }
+            "/new" => {
+                history.clear();
+                println!("Started a new conversation.");
             }
             "/bots" => {
                 for b in orch.list_bots().unwrap_or_default() {
@@ -1508,20 +1591,14 @@ fn run_repl(
             }
             msg if msg.starts_with('@') => {
                 if let Some((target, body)) = msg[1..].split_once(char::is_whitespace) {
-                    match orch.ask(target, body.trim(), &default_opts) {
-                        Ok(resp) => println!("{}", resp.text),
-                        Err(e) => println!("error: {e}"),
-                    }
+                    repl_ask(orch, &mut history, target, body.trim(), &default_opts);
                 } else {
                     println!("usage: @<bot> <message>");
                 }
             }
             msg => {
                 if let Some(target) = default_bot {
-                    match orch.ask(target, msg, &default_opts) {
-                        Ok(resp) => println!("{}", resp.text),
-                        Err(e) => println!("error: {e}"),
-                    }
+                    repl_ask(orch, &mut history, target, msg, &default_opts);
                 } else {
                     println!("prefix with @<bot> <message> or type /help");
                 }
@@ -1643,6 +1720,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         skills_dirs,
         fail_on_unconfigured_provider: false,
         router_profile,
+        history: Vec::new(),
     })
 }
 
@@ -1820,6 +1898,7 @@ fn print_help() {
 
 USAGE:
   jeo-bot [COMMAND] [OPTIONS]
+  jeo-bot                                    Chat live with the `secretary` bot (dry-run REPL if it does not exist)
 
 COMMANDS:
   chat [--bot <slug>] [--live] [options]     Interactive Secretary REPL
@@ -2470,6 +2549,67 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repl_history_is_per_bot_bounded_and_clearable() {
+        let mut history = ReplHistory::default();
+        history.record("other", "hello", "hi");
+        for i in 0..30 {
+            history.record("secretary", &format!("q{i}"), &format!("a{i}"));
+        }
+        let turns = history.turns("secretary");
+        assert_eq!(turns.len(), REPL_HISTORY_MAX_MESSAGES);
+        assert_eq!(
+            (turns[0].role.as_str(), turns[0].content.as_str()),
+            ("user", "q10")
+        );
+        assert_eq!(turns.last().unwrap().content, "a29");
+        assert_eq!(history.turns("other").len(), 2);
+
+        let huge = "x".repeat(REPL_HISTORY_MAX_TOKENS * 4 + 4);
+        history.record("secretary", &huge, "ok");
+        assert_eq!(history.turns("secretary").len(), 2);
+
+        history.clear();
+        assert!(history.turns("secretary").is_empty());
+    }
+
+    #[test]
+    fn bare_invocation_is_live_only_when_secretary_exists() {
+        let root =
+            std::env::temp_dir().join(format!("jeo-bot-default-repl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
+
+        let (bot, opts) = default_repl_target(&orch);
+        assert_eq!(bot, None);
+        assert!(opts.dry_run);
+
+        orch.create_bot(CreateBotParams {
+            name: DEFAULT_REPL_BOT.to_string(),
+            slug: Some(DEFAULT_REPL_BOT.to_string()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace,
+            model: None,
+            provider: Some("router".to_string()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let (bot, opts) = default_repl_target(&orch);
+        assert_eq!(bot, Some(DEFAULT_REPL_BOT));
+        assert!(!opts.dry_run);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn channel_subcommands_reject_unknown_flags() {
