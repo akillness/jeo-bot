@@ -1,0 +1,25 @@
+jeo-bot
+Copyright 2026 akillness
+
+The main Rust workspace and thin npm CLI in this repository are licensed under
+the MIT License (see LICENSE).
+
+-------------------------------------------------------------------------------
+Third-Party Conventions & Attribution
+-------------------------------------------------------------------------------
+
+Rattle (https://github.com/anthropics/rattle)
+Pinned upstream commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+Copyright 2026 Anthropic PBC
+License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+The specification files under `rattle/` follow the Bazel module, rule, `.rt`,
+and `.antt` conventions of `anthropics/rattle` (Apache-2.0). No upstream
+Rattle source code, proofs, binaries, or third-party ported code from Rattle
+are vendored in this repository.
+
+Note: Upstream `anthropics/rattle` is a research preview that is not security
+audited. Its own third-party notices live in its repository's root `NOTICE`
+and sub-notice files (`rattle/NOTICE`, `antt/NOTICE.md`,
+`antt/mathlib/NOTICE.md`, `x86-model/x86/NOTICE`, `x86-model/x86-user/NOTICE`,
+and `x86-model/x86-run/NOTICE`).

@@ -1,0 +1,23 @@
+[package]
+name = "jeo-bot-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "jeo-bot CLI binary and interactive Secretary REPL"
+
+[[bin]]
+name = "jeo-bot"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+jeo-bot-bots.workspace = true
+jeo-bot-orch.workspace = true
+jeo-bot-policy.workspace = true
+jeo-bot-store.workspace = true
+jeo-bot-types.workspace = true
+serde_json.workspace = true

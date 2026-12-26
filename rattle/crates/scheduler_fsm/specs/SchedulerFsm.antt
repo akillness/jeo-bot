@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot scheduler_fsm (mirrors crates/jeo-bot-policy/src/scheduler_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌+◌, ◌-◌, ◌/◌
+from Rattle.scheduler_fsm.types use FailureAction, KeepEnabled, PauseFailureStreak
+
+abbrev pub default_max_consecutive_failures : ℕ
+default_max_consecutive_failures = 5
+
+abbrev pub default_scheduler_max_concurrent : ℕ
+default_scheduler_max_concurrent = 2
+
+abbrev pub catchup_window_secs : ℕ
+catchup_window_secs = 300
+
+abbrev pub minute_bucket_fresh_spec : ℕ → ℕ → Bool
+minute_bucket_fresh_spec now_ms last_run_ms =
+  cond (eqb last_run_ms 0)
+    true
+    (ltb (last_run_ms / 60000) (now_ms / 60000))
+
+abbrev pub available_slots_spec : ℕ → ℕ → ℕ
+available_slots_spec max_concurrent active_count = max_concurrent - active_count
+
+abbrev pub effective_due_spec : Bool → ℕ → ℕ → ℕ
+effective_due_spec has_pending pending_due matched_due_at =
+  cond has_pending pending_due matched_due_at
+
+abbrev pub next_failure_state_spec : ℕ → ℕ → FailureAction
+next_failure_state_spec current_failures max_failures =
+  cond (leb max_failures (current_failures + 1))
+    PauseFailureStreak
+    KeepEnabled

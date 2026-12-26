@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/env_filter.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+// ASCII bytes for "ORCA_" = [79, 82, 67, 65, 95]
+pub const ORCA_B0: u8 = 79;
+pub const ORCA_B1: u8 = 82;
+pub const ORCA_B2: u8 = 67;
+pub const ORCA_B3: u8 = 65;
+pub const ORCA_B4: u8 = 95;
+
+#[derive(Drop, Copy)]
+pub enum EnvKeyClass {
+    AllowedBase,
+    AllowedProvider,
+    OrcaPrefixed,
+    MessagingToken,
+    UnlistedSecret,
+}
+
+#[total]
+pub fn has_orca_prefix(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8) -> bool
+    ensures {
+        result ≡ specs.has_orca_prefix_spec b0 b1 b2 b3 b4
+    }
+{
+    b0 == ORCA_B0 && b1 == ORCA_B1 && b2 == ORCA_B2 && b3 == ORCA_B3 && b4 == ORCA_B4
+}
+
+#[total]
+pub fn is_env_class_allowed(class: EnvKeyClass) -> bool
+    ensures {
+        result ≡ specs.is_env_class_allowed_spec class
+    }
+{
+    match class {
+        EnvKeyClass::AllowedBase => true,
+        EnvKeyClass::AllowedProvider => true,
+        EnvKeyClass::OrcaPrefixed => false,
+        EnvKeyClass::MessagingToken => false,
+        EnvKeyClass::UnlistedSecret => false,
+    }
+}

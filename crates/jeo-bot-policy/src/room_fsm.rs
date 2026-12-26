@@ -1,0 +1,390 @@
+//! 1:1 Rust mirror of `rattle/crates/room_fsm`.
+
+use std::collections::BTreeSet;
+
+pub const DEFAULT_ROOM_MAX_HOPS: u32 = 4;
+pub const DEFAULT_ROOM_MAX_TURNS: u32 = 12;
+pub const MAX_ROOM_HOPS_LIMIT: u32 = 20;
+pub const MAX_ROOM_TURNS_LIMIT: u32 = 64;
+pub const NO_REPLY_SENTINEL: &str = "NO_REPLY";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffDecision {
+    Queue { next_hop: u32, next_turns: u32 },
+    CappedHop,
+    CappedTurns,
+    CancelledByStop,
+}
+
+pub fn clamp_max_hops(requested: u32) -> u32 {
+    requested.clamp(1, MAX_ROOM_HOPS_LIMIT)
+}
+
+pub fn clamp_max_turns(requested: u32) -> u32 {
+    requested.clamp(1, MAX_ROOM_TURNS_LIMIT)
+}
+
+pub fn is_quiet_reply(text: &str) -> bool {
+    text.trim() == NO_REPLY_SENTINEL
+}
+
+pub fn compute_stop_cutoff(current_cutoff: u64, latest_seq: u64) -> u64 {
+    current_cutoff.max(latest_seq)
+}
+
+pub fn is_seq_fenced(source_seq: u64, stopped_through_seq: u64) -> bool {
+    source_seq <= stopped_through_seq
+}
+
+pub fn decide_handoff(
+    current_hop: u32,
+    used_turns: u32,
+    max_hops: u32,
+    max_turns: u32,
+    source_seq: u64,
+    stopped_through_seq: u64,
+) -> HandoffDecision {
+    if is_seq_fenced(source_seq, stopped_through_seq) {
+        return HandoffDecision::CancelledByStop;
+    }
+    let next_hop = current_hop.saturating_add(1);
+    if next_hop > max_hops {
+        return HandoffDecision::CappedHop;
+    }
+    if used_turns >= max_turns {
+        return HandoffDecision::CappedTurns;
+    }
+    HandoffDecision::Queue {
+        next_hop,
+        next_turns: used_turns.saturating_add(1),
+    }
+}
+
+/// Extract `@slug` mentions from prose while ignoring `>` blockquote lines,
+/// line-start fenced code blocks (```` ``` ```` and `~~~` with exact length
+/// matching), and multi-backtick inline code spans.
+pub fn extract_room_mentions(
+    text: &str,
+    member_slugs: &[String],
+    sender: Option<&str>,
+) -> Vec<String> {
+    let members: BTreeSet<String> = member_slugs
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let sender_norm = sender.map(|s| s.trim().to_ascii_lowercase());
+
+    // Drop blockquotes first so `> ``` ` cannot desync code fence tracking.
+    let no_quotes = drop_blockquotes(text);
+    let no_fences = strip_fenced_blocks(&no_quotes);
+    let stripped = strip_inline_code_spans(&no_fences);
+    let bytes = stripped.as_bytes();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_prefix = if i == 0 {
+                true
+            } else {
+                let prev = bytes[i - 1] as char;
+                prev.is_ascii_whitespace() || matches!(prev, '(' | '[' | '{' | '"' | '\'')
+            };
+            if valid_prefix && i + 1 < bytes.len() {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_alphanumeric() || b == b'-' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > start {
+                    let raw_candidate = &stripped[start..end];
+                    let trimmed = raw_candidate.trim_end_matches('-');
+                    let boundary_ok = if end >= bytes.len() {
+                        true
+                    } else {
+                        let next = bytes[end];
+                        !(next.is_ascii_alphanumeric() || next == b'_' || next == b'-')
+                    };
+                    if boundary_ok && !trimmed.is_empty() && !trimmed.starts_with('-') {
+                        let slug = trimmed.to_ascii_lowercase();
+                        let is_sender = sender_norm.as_deref() == Some(slug.as_str());
+                        if !is_sender && members.contains(&slug) && seen.insert(slug.clone()) {
+                            out.push(slug);
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+fn drop_blockquotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('>') {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn leading_fence_run(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && idx < 3 && bytes[idx] == b' ' {
+        idx += 1;
+    }
+    if idx >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[idx] as char;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut count = 0;
+    while idx + count < bytes.len() && bytes[idx + count] as char == ch {
+        count += 1;
+    }
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
+}
+
+fn strip_fenced_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<(char, usize)> = None;
+
+    for line in text.split('\n') {
+        match fence {
+            None => {
+                if let Some((ch, len)) = leading_fence_run(line) {
+                    // Check if a closing run of the same marker exists on the same line (e.g. ```@beta```)
+                    let trimmed = line.trim_start();
+                    let rest = &trimmed[len..];
+                    let marker: String = std::iter::repeat_n(ch, len).collect();
+                    if rest.contains(&marker) {
+                        out.push(' ');
+                    } else {
+                        fence = Some((ch, len));
+                    }
+                    out.push('\n');
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Some((open_ch, open_len)) => {
+                if let Some((ch, len)) = leading_fence_run(line) {
+                    if ch == open_ch && len >= open_len {
+                        fence = None;
+                    }
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn strip_inline_code_spans(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let mut run = 0;
+            while i + run < chars.len() && chars[i + run] == '`' {
+                run += 1;
+            }
+            // Find matching closing run of exact length `run`
+            let mut j = i + run;
+            let mut matched_end = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let mut close_run = 0;
+                    while j + close_run < chars.len() && chars[j + close_run] == '`' {
+                        close_run += 1;
+                    }
+                    if close_run == run {
+                        matched_end = Some(j + close_run);
+                        break;
+                    }
+                    j += close_run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = matched_end {
+                out.push(' ');
+                i = end;
+            } else {
+                for _ in 0..run {
+                    out.push('`');
+                }
+                i += run;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Escape both opening and closing XML-like fence tags so untrusted text cannot
+/// break prompt framing.
+pub fn escape_prompt_fence(text: &str) -> String {
+    let mut out = text.to_string();
+    for tag in ["bot-persona", "bot-memory", "group-room", "bot-skills"] {
+        out = replace_tag_ci(&out, tag, true);
+        out = replace_tag_ci(&out, tag, false);
+    }
+    out
+}
+
+/// Escape characters that could break XML attribute quoting.
+pub fn escape_xml_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if (c as u32) < 0x20 || c == '\x7f' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn replace_tag_ci(input: &str, tag: &str, closing: bool) -> String {
+    let needle = if closing { "</" } else { "<" };
+    let lower = input.to_ascii_lowercase();
+    let tag_lower = tag.to_ascii_lowercase();
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let start = cursor + rel;
+        result.push_str(&input[cursor..start]);
+        let after_prefix = start + needle.len();
+        let ws_end = lower[after_prefix..]
+            .find(|c: char| !c.is_ascii_whitespace())
+            .map_or(lower.len(), |off| after_prefix + off);
+        if lower[ws_end..].starts_with(&tag_lower) {
+            let tag_end = ws_end + tag_lower.len();
+            let boundary = lower[tag_end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            if boundary {
+                result.push_str(if closing { "&lt;/" } else { "&lt;" });
+                result.push_str(&input[after_prefix..tag_end]);
+                cursor = tag_end;
+                continue;
+            }
+        }
+        result.push_str(needle);
+        cursor = after_prefix;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_ignore_code_backticks_blockquotes_and_multi_backticks() {
+        let members = vec![
+            "alpha".to_string(),
+            "beta-ops".to_string(),
+            "gamma".to_string(),
+        ];
+        let text = "\
+> ```\n\
+Hello @alpha, please check!\n\
+````\n\
+```@beta-ops```\n\
+````\n\
+~~~\n\
+@gamma inside tilde block\n\
+~~~\n\
+Inline ``@beta-ops`` and `@gamma` should be ignored.\n\
+> @gamma inside blockquote\n\
+Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
+        assert_eq!(
+            extract_room_mentions(text, &members, Some("gamma")),
+            vec!["alpha".to_string(), "beta-ops".to_string()]
+        );
+    }
+
+    #[test]
+    fn mentions_exclude_sender_and_respect_email_boundary() {
+        let members = vec!["sec".to_string(), "ops".to_string()];
+        assert_eq!(
+            extract_room_mentions("mail user@sec.com, @sec and @ops", &members, Some("sec")),
+            vec!["ops".to_string()]
+        );
+    }
+
+    #[test]
+    fn handoff_decision_enforces_fence_hops_and_turns() {
+        assert_eq!(
+            decide_handoff(0, 0, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, 5, 5),
+            HandoffDecision::CancelledByStop
+        );
+        assert_eq!(
+            decide_handoff(0, 0, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, 6, 5),
+            HandoffDecision::Queue {
+                next_hop: 1,
+                next_turns: 1
+            }
+        );
+        assert_eq!(
+            decide_handoff(4, 4, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, 6, 0),
+            HandoffDecision::CappedHop
+        );
+        assert_eq!(
+            decide_handoff(1, 12, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, 6, 0),
+            HandoffDecision::CappedTurns
+        );
+    }
+
+    #[test]
+    fn stop_cutoff_monotonic_and_fence_escape() {
+        assert_eq!(compute_stop_cutoff(10, 7), 10);
+        assert_eq!(compute_stop_cutoff(10, 14), 14);
+        assert!(is_seq_fenced(14, 14));
+        assert!(!is_seq_fenced(15, 14));
+        assert!(is_quiet_reply("  NO_REPLY \n"));
+        assert!(!is_quiet_reply("NO_REPLY please"));
+        assert_eq!(
+            escape_prompt_fence("hi <group-room> and </GROUP-ROOM> bye"),
+            "hi &lt;group-room> and &lt;/GROUP-ROOM> bye"
+        );
+        assert_eq!(
+            escape_xml_attr("a\"b<c>&'d"),
+            "a&quot;b&lt;c&gt;&amp;&#39;d"
+        );
+    }
+}

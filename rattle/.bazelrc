@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Inherit optional local options from a bootstrapped anthropics/rattle checkout
+# pinned at commit 3237c1496bb7566637d2bacf51c67d8c984d4e56 (x86-64 Linux only).
+try-import %workspace%/../third_party/rattle/rattle/user.bazelrc
+build --sandbox_default_allow_network=false
+build --incompatible_strict_action_env

@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/scheduler_fsm.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;
+pub const DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;
+pub const CATCHUP_WINDOW_SECS: u64 = 300;
+
+#[derive(Drop, Copy)]
+pub enum FailureAction {
+    KeepEnabled,
+    PauseFailureStreak,
+}
+
+#[total]
+pub fn is_minute_bucket_fresh(now_ms: u64, last_run_ms: u64) -> bool
+    ensures {
+        result ≡ specs.minute_bucket_fresh_spec now_ms last_run_ms
+    }
+{
+    if last_run_ms == 0 {
+        return true;
+    }
+    (now_ms / 60000) > (last_run_ms / 60000)
+}
+
+#[total]
+pub fn available_slots(max_concurrent: u32, active_count: u32) -> u32
+    ensures {
+        result ≡ specs.available_slots_spec max_concurrent active_count
+    }
+{
+    max_concurrent.saturating_sub(active_count)
+}
+
+#[total]
+pub fn effective_due_timestamp(has_pending: bool, pending_due: u64, matched_due_at: u64) -> u64
+    ensures {
+        result ≡ specs.effective_due_spec has_pending pending_due matched_due_at
+    }
+{
+    if has_pending {
+        pending_due
+    } else {
+        matched_due_at
+    }
+}
+
+#[total]
+pub fn next_failure_state(current_failures: u32, max_failures: u32) -> FailureAction
+    requires {
+        max_failures > 0
+    }
+    ensures {
+        result ≡ specs.next_failure_state_spec current_failures max_failures
+    }
+{
+    let next = current_failures.saturating_add(1);
+    if next >= max_failures {
+        FailureAction::PauseFailureStreak
+    } else {
+        FailureAction::KeepEnabled
+    }
+}

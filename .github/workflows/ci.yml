@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@1.87.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin jeo-bot
+
+      - name: Check Rattle parity
+        run: node scripts/check-rattle-parity.mjs
+
+      - name: Check npm package payload
+        run: node scripts/check-package.mjs
+
+      - name: E2E npm CLI test (zero-Orca HOME)
+        run: node --test test/npm-cli.test.mjs
+
+      - name: Dry-run npm publish
+        run: npm publish --dry-run

@@ -1,0 +1,18 @@
+[package]
+name = "jeo-bot-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Rust mirror of jeo-bot's Rattle verified policy core (zero unsafe)"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

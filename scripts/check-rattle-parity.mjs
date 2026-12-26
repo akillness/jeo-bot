@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+/**
+ * Static parity verifier between `rattle/crates/*` specs and `crates/jeo-bot-policy`.
+ *
+ * NOTE: This checks syntactic presence, constant parity, `#![forbid(unsafe_code)]`,
+ * and absence of unproved/axiom bypasses. It does NOT invoke the `rattle` or `antt`
+ * proof-checking compilers (which require x86-64 Linux + Bazel).
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const errors = [];
+
+const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm"];
+
+function read(rel) {
+  return fs.readFileSync(path.join(root, rel), "utf8");
+}
+
+function assertIncludes(rel, needle, label) {
+  const text = read(rel);
+  if (!text.includes(needle)) {
+    errors.push(`${rel}: missing ${label} (${JSON.stringify(needle)})`);
+  }
+}
+
+function listFilesRecursive(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFilesRecursive(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+// 1. Pinned commit check across MODULE.bazel, Rust policy crate, and docs
+assertIncludes("rattle/MODULE.bazel", EXPECTED_COMMIT, "pinned upstream Rattle commit");
+assertIncludes("crates/jeo-bot-policy/src/lib.rs", EXPECTED_COMMIT, "pinned upstream Rattle commit");
+assertIncludes("NOTICE", EXPECTED_COMMIT, "pinned upstream Rattle commit");
+
+// 2. All 4 Rattle crates have required files and clean proofs/
+for (const crate of RATTLE_CRATES) {
+  const base = `rattle/crates/${crate}`;
+  for (const req of ["BUILD.bazel", "src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt"]) {
+    const full = path.join(root, base, req);
+    if (!fs.existsSync(full)) errors.push(`missing ${base}/${req}`);
+  }
+  const proofsDir = path.join(root, base, "proofs");
+  if (fs.existsSync(proofsDir)) {
+    for (const entry of fs.readdirSync(proofsDir, { withFileTypes: true })) {
+      if (entry.isDirectory() || !entry.name.endsWith(".antt")) {
+        errors.push(`${base}/proofs/${entry.name}: proofs/ must contain only .antt files`);
+      }
+    }
+  }
+  const rtSrc = read(`${base}/src/lib.rt`);
+  if (!rtSrc.includes("#![targets(\"x86_64-linux\")]")) {
+    errors.push(`${base}/src/lib.rt: missing #![targets("x86_64-linux")]`);
+  }
+  const buildFile = read(`${base}/BUILD.bazel`);
+  if (/\bproved\s*=\s*False\b|\bunproved\b|\baxioms\s*=/.test(buildFile)) {
+    errors.push(`${base}/BUILD.bazel: contains forbidden unproved/axiom bypass`);
+  }
+}
+
+// 3. Exact constant parity between Rattle and Rust mirror
+const constantChecks = [
+  ["rattle/crates/policy_gate/src/lib.rt", "READONLY_TOOL_COUNT: u32 = 5;", "READONLY_TOOL_COUNT"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "READONLY_TOOL_COUNT: u32 = 5;", "READONLY_TOOL_COUNT"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", '["read", "find", "search", "ls", "jeox"]', "READONLY_BOT_TOOLS"],
+  ["rattle/crates/room_fsm/src/lib.rt", "DEFAULT_ROOM_MAX_HOPS: u32 = 4;", "DEFAULT_ROOM_MAX_HOPS"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "DEFAULT_ROOM_MAX_HOPS: u32 = 4;", "DEFAULT_ROOM_MAX_HOPS"],
+  ["rattle/crates/room_fsm/src/lib.rt", "DEFAULT_ROOM_MAX_TURNS: u32 = 12;", "DEFAULT_ROOM_MAX_TURNS"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "DEFAULT_ROOM_MAX_TURNS: u32 = 12;", "DEFAULT_ROOM_MAX_TURNS"],
+  ["rattle/crates/room_fsm/src/lib.rt", "MAX_ROOM_HOPS_LIMIT: u32 = 20;", "MAX_ROOM_HOPS_LIMIT"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "MAX_ROOM_HOPS_LIMIT: u32 = 20;", "MAX_ROOM_HOPS_LIMIT"],
+  ["rattle/crates/room_fsm/src/lib.rt", "MAX_ROOM_TURNS_LIMIT: u32 = 64;", "MAX_ROOM_TURNS_LIMIT"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "MAX_ROOM_TURNS_LIMIT: u32 = 64;", "MAX_ROOM_TURNS_LIMIT"],
+  ["rattle/crates/env_filter/src/lib.rt", "ORCA_B0: u8 = 79;", "ORCA_ byte 0"],
+  ["rattle/crates/env_filter/src/lib.rt", "ORCA_B1: u8 = 82;", "ORCA_ byte 1"],
+  ["rattle/crates/env_filter/src/lib.rt", "ORCA_B2: u8 = 67;", "ORCA_ byte 2"],
+  ["rattle/crates/env_filter/src/lib.rt", "ORCA_B3: u8 = 65;", "ORCA_ byte 3"],
+  ["rattle/crates/env_filter/src/lib.rt", "ORCA_B4: u8 = 95;", "ORCA_ byte 4"],
+  ["crates/jeo-bot-policy/src/env_filter.rs", "ORCA_PREFIX_BYTES: [u8; 5] = [79, 82, 67, 65, 95];", "ORCA_PREFIX_BYTES"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;", "DEFAULT_MAX_CONSECUTIVE_FAILURES"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;", "DEFAULT_MAX_CONSECUTIVE_FAILURES"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;", "DEFAULT_SCHEDULER_MAX_CONCURRENT"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;", "DEFAULT_SCHEDULER_MAX_CONCURRENT"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
+];
+for (const [file, needle, label] of constantChecks) {
+  assertIncludes(file, needle, label);
+}
+
+// 4. Zero unsafe across all Rust crates (especially policy and bots)
+for (const entry of fs.readdirSync(path.join(root, "crates"), { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue;
+  const crateDir = path.join(root, "crates", entry.name, "src");
+  if (!fs.existsSync(crateDir)) continue;
+  const rootFile = fs.existsSync(path.join(crateDir, "lib.rs"))
+    ? `crates/${entry.name}/src/lib.rs`
+    : `crates/${entry.name}/src/main.rs`;
+  assertIncludes(rootFile, "#![forbid(unsafe_code)]", "#![forbid(unsafe_code)]");
+  for (const rsFile of listFilesRecursive(crateDir).filter((f) => f.endsWith(".rs"))) {
+    const content = fs.readFileSync(rsFile, "utf8");
+    const rel = path.relative(root, rsFile);
+    if (/\bunsafe\s*(\{|fn\b|impl\b|trait\b)/.test(content)) {
+      errors.push(`${rel}: contains unsafe block/item`);
+    }
+  }
+}
+
+if (errors.length > 0) {
+  console.error("Rattle parity check FAILED:");
+  for (const err of errors) console.error(`  - ${err}`);
+  process.exit(1);
+}
+
+console.log(
+  JSON.stringify(
+    {
+      ok: true,
+      rattleCrates: RATTLE_CRATES,
+      pinnedCommit: EXPECTED_COMMIT,
+      constantChecks: constantChecks.length,
+      rattleCompilerExecuted: false,
+      note: "Static parity verified; formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel.",
+    },
+    null,
+    2,
+  ),
+);

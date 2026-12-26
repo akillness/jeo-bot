@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jeo-bot-types",
+    "crates/jeo-bot-policy",
+    "crates/jeo-bot-store",
+    "crates/jeo-bot-ai",
+    "crates/jeo-bot-mcp",
+    "crates/jeo-bot-agent",
+    "crates/jeo-bot-bots",
+    "crates/jeo-bot-orch",
+    "crates/jeo-bot-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://github.com/akillness/jeo-bot"
+homepage = "https://github.com/akillness/jeo-bot#readme"
+authors = ["akillness"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+getrandom = "0.2"
+
+jeo-bot-types = { path = "crates/jeo-bot-types" }
+jeo-bot-policy = { path = "crates/jeo-bot-policy" }
+jeo-bot-store = { path = "crates/jeo-bot-store" }
+jeo-bot-ai = { path = "crates/jeo-bot-ai" }
+jeo-bot-mcp = { path = "crates/jeo-bot-mcp" }
+jeo-bot-agent = { path = "crates/jeo-bot-agent" }
+jeo-bot-bots = { path = "crates/jeo-bot-bots" }
+jeo-bot-orch = { path = "crates/jeo-bot-orch" }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

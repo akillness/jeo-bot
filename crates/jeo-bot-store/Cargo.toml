@@ -1,0 +1,21 @@
+[package]
+name = "jeo-bot-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQLite WAL store with SAVEPOINT transactions, bot registry, FTS5 memory, and audit ledger"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+getrandom.workspace = true
+jeo-bot-policy.workspace = true
+jeo-bot-types.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

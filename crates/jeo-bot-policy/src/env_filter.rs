@@ -1,0 +1,697 @@
+//! 1:1 Rust mirror of `rattle/crates/env_filter`.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+pub const ORCA_PREFIX_BYTES: [u8; 5] = [79, 82, 67, 65, 95]; // "ORCA_"
+pub const FORBIDDEN_ENV_PREFIXES: [&str; 4] = ["ORCA_", "DISCORD_", "TELEGRAM_", "SLACK_"];
+pub const ALLOWED_ENV_PREFIXES: [&str; 3] = ["LC_", "XDG_", "JEO_PROVIDER_"];
+pub const REDACTED_LINE_MARKER: &str = "[line left out: it looked like it held a secret]";
+
+pub const ALLOWED_STATIC_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TERMINFO",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "COLORTERM",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "JEO_CONFIG_DIR",
+    "JEO_BOT_HOME",
+    "JEO_BOTS_HOME",
+    "JEO_SESSION_DIR",
+    "JEO_WIKI_ROOT",
+    "JEO_BOT_TURN_SLUG",
+    "JEO_NO_MEMORY",
+    "JEO_STATIC_MEMORY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "KIMI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "OLLAMA_HOST",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "JEO_GEMINI_CREDS_PATH",
+];
+
+pub const NEVER_READ_FOLDERS: &[&str] = &[
+    "credentials",
+    "devices",
+    "identity",
+    "sessions",
+    "vault",
+    "mcp-tokens",
+    "logs",
+    "sandboxes",
+    "codex-home",
+    ".git",
+    "node_modules",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+];
+
+pub fn has_orca_prefix(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() >= ORCA_PREFIX_BYTES.len()
+        && bytes[..ORCA_PREFIX_BYTES.len()]
+            .iter()
+            .zip(ORCA_PREFIX_BYTES.iter())
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+}
+
+pub fn is_forbidden_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if FORBIDDEN_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return true;
+    }
+    if (upper.contains("DISCORD") || upper.contains("TELEGRAM") || upper.contains("SLACK"))
+        && (upper.contains("TOKEN") || upper.contains("SECRET"))
+    {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "NODE_OPTIONS"
+    ) {
+        return true;
+    }
+    false
+}
+
+pub fn is_env_key_allowed(key: &str) -> bool {
+    if key.is_empty() || is_forbidden_env_key(key) {
+        return false;
+    }
+    if ALLOWED_STATIC_ENV_KEYS.contains(&key) {
+        return true;
+    }
+    ALLOWED_ENV_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// Build a minimal, isolated child process environment for bot turns.
+/// Both `base_env` and `extra` are strictly restricted to `is_env_key_allowed`,
+/// ensuring `ORCA_*`, messaging tokens, linker-injection vars, and unlisted
+/// host secrets can never enter child processes.
+pub fn build_bot_child_env(
+    base_env: &BTreeMap<String, String>,
+    extra: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in base_env {
+        if is_env_key_allowed(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, opt_v) in extra {
+        if !is_env_key_allowed(k) {
+            let k_upper = k.to_ascii_uppercase();
+            out.retain(|ek, _| ek.to_ascii_uppercase() != k_upper);
+            continue;
+        }
+        match opt_v {
+            Some(v) => {
+                out.insert(k.clone(), v.clone());
+            }
+            None => {
+                let k_upper = k.to_ascii_uppercase();
+                out.retain(|ek, _| ek.to_ascii_uppercase() != k_upper);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskFinding {
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionReport {
+    pub text: String,
+    pub redacted_lines: usize,
+    pub dropped_key_blocks: usize,
+    pub scrubbed_urls: usize,
+}
+
+pub fn redact_secrets(text: &str) -> RedactionReport {
+    let mut out_lines = Vec::new();
+    let mut in_key_block = false;
+    let mut redacted_lines = 0usize;
+    let mut dropped_key_blocks = 0usize;
+    let mut scrubbed_urls = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_key_block {
+            redacted_lines += 1;
+            if is_pem_end(line) {
+                in_key_block = false;
+            }
+            continue;
+        }
+        if is_pem_begin(line) {
+            in_key_block = true;
+            dropped_key_blocks += 1;
+            redacted_lines += 1;
+            out_lines.push(REDACTED_LINE_MARKER.to_string());
+            continue;
+        }
+        if line_looks_secret(line) {
+            redacted_lines += 1;
+            out_lines.push(REDACTED_LINE_MARKER.to_string());
+            continue;
+        }
+        let (scrubbed, count) = scrub_urls(line);
+        scrubbed_urls += count;
+        out_lines.push(scrubbed);
+    }
+
+    RedactionReport {
+        text: out_lines.join("\n"),
+        redacted_lines,
+        dropped_key_blocks,
+        scrubbed_urls,
+    }
+}
+
+fn is_pem_begin(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("-----BEGIN ")
+        && (trimmed.ends_with("KEY-----") || trimmed.ends_with("PRIVATE KEY BLOCK-----"))
+}
+
+fn is_pem_end(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("-----END ")
+        && (trimmed.ends_with("KEY-----") || trimmed.ends_with("PRIVATE KEY BLOCK-----"))
+}
+
+fn line_looks_secret(line: &str) -> bool {
+    if has_secret_token_shape(line) || has_jwt_shape(line) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    let has_hint = [
+        "key",
+        "token",
+        "secret",
+        "credential",
+        "pass",
+        "pwd",
+        "authorization",
+        "bearer",
+    ]
+    .iter()
+    .any(|h| lower.contains(h));
+    if !has_hint {
+        return false;
+    }
+    has_secret_assignment(&lower)
+}
+
+fn has_secret_token_shape(line: &str) -> bool {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 8),
+        ("sk_live_", 12),
+        ("sk_test_", 12),
+        ("rk_live_", 12),
+        ("rk_test_", 12),
+        ("sk-", 16),
+        ("glpat-", 16),
+        ("xoxb-", 8),
+        ("xoxp-", 8),
+        ("xoxa-", 8),
+        ("xoxs-", 8),
+        ("xoxe-", 8),
+        ("gho_", 16),
+        ("ghp_", 16),
+        ("ghu_", 16),
+        ("ghs_", 16),
+        ("ghr_", 16),
+        ("github_pat_", 16),
+        ("npm_", 20),
+        ("hf_", 20),
+        ("gsk_", 16),
+        ("ya29.", 16),
+        ("dop_v1_", 16),
+        ("re_", 16),
+        ("sbp_", 16),
+        ("SG.", 16),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("AIza", 20),
+        ("tvly-", 12),
+    ];
+
+    for (prefix, min_tail) in PREFIXES {
+        let mut cursor = 0;
+        while let Some(rel) = line[cursor..].find(prefix) {
+            let pos = cursor + rel;
+            let tail_start = pos + prefix.len();
+            let tail_len = line[tail_start..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
+                .count();
+            if tail_len >= *min_tail {
+                return true;
+            }
+            cursor = tail_start;
+        }
+    }
+
+    let lower = line.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("bearer ") {
+        let pos = cursor + rel + 7;
+        let after = lower[pos..].trim_start();
+        let tok_len = after
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-')
+            })
+            .count();
+        if tok_len >= 16 {
+            return true;
+        }
+        cursor = pos;
+    }
+    false
+}
+
+fn has_jwt_shape(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("eyj") {
+        let start = cursor + rel;
+        let rest = &line[start..];
+        let segs: Vec<&str> = rest
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .collect();
+        if segs.len() >= 3 && segs[0].len() >= 13 && segs[1].len() >= 10 && segs[2].len() >= 6 {
+            return true;
+        }
+        cursor = start + 3;
+    }
+    false
+}
+
+fn has_secret_assignment(lower: &str) -> bool {
+    let normalized = lower.replace('-', "_");
+    const SAFE_TOKEN_SUFFIXES: &[&str] = &[
+        "token_limit",
+        "token_count",
+        "token_budget",
+        "token_window",
+        "token_size",
+        "token_length",
+        "token_max",
+        "token_min",
+        "token_usage",
+        "token_cost",
+        "token_rate",
+        "token_price",
+        "token_pricing",
+        "token_ratio",
+        "token_threshold",
+        "token_offset",
+        "token_index",
+    ];
+    const SECRET_KEYS: &[&str] = &[
+        "x_api_key",
+        "x_goog_api_key",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "bot_token",
+        "auth_token",
+        "client_secret",
+        "private_key",
+        "secret_access_key",
+        "secret_key",
+        "secret_token",
+        "webhook_secret",
+        "signing_secret",
+        "credential",
+        "credentials",
+        "passphrase",
+        "password",
+        "passwd",
+        "pwd",
+        "authorization",
+        "token",
+        "secret",
+    ];
+
+    for key in SECRET_KEYS {
+        let mut cursor = 0;
+        while let Some(rel) = normalized[cursor..].find(key) {
+            let start = cursor + rel;
+            let end = start + key.len();
+            if *key == "token"
+                && SAFE_TOKEN_SUFFIXES
+                    .iter()
+                    .any(|s| normalized[start..].starts_with(s))
+            {
+                cursor = end;
+                continue;
+            }
+            let after = normalized[end..].trim_start_matches(['"', '\'', ' ', '\t']);
+            if let Some(val_raw) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) {
+                let val = val_raw.trim_start_matches([' ', '\t', '"', '\'']);
+                if !val.is_empty() && !matches!(val.as_bytes()[0], b',' | b'}' | b']') {
+                    return true;
+                }
+            }
+            cursor = end;
+        }
+    }
+    false
+}
+
+fn scrub_urls(line: &str) -> (String, usize) {
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+    let mut count = 0;
+
+    while let Some((start, scheme_len)) = find_next_scheme(&line[cursor..]) {
+        let abs_start = cursor + start;
+        out.push_str(&line[cursor..abs_start]);
+        let scheme_end = abs_start + scheme_len;
+        let url_end = line[scheme_end..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>'))
+            .map_or(line.len(), |off| scheme_end + off);
+        let scheme = &line[abs_start..scheme_end];
+        let mut body = &line[scheme_end..url_end];
+        let mut modified = false;
+
+        if let Some(at_pos) = body.find('@') {
+            let slash_pos = body.find('/').unwrap_or(body.len());
+            if at_pos < slash_pos {
+                body = &body[at_pos + 1..];
+                modified = true;
+            }
+        }
+        let mut body_out = if let Some(q_pos) = body.find('?') {
+            modified = true;
+            format!("{}?…", &body[..q_pos])
+        } else {
+            body.to_string()
+        };
+        if let Some(f_pos) = body_out.find('#') {
+            modified = true;
+            body_out.truncate(f_pos);
+            body_out.push_str("#…");
+        }
+        if modified {
+            count += 1;
+        }
+        out.push_str(scheme);
+        out.push_str(&body_out);
+        cursor = url_end;
+    }
+    out.push_str(&line[cursor..]);
+    (out, count)
+}
+
+fn find_next_scheme(s: &str) -> Option<(usize, usize)> {
+    const SCHEMES: &[&str] = &[
+        "https://",
+        "http://",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "redis://",
+        "rediss://",
+        "mongodb://",
+        "mongodb+srv://",
+        "amqp://",
+        "amqps://",
+        "sftp://",
+        "ftp://",
+        "ssh://",
+    ];
+    let lower = s.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for scheme in SCHEMES {
+        if let Some(pos) = lower.find(scheme) {
+            if best.is_none_or(|(bp, _)| pos < bp) {
+                best = Some((pos, scheme.len()));
+            }
+        }
+    }
+    best
+}
+
+pub fn scan_risk_findings(text: &str) -> Vec<RiskFinding> {
+    let mut findings = Vec::new();
+    let lower = text.to_ascii_lowercase();
+
+    for line in lower.lines() {
+        if (line.contains("curl ") || line.contains("wget "))
+            && line.contains('|')
+            && (line.contains(" sh") || line.contains(" bash") || line.contains(" zsh"))
+        {
+            findings.push(RiskFinding {
+                kind: "pipe-to-shell".to_string(),
+                detail: "download piped directly into a shell".to_string(),
+            });
+            break;
+        }
+    }
+    if lower.contains("sudo ") {
+        findings.push(RiskFinding {
+            kind: "sudo".to_string(),
+            detail: "contains privileged sudo invocation".to_string(),
+        });
+    }
+    if lower.contains("curl ")
+        && (lower.contains(" -d @") || lower.contains(" --data @") || lower.contains(" -f @"))
+    {
+        findings.push(RiskFinding {
+            kind: "sends-file".to_string(),
+            detail: "curl uploads a local file body".to_string(),
+        });
+    }
+    if text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
+        )
+    }) {
+        findings.push(RiskFinding {
+            kind: "invisible-unicode".to_string(),
+            detail: "contains invisible bidirectional or zero-width unicode characters".to_string(),
+        });
+    }
+    findings
+}
+
+pub fn is_never_read_import_path(rel_path: &Path) -> bool {
+    for component in rel_path.components() {
+        if matches!(component, Component::ParentDir) {
+            return true;
+        }
+        let seg = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if NEVER_READ_FOLDERS.contains(&seg.as_str()) {
+            return true;
+        }
+    }
+    let Some(name_os) = rel_path.file_name() else {
+        return false;
+    };
+    let name = name_os.to_string_lossy().to_ascii_lowercase();
+    if name == ".env" || name.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        name.as_str(),
+        ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".pgpass"
+            | ".htpasswd"
+            | ".zsh_history"
+            | ".bash_history"
+            | "known_hosts"
+            | "auth.json"
+            | "auth_profiles"
+            | "openclaw.json"
+            | "clawdbot.json"
+            | "moltbot.json"
+            | "config.yaml"
+            | "config.yml"
+            | "config.toml"
+            | "tools.json"
+            | ".claude.json"
+    ) {
+        return true;
+    }
+    if name.starts_with("id_rsa")
+        || name.starts_with("id_dsa")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("auth-profiles")
+        || name.starts_with("auth_profiles")
+    {
+        return true;
+    }
+    for ext in [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".ppk",
+        ".jks",
+        ".kdbx",
+        ".ovpn",
+        ".keychain",
+        ".keychain-db",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+    ] {
+        if name.ends_with(ext) {
+            return true;
+        }
+    }
+    ["secret", "token", "credential", "password"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_bot_child_env_strips_orca_extra_and_host_secrets() {
+        let mut base = BTreeMap::new();
+        base.insert("PATH".into(), "/usr/bin".into());
+        base.insert("HOME".into(), "/tmp/home".into());
+        base.insert("ORCA_SESSION_ID".into(), "secret".into());
+        base.insert("ORCA_TOKEN".into(), "tok".into());
+        base.insert("DISCORD_BOT_TOKEN".into(), "disc".into());
+        base.insert("TELEGRAM_TOKEN".into(), "tg".into());
+        base.insert("SLACK_BOT_TOKEN".into(), "sl".into());
+        base.insert("GITHUB_TOKEN".into(), "ghp_xxx".into());
+        base.insert("AWS_SECRET_ACCESS_KEY".into(), "aws".into());
+        base.insert("LC_ALL".into(), "en_US.UTF-8".into());
+        base.insert("ANTHROPIC_API_KEY".into(), "sk-ant-ok".into());
+
+        let mut extra = BTreeMap::new();
+        extra.insert("ORCA_INJECTED".into(), Some("nope".into()));
+        extra.insert("GITHUB_TOKEN".into(), Some("inject-nope".into()));
+        extra.insert("LD_PRELOAD".into(), Some("/tmp/evil.so".into()));
+        extra.insert("JEO_BOT_TURN_SLUG".into(), Some("sec".into()));
+
+        let filtered = build_bot_child_env(&base, &extra);
+        assert_eq!(filtered.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            filtered.get("LC_ALL").map(String::as_str),
+            Some("en_US.UTF-8")
+        );
+        assert_eq!(
+            filtered.get("JEO_BOT_TURN_SLUG").map(String::as_str),
+            Some("sec")
+        );
+        assert!(!filtered.keys().any(|k| has_orca_prefix(k)));
+        assert!(!filtered.contains_key("DISCORD_BOT_TOKEN"));
+        assert!(!filtered.contains_key("TELEGRAM_TOKEN"));
+        assert!(!filtered.contains_key("SLACK_BOT_TOKEN"));
+        assert!(!filtered.contains_key("GITHUB_TOKEN"));
+        assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!filtered.contains_key("LD_PRELOAD"));
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_keys_tokens_assignments_bearers_and_urls() {
+        let sample = "\
+hello world
+-----BEGIN PGP PRIVATE KEY BLOCK-----
+abc123
+-----END PGP PRIVATE KEY BLOCK-----
+token_limit: 4096
+x-api-key: my-super-secret-value
+the bearer token is bearer abcdefghijklmnopqrstuvwx
+sk-ant-api03-1234567890abcdef
+postgres://admin:pw@db.example.com/app
+HTTPS://user:pass@example.com/hook?key=secret#fragsecret
+https://example.com/cb#access_token=xyz
+";
+        let report = redact_secrets(sample);
+        assert!(report.text.contains("hello world"));
+        assert!(report.text.contains("token_limit: 4096"));
+        assert!(!report.text.contains("abc123"));
+        assert!(!report.text.contains("my-super-secret-value"));
+        assert!(!report.text.contains("abcdefghijklmnopqrstuvwx"));
+        assert!(!report.text.contains("sk-ant-api03-1234567890abcdef"));
+        assert!(!report.text.contains("admin:pw@"));
+        assert!(!report.text.contains("user:pass@"));
+        assert!(!report.text.contains("fragsecret"));
+        assert!(!report.text.contains("access_token=xyz"));
+        assert!(report.text.contains("HTTPS://example.com/hook?…"));
+        assert_eq!(report.dropped_key_blocks, 1);
+        assert_eq!(report.scrubbed_urls, 2);
+    }
+
+    #[test]
+    fn import_never_read_paths() {
+        assert!(is_never_read_import_path(Path::new(".env.local")));
+        assert!(is_never_read_import_path(Path::new("../escape")));
+        assert!(is_never_read_import_path(Path::new("credentials/a.json")));
+        assert!(is_never_read_import_path(Path::new("keys/id_ed25519")));
+        assert!(is_never_read_import_path(Path::new("tools.json")));
+        assert!(is_never_read_import_path(Path::new("state.db")));
+        assert!(!is_never_read_import_path(Path::new("SOUL.md")));
+        assert!(!is_never_read_import_path(Path::new("MEMORY.md")));
+    }
+}

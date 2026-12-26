@@ -1,0 +1,19 @@
+[package]
+name = "jeo-bot-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Per-bot scoped MCP config validation, JSON-RPC 2.0 stdio transport, and tool allowlist gate"
+
+[lints]
+workspace = true
+
+[dependencies]
+jeo-bot-policy.workspace = true
+jeo-bot-store.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,1839 @@
+#![forbid(unsafe_code)]
+
+use chrono::Utc;
+use jeo_bot_policy::{
+    assert_no_raw_bot_secrets, clamp_max_hops, clamp_max_turns, compute_stop_cutoff,
+    decide_handoff, hex_encode, is_seq_fenced, validate_bot_name, validate_bot_slug,
+    validate_workspace_path, HandoffDecision, PolicyGateError,
+};
+use jeo_bot_types::{
+    AuditEvent, BotConfig, DeliveryMode, HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage,
+    RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use thiserror::Error;
+
+pub const BOT_MEMORY_LINE_CAP: usize = 200;
+pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+pub const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("policy error: {0}")]
+    Policy(#[from] PolicyGateError),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("bot not found: {0}")]
+    BotNotFound(String),
+    #[error("bot already exists: {0}")]
+    BotExists(String),
+    #[error("room not found: {0}")]
+    RoomNotFound(String),
+    #[error("rule not found: {0}")]
+    RuleNotFound(String),
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+    #[error("memory entry was recently forgotten (14-day guard): {0}")]
+    MemoryForgotten(String),
+    #[error("schema version {0} is newer than supported {SCHEMA_VERSION}")]
+    UnsupportedSchemaVersion(i64),
+    #[error("random generation failed: {0}")]
+    Random(String),
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+pub fn random_hex(bytes: usize) -> Result<String, StoreError> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).map_err(|e| StoreError::Random(e.to_string()))?;
+    Ok(hex_encode(&buf))
+}
+
+pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}",
+        random_hex(6).unwrap_or_else(|_| "0".into())
+    ));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct BotHome {
+    pub root: PathBuf,
+}
+
+impl BotHome {
+    pub fn resolve_default() -> PathBuf {
+        if let Ok(v) = std::env::var("JEO_BOT_HOME") {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = std::env::var("JEO_BOTS_HOME") {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".jeo-bot")
+    }
+
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn bots_dir(&self) -> PathBuf {
+        self.root.join("bots")
+    }
+
+    pub fn bot_dir(&self, slug: &str) -> PathBuf {
+        self.bots_dir().join(slug)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("state.db")
+    }
+
+    pub fn token_path(&self) -> PathBuf {
+        self.root.join("daemon.token")
+    }
+
+    pub fn init(&self) -> Result<(), StoreError> {
+        ensure_private_dir(&self.root)?;
+        ensure_private_dir(&self.bots_dir())?;
+        let _ = self.open_db()?;
+        Ok(())
+    }
+
+    pub fn open_db(&self) -> Result<StateDb, StoreError> {
+        ensure_private_dir(&self.root)?;
+        let db_path = self.db_path();
+        let db = StateDb::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(db)
+    }
+
+    pub fn forbidden_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.root.clone(), self.bots_dir()];
+        if let Ok(cfg) = std::env::var("JEO_CONFIG_DIR") {
+            if !cfg.trim().is_empty() {
+                roots.push(PathBuf::from(cfg));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            for rel in [".jeo", ".ssh", ".aws", ".gnupg", ".kube", ".docker"] {
+                roots.push(h.join(rel));
+            }
+        }
+        roots
+    }
+
+    pub fn create_bot(&self, config: &BotConfig, soul: &str) -> Result<BotConfig, StoreError> {
+        validate_bot_slug(&config.slug)?;
+        validate_bot_name(&config.name)?;
+        let forbidden = self.forbidden_roots();
+        let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+        let canonical_ws = validate_workspace_path(Path::new(&config.workspace), &forbidden_refs)?;
+
+        let mut normalized = config.clone();
+        normalized.workspace = canonical_ws.to_string_lossy().to_string();
+        let json_val = serde_json::to_value(&normalized)?;
+        assert_no_raw_bot_secrets(&json_val)?;
+
+        ensure_private_dir(&self.bots_dir())?;
+        let dir = self.bot_dir(&normalized.slug);
+        if dir.exists() {
+            return Err(StoreError::BotExists(normalized.slug));
+        }
+        ensure_private_dir(&dir)?;
+        ensure_private_dir(&dir.join("memory"))?;
+        ensure_private_dir(&dir.join("skills"))?;
+
+        let serialized = serde_json::to_vec_pretty(&normalized)?;
+        write_private_file(&dir.join("bot.json"), &serialized)?;
+        write_private_file(&dir.join("SOUL.md"), soul.as_bytes())?;
+        write_private_file(&dir.join("MEMORY.md"), b"")?;
+
+        let db = self.open_db()?;
+        let _ = db.append_audit_event(
+            "bot",
+            "create",
+            Some(&normalized.slug),
+            None,
+            json!({ "access_mode": normalized.access_mode.as_str(), "workspace": normalized.workspace }),
+        );
+        Ok(normalized)
+    }
+
+    pub fn load_bot(&self, slug: &str) -> Result<BotConfig, StoreError> {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if dir.exists() && fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return Err(StoreError::InvalidArg(format!(
+                "bot directory '{slug}' must not be a symlink"
+            )));
+        }
+        let path = dir.join("bot.json");
+        if !path.exists() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(format!(
+                "bot.json for '{slug}' must be a regular file"
+            )));
+        }
+        let raw = fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_no_raw_bot_secrets(&value)?;
+        let cfg: BotConfig = serde_json::from_value(value)?;
+        validate_bot_slug(&cfg.slug)?;
+        if cfg.slug != slug {
+            return Err(StoreError::InvalidArg(format!(
+                "bot.json slug '{}' does not match directory '{slug}'",
+                cfg.slug
+            )));
+        }
+        Ok(cfg)
+    }
+
+    pub fn save_bot(&self, config: &BotConfig) -> Result<BotConfig, StoreError> {
+        validate_bot_slug(&config.slug)?;
+        validate_bot_name(&config.name)?;
+        let dir = self.bot_dir(&config.slug);
+        if !dir.is_dir() {
+            return Err(StoreError::BotNotFound(config.slug.clone()));
+        }
+        let forbidden = self.forbidden_roots();
+        let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+        let canonical_ws = validate_workspace_path(Path::new(&config.workspace), &forbidden_refs)?;
+        let mut updated = config.clone();
+        updated.workspace = canonical_ws.to_string_lossy().to_string();
+        updated.updated_at = now_iso();
+        let value = serde_json::to_value(&updated)?;
+        assert_no_raw_bot_secrets(&value)?;
+        write_private_file(&dir.join("bot.json"), &serde_json::to_vec_pretty(&updated)?)?;
+        Ok(updated)
+    }
+
+    pub fn list_bots(&self) -> Result<Vec<BotConfig>, StoreError> {
+        let bots_dir = self.bots_dir();
+        if !bots_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut bots = Vec::new();
+        for entry in fs::read_dir(&bots_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let slug = entry.file_name().to_string_lossy().to_string();
+            if validate_bot_slug(&slug).is_err() {
+                continue;
+            }
+            if let Ok(bot) = self.load_bot(&slug) {
+                bots.push(bot);
+            }
+        }
+        bots.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(bots)
+    }
+
+    pub fn remove_bot(&self, slug: &str) -> Result<(), StoreError> {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if !dir.exists() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(StoreError::InvalidArg(
+                "refusing to remove symlink or non-directory bot entry".to_string(),
+            ));
+        }
+        let canon_bots = fs::canonicalize(self.bots_dir())?;
+        let canon_target = fs::canonicalize(&dir)?;
+        if !canon_target.starts_with(&canon_bots) || canon_target == canon_bots {
+            return Err(StoreError::InvalidArg(
+                "refusing to remove path outside bots directory".to_string(),
+            ));
+        }
+        fs::remove_dir_all(&canon_target)?;
+        let db = self.open_db()?;
+        let _ = db.append_audit_event("bot", "remove", Some(slug), None, json!({}));
+        Ok(())
+    }
+
+    pub fn read_soul(&self, slug: &str) -> Result<String, StoreError> {
+        validate_bot_slug(slug)?;
+        let path = self.bot_dir(slug).join("SOUL.md");
+        if !path.exists() {
+            return Ok(String::new());
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(
+                "SOUL.md must be a regular file".to_string(),
+            ));
+        }
+        Ok(fs::read_to_string(path)?)
+    }
+
+    pub fn read_memory_md(&self, slug: &str) -> Result<String, StoreError> {
+        validate_bot_slug(slug)?;
+        let path = self.bot_dir(slug).join("MEMORY.md");
+        if !path.exists() {
+            return Ok(String::new());
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(
+                "MEMORY.md must be a regular file".to_string(),
+            ));
+        }
+        let raw = fs::read_to_string(path)?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        let start = lines.len().saturating_sub(BOT_MEMORY_LINE_CAP);
+        Ok(lines[start..].join("\n"))
+    }
+
+    pub fn append_memory_md_line(
+        &self,
+        slug: &str,
+        source: &str,
+        content: &str,
+    ) -> Result<(), StoreError> {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if !dir.is_dir() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        let mem_path = dir.join("MEMORY.md");
+        let existing = if mem_path.is_file() {
+            fs::read_to_string(&mem_path)?
+        } else {
+            String::new()
+        };
+        let clean_source: String = source
+            .chars()
+            .filter(|c| !matches!(c, '\n' | '\r' | ']' | '['))
+            .collect();
+        let clean = content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let date = Utc::now().format("%Y-%m-%d");
+        let line = format!("- [{date} src={clean_source}] {clean}");
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        lines.push(line);
+        if lines.len() > BOT_MEMORY_LINE_CAP {
+            let drain = lines.len() - BOT_MEMORY_LINE_CAP;
+            lines.drain(0..drain);
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        write_private_file(&mem_path, body.as_bytes())
+    }
+
+    pub fn record_forgotten_tombstone(&self, slug: &str, key: &str) -> Result<(), StoreError> {
+        validate_bot_slug(slug)?;
+        let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
+        let mut map: BTreeMap<String, i64> = if path.is_file() {
+            serde_json::from_str(&fs::read_to_string(&path)?).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let now = now_ms();
+        map.retain(|_, ts| now - *ts < BOT_READD_GUARD_MS);
+        map.insert(key.to_string(), now);
+        write_private_file(&path, &serde_json::to_vec_pretty(&map)?)
+    }
+
+    pub fn is_recently_forgotten(&self, slug: &str, key: &str) -> bool {
+        if validate_bot_slug(slug).is_err() {
+            return false;
+        }
+        let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(map): Result<BTreeMap<String, i64>, _> = serde_json::from_str(&raw) else {
+            return false;
+        };
+        map.get(key)
+            .is_some_and(|ts| now_ms() - *ts < BOT_READD_GUARD_MS)
+    }
+
+    pub fn list_skill_files(&self, slug: &str) -> Result<Vec<(String, String)>, StoreError> {
+        validate_bot_slug(slug)?;
+        let skills_dir = self.bot_dir(slug).join("skills");
+        if !skills_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&skills_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if path.extension().is_some_and(|e| e == "md") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    out.push((stem.to_string(), fs::read_to_string(&path)?));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+}
+
+pub fn normalize_memory_fact(content: &str) -> String {
+    let mut s = content.trim();
+    if let Some(rest) = s.strip_prefix("- ") {
+        s = rest.trim();
+    }
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            s = s[end + 1..].trim();
+        }
+    }
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub fn sanitize_fts_query(query: &str) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    terms.join(" ")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReserveHandoffResult {
+    pub handoff: RoomHandoff,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopRoomResult {
+    pub room_id: String,
+    pub stopped_through_seq: u64,
+    pub cancelled_handoffs: usize,
+}
+
+pub struct StateDb {
+    conn: Connection,
+}
+
+impl StateDb {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        // busy_timeout MUST precede journal_mode = WAL
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn journal_mode(&self) -> Result<String, StoreError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))?)
+    }
+
+    fn migrate(&self) -> Result<(), StoreError> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion(version));
+        }
+        if version < 1 {
+            self.with_savepoint("sp_migrate_v1", |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS bot_rooms (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                        max_hops INTEGER NOT NULL DEFAULT 4,
+                        max_turns INTEGER NOT NULL DEFAULT 12,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS bot_room_members (
+                        room_id TEXT NOT NULL,
+                        slug TEXT NOT NULL,
+                        stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                        joined_at TEXT NOT NULL,
+                        PRIMARY KEY (room_id, slug),
+                        FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE IF NOT EXISTS bot_room_messages (
+                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                        room_id TEXT NOT NULL,
+                        sender TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        root_human_seq INTEGER,
+                        hop INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_room_messages_room
+                        ON bot_room_messages(room_id, sequence ASC);
+                    CREATE TABLE IF NOT EXISTS bot_room_handoffs (
+                        id TEXT PRIMARY KEY,
+                        room_id TEXT NOT NULL,
+                        source_seq INTEGER NOT NULL,
+                        to_bot TEXT NOT NULL,
+                        root_human_seq INTEGER NOT NULL,
+                        hop INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        reply_seq INTEGER,
+                        error TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE (room_id, source_seq, to_bot),
+                        FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_room_handoffs_room
+                        ON bot_room_handoffs(room_id, status, source_seq);
+                    CREATE TABLE IF NOT EXISTS bot_automations (
+                        id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        schedule_kind TEXT NOT NULL,
+                        cron_expr TEXT,
+                        every_ms INTEGER,
+                        once_at TEXT,
+                        prompt TEXT NOT NULL,
+                        delivery_mode TEXT NOT NULL DEFAULT 'on_change',
+                        delivery_target TEXT,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        pause_reason TEXT,
+                        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                        max_failures INTEGER NOT NULL DEFAULT 5,
+                        last_run_at TEXT,
+                        last_output_hash TEXT,
+                        pending_due_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_automations_slug
+                        ON bot_automations(slug, enabled);
+                    CREATE TABLE IF NOT EXISTS bot_automation_runs (
+                        id TEXT PRIMARY KEY,
+                        rule_id TEXT NOT NULL,
+                        slug TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        output TEXT,
+                        output_hash TEXT,
+                        delivered INTEGER NOT NULL DEFAULT 0,
+                        delivery_status TEXT,
+                        error TEXT,
+                        matched_due_at TEXT NOT NULL,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        FOREIGN KEY (rule_id) REFERENCES bot_automations(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_automation_runs_rule
+                        ON bot_automation_runs(rule_id, started_at DESC);
+                    CREATE TABLE IF NOT EXISTS bot_memories (
+                        id TEXT PRIMARY KEY,
+                        bot_slug TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        normalized_key TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_memories_slug
+                        ON bot_memories(bot_slug, created_at DESC);
+                    CREATE VIRTUAL TABLE IF NOT EXISTS bot_memories_fts USING fts5(
+                        id UNINDEXED,
+                        bot_slug UNINDEXED,
+                        content,
+                        tags
+                    );
+                    CREATE TABLE IF NOT EXISTS bot_audit_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        category TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        bot_slug TEXT,
+                        room_id TEXT,
+                        detail_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_audit_events_cat
+                        ON bot_audit_events(category, id DESC);
+                    CREATE TABLE IF NOT EXISTS bot_leases (
+                        lease_key TEXT PRIMARY KEY,
+                        owner_pid INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    );
+                    PRAGMA user_version = 1;",
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Execute `f` inside a SQLite `SAVEPOINT` with guaranteed rollback on error.
+    pub fn with_savepoint<T, F>(&self, name: &str, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || name.is_empty() {
+            return Err(StoreError::InvalidArg(format!(
+                "invalid savepoint name '{name}'"
+            )));
+        }
+        self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        match f(&self.conn) {
+            Ok(val) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                ));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn try_acquire_lease(&self, lease_key: &str, ttl_ms: i64) -> Result<bool, StoreError> {
+        let now = now_ms();
+        let pid = std::process::id() as i64;
+        self.with_savepoint("sp_lease", |conn| {
+            let existing: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT owner_pid, expires_at FROM bot_leases WHERE lease_key = ?1",
+                    params![lease_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((owner_pid, expires_at)) = existing {
+                if expires_at > now && owner_pid != pid {
+                    return Ok(false);
+                }
+            }
+            conn.execute(
+                "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
+                params![lease_key, pid, now + ttl_ms],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn release_lease(&self, lease_key: &str) -> Result<(), StoreError> {
+        let pid = std::process::id() as i64;
+        self.conn.execute(
+            "DELETE FROM bot_leases WHERE lease_key = ?1 AND owner_pid = ?2",
+            params![lease_key, pid],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_room(
+        &self,
+        name: &str,
+        members: &[String],
+        max_hops: u32,
+        max_turns: u32,
+    ) -> Result<RoomState, StoreError> {
+        let room_id = format!("room-{}", random_hex(4)?);
+        let ts = now_iso();
+        let hops = clamp_max_hops(max_hops);
+        let turns = clamp_max_turns(max_turns);
+        let mut clean_members = Vec::new();
+        for m in members {
+            validate_bot_slug(m)?;
+            if !clean_members.contains(m) {
+                clean_members.push(m.clone());
+            }
+        }
+        if clean_members.is_empty() {
+            return Err(StoreError::InvalidArg(
+                "room must have at least one bot member".to_string(),
+            ));
+        }
+
+        self.with_savepoint("sp_create_room", |conn| {
+            conn.execute(
+                "INSERT INTO bot_rooms(id, name, stopped_through_seq, max_hops, max_turns, created_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5)",
+                params![room_id, name, hops, turns, ts],
+            )?;
+            for slug in &clean_members {
+                conn.execute(
+                    "INSERT INTO bot_room_members(room_id, slug, stopped_through_seq, joined_at)
+                     VALUES (?1, ?2, 0, ?3)",
+                    params![room_id, slug, ts],
+                )?;
+            }
+            Ok(())
+        })?;
+        let _ = self.append_audit_event(
+            "room",
+            "create",
+            None,
+            Some(&room_id),
+            json!({ "name": name, "members": clean_members, "max_hops": hops, "max_turns": turns }),
+        );
+        Ok(RoomState {
+            id: room_id,
+            name: name.to_string(),
+            members: clean_members,
+            stopped_through_seq: 0,
+            max_hops: hops,
+            max_turns: turns,
+            created_at: ts,
+        })
+    }
+
+    pub fn get_room(&self, room_id: &str) -> Result<RoomState, StoreError> {
+        let row: Option<(String, String, u64, u32, u32, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, stopped_through_seq, max_hops, max_turns, created_at
+                 FROM bot_rooms WHERE id = ?1",
+                params![room_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, name, stopped_through_seq, max_hops, max_turns, created_at)) = row else {
+            return Err(StoreError::RoomNotFound(room_id.to_string()));
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT slug FROM bot_room_members WHERE room_id = ?1 ORDER BY slug ASC")?;
+        let members = stmt
+            .query_map(params![room_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(RoomState {
+            id,
+            name,
+            members,
+            stopped_through_seq,
+            max_hops,
+            max_turns,
+            created_at,
+        })
+    }
+
+    pub fn list_rooms(&self) -> Result<Vec<RoomState>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM bot_rooms ORDER BY created_at DESC")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rooms = Vec::with_capacity(ids.len());
+        for id in ids {
+            rooms.push(self.get_room(&id)?);
+        }
+        Ok(rooms)
+    }
+
+    pub fn post_human_message_and_reserve(
+        &self,
+        room_id: &str,
+        sender: &str,
+        text: &str,
+        mentions: &[String],
+    ) -> Result<(RoomMessage, Vec<ReserveHandoffResult>), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_post_human", |conn| {
+            let room: Option<(u64, u32, u32)> = conn
+                .query_row(
+                    "SELECT stopped_through_seq, max_hops, max_turns FROM bot_rooms WHERE id = ?1",
+                    params![room_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((stopped_through_seq, max_hops, max_turns)) = room else {
+                return Err(StoreError::RoomNotFound(room_id.to_string()));
+            };
+
+            conn.execute(
+                "INSERT INTO bot_room_messages(room_id, sender, text, root_human_seq, hop, created_at)
+                 VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+                params![room_id, sender, text, ts],
+            )?;
+            let seq = conn.last_insert_rowid() as u64;
+            conn.execute(
+                "UPDATE bot_room_messages SET root_human_seq = ?1 WHERE sequence = ?1",
+                params![seq],
+            )?;
+
+            let msg = RoomMessage {
+                sequence: seq,
+                room_id: room_id.to_string(),
+                sender: sender.to_string(),
+                text: text.to_string(),
+                root_human_seq: Some(seq),
+                hop: 0,
+                created_at: ts.clone(),
+            };
+            let reserved = reserve_handoffs_in_conn(
+                conn,
+                room_id,
+                seq,
+                seq,
+                0,
+                mentions,
+                max_hops,
+                max_turns,
+                stopped_through_seq,
+                &ts,
+            )?;
+            Ok((msg, reserved))
+        })
+    }
+
+    pub fn reserve_followup_handoffs(
+        &self,
+        room_id: &str,
+        source_seq: u64,
+        root_human_seq: u64,
+        current_hop: u32,
+        mentions: &[String],
+    ) -> Result<Vec<ReserveHandoffResult>, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_reserve_handoffs", |conn| {
+            let room: Option<(u64, u32, u32)> = conn
+                .query_row(
+                    "SELECT stopped_through_seq, max_hops, max_turns FROM bot_rooms WHERE id = ?1",
+                    params![room_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((stopped_through_seq, max_hops, max_turns)) = room else {
+                return Err(StoreError::RoomNotFound(room_id.to_string()));
+            };
+            reserve_handoffs_in_conn(
+                conn,
+                room_id,
+                source_seq,
+                root_human_seq,
+                current_hop,
+                mentions,
+                max_hops,
+                max_turns,
+                stopped_through_seq,
+                &ts,
+            )
+        })
+    }
+
+    pub fn claim_next_handoff(
+        &self,
+        room_id: &str,
+        root_human_seq: u64,
+    ) -> Result<Option<RoomHandoff>, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_claim_handoff", |conn| {
+            let stopped: u64 = conn.query_row(
+                "SELECT stopped_through_seq FROM bot_rooms WHERE id = ?1",
+                params![room_id],
+                |r| r.get(0),
+            )?;
+            let row: Option<(String, u64, String, u64, u32, String)> = conn
+                .query_row(
+                    "SELECT id, source_seq, to_bot, root_human_seq, hop, created_at
+                     FROM bot_room_handoffs
+                     WHERE room_id = ?1 AND root_human_seq = ?2 AND status = 'queued'
+                     ORDER BY source_seq ASC, created_at ASC
+                     LIMIT 1",
+                    params![room_id, root_human_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            let Some((id, source_seq, to_bot, root_seq, hop, created_at)) = row else {
+                return Ok(None);
+            };
+            if is_seq_fenced(source_seq, stopped) {
+                conn.execute(
+                    "UPDATE bot_room_handoffs
+                     SET status = 'cancelled_by_stop', error = 'fenced by stop_room', updated_at = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                )?;
+                return Ok(Some(RoomHandoff {
+                    id,
+                    room_id: room_id.to_string(),
+                    source_seq,
+                    to_bot,
+                    root_human_seq: root_seq,
+                    hop,
+                    status: HandoffStatus::CancelledByStop,
+                    reply_seq: None,
+                    error: Some("fenced by stop_room".to_string()),
+                    created_at,
+                    updated_at: ts,
+                }));
+            }
+            conn.execute(
+                "UPDATE bot_room_handoffs SET status = 'running', updated_at = ?2 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            Ok(Some(RoomHandoff {
+                id,
+                room_id: room_id.to_string(),
+                source_seq,
+                to_bot,
+                root_human_seq: root_seq,
+                hop,
+                status: HandoffStatus::Running,
+                reply_seq: None,
+                error: None,
+                created_at,
+                updated_at: ts,
+            }))
+        })
+    }
+
+    pub fn append_bot_reply_and_complete(
+        &self,
+        handoff: &RoomHandoff,
+        reply_text: &str,
+        quiet: bool,
+    ) -> Result<(HandoffStatus, Option<RoomMessage>), StoreError> {
+        let (status, msg, _) =
+            self.append_bot_reply_and_reserve_followups(handoff, reply_text, quiet, &[])?;
+        Ok((status, msg))
+    }
+
+    pub fn append_bot_reply_and_reserve_followups(
+        &self,
+        handoff: &RoomHandoff,
+        reply_text: &str,
+        quiet: bool,
+        followups: &[String],
+    ) -> Result<
+        (
+            HandoffStatus,
+            Option<RoomMessage>,
+            Vec<ReserveHandoffResult>,
+        ),
+        StoreError,
+    > {
+        let ts = now_iso();
+        self.with_savepoint("sp_complete_handoff", |conn| {
+            let (stopped, max_hops, max_turns): (u64, u32, u32) = conn.query_row(
+                "SELECT stopped_through_seq, max_hops, max_turns FROM bot_rooms WHERE id = ?1",
+                params![handoff.room_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if is_seq_fenced(handoff.source_seq, stopped) {
+                conn.execute(
+                    "UPDATE bot_room_handoffs
+                     SET status = 'cancelled_by_stop', error = 'fenced by stop_room', updated_at = ?2
+                     WHERE id = ?1",
+                    params![handoff.id, ts],
+                )?;
+                return Ok((HandoffStatus::CancelledByStop, None, Vec::new()));
+            }
+            if quiet {
+                conn.execute(
+                    "UPDATE bot_room_handoffs
+                     SET status = 'quiet', updated_at = ?2
+                     WHERE id = ?1",
+                    params![handoff.id, ts],
+                )?;
+                return Ok((HandoffStatus::Quiet, None, Vec::new()));
+            }
+            conn.execute(
+                "INSERT INTO bot_room_messages(room_id, sender, text, root_human_seq, hop, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    handoff.room_id,
+                    handoff.to_bot,
+                    reply_text,
+                    handoff.root_human_seq,
+                    handoff.hop,
+                    ts
+                ],
+            )?;
+            let reply_seq = conn.last_insert_rowid() as u64;
+            conn.execute(
+                "UPDATE bot_room_handoffs
+                 SET status = 'done', reply_seq = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![handoff.id, reply_seq, ts],
+            )?;
+            let reserved = if followups.is_empty() {
+                Vec::new()
+            } else {
+                reserve_handoffs_in_conn(
+                    conn,
+                    &handoff.room_id,
+                    reply_seq,
+                    handoff.root_human_seq,
+                    handoff.hop,
+                    followups,
+                    max_hops,
+                    max_turns,
+                    stopped,
+                    &ts,
+                )?
+            };
+            Ok((
+                HandoffStatus::Done,
+                Some(RoomMessage {
+                    sequence: reply_seq,
+                    room_id: handoff.room_id.clone(),
+                    sender: handoff.to_bot.clone(),
+                    text: reply_text.to_string(),
+                    root_human_seq: Some(handoff.root_human_seq),
+                    hop: handoff.hop,
+                    created_at: ts,
+                }),
+                reserved,
+            ))
+        })
+    }
+
+    pub fn fail_handoff(&self, handoff_id: &str, error: &str) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.conn.execute(
+            "UPDATE bot_room_handoffs
+             SET status = 'dead_mail', error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status IN ('queued', 'running')",
+            params![handoff_id, error, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn stop_room(&self, room_id: &str) -> Result<StopRoomResult, StoreError> {
+        let ts = now_iso();
+        let result = self.with_savepoint("sp_stop_room", |conn| {
+            let current_cutoff: Option<u64> = conn
+                .query_row(
+                    "SELECT stopped_through_seq FROM bot_rooms WHERE id = ?1",
+                    params![room_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(current_cutoff) = current_cutoff else {
+                return Err(StoreError::RoomNotFound(room_id.to_string()));
+            };
+            let latest_seq: u64 = conn.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM bot_room_messages WHERE room_id = ?1",
+                params![room_id],
+                |r| r.get(0),
+            )?;
+            let cutoff = compute_stop_cutoff(current_cutoff, latest_seq);
+            conn.execute(
+                "UPDATE bot_rooms SET stopped_through_seq = ?2 WHERE id = ?1",
+                params![room_id, cutoff],
+            )?;
+            conn.execute(
+                "UPDATE bot_room_members SET stopped_through_seq = ?2 WHERE room_id = ?1",
+                params![room_id, cutoff],
+            )?;
+            let cancelled = conn.execute(
+                "UPDATE bot_room_handoffs
+                 SET status = 'cancelled_by_stop', error = 'stop_room requested', updated_at = ?3
+                 WHERE room_id = ?1 AND source_seq <= ?2 AND status IN ('queued', 'running')",
+                params![room_id, cutoff, ts],
+            )?;
+            Ok(StopRoomResult {
+                room_id: room_id.to_string(),
+                stopped_through_seq: cutoff,
+                cancelled_handoffs: cancelled,
+            })
+        })?;
+        let _ = self.append_audit_event(
+            "room",
+            "stop",
+            None,
+            Some(room_id),
+            json!({
+                "stopped_through_seq": result.stopped_through_seq,
+                "cancelled_handoffs": result.cancelled_handoffs,
+            }),
+        );
+        Ok(result)
+    }
+
+    pub fn recent_room_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RoomMessage>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, room_id, sender, text, root_human_seq, hop, created_at
+             FROM bot_room_messages
+             WHERE room_id = ?1
+             ORDER BY sequence DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![room_id, limit as i64], |r| {
+                Ok(RoomMessage {
+                    sequence: r.get(0)?,
+                    room_id: r.get(1)?,
+                    sender: r.get(2)?,
+                    text: r.get(3)?,
+                    root_human_seq: r.get(4)?,
+                    hop: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn room_message_text(&self, sequence: u64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text FROM bot_room_messages WHERE sequence = ?1",
+                params![sequence],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn room_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RoomMessage>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, room_id, sender, text, root_human_seq, hop, created_at
+             FROM bot_room_messages
+             WHERE room_id = ?1
+             ORDER BY sequence ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![room_id, limit as i64], |r| {
+            Ok(RoomMessage {
+                sequence: r.get(0)?,
+                room_id: r.get(1)?,
+                sender: r.get(2)?,
+                text: r.get(3)?,
+                root_human_seq: r.get(4)?,
+                hop: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn room_handoffs(&self, room_id: &str) -> Result<Vec<RoomHandoff>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, room_id, source_seq, to_bot, root_human_seq, hop, status, reply_seq, error, created_at, updated_at
+             FROM bot_room_handoffs
+             WHERE room_id = ?1
+             ORDER BY source_seq ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![room_id], |r| {
+            let status_s: String = r.get(6)?;
+            let status = HandoffStatus::from_str(&status_s).unwrap_or(HandoffStatus::DeadMail);
+            Ok(RoomHandoff {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                source_seq: r.get(2)?,
+                to_bot: r.get(3)?,
+                root_human_seq: r.get(4)?,
+                hop: r.get(5)?,
+                status,
+                reply_seq: r.get(7)?,
+                error: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_schedule_rule(
+        &self,
+        slug: &str,
+        name: &str,
+        kind: ScheduleKind,
+        cron_expr: Option<&str>,
+        every_ms: Option<u64>,
+        once_at: Option<&str>,
+        prompt: &str,
+        delivery_mode: DeliveryMode,
+        delivery_target: Option<&str>,
+        enabled: bool,
+        pause_reason: Option<&str>,
+        max_failures: u32,
+    ) -> Result<ScheduleRule, StoreError> {
+        let id = format!("sch-{}", random_hex(5)?);
+        let ts = now_iso();
+        self.conn.execute(
+            "INSERT INTO bot_automations(
+                id, slug, name, schedule_kind, cron_expr, every_ms, once_at, prompt,
+                delivery_mode, delivery_target, enabled, pause_reason, consecutive_failures,
+                max_failures, last_run_at, last_output_hash, pending_due_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, NULL, NULL, NULL, ?14, ?14)",
+            params![
+                id,
+                slug,
+                name,
+                kind.as_str(),
+                cron_expr,
+                every_ms.map(|v| v as i64),
+                once_at,
+                prompt,
+                delivery_mode.as_str(),
+                delivery_target,
+                i32::from(enabled),
+                pause_reason,
+                max_failures,
+                ts
+            ],
+        )?;
+        self.get_schedule_rule(&id)
+    }
+
+    pub fn get_schedule_rule(&self, id: &str) -> Result<ScheduleRule, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, slug, name, schedule_kind, cron_expr, every_ms, once_at, prompt,
+                        delivery_mode, delivery_target, enabled, pause_reason, consecutive_failures,
+                        max_failures, last_run_at, last_output_hash, pending_due_at, created_at, updated_at
+                 FROM bot_automations WHERE id = ?1",
+                params![id],
+                map_schedule_row,
+            )
+            .optional()?;
+        row.ok_or_else(|| StoreError::RuleNotFound(id.to_string()))
+    }
+
+    pub fn list_schedule_rules(&self, slug: Option<&str>) -> Result<Vec<ScheduleRule>, StoreError> {
+        if let Some(s) = slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, slug, name, schedule_kind, cron_expr, every_ms, once_at, prompt,
+                        delivery_mode, delivery_target, enabled, pause_reason, consecutive_failures,
+                        max_failures, last_run_at, last_output_hash, pending_due_at, created_at, updated_at
+                 FROM bot_automations WHERE slug = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![s], map_schedule_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, slug, name, schedule_kind, cron_expr, every_ms, once_at, prompt,
+                        delivery_mode, delivery_target, enabled, pause_reason, consecutive_failures,
+                        max_failures, last_run_at, last_output_hash, pending_due_at, created_at, updated_at
+                 FROM bot_automations ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], map_schedule_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn remove_schedule_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let count = self
+            .conn
+            .execute("DELETE FROM bot_automations WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn set_pending_due_at(&self, id: &str, due_at: Option<&str>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE bot_automations SET pending_due_at = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, due_at, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_schedule_run_success(
+        &self,
+        rule_id: &str,
+        slug: &str,
+        status: &str,
+        output: &str,
+        output_hash: &str,
+        delivered: bool,
+        delivery_status: &str,
+        matched_due_at: &str,
+        disable_after: bool,
+        pause_reason: Option<&str>,
+    ) -> Result<ScheduleRun, StoreError> {
+        let run_id = format!("run-{}", random_hex(5)?);
+        let ts = now_iso();
+        self.with_savepoint("sp_sched_success", |conn| {
+            conn.execute(
+                "INSERT INTO bot_automation_runs(
+                    id, rule_id, slug, status, output, output_hash, delivered, delivery_status,
+                    error, matched_due_at, started_at, finished_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?10)",
+                params![
+                    run_id,
+                    rule_id,
+                    slug,
+                    status,
+                    output,
+                    output_hash,
+                    i32::from(delivered),
+                    delivery_status,
+                    matched_due_at,
+                    ts
+                ],
+            )?;
+            let enabled = if disable_after { 0 } else { 1 };
+            conn.execute(
+                "UPDATE bot_automations
+                 SET consecutive_failures = 0, last_run_at = ?2, last_output_hash = ?3,
+                     pending_due_at = NULL, enabled = ?4, pause_reason = ?5, updated_at = ?2
+                 WHERE id = ?1",
+                params![rule_id, ts, output_hash, enabled, pause_reason],
+            )?;
+            Ok(())
+        })?;
+        Ok(ScheduleRun {
+            id: run_id,
+            rule_id: rule_id.to_string(),
+            slug: slug.to_string(),
+            status: status.to_string(),
+            output: Some(output.to_string()),
+            output_hash: Some(output_hash.to_string()),
+            delivered,
+            delivery_status: Some(delivery_status.to_string()),
+            error: None,
+            matched_due_at: matched_due_at.to_string(),
+            started_at: ts.clone(),
+            finished_at: Some(ts),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_schedule_run_failure(
+        &self,
+        rule_id: &str,
+        slug: &str,
+        error: &str,
+        matched_due_at: &str,
+        next_failures: u32,
+        enabled: bool,
+        pause_reason: Option<&str>,
+    ) -> Result<ScheduleRun, StoreError> {
+        let run_id = format!("run-{}", random_hex(5)?);
+        let ts = now_iso();
+        self.with_savepoint("sp_sched_fail", |conn| {
+            conn.execute(
+                "INSERT INTO bot_automation_runs(
+                    id, rule_id, slug, status, output, output_hash, delivered, delivery_status,
+                    error, matched_due_at, started_at, finished_at
+                 ) VALUES (?1, ?2, ?3, 'error', NULL, NULL, 0, 'error', ?4, ?5, ?6, ?6)",
+                params![run_id, rule_id, slug, error, matched_due_at, ts],
+            )?;
+            conn.execute(
+                "UPDATE bot_automations
+                 SET consecutive_failures = ?2, enabled = ?3, pause_reason = ?4,
+                     pending_due_at = NULL, updated_at = ?5
+                 WHERE id = ?1",
+                params![rule_id, next_failures, i32::from(enabled), pause_reason, ts],
+            )?;
+            Ok(())
+        })?;
+        Ok(ScheduleRun {
+            id: run_id,
+            rule_id: rule_id.to_string(),
+            slug: slug.to_string(),
+            status: "error".to_string(),
+            output: None,
+            output_hash: None,
+            delivered: false,
+            delivery_status: Some("error".to_string()),
+            error: Some(error.to_string()),
+            matched_due_at: matched_due_at.to_string(),
+            started_at: ts.clone(),
+            finished_at: Some(ts),
+        })
+    }
+
+    pub fn add_memory(
+        &self,
+        bot_slug: &str,
+        source: &str,
+        content: &str,
+        tags: &[String],
+    ) -> Result<MemoryEntry, StoreError> {
+        let id = format!("mem-{}", random_hex(5)?);
+        let ts = now_iso();
+        let clean = content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized_key = normalize_memory_fact(&clean);
+        let tags_json = serde_json::to_string(tags)?;
+        let tags_joined = tags.join(" ");
+
+        self.with_savepoint("sp_add_mem", |conn| {
+            conn.execute(
+                "INSERT INTO bot_memories(id, bot_slug, source, content, tags_json, normalized_key, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, bot_slug, source, clean, tags_json, normalized_key, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_memories_fts(id, bot_slug, content, tags)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, bot_slug, clean, tags_joined],
+            )?;
+            Ok(())
+        })?;
+
+        Ok(MemoryEntry {
+            id,
+            bot_slug: bot_slug.to_string(),
+            source: source.to_string(),
+            content: clean,
+            tags: tags.to_vec(),
+            normalized_key,
+            created_at: ts,
+        })
+    }
+
+    pub fn list_memories(
+        &self,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        if let Some(slug) = bot_slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, bot_slug, source, content, tags_json, normalized_key, created_at
+                 FROM bot_memories WHERE bot_slug = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![slug, limit as i64], map_memory_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, bot_slug, source, content, tags_json, normalized_key, created_at
+                 FROM bot_memories ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_memory_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn search_memories(
+        &self,
+        query: &str,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let fts_q = sanitize_fts_query(query);
+        if fts_q.is_empty() {
+            return self.list_memories(bot_slug, limit);
+        }
+        if let Some(slug) = bot_slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.bot_slug, m.source, m.content, m.tags_json, m.normalized_key, m.created_at
+                 FROM bot_memories_fts f
+                 JOIN bot_memories m ON m.id = f.id
+                 WHERE bot_memories_fts MATCH ?1 AND m.bot_slug = ?2
+                 ORDER BY rank
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![fts_q, slug, limit as i64], map_memory_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.bot_slug, m.source, m.content, m.tags_json, m.normalized_key, m.created_at
+                 FROM bot_memories_fts f
+                 JOIN bot_memories m ON m.id = f.id
+                 WHERE bot_memories_fts MATCH ?1
+                 ORDER BY rank
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fts_q, limit as i64], map_memory_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
+        self.with_savepoint("sp_forget_mem", |conn| {
+            let found: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT bot_slug, normalized_key FROM bot_memories WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((slug, norm_key)) = found else {
+                return Ok(None);
+            };
+            conn.execute("DELETE FROM bot_memories WHERE id = ?1", params![id])?;
+            conn.execute("DELETE FROM bot_memories_fts WHERE id = ?1", params![id])?;
+            Ok(Some((slug, norm_key)))
+        })
+    }
+
+    pub fn append_audit_event(
+        &self,
+        category: &str,
+        action: &str,
+        bot_slug: Option<&str>,
+        room_id: Option<&str>,
+        detail: serde_json::Value,
+    ) -> Result<AuditEvent, StoreError> {
+        let ts = now_iso();
+        let detail_json = serde_json::to_string(&detail)?;
+        self.conn.execute(
+            "INSERT INTO bot_audit_events(category, action, bot_slug, room_id, detail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![category, action, bot_slug, room_id, detail_json, ts],
+        )?;
+        let id = self.conn.last_insert_rowid() as u64;
+        Ok(AuditEvent {
+            id,
+            category: category.to_string(),
+            action: action.to_string(),
+            bot_slug: bot_slug.map(str::to_string),
+            room_id: room_id.map(str::to_string),
+            detail,
+            created_at: ts,
+        })
+    }
+
+    pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, category, action, bot_slug, room_id, detail_json, created_at
+             FROM bot_audit_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let detail_s: String = r.get(5)?;
+            let detail = serde_json::from_str(&detail_s).unwrap_or_else(|_| json!({}));
+            Ok(AuditEvent {
+                id: r.get(0)?,
+                category: r.get(1)?,
+                action: r.get(2)?,
+                bot_slug: r.get(3)?,
+                room_id: r.get(4)?,
+                detail,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_handoffs_in_conn(
+    conn: &Connection,
+    room_id: &str,
+    source_seq: u64,
+    root_human_seq: u64,
+    current_hop: u32,
+    mentions: &[String],
+    max_hops: u32,
+    max_turns: u32,
+    stopped_through_seq: u64,
+    ts: &str,
+) -> Result<Vec<ReserveHandoffResult>, StoreError> {
+    let mut used_turns: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM bot_room_handoffs
+         WHERE room_id = ?1 AND root_human_seq = ?2
+           AND status IN ('queued', 'running', 'done', 'quiet', 'dead_mail')",
+        params![room_id, root_human_seq],
+        |r| r.get(0),
+    )?;
+    let mut out = Vec::new();
+    for target in mentions {
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM bot_room_handoffs WHERE room_id = ?1 AND source_seq = ?2 AND to_bot = ?3",
+                params![room_id, source_seq, target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            continue;
+        }
+        let id = format!("ho-{}", random_hex(5)?);
+        let decision = decide_handoff(
+            current_hop,
+            used_turns,
+            max_hops,
+            max_turns,
+            source_seq,
+            stopped_through_seq,
+        );
+        let (status, hop, error, decision_label) = match decision {
+            HandoffDecision::Queue {
+                next_hop,
+                next_turns,
+            } => {
+                used_turns = next_turns;
+                (HandoffStatus::Queued, next_hop, None, "queued")
+            }
+            HandoffDecision::CappedHop => (
+                HandoffStatus::Capped,
+                current_hop.saturating_add(1),
+                Some(format!("hop cap ({max_hops}) reached")),
+                "capped_hop",
+            ),
+            HandoffDecision::CappedTurns => (
+                HandoffStatus::Capped,
+                current_hop.saturating_add(1),
+                Some(format!("turn budget ({max_turns}) reached")),
+                "capped_turns",
+            ),
+            HandoffDecision::CancelledByStop => (
+                HandoffStatus::CancelledByStop,
+                current_hop.saturating_add(1),
+                Some("fenced by stop_room".to_string()),
+                "cancelled_by_stop",
+            ),
+        };
+        conn.execute(
+            "INSERT INTO bot_room_handoffs(
+                id, room_id, source_seq, to_bot, root_human_seq, hop, status,
+                reply_seq, error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?9)",
+            params![
+                id,
+                room_id,
+                source_seq,
+                target,
+                root_human_seq,
+                hop,
+                status.as_str(),
+                error,
+                ts
+            ],
+        )?;
+        out.push(ReserveHandoffResult {
+            handoff: RoomHandoff {
+                id,
+                room_id: room_id.to_string(),
+                source_seq,
+                to_bot: target.clone(),
+                root_human_seq,
+                hop,
+                status,
+                reply_seq: None,
+                error,
+                created_at: ts.to_string(),
+                updated_at: ts.to_string(),
+            },
+            decision: decision_label.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRule> {
+    let kind_s: String = r.get(3)?;
+    let delivery_s: String = r.get(8)?;
+    let every_raw: Option<i64> = r.get(5)?;
+    let enabled_i: i32 = r.get(10)?;
+    Ok(ScheduleRule {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        name: r.get(2)?,
+        schedule_kind: ScheduleKind::from_str(&kind_s).unwrap_or(ScheduleKind::Interval),
+        cron_expr: r.get(4)?,
+        every_ms: every_raw.map(|v| v.max(0) as u64),
+        once_at: r.get(6)?,
+        prompt: r.get(7)?,
+        delivery_mode: DeliveryMode::from_str(&delivery_s).unwrap_or(DeliveryMode::OnChange),
+        delivery_target: r.get(9)?,
+        enabled: enabled_i != 0,
+        pause_reason: r.get(11)?,
+        consecutive_failures: r.get(12)?,
+        max_failures: r.get(13)?,
+        last_run_at: r.get(14)?,
+        last_output_hash: r.get(15)?,
+        pending_due_at: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+    })
+}
+
+fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+    let tags_json: String = r.get(4)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    Ok(MemoryEntry {
+        id: r.get(0)?,
+        bot_slug: r.get(1)?,
+        source: r.get(2)?,
+        content: r.get(3)?,
+        tags,
+        normalized_key: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_types::AccessMode;
+
+    #[test]
+    fn wal_savepoint_rollback_and_fts5_memory() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-test-{}", random_hex(6).unwrap()));
+        let ws = dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+
+        let db = home.open_db().unwrap();
+        assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+
+        // SAVEPOINT rollback leaves zero rows
+        let res: Result<(), StoreError> = db.with_savepoint("sp_fail", |conn| {
+            conn.execute(
+                "INSERT INTO bot_audit_events(category, action, detail_json, created_at)
+                 VALUES ('test', 'rolled-back', '{}', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Err(StoreError::InvalidArg("boom".into()))
+        });
+        assert!(res.is_err());
+        assert!(db.list_audit_events(10).unwrap().is_empty());
+
+        // Create bot + room + stop fence
+        let bot = BotConfig {
+            version: 1,
+            slug: "sec".into(),
+            name: "Secretary".into(),
+            description: "Default secretary".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: Some("secretary".into()),
+            imported_from: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        home.create_bot(&bot, "Be concise.").unwrap();
+
+        let room = db.create_room("ops", &["sec".into()], 4, 12).unwrap();
+        let (msg, reserved) = db
+            .post_human_message_and_reserve(&room.id, "human", "hello @sec", &["sec".into()])
+            .unwrap();
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(reserved[0].handoff.status, HandoffStatus::Queued);
+
+        let stopped = db.stop_room(&room.id).unwrap();
+        assert_eq!(stopped.stopped_through_seq, msg.sequence);
+        assert_eq!(stopped.cancelled_handoffs, 1);
+
+        // FTS5 search
+        let mem = db
+            .add_memory(
+                "sec",
+                "user",
+                "Prefer morning standup summaries",
+                &["schedule".into()],
+            )
+            .unwrap();
+        let hits = db.search_memories("standup", Some("sec"), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, mem.id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

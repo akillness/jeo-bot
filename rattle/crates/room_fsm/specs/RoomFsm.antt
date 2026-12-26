@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot room_fsm (mirrors crates/jeo-bot-policy/src/room_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, max, true, ◌+◌
+from Rattle.room_fsm.types use CancelledByStop, CappedHop, CappedTurns, HandoffOutcome, Queue
+
+abbrev pub default_room_max_hops : ℕ
+default_room_max_hops = 4
+
+abbrev pub default_room_max_turns : ℕ
+default_room_max_turns = 12
+
+abbrev pub max_cutoff : ℕ → ℕ → ℕ
+max_cutoff current_cutoff latest_seq = max current_cutoff latest_seq
+
+abbrev pub seq_fenced_spec : ℕ → ℕ → Bool
+seq_fenced_spec source_seq stopped_through_seq = leb source_seq stopped_through_seq
+
+abbrev pub decide_handoff_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → HandoffOutcome
+decide_handoff_spec current_hop used_turns max_hops max_turns source_seq stopped_through_seq =
+  cond (seq_fenced_spec source_seq stopped_through_seq)
+    CancelledByStop
+    (cond (leb (max_hops + 1) (current_hop + 1))
+      CappedHop
+      (cond (leb max_turns used_turns)
+        CappedTurns
+        Queue))

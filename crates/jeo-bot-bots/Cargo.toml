@@ -1,0 +1,24 @@
+[package]
+name = "jeo-bot-bots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Multi-bot orchestrator: ask, atomic WAL room handoffs, scheduler tick, webhook hooks, secret-redacted import"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+jeo-bot-agent.workspace = true
+jeo-bot-ai.workspace = true
+jeo-bot-mcp.workspace = true
+jeo-bot-policy.workspace = true
+jeo-bot-store.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

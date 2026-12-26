@@ -1,0 +1,49 @@
+# Rattle Verification Guide & Parity Matrix
+
+## Honest Status
+
+- **Upstream repository**: <https://github.com/anthropics/rattle>
+- **Pinned commit**: `3237c1496bb7566637d2bacf51c67d8c984d4e56`
+- **License**: Apache-2.0 (`Copyright 2026 Anthropic PBC`; see [`NOTICE`](../NOTICE))
+- **Research-preview boundary**: Upstream Rattle is unmaintained and **not security audited**. Do not treat it as a production security audit, and isolate `x86-run` inside a VM if ever running untrusted binaries.
+- **Executed on this host?**: **NO.** On Apple Silicon (`arm64`) macOS (~19 GiB free disk, 16 GiB RAM), neither `rattle` nor `antt` proof checking was executed. Only static parity (`scripts/check-rattle-parity.mjs`) and Rust mirror unit/runtime tests (`cargo test --workspace`, `jeo-bot policy verify`) were executed.
+
+## Contract Parity Matrix
+
+| Rattle Crate | `.rt` Function / Constant | `.antt` Spec | Rust Mirror | Unit / Runtime Check |
+|---|---|---|---|---|
+| `rattle/crates/policy_gate` | `READONLY_TOOL_COUNT = 5` | `PolicyGate.readonly_tool_count` | `crates/jeo-bot-policy/src/policy_gate.rs` | `policy_gate::tests::readonly_tool_gate_intersects_strictly` |
+| `rattle/crates/policy_gate` | `is_readonly_tool`, `is_tool_allowed`, `is_mcp_allowed` | `PolicyGate.*_spec` | `crates/jeo-bot-policy/src/policy_gate.rs` | `policy_gate::tests::mcp_gate_blocks_paused_and_default_readonly` |
+| `rattle/crates/room_fsm` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12` | `RoomFsm.default_room_max_*` | `crates/jeo-bot-policy/src/room_fsm.rs` | `room_fsm::tests::handoff_decision_enforces_fence_hops_and_turns` |
+| `rattle/crates/room_fsm` | `compute_stop_cutoff`, `is_seq_fenced`, `decide_handoff` | `RoomFsm.max_cutoff`, `seq_fenced_spec`, `decide_handoff_spec` | `crates/jeo-bot-policy/src/room_fsm.rs` | `room_fsm::tests::stop_cutoff_monotonic_and_fence_escape` |
+| `rattle/crates/env_filter` | `ORCA_B0..B4 = [79, 82, 67, 65, 95]` | `EnvFilter.has_orca_prefix_spec` | `crates/jeo-bot-policy/src/env_filter.rs` | `env_filter::tests::build_bot_child_env_strips_orca_and_host_secrets` |
+| `rattle/crates/env_filter` | `is_env_class_allowed` | `EnvFilter.is_env_class_allowed_spec` | `crates/jeo-bot-policy/src/env_filter.rs` | `env_filter::tests::build_bot_child_env_strips_orca_and_host_secrets` |
+| `rattle/crates/scheduler_fsm` | `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5`, `DEFAULT_SCHEDULER_MAX_CONCURRENT = 2`, `CATCHUP_WINDOW_SECS = 300` | `SchedulerFsm.*` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | `scheduler_fsm::tests::scheduler_dedupe_pending_due_and_failure_streak` |
+| `rattle/crates/scheduler_fsm` | `is_minute_bucket_fresh`, `available_slots`, `effective_due_timestamp`, `next_failure_state` | `SchedulerFsm.*_spec` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | `scheduler_fsm::tests::scheduler_dedupe_pending_due_and_failure_streak` |
+
+## Verifying Proofs on x86-64 Linux
+
+Prerequisites: x86-64 Linux with AVX2, Bazelisk (`bazel`), `gcc`, ~100 GB free disk, and 32 GiB RAM for `./bootstrap.sh` (4–6 hours).
+
+```bash
+# 1. Clone and pin upstream Rattle as a sibling directory (outside git)
+mkdir -p third_party
+git clone https://github.com/anthropics/rattle.git third_party/rattle
+git -C third_party/rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+# 2. Bootstrap Rattle compiler (only if third_party/rattle/rattle/build/rattle is absent)
+(cd third_party/rattle/antt && rustup target add x86_64-unknown-linux-musl)
+(cd third_party/rattle/rattle && ./bootstrap.sh)
+
+# 3. Check Bazel outside-module wiring
+cd rattle
+bazel build --nobuild //crates/policy_gate:policy_gate
+
+# 4. Run incremental dev loops, then full proof-checked builds (exit 0 = verified)
+bazel build //crates/policy_gate:policy_gate
+bazel build //crates/room_fsm:room_fsm
+bazel build //crates/env_filter:env_filter
+bazel build //crates/scheduler_fsm:scheduler_fsm
+```
+
+Never pass `proved = False`, `unproved`, `axioms`, or `rattle build --unproved` as verified.

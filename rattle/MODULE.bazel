@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+"""
+Outside Bazel module for jeo-bot's Rattle verified policy specifications.
+
+Follows upstream anthropics/rattle/tests/outside layout, pinned to:
+  repo:   https://github.com/anthropics/rattle
+  commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  license: Apache-2.0 (research preview; not security audited)
+
+Upstream Rattle requires a bootstrapped local checkout (x86-64 Linux, AVX2,
+32 GiB RAM for ./bootstrap.sh) because MODULE.bazel lives under `rattle/` and
+genrules consume `build/rattle` plus sibling `../antt` and `../x86-model`.
+"""
+
+module(
+    name = "jeo_bot_rattle",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../third_party/rattle/rattle",
+)

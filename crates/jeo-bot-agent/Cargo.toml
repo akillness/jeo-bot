@@ -1,0 +1,18 @@
+[package]
+name = "jeo-bot-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Secretary persona prompt assembler, loop guards, and tool/CUA execution gate"
+
+[lints]
+workspace = true
+
+[dependencies]
+jeo-bot-policy.workspace = true
+jeo-bot-store.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true

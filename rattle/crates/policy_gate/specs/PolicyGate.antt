@@ -1,0 +1,31 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot policy_gate (mirrors crates/jeo-bot-policy/src/policy_gate.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, false, true
+from Rattle.policy_gate.types use AccessMode, Full, Readonly, WorktreeWrite
+from Rattle.policy_gate.types use Bash, Find, Jeox, Ls, Other, Read, Search, ToolKind, Write
+
+abbrev pub readonly_tool_count : ℕ
+readonly_tool_count = 5
+
+abbrev pub is_readonly_tool_spec : ToolKind → Bool
+is_readonly_tool_spec Read = true
+is_readonly_tool_spec Find = true
+is_readonly_tool_spec Search = true
+is_readonly_tool_spec Ls = true
+is_readonly_tool_spec Jeox = true
+is_readonly_tool_spec Write = false
+is_readonly_tool_spec Bash = false
+is_readonly_tool_spec Other = false
+
+abbrev pub is_tool_allowed_spec : AccessMode → ToolKind → Bool
+is_tool_allowed_spec Readonly t = is_readonly_tool_spec t
+is_tool_allowed_spec WorktreeWrite _ = true
+is_tool_allowed_spec Full _ = true
+
+abbrev pub is_mcp_allowed_spec : AccessMode → Bool → Bool → Bool
+is_mcp_allowed_spec _ true _ = false
+is_mcp_allowed_spec Readonly false allow_ro = allow_ro
+is_mcp_allowed_spec WorktreeWrite false _ = true
+is_mcp_allowed_spec Full false _ = true

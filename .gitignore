@@ -1,0 +1,30 @@
+# Rust build outputs
+/target
+Cargo.lock.bak
+
+# Packaged binaries & npm artifacts
+/dist
+node_modules/
+*.tgz
+
+# Local SQLite databases & runtime state
+*.db
+*.db-wal
+*.db-shm
+daemon.token
+
+# Rattle / Bazel build artifacts
+rattle/bazel-*
+rattle/MODULE.bazel.lock
+rattle/user.bazelrc
+/third_party/
+
+# Secrets & environment files
+.env
+.env.*
+
+# OS / editor junk
+.DS_Store
+*.swp
+*.swo
+*~

@@ -1,0 +1,17 @@
+[package]
+name = "jeo-bot-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Multi-provider LLM HTTP router using ureq + rustls with deterministic offline mock mode"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
