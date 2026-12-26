@@ -885,6 +885,8 @@ pub struct RouterConfig {
     pub default_profile: RouterProfile,
     #[serde(default = "default_max_fallback_hops")]
     pub max_fallback_hops: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_timeout_secs: Option<u64>,
     #[serde(default)]
     pub routes: Vec<ProviderRouteEntry>,
     #[serde(default)]
@@ -898,6 +900,7 @@ impl Default for RouterConfig {
             strategy: RoutingStrategy::TaskAuto,
             default_profile: RouterProfile::Default,
             max_fallback_hops: default_max_fallback_hops(),
+            default_timeout_secs: None,
             routes: Vec::new(),
             updated_at: String::new(),
         }

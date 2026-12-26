@@ -3,8 +3,9 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    probe_claude_cli_with_bin, scrub_key, AiError, AiRouter, ChatRequest, ChatResponse,
-    ProviderKind, DEFAULT_CLAUDE_BIN, DEFAULT_HTTP_TIMEOUT_SECS, MAX_CLI_TIMEOUT_SECS,
+    is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key,
+    AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN,
+    MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_policy::{
@@ -24,6 +25,45 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OLLAMA_PROBE_TIMEOUT_MS: u64 = 500;
+pub const DEFAULT_ROUTER_TIMEOUT_SECS: u64 = 120;
+
+pub fn resolve_router_timeout_secs(
+    cfg_timeout: Option<u64>,
+    env_val: Option<&str>,
+    req_timeout: Option<u64>,
+) -> u64 {
+    let raw = req_timeout
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            env_val
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+        })
+        .or_else(|| cfg_timeout.filter(|&v| v > 0))
+        .unwrap_or(DEFAULT_ROUTER_TIMEOUT_SECS);
+    raw.clamp(1, MAX_CLI_TIMEOUT_SECS)
+}
+
+pub(crate) fn default_ollama_base_url_from_env(env_host: Option<&str>) -> Option<String> {
+    let trimmed = env_host?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if validate_provider_base_url("ollama", trimmed).is_ok() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn compute_hop_budget(remaining: Duration, remaining_hops: usize) -> Duration {
+    if remaining_hops <= 1 {
+        return remaining;
+    }
+    (remaining / 2)
+        .max(Duration::from_millis(250))
+        .min(remaining)
+}
 
 pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> {
     let norm = validate_router_provider_name(provider).ok()?;
@@ -114,7 +154,9 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             provider: "ollama".to_string(),
             model: "llama3.2".to_string(),
             api_key_env: None,
-            base_url: Some(DEFAULT_OLLAMA_HOST.to_string()),
+            base_url: default_ollama_base_url_from_env(
+                std::env::var("OLLAMA_HOST").ok().as_deref(),
+            ),
             cost_tier: CostTier::Free,
             max_context_tokens: 32_768,
             priority: 60,
@@ -585,11 +627,36 @@ impl SmartRouterProvider {
         self.complete_with_config(&cfg, req)
     }
 
+    fn resolve_total_timeout_secs(&self, cfg_timeout: Option<u64>, req: &ChatRequest) -> u64 {
+        let env_val = self.read_env("JEO_BOT_ROUTER_TIMEOUT_SECS");
+        resolve_router_timeout_secs(cfg_timeout, env_val.as_deref(), req.timeout_secs)
+    }
+
+    fn read_configured_default_timeout(&self) -> Option<u64> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if self.test_loopback {
+            let raw = std::fs::read_to_string(self.home.router_config_path()).ok()?;
+            let cfg: RouterConfig = serde_json::from_str(&raw).ok()?;
+            return cfg.default_timeout_secs;
+        }
+        self.home
+            .load_router_config()
+            .ok()
+            .flatten()
+            .and_then(|c| c.default_timeout_secs)
+    }
+
     pub fn complete_with_config(
         &self,
         cfg: &RouterConfig,
         req: &ChatRequest,
     ) -> Result<(ChatResponse, RouteDecision), AiError> {
+        if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            return Err(AiError::Router(
+                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass an explicit --provider <name> --model <model>"
+                    .to_string(),
+            ));
+        }
         self.validate_config_for_runtime(cfg)?;
         let (decision, candidates) = self.plan_routes(
             cfg,
@@ -659,10 +726,7 @@ impl SmartRouterProvider {
         }
 
         let max_hops = clamp_fallback_hops(cfg.max_fallback_hops) as usize;
-        let total_timeout_secs = req
-            .timeout_secs
-            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
-            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let total_timeout_secs = self.resolve_total_timeout_secs(cfg.default_timeout_secs, req);
         let overall_start = Instant::now();
         let deadline = overall_start + Duration::from_secs(total_timeout_secs);
 
@@ -680,11 +744,13 @@ impl SmartRouterProvider {
                 });
                 break;
             }
+            let remaining_hops = (max_hops - hop_count).min(candidates.len() - idx);
+            let hop_budget = compute_hop_budget(remaining, remaining_hops);
             let route = &candidates[idx];
             hop_count += 1;
             let attempt_start = Instant::now();
 
-            match self.execute_single_route(route, req, remaining) {
+            match self.execute_single_route(route, req, hop_budget) {
                 Ok(mut resp) => {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
                     let total_lat = overall_start.elapsed().as_millis() as u64;
@@ -820,32 +886,99 @@ impl SmartRouterProvider {
         route: &ProviderRouteEntry,
         req: &ChatRequest,
     ) -> Result<ChatResponse, AiError> {
-        let timeout_secs = req
-            .timeout_secs
-            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
-            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        if !route.enabled {
+            return Err(AiError::Router(format!(
+                "route '{}/{}' is disabled",
+                route.provider, route.model
+            )));
+        }
+        if self.home.db_path().exists() {
+            if let Ok(db) = self.home.open_db() {
+                if let Ok(rows) = db.list_router_health() {
+                    let now = Utc::now();
+                    if let Some(h) = rows
+                        .iter()
+                        .find(|r| r.provider == route.provider && r.model == route.model)
+                    {
+                        if let Some(ref until) = h.cooldown_until {
+                            if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
+                                if dt.with_timezone(&Utc) > now {
+                                    return Err(AiError::Router(format!(
+                                        "route '{}/{}' is in circuit-breaker cooldown until {until}",
+                                        route.provider, route.model
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cfg_timeout = self.read_configured_default_timeout();
+        let timeout_secs = self.resolve_total_timeout_secs(cfg_timeout, req);
+        let profile = req.router_profile.unwrap_or(RouterProfile::Default);
         let start = Instant::now();
-        let mut resp = self.execute_single_route(route, req, Duration::from_secs(timeout_secs))?;
-        let lat_ms = start.elapsed().as_millis() as u64;
-        resp.router_trace = Some(RouterExecutionTrace {
-            selected_provider: route.provider.clone(),
-            selected_model: resp.model.clone(),
-            profile: req.router_profile.unwrap_or(RouterProfile::Default),
-            task_kind: classify_prompt_task(&req.user_prompt, req.router_profile),
-            strategy: RoutingStrategy::Priority,
-            fallback_attempts: 0,
-            fallback_used: false,
-            latency_ms: lat_ms,
-            attempts: vec![RouterAttemptRecord {
-                provider: route.provider.clone(),
-                model: resp.model.clone(),
-                status: "ok".to_string(),
-                error_code: None,
-                error: None,
-                latency_ms: lat_ms,
-            }],
-        });
-        Ok(resp)
+        match self.execute_single_route(route, req, Duration::from_secs(timeout_secs)) {
+            Ok(mut resp) => {
+                let lat_ms = start.elapsed().as_millis() as u64;
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.record_router_success(&route.provider, &route.model, lat_ms, false);
+                    let _ = db.append_router_audit(
+                        profile.as_str(),
+                        &route.provider,
+                        &route.model,
+                        0,
+                        "ok",
+                        lat_ms,
+                    );
+                }
+                resp.router_trace = Some(RouterExecutionTrace {
+                    selected_provider: route.provider.clone(),
+                    selected_model: resp.model.clone(),
+                    profile,
+                    task_kind: classify_prompt_task(&req.user_prompt, req.router_profile),
+                    strategy: RoutingStrategy::Priority,
+                    fallback_attempts: 0,
+                    fallback_used: false,
+                    latency_ms: lat_ms,
+                    attempts: vec![RouterAttemptRecord {
+                        provider: route.provider.clone(),
+                        model: resp.model.clone(),
+                        status: "ok".to_string(),
+                        error_code: None,
+                        error: None,
+                        latency_ms: lat_ms,
+                    }],
+                });
+                Ok(resp)
+            }
+            Err(err) => {
+                let lat_ms = start.elapsed().as_millis() as u64;
+                let action = classify_failure(&err);
+                let err_code = failure_code(&err);
+                if let Ok(db) = self.home.open_db() {
+                    if action == FailureAction::FailoverRecordHealth {
+                        let _ = db.record_router_failure(
+                            &route.provider,
+                            &route.model,
+                            &err_code,
+                            lat_ms,
+                            route.cooldown_secs,
+                            false,
+                        );
+                    }
+                    let _ = db.append_router_audit(
+                        profile.as_str(),
+                        &route.provider,
+                        &route.model,
+                        0,
+                        "error",
+                        lat_ms,
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 
     fn execute_single_route(
@@ -1070,32 +1203,19 @@ enum FailureAction {
     StopNoRetry,
 }
 
-fn is_context_overflow_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "context",
-        "too long",
-        "too many tokens",
-        "maximum token",
-        "max_tokens",
-        "token limit",
-        "input length",
-        "length_exceeded",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 fn classify_failure(err: &AiError) -> FailureAction {
     match err {
         AiError::HttpStatus {
-            status, message, ..
+            status,
+            message,
+            context_overflow,
+            ..
         } => match *status {
-            429 | 408 | 500 | 502 | 503 | 504 | 529 | 401 | 403 => {
+            401 | 402 | 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504 | 529 => {
                 FailureAction::FailoverRecordHealth
             }
             400 => {
-                if is_context_overflow_message(message) {
+                if *context_overflow || is_context_overflow_raw(message) {
                     FailureAction::BadRequestCheckContext
                 } else {
                     FailureAction::StopNoRetry
@@ -1104,24 +1224,10 @@ fn classify_failure(err: &AiError) -> FailureAction {
             _ => FailureAction::StopNoRetry,
         },
         AiError::Timeout { .. } | AiError::Http { .. } => FailureAction::FailoverRecordHealth,
-        AiError::Cli { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            if [
-                "rate limit",
-                "rate_limit",
-                "overloaded",
-                "429",
-                "529",
-                "503",
-                "timeout",
-                "timed out",
-                "auth",
-                "unauthorized",
-                "login",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-            {
+        AiError::Cli {
+            message, retryable, ..
+        } => {
+            if *retryable || is_retryable_cli_error_raw(message) {
                 FailureAction::FailoverRecordHealth
             } else {
                 FailureAction::StopNoRetry
@@ -1157,18 +1263,25 @@ fn scrub_ai_error(err: AiError, key: &str) -> AiError {
             provider,
             status,
             message,
+            context_overflow,
         } => AiError::HttpStatus {
             provider,
             status,
             message: redact_secrets(&scrub_key(&message, key)).text,
+            context_overflow,
         },
         AiError::BadResponse { provider, message } => AiError::BadResponse {
             provider,
             message: redact_secrets(&scrub_key(&message, key)).text,
         },
-        AiError::Cli { provider, message } => AiError::Cli {
+        AiError::Cli {
+            provider,
+            message,
+            retryable,
+        } => AiError::Cli {
             provider,
             message: redact_secrets(&scrub_key(&message, key)).text,
+            retryable,
         },
         AiError::Router(msg) => AiError::Router(redact_secrets(&scrub_key(&msg, key)).text),
         other => other,
@@ -1616,6 +1729,452 @@ mod tests {
         assert_eq!(exec_all[0].model, "r2");
         assert!(decision_all.reason.contains("earliest-expiring"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_delayed_mock_http(delay: Duration, body: String) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_c = Arc::clone(&count);
+        thread::spawn(move || {
+            for incoming in listener.incoming().take(1) {
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                read_http_request(&mut stream);
+                *count_c.lock().unwrap() += 1;
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    #[test]
+    fn hung_http_primary_reserves_budget_for_instant_fallback_on_first_call() {
+        let (dir, home) = make_temp_home("hung-http");
+        let (u_hung, c_hung) = spawn_delayed_mock_http(Duration::from_secs(10), openai_ok("late"));
+        let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok("fallback-fast"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("openai", "hung", Some(u_hung), 1, CostTier::Low, 128_000),
+                make_route("openai", "fast", Some(u_ok), 2, CostTier::Low, 128_000),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let start = Instant::now();
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(6),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(resp.text, "fallback-fast");
+        let trace = resp.router_trace.unwrap();
+        assert_eq!(trace.fallback_attempts, 1);
+        assert!(trace.fallback_used);
+        assert_eq!(*c_hung.lock().unwrap(), 1);
+        assert_eq!(*c_ok.lock().unwrap(), 1);
+        assert!(elapsed < Duration::from_millis(5500), "elapsed={elapsed:?}");
+        let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_claude_cli_primary_reserves_budget_for_two_second_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home) = make_temp_home("hung-cli");
+        let shim = dir.join("claude-hung");
+        fs::write(&shim, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (u_slow_ok, c_ok) =
+            spawn_delayed_mock_http(Duration::from_secs(2), openai_ok("fallback-2s"));
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("claude-cli", "sonnet", None, 1, CostTier::Free, 200_000),
+                make_route(
+                    "openai",
+                    "backup-2s",
+                    Some(u_slow_ok),
+                    2,
+                    CostTier::Low,
+                    128_000,
+                ),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_claude_bin(shim.to_string_lossy())
+            .with_test_loopback(true)
+            .with_test_env(env)
+            .with_test_probes(Some(true), Some(false));
+        let start = Instant::now();
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(8),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(resp.text, "fallback-2s");
+        let trace = resp.router_trace.unwrap();
+        assert_eq!(trace.fallback_attempts, 1);
+        assert!(trace.fallback_used);
+        assert_eq!(*c_ok.lock().unwrap(), 1);
+        assert!(elapsed < Duration::from_millis(7500), "elapsed={elapsed:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_resolution_defaults_to_120s_with_config_env_and_req_precedence() {
+        assert_eq!(DEFAULT_ROUTER_TIMEOUT_SECS, 120);
+        assert_eq!(resolve_router_timeout_secs(None, None, None), 120);
+        assert_eq!(resolve_router_timeout_secs(Some(90), None, None), 90);
+        assert_eq!(
+            resolve_router_timeout_secs(Some(90), Some("150"), None),
+            150
+        );
+        assert_eq!(
+            resolve_router_timeout_secs(Some(90), Some("150"), Some(45)),
+            45
+        );
+        assert_eq!(resolve_router_timeout_secs(None, Some("9999"), None), 600);
+        assert_eq!(resolve_router_timeout_secs(None, Some("0"), None), 120);
+    }
+
+    #[test]
+    fn classify_failure_covers_all_cli_limit_api_errors_and_http_402_404() {
+        for msg in [
+            "You've hit your limit · resets 3pm",
+            "You\u{2019}ve hit your limit · resets 3pm",
+            "Claude AI usage limit reached",
+            "5-hour limit reached",
+            "Credit balance is too low",
+            "API Error: 500 Internal server error",
+            "API Error: 502 Bad Gateway",
+            "API Error: 503 Service Unavailable",
+            "API Error: 504 Gateway Timeout",
+            "API Error: 529 Overloaded",
+            "API Error: Connection error.",
+            "quota exceeded",
+            "insufficient_quota",
+            "overloaded",
+            "ECONNREFUSED",
+            "ECONNRESET",
+            "ETIMEDOUT",
+            "fetch failed",
+        ] {
+            assert_eq!(
+                classify_failure(&AiError::Cli {
+                    provider: "claude-cli",
+                    message: msg.to_string(),
+                    retryable: false,
+                }),
+                FailureAction::FailoverRecordHealth,
+                "expected failover for CLI error: {msg}"
+            );
+        }
+
+        for status in [401, 402, 403, 404, 408, 429, 500, 502, 503, 504, 529] {
+            assert_eq!(
+                classify_failure(&AiError::HttpStatus {
+                    provider: "openai",
+                    status,
+                    message: "err".into(),
+                    context_overflow: false,
+                }),
+                FailureAction::FailoverRecordHealth,
+                "expected failover for HTTP {status}"
+            );
+        }
+        assert_eq!(
+            classify_failure(&AiError::HttpStatus {
+                provider: "openai",
+                status: 400,
+                message: "invalid temperature".into(),
+                context_overflow: false,
+            }),
+            FailureAction::StopNoRetry
+        );
+        assert_eq!(
+            classify_failure(&AiError::HttpStatus {
+                provider: "openai",
+                status: 400,
+                message: "[redacted]".into(),
+                context_overflow: true,
+            }),
+            FailureAction::BadRequestCheckContext
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_pre_redaction_classification_and_http_402_404_failover() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home) = make_temp_home("cli-l2");
+        let secret = "sk-ant-api03-DUMMYSECRET987654321";
+
+        for (label, err_line) in [
+            ("limit", "You've hit your limit · resets 3pm"),
+            ("credit", "Credit balance is too low"),
+            (
+                "redacted-rate-limit",
+                "Rate limit exceeded for key sk-ant-api03-DUMMYSECRET987654321",
+            ),
+        ] {
+            let shim = dir.join(format!("claude-{label}"));
+            let script = format!(
+                "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n{{\"is_error\":true,\"result\":\"{}\"}}\nEOF\nexit 1\n",
+                err_line
+            );
+            fs::write(&shim, script).unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok(label))]);
+            let mut env = BTreeMap::new();
+            env.insert("OPENAI_API_KEY".into(), "test-key".into());
+            let cfg = RouterConfig {
+                strategy: RoutingStrategy::Priority,
+                routes: vec![
+                    make_route("claude-cli", "sonnet", None, 1, CostTier::Free, 200_000),
+                    make_route("openai", "backup", Some(u_ok), 2, CostTier::Low, 128_000),
+                ],
+                ..Default::default()
+            };
+            let router = SmartRouterProvider::new(home.clone())
+                .with_claude_bin(shim.to_string_lossy())
+                .with_test_loopback(true)
+                .with_test_env(env)
+                .with_test_probes(Some(true), Some(false));
+            let (resp, _) = router
+                .complete_with_config(
+                    &cfg,
+                    &ChatRequest {
+                        bot_slug: "sec".into(),
+                        user_prompt: "ping".into(),
+                        timeout_secs: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(resp.text, label);
+            let trace = resp.router_trace.unwrap();
+            assert_eq!(trace.fallback_attempts, 1, "label={label}");
+            assert!(!format!("{trace:?}").contains(secret));
+            assert_eq!(*c_ok.lock().unwrap(), 1);
+            let _ = h_ok.join();
+        }
+
+        // Verify HTTP 402 and 404 fail over to backup (L3)
+        let (u402, c402, h402) = spawn_mock_http(vec![(
+            402,
+            "Payment Required",
+            r#"{"error":"no credit"}"#.into(),
+        )]);
+        let (u404, c404, h404) = spawn_mock_http(vec![(
+            404,
+            "Not Found",
+            r#"{"error":"model retired"}"#.into(),
+        )]);
+        let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok("after-402-404"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let cfg_http = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("openai", "m402", Some(u402), 1, CostTier::Low, 128_000),
+                make_route("openai", "m404", Some(u404), 2, CostTier::Low, 128_000),
+                make_route("openai", "mok", Some(u_ok), 3, CostTier::Low, 128_000),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg_http,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "after-402-404");
+        assert_eq!(*c402.lock().unwrap(), 1);
+        assert_eq!(*c404.lock().unwrap(), 1);
+        assert_eq!(*c_ok.lock().unwrap(), 1);
+        for h in [h402, h404, h_ok] {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_route_honors_ollama_host_and_rejects_ssrf() {
+        assert_eq!(default_ollama_base_url_from_env(None), None);
+        assert_eq!(
+            default_ollama_base_url_from_env(Some("http://127.0.0.1:22434")),
+            Some("http://127.0.0.1:22434".to_string())
+        );
+        assert_eq!(
+            default_ollama_base_url_from_env(Some("http://169.254.169.254/latest/meta-data/")),
+            None
+        );
+
+        let (dir, home) = make_temp_home("ollama-host");
+        let (u_ollama, c_ollama, h_ollama) =
+            spawn_mock_http(vec![(200, "OK", openai_ok("custom-ollama-ok"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OLLAMA_HOST".into(), u_ollama);
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![make_route(
+                "ollama",
+                "llama3.2",
+                None,
+                1,
+                CostTier::Free,
+                32_768,
+            )],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_test_loopback(true)
+            .with_test_env(env)
+            .with_test_probes(Some(false), Some(true));
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "ping".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "custom-ollama-ok");
+        assert_eq!(*c_ollama.lock().unwrap(), 1);
+        let _ = h_ollama.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_route_respects_disabled_cooldown_and_records_health_audit() {
+        let (dir, home) = make_temp_home("explicit-l8");
+        let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok("exp-ok"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let req = ChatRequest {
+            bot_slug: "proxy".into(),
+            user_prompt: "hi".into(),
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+
+        let mut disabled = make_route(
+            "openai",
+            "d1",
+            Some(u_ok.clone()),
+            1,
+            CostTier::Low,
+            128_000,
+        );
+        disabled.enabled = false;
+        let err_dis = router.complete_explicit_route(&disabled, &req).unwrap_err();
+        assert!(err_dis.to_string().contains("disabled"));
+        assert_eq!(*c_ok.lock().unwrap(), 0);
+
+        let route = make_route("openai", "e1", Some(u_ok), 1, CostTier::Low, 128_000);
+        let resp = router.complete_explicit_route(&route, &req).unwrap();
+        assert_eq!(resp.text, "exp-ok");
+        let db = home.open_db().unwrap();
+        let health = db.list_router_health().unwrap();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].provider, "openai");
+        assert_eq!(health[0].model, "e1");
+        assert_eq!(health[0].total_requests, 1);
+        assert_eq!(db.list_router_audit(10).unwrap().len(), 1);
+
+        // Trip cooldown and verify explicit route is refused without calling upstream
+        for _ in 0..3 {
+            db.record_router_failure("openai", "e1", "http_503", 10, 120, false)
+                .unwrap();
+        }
+        let err_cd = router.complete_explicit_route(&route, &req).unwrap_err();
+        assert!(err_cd.to_string().contains("cooldown"));
+        assert_eq!(*c_ok.lock().unwrap(), 1);
+        let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_provider_rejects_explicit_model_override() {
+        let (dir, home) = make_temp_home("l9");
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![make_route(
+                "mock",
+                "mock-offline-v1",
+                None,
+                1,
+                CostTier::Free,
+                128_000,
+            )],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home);
+        let err = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    model: Some("opus".into()),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--profile"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

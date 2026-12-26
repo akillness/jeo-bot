@@ -3964,6 +3964,7 @@ mod tests {
             strategy: RoutingStrategy::TaskAuto,
             default_profile: RouterProfile::Default,
             max_fallback_hops: 5,
+            default_timeout_secs: None,
             routes: vec![ProviderRouteEntry {
                 provider: "openai".into(),
                 model: "gpt-4o-mini".into(),

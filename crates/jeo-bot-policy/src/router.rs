@@ -23,13 +23,14 @@ pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 7] = [
 
 pub const MAX_ROUTER_MODEL_LEN: usize = 128;
 pub const MAX_ROUTER_COOLDOWN_SECS: u64 = 86_400;
+pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterPolicyError {
-    #[error("unsupported router provider '{0}' (expected one of: anthropic, openai, gemini, openrouter, claude-cli, ollama, mock)")]
-    UnsupportedProvider(String),
-    #[error("invalid model identifier '{0}': must be 1..=128 safe characters without leading '-' or path traversal")]
-    InvalidModel(String),
+    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, ollama, mock)")]
+    UnsupportedProvider,
+    #[error("invalid model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
+    InvalidModel,
     #[error("env var policy error: {0}")]
     EnvVar(#[from] ChannelPolicyError),
     #[error("SSRF policy rejected base_url for provider '{provider}': {reason}")]
@@ -49,7 +50,7 @@ pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPol
         "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => "claude-cli",
         "ollama" | "local" => "ollama",
         "mock" | "dry-run" | "offline" => "mock",
-        other => return Err(RouterPolicyError::UnsupportedProvider(other.to_string())),
+        _ => return Err(RouterPolicyError::UnsupportedProvider),
     };
     Ok(norm.to_string())
 }
@@ -65,13 +66,13 @@ pub fn validate_router_model_name(model: &str) -> Result<(), RouterPolicyError> 
             .chars()
             .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
     {
-        return Err(RouterPolicyError::InvalidModel(trimmed.to_string()));
+        return Err(RouterPolicyError::InvalidModel);
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
     {
-        return Err(RouterPolicyError::InvalidModel(trimmed.to_string()));
+        return Err(RouterPolicyError::InvalidModel);
     }
     Ok(())
 }
@@ -331,6 +332,13 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), RouterPolicyErro
             "max_fallback_hops must be in 1..={MAX_ROUTER_FALLBACK_HOPS}"
         )));
     }
+    if let Some(t) = cfg.default_timeout_secs {
+        if !(1..=MAX_ROUTER_TIMEOUT_SECS).contains(&t) {
+            return Err(RouterPolicyError::InvalidConfig(format!(
+                "default_timeout_secs must be in 1..={MAX_ROUTER_TIMEOUT_SECS}"
+            )));
+        }
+    }
     for route in &cfg.routes {
         let norm_provider = validate_router_provider_name(&route.provider)?;
         validate_router_model_name(&route.model)?;
@@ -457,6 +465,7 @@ mod tests {
             strategy: RoutingStrategy::TaskAuto,
             default_profile: RouterProfile::Default,
             max_fallback_hops: 5,
+            default_timeout_secs: None,
             routes: vec![ProviderRouteEntry {
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4-20250514".into(),
@@ -486,5 +495,32 @@ mod tests {
         // Hop limit bounds
         cfg2.max_fallback_hops = 6;
         assert!(validate_router_config(&cfg2).is_err());
+
+        // Timeout bounds
+        cfg2.max_fallback_hops = 5;
+        cfg2.default_timeout_secs = Some(120);
+        assert!(validate_router_config(&cfg2).is_ok());
+        cfg2.default_timeout_secs = Some(0);
+        assert!(validate_router_config(&cfg2).is_err());
+        cfg2.default_timeout_secs = Some(601);
+        assert!(validate_router_config(&cfg2).is_err());
+    }
+
+    #[test]
+    fn provider_and_model_validation_do_not_echo_rejected_values() {
+        let secret = "sk-proj-SECRETVALUE123456";
+        let prov_err = validate_router_provider_name(secret)
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(!prov_err.contains("sk-proj"), "{prov_err}");
+        assert!(!prov_err.contains("secretvalue"), "{prov_err}");
+
+        let model_err = validate_router_model_name("bad model with sk-proj-SECRETVALUE123456")
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(!model_err.contains("sk-proj"), "{model_err}");
+        assert!(!model_err.contains("secretvalue"), "{model_err}");
     }
 }

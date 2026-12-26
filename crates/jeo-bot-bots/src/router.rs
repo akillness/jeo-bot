@@ -18,6 +18,10 @@ use jeo_bot_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const ROUTER_CONFIG_LEASE_TTL_MS: i64 = 30_000;
+const ROUTER_CONFIG_LEASE_WAIT_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupDetectionReport {
@@ -102,7 +106,7 @@ impl BotOrchestrator {
     pub(crate) fn complete_chat(&self, req: &ChatRequest) -> Result<ChatResponse, BotsError> {
         let should_use_router = if req.provider == Some(ProviderKind::Router) {
             true
-        } else if req.provider.is_none() {
+        } else if req.provider.is_none() && req.model.is_none() {
             let has_cfg = self.home.load_router_config()?.is_some();
             if req.dry_run {
                 has_cfg && req.router_profile.is_some()
@@ -228,11 +232,58 @@ impl BotOrchestrator {
             strategy,
             default_profile: RouterProfile::Default,
             max_fallback_hops: MAX_ROUTER_FALLBACK_HOPS,
+            default_timeout_secs: None,
             routes,
             updated_at: String::new(),
         };
         validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         Ok(cfg)
+    }
+
+    fn router_config_lease_key(&self) -> Result<String, BotsError> {
+        let canon =
+            std::fs::canonicalize(&self.home.root).unwrap_or_else(|_| self.home.root.clone());
+        Ok(format!("router-config:{}", canon.to_string_lossy()))
+    }
+
+    fn with_router_config_lease<T, F>(&self, op: F) -> Result<T, BotsError>
+    where
+        F: FnOnce() -> Result<T, BotsError>,
+    {
+        self.home.init()?;
+        let db = self.home.open_db()?;
+        let lease_key = self.router_config_lease_key()?;
+        let deadline = Instant::now() + Duration::from_secs(ROUTER_CONFIG_LEASE_WAIT_SECS);
+        let mut attempt = 0u64;
+        loop {
+            match db.try_acquire_lease(&lease_key, ROUTER_CONFIG_LEASE_TTL_MS) {
+                Ok(true) => {
+                    let _guard = crate::LeaseGuard::new(&db, lease_key);
+                    return op();
+                }
+                Ok(false) => {
+                    if jeo_bot_store::StateDb::is_lease_held_by_current_thread(&lease_key)
+                        || Instant::now() >= deadline
+                    {
+                        return Err(BotsError::InvalidArg(
+                            "router config is busy (timed out acquiring router-config lease)"
+                                .to_string(),
+                        ));
+                    }
+                    attempt = attempt.wrapping_add(1);
+                    let tid_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::thread::current().id().hash(&mut h);
+                        attempt.hash(&mut h);
+                        h.finish()
+                    };
+                    let jitter_ms = 10 + (tid_hash % 26);
+                    std::thread::sleep(Duration::from_millis(jitter_ms));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     pub fn router_init(
@@ -241,14 +292,15 @@ impl BotOrchestrator {
         providers: &[String],
         force: bool,
     ) -> Result<RouterConfig, BotsError> {
-        if !force && self.home.router_config_path().exists() {
-            return Err(BotsError::InvalidArg(
-                "router.json already exists; pass --force to overwrite".to_string(),
-            ));
-        }
         let cfg = self.build_router_config_from_providers(strategy, providers)?;
-        self.home.init()?;
-        Ok(self.home.save_router_config(&cfg)?)
+        self.with_router_config_lease(|| {
+            if !force && self.home.router_config_path().exists() {
+                return Err(BotsError::InvalidArg(
+                    "router.json already exists; pass --force to overwrite".to_string(),
+                ));
+            }
+            Ok(self.home.save_router_config(&cfg)?)
+        })
     }
 
     pub fn router_show(&self) -> Result<RouterConfig, BotsError> {
@@ -304,34 +356,37 @@ impl BotOrchestrator {
             },
         };
 
-        let mut cfg = self.home.load_router_config()?.unwrap_or_default();
-        cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
-        if let Some(existing) = cfg
-            .routes
-            .iter_mut()
-            .find(|r| r.provider == entry.provider && r.model == entry.model)
-        {
-            *existing = entry;
-        } else {
-            cfg.routes.push(entry);
-        }
-        self.home.init()?;
-        Ok(self.home.save_router_config(&cfg)?)
+        self.with_router_config_lease(|| {
+            let mut cfg = self.home.load_router_config()?.unwrap_or_default();
+            cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
+            if let Some(existing) = cfg
+                .routes
+                .iter_mut()
+                .find(|r| r.provider == entry.provider && r.model == entry.model)
+            {
+                *existing = entry;
+            } else {
+                cfg.routes.push(entry);
+            }
+            Ok(self.home.save_router_config(&cfg)?)
+        })
     }
 
     pub fn router_remove(&self, provider: &str, model: &str) -> Result<RouterConfig, BotsError> {
         let norm_provider = validate_router_provider_name(provider)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let mut cfg = self.router_show()?;
-        let before = cfg.routes.len();
-        cfg.routes
-            .retain(|r| !(r.provider == norm_provider && r.model == model.trim()));
-        if cfg.routes.len() == before {
-            return Err(BotsError::InvalidArg(format!(
-                "route '{norm_provider}/{model}' not found in router.json"
-            )));
-        }
-        Ok(self.home.save_router_config(&cfg)?)
+        self.with_router_config_lease(|| {
+            let mut cfg = self.router_show()?;
+            let before = cfg.routes.len();
+            cfg.routes
+                .retain(|r| !(r.provider == norm_provider && r.model == model.trim()));
+            if cfg.routes.len() == before {
+                return Err(BotsError::InvalidArg(format!(
+                    "route '{norm_provider}/{model}' not found in router.json"
+                )));
+            }
+            Ok(self.home.save_router_config(&cfg)?)
+        })
     }
 
     pub fn router_test(
@@ -481,5 +536,57 @@ impl BotOrchestrator {
         }
         let db = self.home.open_db()?;
         Ok(db.reset_router_health(norm.as_deref())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_store::{random_hex, BotHome};
+    use std::fs;
+    use std::thread;
+
+    #[test]
+    fn router_add_12_parallel_threads_preserves_all_routes() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-router-par-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+
+        let mut handles = Vec::new();
+        for i in 1..=12u32 {
+            let h = home.clone();
+            handles.push(thread::spawn(move || {
+                let orch = BotOrchestrator::new(h);
+                orch.router_add(AddRouteParams {
+                    provider: "openai".to_string(),
+                    model: format!("m{i}"),
+                    profiles: vec![RouterProfile::Default],
+                    priority: Some(i * 10),
+                    cost_tier: Some(CostTier::Low),
+                    api_key_env: Some("OPENAI_API_KEY".to_string()),
+                    base_url: None,
+                    max_context_tokens: Some(128_000),
+                    cooldown_secs: Some(60),
+                })
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let orch = BotOrchestrator::new(home);
+        let cfg = orch.router_show().unwrap();
+        assert_eq!(cfg.routes.len(), 12);
+        for i in 1..=12u32 {
+            let want = format!("m{i}");
+            assert!(
+                cfg.routes
+                    .iter()
+                    .any(|r| r.provider == "openai" && r.model == want),
+                "missing route openai/{want}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
