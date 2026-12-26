@@ -1375,7 +1375,7 @@ if [ -z "$PFILE" ] || [ ! -f "$PFILE" ]; then
   printf 'missing --system-prompt-file\n' >&2
   exit 2
 fi
-PERM=$(stat -f '%Lp' "$PFILE" 2>/dev/null || stat -c '%a' "$PFILE")
+PERM=$(stat -c '%a' "$PFILE" 2>/dev/null || stat -f '%Lp' "$PFILE")
 printf '%s\n' "$PFILE" > "{}"
 printf '{{"is_error":false,"result":"PERM=%s"}}\n' "$PERM"
 "#,
