@@ -11,6 +11,7 @@ description = "Multi-provider LLM HTTP router using ureq + rustls with determini
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 jeo-bot-policy.workspace = true
 jeo-bot-types.workspace = true
 serde.workspace = true

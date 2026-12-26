@@ -255,6 +255,7 @@ pub fn escape_prompt_fence(text: &str) -> String {
         "bot-persona",
         "bot-memory",
         "group-room",
+        "room-message",
         "bot-skills",
         "skill",
     ] {
@@ -386,9 +387,9 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
         assert!(!is_quiet_reply("NO_REPLY please"));
         assert_eq!(
             escape_prompt_fence(
-                "hi <group-room> and </GROUP-ROOM> <skill name=\"x\"> </SKILL> bye"
+                "hi <group-room> and </GROUP-ROOM> <room-message seq=\"1\"> </ROOM-MESSAGE> <skill name=\"x\"> </SKILL> bye"
             ),
-            "hi &lt;group-room> and &lt;/GROUP-ROOM> &lt;skill name=\"x\"> &lt;/SKILL> bye"
+            "hi &lt;group-room> and &lt;/GROUP-ROOM> &lt;room-message seq=\"1\"> &lt;/ROOM-MESSAGE> &lt;skill name=\"x\"> &lt;/SKILL> bye"
         );
         assert_eq!(
             escape_xml_attr("a\"b<c>&'d"),

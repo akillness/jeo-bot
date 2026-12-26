@@ -379,6 +379,7 @@ impl BotHome {
         }
         fs::remove_dir_all(&canon_target)?;
         let db = self.open_db()?;
+        db.purge_bot_data(slug)?;
         let _ = db.append_audit_event("bot", "remove", Some(slug), None, json!({}));
         Ok(())
     }
@@ -523,25 +524,86 @@ impl BotHome {
         write_private_file(&path, &serde_json::to_vec_pretty(&map)?)
     }
 
-    pub fn is_recently_forgotten(&self, slug: &str, key: &str) -> bool {
-        if validate_bot_slug(slug).is_err() {
-            return false;
-        }
+    pub fn is_recently_forgotten(&self, slug: &str, key: &str) -> Result<bool, StoreError> {
+        validate_bot_slug(slug)?;
         let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return false;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return false;
+            return Err(StoreError::InvalidArg(
+                ".forgotten.json must be a regular file".to_string(),
+            ));
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return false;
-        };
-        let Ok(map): Result<BTreeMap<String, i64>, _> = serde_json::from_str(&raw) else {
-            return false;
-        };
-        map.get(key)
-            .is_some_and(|ts| now_ms() - *ts < BOT_READD_GUARD_MS)
+        let raw = fs::read_to_string(&path)?;
+        let map: BTreeMap<String, i64> = serde_json::from_str(&raw)?;
+        Ok(map
+            .get(key)
+            .is_some_and(|ts| now_ms() - *ts < BOT_READD_GUARD_MS))
+    }
+
+    /// Atomically remove all lines matching `normalized_key` from both Core `MEMORY.md`
+    /// and Archival `memory/archive.md`, returning total removed lines.
+    pub fn remove_memory_lines_matching(
+        &self,
+        slug: &str,
+        normalized_key: &str,
+    ) -> Result<usize, StoreError> {
+        validate_bot_slug(slug)?;
+        if normalized_key.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+
+        let core_path = self.bot_dir(slug).join("MEMORY.md");
+        if core_path.exists() {
+            let core_lines = self.read_memory_md_lines(slug)?;
+            let before = core_lines.len();
+            let kept: Vec<String> = core_lines
+                .into_iter()
+                .filter(|line| normalize_memory_fact(line) != normalized_key)
+                .collect();
+            let diff = before - kept.len();
+            if diff > 0 {
+                self.write_memory_md_lines(slug, &kept)?;
+                removed += diff;
+            }
+        }
+
+        let archive_path = self.bot_dir(slug).join("memory").join("archive.md");
+        if archive_path.exists() {
+            let meta = fs::symlink_metadata(&archive_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    "memory/archive.md must be a regular file".to_string(),
+                ));
+            }
+            let raw = fs::read_to_string(&archive_path)?;
+            let archive_lines: Vec<String> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            let before = archive_lines.len();
+            let kept: Vec<String> = archive_lines
+                .into_iter()
+                .filter(|line| normalize_memory_fact(line) != normalized_key)
+                .collect();
+            let diff = before - kept.len();
+            if diff > 0 {
+                let body = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", kept.join("\n"))
+                };
+                write_private_file(&archive_path, body.as_bytes())?;
+                removed += diff;
+            }
+        }
+
+        Ok(removed)
     }
 
     pub fn count_active_tombstones(&self, slug: &str) -> Result<usize, StoreError> {
@@ -649,8 +711,12 @@ impl BotHome {
 
         // 1. Scan optional external directories first (read-only, lower precedence than local bot skills)
         for dir in extra_dirs {
-            let Ok(canonical) = validate_external_skills_dir(dir, &forbidden_refs) else {
-                continue;
+            let canonical = match validate_external_skills_dir(dir, &forbidden_refs) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("warning: skipping skills dir '{}': {err}", dir.display());
+                    continue;
+                }
             };
             let docs = scan_skills_dir(&canonical, true, MAX_EXTERNAL_SKILLS_SCAN);
             for doc in docs {
@@ -931,13 +997,30 @@ pub fn normalize_memory_fact(content: &str) -> String {
         .to_ascii_lowercase()
 }
 
+pub fn strip_ko_particle(token: &str) -> &str {
+    const PARTICLES: &[&str] = &[
+        "으로", "에서", "에게", "은", "는", "이", "가", "을", "를", "에", "의", "로", "도", "만",
+        "과", "와",
+    ];
+    for p in PARTICLES {
+        if let Some(stem) = token.strip_suffix(p) {
+            if stem.chars().count() >= 2 {
+                return stem;
+            }
+        }
+    }
+    token
+}
+
 pub fn sanitize_fts_query(query: &str) -> String {
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|raw| {
-            raw.chars()
+            let cleaned: String = raw
+                .chars()
                 .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                .collect::<String>()
+                .collect();
+            strip_ko_particle(&cleaned).to_string()
         })
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{t}\"*"))
@@ -1023,11 +1106,14 @@ pub fn sanitize_fts_recall_query(query: &str) -> String {
     let mut seen = std::collections::BTreeSet::new();
     let mut terms = Vec::new();
     for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let lower = raw.to_ascii_lowercase();
+        let lower_raw = raw.to_ascii_lowercase();
+        let lower = strip_ko_particle(&lower_raw).to_string();
         if lower.chars().count() < 2 {
             continue;
         }
-        if RECALL_STOPWORDS.contains(&lower.as_str()) {
+        if RECALL_STOPWORDS.contains(&lower.as_str())
+            || RECALL_STOPWORDS.contains(&lower_raw.as_str())
+        {
             continue;
         }
         if seen.insert(lower.clone()) {
@@ -1061,9 +1147,34 @@ impl StateDb {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         // busy_timeout MUST precede journal_mode = WAL
+        conn.execute_batch("PRAGMA busy_timeout = 10000;")?;
+        let current_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("wal") {
+            let mut last_err = None;
+            let mut switched = false;
+            for attempt in 0..10u64 {
+                match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+                    Ok(()) => {
+                        switched = true;
+                        break;
+                    }
+                    Err(e) if is_sqlite_busy(&e) && attempt < 9 => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !switched {
+                if let Some(e) = last_err {
+                    return Err(e.into());
+                }
+            }
+        }
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
         let db = Self { conn };
@@ -1074,7 +1185,7 @@ impl StateDb {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 10000;
              PRAGMA foreign_keys = ON;",
         )?;
         let db = Self { conn };
@@ -1097,6 +1208,10 @@ impl StateDb {
         }
         if version < 1 {
             self.with_savepoint("sp_migrate_v1", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 1 {
+                    return Ok(());
+                }
                 conn.execute_batch(
                     "CREATE TABLE IF NOT EXISTS bot_rooms (
                         id TEXT PRIMARY KEY,
@@ -1224,7 +1339,9 @@ impl StateDb {
         Ok(())
     }
 
-    /// Execute `f` inside a SQLite `SAVEPOINT` with guaranteed rollback on error.
+    /// Execute `f` inside an immediate write transaction when outermost (avoiding
+    /// deferred read-to-write `SQLITE_BUSY` upgrades), or a nested `SAVEPOINT`
+    /// when already inside a transaction.
     pub fn with_savepoint<T, F>(&self, name: &str, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Connection) -> Result<T, StoreError>,
@@ -1234,20 +1351,140 @@ impl StateDb {
                 "invalid savepoint name '{name}'"
             )));
         }
-        self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
-        match f(&self.conn) {
-            Ok(val) => {
-                self.conn
-                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
-                Ok(val)
+        if self.conn.is_autocommit() {
+            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+            match f(&self.conn) {
+                Ok(val) => {
+                    self.conn.execute_batch("COMMIT;")?;
+                    Ok(val)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    Err(err)
+                }
             }
-            Err(err) => {
-                let _ = self.conn.execute_batch(&format!(
-                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
-                ));
-                Err(err)
+        } else {
+            self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+            match f(&self.conn) {
+                Ok(val) => {
+                    self.conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+                    Ok(val)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                    ));
+                    Err(err)
+                }
             }
         }
+    }
+
+    pub fn is_lease_held_in_proc(lease_key: &str) -> bool {
+        in_proc_leases()
+            .lock()
+            .map(|held| held.contains(lease_key))
+            .unwrap_or(false)
+    }
+
+    pub fn purge_bot_data(&self, slug: &str) -> Result<(), StoreError> {
+        let ts = now_iso();
+        let mem_lease = format!("memory:{slug}");
+        let room_lease_pattern = format!("room-bot:%:{slug}");
+        self.with_savepoint("sp_purge_bot", |conn| {
+            conn.execute(
+                "DELETE FROM bot_memories_fts WHERE bot_slug = ?1",
+                params![slug],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_memories WHERE bot_slug = ?1",
+                params![slug],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_automation_runs WHERE slug = ?1",
+                params![slug],
+            )?;
+            conn.execute("DELETE FROM bot_automations WHERE slug = ?1", params![slug])?;
+            conn.execute(
+                "DELETE FROM bot_room_members WHERE slug = ?1",
+                params![slug],
+            )?;
+            conn.execute(
+                "UPDATE bot_room_handoffs
+                 SET status = 'dead_mail', error = 'bot_removed', updated_at = ?2
+                 WHERE to_bot = ?1 AND status IN ('queued', 'running')",
+                params![slug, ts],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1 OR lease_key LIKE ?2",
+                params![mem_lease, room_lease_pattern],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn claim_schedule_rule_for_tick(
+        &self,
+        rule_id: &str,
+        now_ms_val: i64,
+        ttl_ms: i64,
+    ) -> Result<Option<ScheduleRule>, StoreError> {
+        let lease_key = format!("auto:{rule_id}");
+        let pid = std::process::id() as i64;
+        self.with_savepoint("sp_claim_sched", |conn| {
+            let rule = conn
+                .query_row(
+                    "SELECT id, slug, name, schedule_kind, cron_expr, every_ms, once_at, prompt,
+                            delivery_mode, delivery_target, enabled, pause_reason, consecutive_failures,
+                            max_failures, last_run_at, last_output_hash, pending_due_at, created_at, updated_at
+                     FROM bot_automations WHERE id = ?1",
+                    params![rule_id],
+                    map_schedule_row,
+                )
+                .optional()?;
+            let Some(rule) = rule else {
+                return Ok(None);
+            };
+            if !rule.enabled {
+                return Ok(None);
+            }
+            let existing: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT owner_pid, expires_at FROM bot_leases WHERE lease_key = ?1",
+                    params![lease_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((owner_pid, expires_at)) = existing {
+                if expires_at > now_ms_val && owner_pid != pid {
+                    return Ok(None);
+                }
+            }
+            if let Ok(mut held) = in_proc_leases().lock() {
+                if held.contains(&lease_key) {
+                    if existing.is_some_and(|(_, exp)| exp > now_ms_val) {
+                        return Ok(None);
+                    }
+                    held.remove(&lease_key);
+                }
+                conn.execute(
+                    "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
+                    params![lease_key, pid, now_ms_val + ttl_ms],
+                )?;
+                held.insert(lease_key);
+                return Ok(Some(rule));
+            }
+            conn.execute(
+                "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
+                params![lease_key, pid, now_ms_val + ttl_ms],
+            )?;
+            Ok(Some(rule))
+        })
     }
 
     pub fn try_acquire_lease(&self, lease_key: &str, ttl_ms: i64) -> Result<bool, StoreError> {
@@ -1627,6 +1864,9 @@ impl StateDb {
                     |r| r.get(0),
                 )
                 .optional()?;
+            if current_status.as_deref() == Some("cancelled_by_stop") {
+                return Ok((HandoffStatus::CancelledByStop, None, Vec::new()));
+            }
             if current_status.as_deref() != Some("running") {
                 return Err(StoreError::InvalidArg(format!(
                     "handoff '{}' is not running (status={:?})",
@@ -1769,6 +2009,15 @@ impl StateDb {
             }),
         );
         Ok(result)
+    }
+
+    pub fn count_room_messages(&self, room_id: &str) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_room_messages WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn recent_room_messages(
@@ -2252,6 +2501,17 @@ impl StateDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn find_memory_slug(&self, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bot_slug FROM bot_memories WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
         self.with_savepoint("sp_forget_mem", |conn| {
             let found: Option<(String, String)> = conn
@@ -2428,6 +2688,17 @@ fn reserve_handoffs_in_conn(
         });
     }
     Ok(out)
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 fn in_proc_leases() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
@@ -2612,11 +2883,41 @@ mod tests {
             .append_bot_reply_and_reserve_followups(&claimed, "dup", false, &[])
             .is_err());
 
-        // Corrupt .forgotten.json is propagated instead of silently wiped
+        // Corrupt .forgotten.json is propagated instead of silently wiped (fail closed)
         let fg_path = home.bot_dir("sec").join("memory").join(".forgotten.json");
         fs::write(&fg_path, "{not-valid-json").unwrap();
         assert!(home.record_forgotten_tombstone("sec", "k").is_err());
         assert!(home.count_active_tombstones("sec").is_err());
+        assert!(home.is_recently_forgotten("sec", "k").is_err());
+
+        // Korean particle stripping shared with FTS5 Recall search
+        let ko_mem = db
+            .add_memory("sec", "user", "제품 출시일 확정", &[])
+            .unwrap();
+        let ko_hits = db
+            .search_memories_recall("출시일을 알려줘", "sec", 5)
+            .unwrap();
+        assert_eq!(ko_hits.len(), 1);
+        assert_eq!(ko_hits[0].id, ko_mem.id);
+
+        // Room stop while handoff is running returns CancelledByStop gracefully (no late reply)
+        let room3 = db.create_room("stop-mid", &["sec".into()], 4, 12).unwrap();
+        let (msg3, _) = db
+            .post_human_message_and_reserve(&room3.id, "human", "work @sec", &["sec".into()])
+            .unwrap();
+        let running = db
+            .claim_next_handoff(&room3.id, msg3.sequence)
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.status, HandoffStatus::Running);
+        let stopped3 = db.stop_room(&room3.id).unwrap();
+        assert_eq!(stopped3.cancelled_handoffs, 1);
+        let (st3, late_msg, late_res) = db
+            .append_bot_reply_and_reserve_followups(&running, "too late", false, &[])
+            .unwrap();
+        assert_eq!(st3, HandoffStatus::CancelledByStop);
+        assert!(late_msg.is_none());
+        assert!(late_res.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

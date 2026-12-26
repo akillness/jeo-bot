@@ -199,7 +199,7 @@ pub fn redact_secrets(text: &str) -> RedactionReport {
             continue;
         }
         if is_pem_begin(line) {
-            in_key_block = true;
+            in_key_block = !is_pem_end(line);
             dropped_key_blocks += 1;
             redacted_lines += 1;
             out_lines.push(REDACTED_LINE_MARKER.to_string());
@@ -224,15 +224,23 @@ pub fn redact_secrets(text: &str) -> RedactionReport {
 }
 
 fn is_pem_begin(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("-----BEGIN ")
-        && (trimmed.ends_with("KEY-----") || trimmed.ends_with("PRIVATE KEY BLOCK-----"))
+    let Some(pos) = line.find("-----BEGIN ") else {
+        return false;
+    };
+    let rest = &line[pos + "-----BEGIN ".len()..];
+    rest.contains("KEY-----")
+        || rest.contains("PRIVATE KEY BLOCK-----")
+        || rest.contains("CERTIFICATE-----")
 }
 
 fn is_pem_end(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("-----END ")
-        && (trimmed.ends_with("KEY-----") || trimmed.ends_with("PRIVATE KEY BLOCK-----"))
+    let Some(pos) = line.find("-----END ") else {
+        return false;
+    };
+    let rest = &line[pos + "-----END ".len()..];
+    rest.contains("KEY-----")
+        || rest.contains("PRIVATE KEY BLOCK-----")
+        || rest.contains("CERTIFICATE-----")
 }
 
 fn line_looks_secret(line: &str) -> bool {
@@ -296,13 +304,21 @@ fn has_secret_token_shape(line: &str) -> bool {
         let mut cursor = 0;
         while let Some(rel) = line[cursor..].find(prefix) {
             let pos = cursor + rel;
+            let boundary_ok = pos == 0 || {
+                let prev = line.as_bytes()[pos - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+            };
             let tail_start = pos + prefix.len();
-            let tail_len = line[tail_start..]
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
-                .count();
-            if tail_len >= *min_tail {
-                return true;
+            if boundary_ok {
+                let tail_len = line[tail_start..]
+                    .bytes()
+                    .take_while(|b| {
+                        b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.'
+                    })
+                    .count();
+                if tail_len >= *min_tail {
+                    return true;
+                }
             }
             cursor = tail_start;
         }
@@ -373,17 +389,27 @@ fn has_secret_assignment(lower: &str) -> bool {
         "x_goog_api_key",
         "api_key",
         "apikey",
+        "encryption_key",
+        "signing_key",
+        "master_key",
+        "hmac_key",
+        "aes_key",
         "access_token",
         "refresh_token",
         "bot_token",
         "auth_token",
         "client_secret",
+        "jwt_secret",
+        "session_secret",
+        "app_secret",
         "private_key",
         "secret_access_key",
         "secret_key",
         "secret_token",
         "webhook_secret",
         "signing_secret",
+        "db_password",
+        "database_password",
         "credential",
         "credentials",
         "passphrase",
@@ -394,12 +420,44 @@ fn has_secret_assignment(lower: &str) -> bool {
         "token",
         "secret",
     ];
+    const SAFE_GENERIC_KEYS: &[&str] = &[
+        "public_key",
+        "ssh_public_key",
+        "sort_key",
+        "cache_key",
+        "primary_key",
+        "foreign_key",
+        "normalized_key",
+        "lease_key",
+        "token_limit",
+        "max_tokens",
+        "token_count",
+        "secret_name",
+        "secret_path",
+        "token_path",
+    ];
+    const GENERIC_SECRET_SUFFIXES: &[&str] = &[
+        "_key",
+        "_secret",
+        "_token",
+        "_password",
+        "_passwd",
+        "_apikey",
+    ];
 
     for key in SECRET_KEYS {
         let mut cursor = 0;
         while let Some(rel) = normalized[cursor..].find(key) {
             let start = cursor + rel;
             let end = start + key.len();
+            let prev_ok = start == 0 || {
+                let prev = normalized.as_bytes()[start - 1];
+                !prev.is_ascii_alphanumeric()
+            };
+            if !prev_ok {
+                cursor = end;
+                continue;
+            }
             if *key == "token"
                 && SAFE_TOKEN_SUFFIXES
                     .iter()
@@ -416,6 +474,43 @@ fn has_secret_assignment(lower: &str) -> bool {
                 }
             }
             cursor = end;
+        }
+    }
+
+    // Match arbitrary identifier assignments ending in *_key, *_secret, *_token, *_password, *_passwd, *_apikey
+    for sep in ['=', ':'] {
+        let mut cursor = 0;
+        while let Some(rel) = normalized[cursor..].find(sep) {
+            let sep_pos = cursor + rel;
+            let lhs = normalized[..sep_pos].trim_end_matches([' ', '\t', '"', '\'']);
+            let ident_start = lhs
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(0, |idx| idx + 1);
+            let ident = &lhs[ident_start..];
+            if !ident.is_empty()
+                && !SAFE_GENERIC_KEYS.contains(&ident)
+                && !SAFE_GENERIC_KEYS.iter().any(|safe| ident.ends_with(safe))
+                && GENERIC_SECRET_SUFFIXES
+                    .iter()
+                    .any(|sfx| ident.ends_with(sfx))
+            {
+                let rhs_raw = normalized[sep_pos + 1..].trim_start_matches([' ', '\t', '"', '\'']);
+                let val_end = rhs_raw
+                    .find(|c: char| {
+                        c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']' | '"' | '\'')
+                    })
+                    .unwrap_or(rhs_raw.len());
+                let val = &rhs_raw[..val_end];
+                let is_placeholder = matches!(
+                    val,
+                    "null" | "none" | "true" | "false" | "example" | "placeholder" | "changeme"
+                ) || (val.starts_with('<') && val.ends_with('>'))
+                    || val.starts_with("[redacted");
+                if val.len() >= 8 && !is_placeholder {
+                    return true;
+                }
+            }
+            cursor = sep_pos + 1;
         }
     }
     false
@@ -751,5 +846,52 @@ https://example.com/cb#access_token=xyz
                 "expected {blocked} to be stripped"
             );
         }
+    }
+
+    #[test]
+    fn redact_secrets_handles_quoted_pem_encryption_key_and_word_boundaries() {
+        // 1. Quoted PEM block assignment
+        let quoted_pem =
+            "SSH_KEY=\"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\"\nafter=ok\n";
+        let r1 = redact_secrets(quoted_pem);
+        assert_eq!(r1.dropped_key_blocks, 1);
+        assert!(!r1.text.contains("MIIEowIBAAKCAQEA"));
+        assert!(!r1.text.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(r1.text.contains("after=ok"));
+
+        // 1b. Single-line PEM block does not swallow subsequent lines
+        let single_pem =
+            "SSH_KEY=\"-----BEGIN RSA PRIVATE KEY-----ABC-----END RSA PRIVATE KEY-----\"\nkeep_me\n";
+        let r1b = redact_secrets(single_pem);
+        assert_eq!(r1b.dropped_key_blocks, 1);
+        assert!(r1b.text.contains("keep_me"));
+
+        // 2. ENCRYPTION_KEY=<hex> and generic *_KEY assignments
+        let enc = redact_secrets("ENCRYPTION_KEY=0123456789abcdef0123456789abcdef");
+        assert_eq!(enc.redacted_lines, 1);
+        assert!(!enc.text.contains("0123456789abcdef"));
+
+        let custom_key = redact_secrets("MY_SERVICE_TOKEN=abcdef1234567890");
+        assert_eq!(custom_key.redacted_lines, 1);
+        assert!(!custom_key.text.contains("abcdef1234567890"));
+
+        // 3-5. Ordinary words containing prefix substrings must NOT falsely trigger
+        for safe in [
+            "core_memory_budget_chars",
+            "task-management-overview",
+            "disk-utilization-reports",
+            "public_key=ssh-ed25519-example",
+            "max_tokens=100000000",
+        ] {
+            let r = redact_secrets(safe);
+            assert_eq!(r.redacted_lines, 0, "false positive on {safe}: {}", r.text);
+            assert_eq!(r.text, safe);
+        }
+
+        // Real token AFTER benign prefix substring on same line MUST still redact
+        let mixed = "task-management-overview sk-1234567890abcdef1234";
+        let rm = redact_secrets(mixed);
+        assert_eq!(rm.redacted_lines, 1);
+        assert!(!rm.text.contains("sk-1234567890abcdef1234"));
     }
 }

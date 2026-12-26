@@ -61,11 +61,12 @@ sequenceDiagram
 Requires Node.js `>= 20`. The npm package is a thin launcher (`bin/jeo-bot.mjs`) that invokes the native `jeo-bot` binary from `JEO_BOT_BIN`, `$JEO_BOT_HOME/bin`, `dist/`, `~/.jeo-bot/bin`, `target/release/`, or `target/debug/`.
 
 ```bash
-# Install globally
+# Step 1: Install the thin launcher globally (provides `jeo-bot` / `jb`)
+# NOTE: On a clean machine, Step 2 (binary download or source build) is required
+# before `jeo-bot --version` succeeds.
 npm install -g jeo-bot
-jeo-bot --version
 
-# Or run without global installation
+# Or invoke the launcher without global installation (also requires Step 2)
 npx jeo-bot --version
 ```
 
@@ -213,7 +214,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
    - Scores skills lexically against the user prompt and injects only the top `DEFAULT_SKILL_TOP_K = 3` skills within `DEFAULT_SKILLS_BUDGET_CHARS = 6144`. Purely conversational turns abstain (`0` skills injected).
    - Opt-in read-only external catalogs can be attached via `--skills-dir <dir>` (or `bot.skills_dirs`); paths are canonicalized, symlink-rejected, secret-redacted, and checked against protected roots.
 2. **Prompt-Cache-Friendly Static-to-Dynamic Assembly & Telemetry**:
-   - Sections are emitted strictly from static to dynamic: `<bot-persona>` → `<bot-skills>` → `<bot-memory tier="core">` (`4096` chars) → `<bot-memory tier="recall">` (top `6` FTS5 hits, `3072` chars, deduped against Core, tombstone-checked) → `<group-room>` (last `16` messages with deterministic omission marker).
+   - Sections are emitted strictly from static to dynamic: `<bot-persona>` → `<bot-memory tier="core">` (`4096` chars, tombstone-filtered) → `<bot-skills>` (query-routed top-`3`) → `<bot-memory tier="recall">` (top `6` FTS5 hits, `3072` chars, deduped against Core, tombstone-checked) → `<group-room>` (last `16` messages within `16384` chars, wrapped in `<room-message>` tags with deterministic SQL-backed omission count).
    - `jeo-bot ask --json` includes `budget` (`PromptBudgetStats`: `estimated_full_tokens`, `estimated_injected_tokens`, `estimated_tokens_saved`, `savings_percent`, `skills_total`, `skills_selected`, `toon_skills_used`, `core_memory_lines`, `recall_hits`, `room_messages_omitted`).
 3. **3-Tier Memory (`Core` / `Recall FTS5` / `Archival` + 14-day Tombstone)**:
    - **Core** (`MEMORY.md`, bounded by `BOT_MEMORY_LINE_CAP = 200` and budget chars)
@@ -246,11 +247,11 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 - `#![forbid(unsafe_code)]` enforced across all 9 Rust crates.
 - Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` intersection in `readonly` mode.
 - `build_bot_child_env` allowlist strips `ORCA_*`, messaging tokens (`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), linker-injection vars, and unlisted host secrets (`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE`, etc.).
-- Local `claude-cli` invokes `claude` directly via explicit argv (no shell interpolation, prompt on stdin, `--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, bounded timeout & output, secret-redacted errors).
+- Local `claude-cli` invokes `claude` directly via explicit argv (no shell interpolation, prompt on stdin, system prompt passed via a `0600` RAII temp file with `--system-prompt-file`, `--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, `--safe-mode` with `--setting-sources ""` fallback on older CLI versions, bounded timeout & output, secret-redacted errors).
 - Zero raw secret keys allowed in `bot.json` or `tools.json`; private file/dir modes (`0600`/`0700`) on Unix.
 - Loopback-only daemon bind by default, CSPRNG bearer token verified in constant time, browser `Origin` CSRF guard, and bounded per-IP rate limiting.
 - CUA risk guard blocks `com.apple.Passwords` / credential managers, `cmd+...+q` variants, and split dangerous terminal payloads.
-- SQLite WAL (`busy_timeout = 5000` before `journal_mode = WAL`) with atomic `SAVEPOINT` transactions and sequence-fenced `stop_room`.
+- SQLite WAL (`busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions (nested `SAVEPOINT` only inside an active transaction) and sequence-fenced `stop_room`.
 
 ## Documentation
 

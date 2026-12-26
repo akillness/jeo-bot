@@ -61,11 +61,11 @@ sequenceDiagram
 Node.js `>= 20` 환경이 필요합니다. npm 패키지는 `bin/jeo-bot.mjs` 얇은 런처이며 `JEO_BOT_BIN`, `$JEO_BOT_HOME/bin`, `dist/`, `~/.jeo-bot/bin`, `target/release/`, `target/debug/` 경로에서 네이티브 바이너리를 실행합니다.
 
 ```bash
-# 전역 설치
+# 1단계: 얇은 런처 전역 설치 (`jeo-bot` / `jb` 명령 제공)
+# 참고: 새 머신에서는 `jeo-bot --version` 실행 전에 아래 2단계(바이너리 다운로드 또는 소스 빌드)가 필요합니다.
 npm install -g jeo-bot
-jeo-bot --version
 
-# 전역 설치 없이 실행
+# 전역 설치 없이 런처 호출 (마찬가지로 2단계 필요)
 npx jeo-bot --version
 ```
 
@@ -213,7 +213,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
    - 사용자 프롬프트와 어휘 점수를 매겨 상위 `DEFAULT_SKILL_TOP_K = 3`개(`DEFAULT_SKILLS_BUDGET_CHARS = 6144` 이내)만 주입하며, 일상 대화에는 `0`개만 주입(기권)합니다.
    - `--skills-dir <dir>`(또는 `bot.skills_dirs`)로 외부 스킬 카탈로그를 읽기 전용 옵트인 연결할 수 있으며 심볼릭 링크 거부, 보호 경로 차단, 시크릿 마스킹을 강제합니다.
 2. **프롬프트 캐시 친화적 정적→동적 조립 및 텔레메트리**:
-   - `<bot-persona>` → `<bot-skills>` → `<bot-memory tier="core">`(`4096`자) → `<bot-memory tier="recall">`(FTS5 상위 `6`건, `3072`자, Core 중복 제거·삭제 가드 적용) → `<group-room>`(최근 `16`개 메시지, 이전 메시지 생략 마커) 순서를 유지합니다.
+   - `<bot-persona>` → `<bot-memory tier="core">`(`4096`자, 삭제 가드 적용) → `<bot-skills>`(질의 라우팅 상위 `3`개) → `<bot-memory tier="recall">`(FTS5 상위 `6`건, `3072`자, Core 중복 제거·삭제 가드 적용) → `<group-room>`(최근 `16`개 메시지 / `16384`자 상한, `<room-message>` 태그 격리, SQL `COUNT(*)` 기반 생략 수 표시) 순서를 유지합니다.
    - `jeo-bot ask --json` 응답의 `budget`(`PromptBudgetStats`)에서 절감 토큰, 절감률, `SKILL.toon` 사용 수, recall 히트 수 등을 확인할 수 있습니다.
 3. **3계층 메모리 (`Core` / `Recall FTS5` / `Archival` + 14일 삭제 가드)**:
    - **Core**: `MEMORY.md` (`BOT_MEMORY_LINE_CAP = 200` 및 예산 상한)
@@ -246,11 +246,11 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 - 9개 전체 Rust 크레이트에 `#![forbid(unsafe_code)]` 강제.
 - `readonly` 모드에서 `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합 적용.
 - `build_bot_child_env`가 `ORCA_*`, 메신저 토큰(`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), 링커 인젝션 변수, 미등록 호스트 시크릿(`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE` 등)을 모두 제거.
-- `claude-cli`는 셸 보간 없이 명시적 argv로 실행하며 프롬프트를 stdin으로 전달(`--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, 타임아웃/출력 상한, 오류 시크릿 마스킹).
+- `claude-cli`는 셸 보간 없이 명시적 argv로 실행하며 사용자 프롬프트는 stdin, 시스템 프롬프트는 `0600` RAII 임시 파일(`--system-prompt-file`)로 전달합니다(`--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, `--safe-mode` 및 구버전 `--setting-sources ""` 폴백, 타임아웃/출력 상한, 오류 시크릿 마스킹).
 - `bot.json` / `tools.json` 내 평문 시크릿 키 저장 금지 및 Unix `0600`/`0700` 권한 적용.
 - 기본 루프백 바인드, 상수 시간 bearer 토큰 검증, `Origin` CSRF 차단, IP별 레이트 리미트 적용.
 - CUA 위험 정책으로 `com.apple.Passwords` 및 `cmd+...+q` 변형 단축키, 분할 위험 명령 차단.
-- SQLite WAL(`busy_timeout = 5000` 선적용)과 원자적 `SAVEPOINT` 트랜잭션, 시퀀스 펜스 기반 `stop_room` 적용.
+- SQLite WAL(`busy_timeout = 10000` 선적용)과 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션(중첩 시 `SAVEPOINT`), 시퀀스 펜스 기반 `stop_room` 적용.
 
 ## 문서
 

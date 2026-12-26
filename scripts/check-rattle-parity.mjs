@@ -85,6 +85,8 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/policy_gate.rs", "DEFAULT_SKILLS_BUDGET_CHARS: u32 = 6144;", "DEFAULT_SKILLS_BUDGET_CHARS"],
   ["rattle/crates/policy_gate/src/lib.rt", "DEFAULT_ROOM_WINDOW_MESSAGES: u32 = 16;", "DEFAULT_ROOM_WINDOW_MESSAGES"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "DEFAULT_ROOM_WINDOW_MESSAGES: u32 = 16;", "DEFAULT_ROOM_WINDOW_MESSAGES"],
+  ["rattle/crates/policy_gate/src/lib.rt", "DEFAULT_ROOM_WINDOW_MAX_CHARS: u32 = 16384;", "DEFAULT_ROOM_WINDOW_MAX_CHARS"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "DEFAULT_ROOM_WINDOW_MAX_CHARS: u32 = 16384;", "DEFAULT_ROOM_WINDOW_MAX_CHARS"],
   ["crates/jeo-bot-policy/src/env_filter.rs", '"CLAUDE_CONFIG_DIR"', "CLAUDE_CONFIG_DIR allowlist"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", '["read", "find", "search", "ls", "jeox"]', "READONLY_BOT_TOOLS"],
   ["rattle/crates/room_fsm/src/lib.rt", "DEFAULT_ROOM_MAX_HOPS: u32 = 4;", "DEFAULT_ROOM_MAX_HOPS"],

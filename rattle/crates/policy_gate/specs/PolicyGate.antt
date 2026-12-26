@@ -30,6 +30,9 @@ default_skills_budget_chars = 6144
 abbrev pub default_room_window_messages : ℕ
 default_room_window_messages = 16
 
+abbrev pub default_room_window_max_chars : ℕ
+default_room_window_max_chars = 16384
+
 abbrev pub is_readonly_tool_spec : ToolKind → Bool
 is_readonly_tool_spec Read = true
 is_readonly_tool_spec Find = true

@@ -5,8 +5,9 @@ use jeo_bot_types::PromptBudgetStats;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::mpsc;
@@ -141,6 +142,122 @@ impl Default for AiRouter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// RAII `0600` temporary system prompt file stored inside a `0700` private dir.
+/// Removed automatically on normal return, error, or timeout.
+struct PrivatePromptFile {
+    path: PathBuf,
+}
+
+impl PrivatePromptFile {
+    fn create(content: &str) -> Result<Self, AiError> {
+        let dir = match std::env::var_os("JEO_BOT_HOME").filter(|v| !v.is_empty()) {
+            Some(home) => PathBuf::from(home).join("tmp"),
+            None => std::env::temp_dir().join(format!("jeo-bot-tmp-{}", std::process::id())),
+        };
+        fs::create_dir_all(&dir).map_err(|e| AiError::Cli {
+            provider: "claude-cli",
+            message: format!("failed to create private prompt dir: {e}"),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let mut rand_bytes = [0u8; 8];
+        getrandom::getrandom(&mut rand_bytes).map_err(|e| AiError::Cli {
+            provider: "claude-cli",
+            message: format!("failed to generate temp prompt filename: {e}"),
+        })?;
+        let name = format!("sys-{}.txt", jeo_bot_policy::hex_encode(&rand_bytes));
+        let path = dir.join(name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| AiError::Cli {
+            provider: "claude-cli",
+            message: format!("failed to create private prompt file: {e}"),
+        })?;
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = fs::remove_file(&path);
+            return Err(AiError::Cli {
+                provider: "claude-cli",
+                message: format!("failed to write private prompt file: {e}"),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivatePromptFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn build_claude_args(
+    use_safe_mode: bool,
+    use_setting_sources: bool,
+    use_prompt_file: bool,
+    prompt_file: Option<&Path>,
+    system_prompt: &str,
+    requested_model: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["-p".to_string()];
+    if use_safe_mode {
+        args.push("--safe-mode".to_string());
+    } else {
+        args.push("--disable-slash-commands".to_string());
+        args.push("--strict-mcp-config".to_string());
+        if use_setting_sources {
+            args.push("--setting-sources".to_string());
+            args.push(String::new());
+        }
+    }
+    args.extend(
+        [
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "",
+            "--output-format",
+            "json",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    if let Some(model) = requested_model {
+        args.push(format!("--model={model}"));
+    }
+    if !system_prompt.trim().is_empty() {
+        if use_prompt_file {
+            if let Some(path) = prompt_file {
+                args.push("--system-prompt-file".to_string());
+                args.push(path.to_string_lossy().to_string());
+            }
+        } else {
+            args.push(format!("--system-prompt={system_prompt}"));
+        }
+    }
+    args
 }
 
 impl AiRouter {
@@ -290,38 +407,27 @@ impl AiRouter {
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
             .clamp(1, MAX_CLI_TIMEOUT_SECS);
 
-        let build_args = |use_safe_mode: bool| -> Vec<String> {
-            let mut args = vec!["-p".to_string()];
-            if use_safe_mode {
-                args.push("--safe-mode".to_string());
-            } else {
-                args.push("--disable-slash-commands".to_string());
-                args.push("--strict-mcp-config".to_string());
-            }
-            args.extend(
-                [
-                    "--no-session-persistence",
-                    "--permission-mode",
-                    "dontAsk",
-                    "--tools",
-                    "",
-                    "--output-format",
-                    "json",
-                ]
-                .into_iter()
-                .map(str::to_string),
-            );
-            if let Some(model) = requested_model {
-                args.push(format!("--model={model}"));
-            }
-            if !req.system_prompt.trim().is_empty() {
-                args.push(format!("--system-prompt={}", req.system_prompt));
-            }
-            args
+        // Keep the system prompt out of process argv via a 0600 RAII temp file.
+        let prompt_file_guard = if !req.system_prompt.trim().is_empty() {
+            Some(PrivatePromptFile::create(&req.system_prompt)?)
+        } else {
+            None
         };
+        let prompt_file_path = prompt_file_guard.as_ref().map(PrivatePromptFile::path);
+
+        let mut use_safe_mode = true;
+        let mut use_setting_sources = true;
+        let mut use_prompt_file = true;
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let first_args = build_args(true);
+        let first_args = build_claude_args(
+            use_safe_mode,
+            use_setting_sources,
+            use_prompt_file,
+            prompt_file_path,
+            &req.system_prompt,
+            requested_model,
+        );
         let mut output = run_cli_bounded(
             "claude-cli",
             &self.claude_bin,
@@ -332,25 +438,64 @@ impl AiRouter {
             timeout_secs,
         )?;
 
-        if !output.status.success() {
-            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            if stderr_lower.contains("unknown option") && stderr_lower.contains("--safe-mode") {
-                let remaining = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .max(1);
-                let fallback_args = build_args(false);
-                output = run_cli_bounded(
-                    "claude-cli",
-                    &self.claude_bin,
-                    &fallback_args,
-                    &clean_env,
-                    cwd,
-                    Some(req.user_prompt.as_bytes()),
-                    remaining,
-                )?;
+        for _ in 0..3 {
+            if output.status.success() {
+                break;
             }
+            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            let mut changed = false;
+            if use_safe_mode
+                && stderr_lower.contains("unknown option")
+                && stderr_lower.contains("--safe-mode")
+            {
+                use_safe_mode = false;
+                changed = true;
+            } else if !use_safe_mode
+                && use_setting_sources
+                && stderr_lower.contains("unknown option")
+                && stderr_lower.contains("--setting-sources")
+            {
+                use_setting_sources = false;
+                changed = true;
+            } else if use_prompt_file
+                && stderr_lower.contains("unknown option")
+                && stderr_lower.contains("--system-prompt-file")
+            {
+                if req.system_prompt.len() > 32 * 1024 {
+                    return Err(AiError::Cli {
+                        provider: "claude-cli",
+                        message: "claude CLI lacks --system-prompt-file and system prompt exceeds 32 KiB argv fallback limit".to_string(),
+                    });
+                }
+                use_prompt_file = false;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            let retry_args = build_claude_args(
+                use_safe_mode,
+                use_setting_sources,
+                use_prompt_file,
+                prompt_file_path,
+                &req.system_prompt,
+                requested_model,
+            );
+            output = run_cli_bounded(
+                "claude-cli",
+                &self.claude_bin,
+                &retry_args,
+                &clean_env,
+                cwd,
+                Some(req.user_prompt.as_bytes()),
+                remaining,
+            )?;
         }
+        drop(prompt_file_guard);
 
         if output.stdout_truncated || output.stderr_truncated {
             return Err(AiError::BadResponse {
@@ -834,7 +979,10 @@ fn run_cli_bounded(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    // Kill & reap direct child immediately without blocking on grandchild-held pipes.
+                    // Zero-`unsafe` contract: kill & reap the direct child immediately.
+                    // We intentionally do not invoke raw libc `killpg` on process groups;
+                    // the 500ms pipe-drain timeout below prevents orphaned grandchildren
+                    // from hanging stdout/stderr collection.
                     guard.kill_and_wait();
                     return Err(AiError::Timeout {
                         provider,
@@ -1180,7 +1328,7 @@ case "$*" in
     printf "error: unknown option '--safe-mode'\n" >&2
     exit 1
     ;;
-  *"--disable-slash-commands"*"--strict-mcp-config"*)
+  *"--disable-slash-commands"*"--strict-mcp-config"*"--setting-sources"*)
     printf '{"is_error":false,"result":"FALLBACK_OK"}\n'
     exit 0
     ;;
@@ -1199,6 +1347,98 @@ exit 2"#,
                 .unwrap();
             assert_eq!(resp.text, "FALLBACK_OK");
             assert_eq!(resp.provider, ProviderKind::ClaudeCli);
+            cleanup(&script);
+        }
+
+        #[test]
+        fn claude_cli_uses_private_0600_prompt_file_and_cleans_up() {
+            let marker = std::env::temp_dir().join(format!(
+                "jeo-bot-prompt-path-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let script = make_stub_script(
+                "pfile",
+                &format!(
+                    r#"set -eu
+cat >/dev/null
+PFILE=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--system-prompt-file" ]; then
+    shift
+    PFILE="$1"
+    break
+  fi
+  shift
+done
+if [ -z "$PFILE" ] || [ ! -f "$PFILE" ]; then
+  printf 'missing --system-prompt-file\n' >&2
+  exit 2
+fi
+PERM=$(stat -f '%Lp' "$PFILE" 2>/dev/null || stat -c '%a' "$PFILE")
+printf '%s\n' "$PFILE" > "{}"
+printf '{{"is_error":false,"result":"PERM=%s"}}\n' "$PERM"
+"#,
+                    marker.display()
+                ),
+            );
+            let router = AiRouter::with_claude_bin(script.to_string_lossy());
+            let resp = router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "Secret system prompt content".into(),
+                    user_prompt: "hi".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(resp.text, "PERM=600");
+            let recorded = fs::read_to_string(&marker).unwrap();
+            let recorded_path = Path::new(recorded.trim());
+            assert!(
+                !recorded_path.exists(),
+                "temp prompt file must be removed after completion: {}",
+                recorded_path.display()
+            );
+            let _ = fs::remove_file(&marker);
+
+            // Also verify cleanup on error exit
+            let err_marker = std::env::temp_dir().join(format!(
+                "jeo-bot-prompt-err-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let err_script = make_stub_script(
+                "pfile-err",
+                &format!(
+                    r#"cat >/dev/null
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--system-prompt-file" ]; then
+    shift
+    printf '%s\n' "$1" > "{}"
+    break
+  fi
+  shift
+done
+printf 'boom\n' >&2
+exit 3"#,
+                    err_marker.display()
+                ),
+            );
+            let err_router = AiRouter::with_claude_bin(err_script.to_string_lossy());
+            assert!(err_router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "Error path prompt".into(),
+                    user_prompt: "hi".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    ..Default::default()
+                })
+                .is_err());
+            let err_recorded = fs::read_to_string(&err_marker).unwrap();
+            assert!(!Path::new(err_recorded.trim()).exists());
+            let _ = fs::remove_file(&err_marker);
+            cleanup(&err_script);
             cleanup(&script);
         }
     }

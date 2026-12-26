@@ -9,8 +9,8 @@ use crate::env_filter::{build_bot_child_env, has_orca_prefix, redact_secrets, OR
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
     DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
-    DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS, DEFAULT_SKILL_TOP_K,
-    READONLY_BOT_TOOLS, READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES,
+    DEFAULT_ROOM_WINDOW_MAX_CHARS, DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS,
+    DEFAULT_SKILL_TOP_K, READONLY_BOT_TOOLS, READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES,
 };
 use crate::room_fsm::{
     compute_stop_cutoff, decide_handoff, extract_room_mentions, is_quiet_reply, HandoffDecision,
@@ -58,6 +58,7 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         && DEFAULT_RECALL_MEMORY_BUDGET_CHARS == 3072
         && DEFAULT_SKILLS_BUDGET_CHARS == 6144
         && DEFAULT_ROOM_WINDOW_MESSAGES == 16
+        && DEFAULT_ROOM_WINDOW_MAX_CHARS == 16384
         && ro_tools == Some(vec!["read".to_string(), "jeox".to_string()])
         && !is_mcp_allowed(AccessMode::Readonly, false, false)
         && assert_no_raw_bot_secrets(&json!({"token": "bad"})).is_err();

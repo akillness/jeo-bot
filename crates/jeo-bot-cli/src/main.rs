@@ -53,6 +53,19 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "chat" => {
+            validate_flags(
+                rest,
+                &["--live", "--dry-run", "--json"],
+                &[
+                    "--bot",
+                    "--provider",
+                    "--model",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
             let bot = flag_value(rest, "--bot");
             let live = has_flag(rest, "--live");
             let mut opts = parse_ask_options(rest)?;
@@ -60,6 +73,7 @@ fn run(args: &[String]) -> Result<(), String> {
             run_repl(&orch, bot.as_deref(), opts)
         }
         "doctor" => {
+            validate_flags(rest, &["--json"], &["--claude-config-dir"])?;
             let json_out = has_flag(rest, "--json");
             let policy = run_policy_verification();
             let tmux = probe_tmux();
@@ -134,6 +148,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "init" => {
+            validate_flags(rest, &["--json"], &[])?;
             orch.init().map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -151,9 +166,31 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "create" => {
-            let name = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot create <name> [--slug <s>] [--workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
-            let slug = flag_value(rest, "--slug");
+            validate_flags(
+                rest,
+                &["--allow-mcp", "--json"],
+                &[
+                    "--slug",
+                    "--name",
+                    "--description",
+                    "--workspace",
+                    "--access",
+                    "--template",
+                    "--model",
+                    "--provider",
+                    "--tools",
+                    "--skills-dir",
+                ],
+            )?;
+            let positional = first_positional(rest)
+                .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
+            let explicit_name = flag_value(rest, "--name");
+            let explicit_slug = flag_value(rest, "--slug");
+            let (name, slug) = match (explicit_name, explicit_slug) {
+                (Some(n), Some(s)) => (n, Some(s)),
+                (Some(n), None) => (n, Some(positional)),
+                (None, s) => (positional, s),
+            };
             let description = flag_value(rest, "--description");
             let access_mode = flag_value(rest, "--access")
                 .map(|s| AccessMode::from_str(&s))
@@ -207,6 +244,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "list" => {
+            validate_flags(rest, &["--json"], &[])?;
             let bots = orch.list_bots().map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -229,6 +267,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "show" => {
+            validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot show <slug> [--json]".to_string())?;
             let bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
@@ -236,6 +275,21 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "edit" => {
+            validate_flags(
+                rest,
+                &["--pause", "--resume", "--allow-mcp", "--json"],
+                &[
+                    "--name",
+                    "--description",
+                    "--access",
+                    "--workspace",
+                    "--model",
+                    "--provider",
+                    "--tools",
+                    "--skills",
+                    "--skills-dir",
+                ],
+            )?;
             let slug = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--pause|--resume] [--model <m>]".to_string())?;
             let paused = if has_flag(rest, "--pause") {
@@ -298,6 +352,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "rm" | "remove" => {
+            validate_flags(rest, &["--json"], &[])?;
             let slug =
                 first_positional(rest).ok_or_else(|| "usage: jeo-bot rm <slug>".to_string())?;
             orch.remove_bot(&slug).map_err(|e| e.to_string())?;
@@ -312,6 +367,18 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "ask" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--json"],
+                &[
+                    "--provider",
+                    "--model",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
             let pos = positionals(rest);
             if pos.len() < 2 {
                 return Err("usage: jeo-bot ask <bot> <prompt> [--dry-run] [--json]".to_string());
@@ -333,6 +400,11 @@ fn run(args: &[String]) -> Result<(), String> {
         "mcp" => handle_mcp(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "serve" => {
+            validate_flags(
+                rest,
+                &["--allow-non-loopback"],
+                &["--host", "--port", "--token", "--rate-limit"],
+            )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
                 .map(|s| s.parse::<u16>().map_err(|_| format!("invalid port '{s}'")))
@@ -355,6 +427,7 @@ fn run(args: &[String]) -> Result<(), String> {
             serve_forever(home, cfg).map_err(|e| e.to_string())
         }
         "import" => {
+            validate_flags(rest, &["--dry-run", "--json"], &["--source"])?;
             let source = flag_value(rest, "--source").map(PathBuf::from);
             let dry_run = has_flag(rest, "--dry-run");
             let report = orch
@@ -373,12 +446,18 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "policy" => {
-            let sub = rest.first().map(String::as_str).unwrap_or("verify");
+            let (sub, policy_rest) = match rest.first().map(String::as_str) {
+                Some("verify") => ("verify", &rest[1..]),
+                Some(s) if s.starts_with('-') => ("verify", rest),
+                Some(other) => (other, &rest[1..]),
+                None => ("verify", rest),
+            };
             if sub != "verify" {
                 return Err(format!(
                     "unknown policy subcommand '{sub}' (expected: verify)"
                 ));
             }
+            validate_flags(policy_rest, &["--json"], &[])?;
             let report = run_policy_verification();
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -414,6 +493,11 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "create" => {
+            validate_flags(
+                rest,
+                &["--json"],
+                &["--members", "--max-hops", "--max-turns"],
+            )?;
             let name = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot room create <name> --members a,b [--max-hops 4] [--max-turns 12] [--json]".to_string())?;
             let members: Vec<String> = flag_value(rest, "--members")
@@ -452,6 +536,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "list" => {
+            validate_flags(rest, &["--json"], &[])?;
             let rooms = orch.room_list().map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -476,6 +561,19 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "post" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--json"],
+                &[
+                    "--sender",
+                    "--provider",
+                    "--model",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
             let pos = positionals(rest);
             if pos.len() < 2 {
                 return Err("usage: jeo-bot room post <room_id> <message> [--sender human] [--dry-run] [--mock-reply bot=text] [--json]".to_string());
@@ -509,6 +607,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "history" => {
+            validate_flags(rest, &["--json"], &["--limit"])?;
             let room_id = first_positional(rest).ok_or_else(|| {
                 "usage: jeo-bot room history <room_id> [--limit 50] [--json]".to_string()
             })?;
@@ -544,6 +643,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "stop" => {
+            validate_flags(rest, &["--json"], &[])?;
             let room_id = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot room stop <room_id> [--json]".to_string())?;
             let stopped = orch.room_stop(&room_id).map_err(|e| e.to_string())?;
@@ -566,6 +666,20 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "add" => {
+            validate_flags(
+                rest,
+                &["--json"],
+                &[
+                    "--bot",
+                    "--name",
+                    "--prompt",
+                    "--cron",
+                    "--every-ms",
+                    "--once-at",
+                    "--delivery",
+                    "--webhook",
+                ],
+            )?;
             let slug = flag_value(rest, "--bot")
                 .ok_or_else(|| "usage: jeo-bot schedule add --bot <slug> --name <n> --prompt <p> [--cron <expr> | --every-ms <ms> | --once-at <iso>]".to_string())?;
             let name = flag_value(rest, "--name").unwrap_or_else(|| "scheduled-task".to_string());
@@ -614,6 +728,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             Ok(())
         }
         "list" => {
+            validate_flags(rest, &["--json"], &["--bot"])?;
             let bot = flag_value(rest, "--bot");
             let rules = orch
                 .schedule_list(bot.as_deref())
@@ -640,6 +755,18 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             Ok(())
         }
         "tick" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--json"],
+                &[
+                    "--provider",
+                    "--model",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
             let opts = parse_ask_options(rest)?;
             let report = orch.schedule_tick(&opts, None).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
@@ -653,6 +780,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             Ok(())
         }
         "remove" | "rm" => {
+            validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot schedule remove <id>".to_string())?;
             let removed = orch.schedule_remove(&id).map_err(|e| e.to_string())?;
@@ -682,6 +810,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "add" => {
+            validate_flags(rest, &["--force", "--json"], &["--source", "--tags"])?;
             let pos = positionals(rest);
             if pos.len() < 2 {
                 return Err("usage: jeo-bot memory add <bot> <fact...> [--source user] [--tags a,b] [--force] [--json]".to_string());
@@ -712,6 +841,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "list" => {
+            validate_flags(rest, &["--json"], &["--bot", "--limit"])?;
             let bot = flag_value(rest, "--bot");
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
@@ -736,6 +866,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "search" => {
+            validate_flags(rest, &["--json"], &["--bot", "--limit"])?;
             let query = first_positional(rest).ok_or_else(|| {
                 "usage: jeo-bot memory search <query> [--bot <slug>] [--json]".to_string()
             })?;
@@ -763,6 +894,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "forget" => {
+            validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot memory forget <id>".to_string())?;
             let removed = orch.memory_forget(&id).map_err(|e| e.to_string())?;
@@ -784,6 +916,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "stats" => {
+            validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot memory stats <bot> [--json]".to_string())?;
             let stats = orch.memory_stats(&slug).map_err(|e| e.to_string())?;
@@ -819,6 +952,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "compact" => {
+            validate_flags(rest, &["--json"], &["--keep"])?;
             let slug = first_positional(rest).ok_or_else(|| {
                 "usage: jeo-bot memory compact <bot> [--keep <n>] [--json]".to_string()
             })?;
@@ -856,6 +990,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "list" => {
+            validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot mcp list <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
@@ -877,6 +1012,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "check" => {
+            validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot mcp check <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
@@ -905,6 +1041,7 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "status" => {
+            validate_flags(rest, &["--json"], &["--backend"])?;
             let requested = flag_value(rest, "--backend")
                 .map(|s| OrchBackendKind::from_str(&s))
                 .transpose()?;
@@ -929,6 +1066,7 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "backends" => {
+            validate_flags(rest, &["--json"], &[])?;
             let backends = list_backends();
             if has_flag(rest, "--json") {
                 println!(
@@ -1040,6 +1178,50 @@ fn run_repl(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_flags(
+    args: &[String],
+    allowed_bool: &[&str],
+    allowed_val: &[&str],
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') && a != "-" {
+            if let Some((flag, _val)) = a.split_once('=') {
+                if allowed_val.contains(&flag) {
+                    i += 1;
+                    continue;
+                }
+                if allowed_bool.contains(&flag) {
+                    return Err(format!("flag '{flag}' does not accept a value"));
+                }
+                return Err(format!(
+                    "unknown option '{flag}'. Run `jeo-bot --help` for usage."
+                ));
+            }
+            if allowed_val.contains(&a.as_str()) {
+                if args.get(i + 1).is_none() {
+                    return Err(format!("missing value for '{a}'"));
+                }
+                i += 2;
+                continue;
+            }
+            if allowed_bool.contains(&a.as_str()) {
+                i += 1;
+                continue;
+            }
+            return Err(format!(
+                "unknown option '{a}'. Run `jeo-bot --help` for usage."
+            ));
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -1294,7 +1476,7 @@ COMMANDS:
   chat [--bot <slug>] [--live] [options]     Interactive Secretary REPL
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
-  create <name> [options]                    Create a bot persona (default: readonly)
+  create <slug|name> [--name <display>] [options] Create a bot persona (default: readonly)
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
   edit <slug> [options]                      Update bot config or pause/resume

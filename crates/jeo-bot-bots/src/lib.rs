@@ -301,6 +301,7 @@ impl BotOrchestrator {
                 extra_skills_dirs: &opts.skills_dirs,
                 recall_hits: &recall_hits,
                 room_context: None,
+                room_total_messages: None,
             },
         )?;
         let provider = match opts.provider {
@@ -398,7 +399,31 @@ impl BotOrchestrator {
                 continue;
             }
             let lease_key = format!("room-bot:{}:{}", room_id, handoff.to_bot);
-            if !db.try_acquire_lease(&lease_key, ROOM_LEASE_TTL_MS)? {
+            let mut acquired = false;
+            let lease_deadline = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                match db.try_acquire_lease(&lease_key, ROOM_LEASE_TTL_MS) {
+                    Ok(true) => {
+                        acquired = true;
+                        break;
+                    }
+                    Ok(false) => {
+                        if jeo_bot_store::StateDb::is_lease_held_in_proc(&lease_key)
+                            || std::time::Instant::now() >= lease_deadline
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(
+                            20 + (u64::from(std::process::id()) % 17),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = db.fail_handoff(&handoff.id, &e.to_string());
+                        return Err(e.into());
+                    }
+                }
+            }
+            if !acquired {
                 db.fail_handoff(&handoff.id, "bot_busy_lease_held")?;
                 let mut failed = handoff;
                 failed.status = HandoffStatus::DeadMail;
@@ -414,6 +439,7 @@ impl BotOrchestrator {
                 Ok(bot) if bot.paused => Err(format!("bot '{}' is paused", bot.slug)),
                 Ok(bot) => {
                     let history = db.recent_room_messages(room_id, 64).unwrap_or_default();
+                    let total_messages = db.count_room_messages(room_id).ok();
                     let trigger_text = db
                         .room_message_text(handoff.source_seq)
                         .ok()
@@ -440,6 +466,7 @@ impl BotOrchestrator {
                                 room.max_hops,
                                 &history,
                             )),
+                            room_total_messages: total_messages,
                         },
                     );
                     match sys {
@@ -496,15 +523,24 @@ impl BotOrchestrator {
                     } else {
                         extract_room_mentions(&reply_text, &room.members, Some(&handoff.to_bot))
                     };
-                    let (final_status, maybe_msg, reserved) = db
+                    let (final_status, maybe_msg, reserved) = match db
                         .append_bot_reply_and_reserve_followups(
                             &handoff,
                             &reply_text,
                             quiet,
                             &followups,
-                        )?;
+                        ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            let _ = db.fail_handoff(&handoff.id, &e.to_string());
+                            return Err(e.into());
+                        }
+                    };
                     let mut updated = handoff.clone();
                     updated.status = final_status;
+                    if final_status == HandoffStatus::CancelledByStop && updated.error.is_none() {
+                        updated.error = Some("fenced by stop_room".to_string());
+                    }
                     if let Some(reply_msg) = maybe_msg {
                         updated.reply_seq = Some(reply_msg.sequence);
                         for r in reserved {
@@ -619,11 +655,10 @@ impl BotOrchestrator {
             }
             let due_ms = effective_due_timestamp(pending_ms, matched.unwrap_or(now_ms_u));
             let lease_key = format!("auto:{}", rule.id);
-            if !db.try_acquire_lease(&lease_key, 10 * 60 * 1_000)? {
+            if jeo_bot_store::StateDb::is_lease_held_in_proc(&lease_key) {
                 skipped_leased += 1;
                 continue;
             }
-            let _ = db.release_lease(&lease_key);
             let last_run_ms = rule
                 .last_run_at
                 .as_deref()
@@ -648,16 +683,24 @@ impl BotOrchestrator {
 
         let mut runs = Vec::new();
         for job in &plan.run {
-            let rule = match by_id.get(&job.id) {
-                Some(r) => r,
-                None => continue,
+            if !by_id.contains_key(&job.id) {
+                continue;
+            }
+            // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
+            let Some(rule) =
+                db.claim_schedule_rule_for_tick(&job.id, now_ms_u as i64, 10 * 60 * 1_000)?
+            else {
+                skipped_leased += 1;
+                continue;
             };
             let lease_key = format!("auto:{}", rule.id);
-            if !db.try_acquire_lease(&lease_key, 10 * 60 * 1_000)? {
+            let _lease = LeaseGuard::new(&db, lease_key);
+            let still_due =
+                match_rule_due(&rule, now, now_ms_u).is_some() || rule.pending_due_at.is_some();
+            if !still_due {
                 skipped_leased += 1;
                 continue;
             }
-            let _lease = LeaseGuard::new(&db, lease_key);
             let matched_due_at = Utc
                 .timestamp_millis_opt(job.due_ms as i64)
                 .single()
@@ -665,7 +708,6 @@ impl BotOrchestrator {
                 .unwrap_or_else(now_iso);
 
             let res = self.ask(&rule.slug, &rule.prompt, opts);
-            drop(_lease);
             match res {
                 Ok(resp) => {
                     let quiet = is_quiet_reply(&resp.text);
@@ -765,7 +807,7 @@ impl BotOrchestrator {
         }
         let _lease = LeaseGuard::new(&db, mem_lease);
         let key = jeo_bot_store::normalize_memory_fact(content);
-        if !force && self.home.is_recently_forgotten(slug, &key) {
+        if !force && self.home.is_recently_forgotten(slug, &key)? {
             return Err(StoreError::MemoryForgotten(key).into());
         }
         let entry = db.add_memory(slug, source, content, tags)?;
@@ -794,15 +836,19 @@ impl BotOrchestrator {
 
     pub fn memory_forget(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
+        let Some(slug) = db.find_memory_slug(id)? else {
+            return Ok(false);
+        };
+        let mem_lease = format!("memory:{slug}");
+        if !db.try_acquire_lease(&mem_lease, 30_000)? {
+            return Err(BotsError::InvalidArg(format!(
+                "memory operation already in progress for bot '{slug}'"
+            )));
+        }
+        let _guard = LeaseGuard::new(&db, mem_lease);
         if let Some((slug, norm_key)) = db.forget_memory(id)? {
-            let mem_lease = format!("memory:{slug}");
-            let _acquired = db.try_acquire_lease(&mem_lease, 30_000)?;
-            let _guard = if _acquired {
-                Some(LeaseGuard::new(&db, mem_lease))
-            } else {
-                None
-            };
             self.home.record_forgotten_tombstone(&slug, &norm_key)?;
+            self.home.remove_memory_lines_matching(&slug, &norm_key)?;
             Ok(true)
         } else {
             Ok(false)
@@ -879,7 +925,7 @@ impl BotOrchestrator {
             if norm.is_empty() {
                 continue;
             }
-            if self.home.is_recently_forgotten(slug, &norm) {
+            if self.home.is_recently_forgotten(slug, &norm)? {
                 skipped_forgotten += 1;
                 continue;
             }
@@ -1404,7 +1450,8 @@ mod tests {
 
         let compact = orch.memory_compact("sec", 2).unwrap();
         assert_eq!(compact.kept_core_lines, 2);
-        assert_eq!(compact.skipped_forgotten, 1);
+        // H1: memory_forget already removed the forgotten line from MEMORY.md immediately.
+        assert_eq!(compact.skipped_forgotten, 0);
         assert_eq!(compact.archived_lines, 2);
         assert!(Path::new(&compact.archive_path).is_file());
 
@@ -1433,6 +1480,201 @@ mod tests {
         assert!(budget.estimated_tokens_saved > 0);
         assert_eq!(budget.core_memory_lines, 2);
         assert!(budget.recall_hits >= 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_forget_removes_core_and_archive_and_remove_bot_purges_db() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // H1 case 1: add -> forget WITHOUT compact removes from MEMORY.md AND assembled prompt
+        let direct = orch
+            .memory_add("alpha", "user", "Top secret core launch code", &[], false)
+            .unwrap();
+        assert!(orch
+            .home
+            .read_memory_md("alpha")
+            .unwrap()
+            .contains("Top secret core launch code"));
+        assert!(orch.memory_forget(&direct.id).unwrap());
+        assert!(!orch
+            .home
+            .read_memory_md("alpha")
+            .unwrap()
+            .contains("Top secret core launch code"));
+        let bot = orch.show_bot("alpha").unwrap();
+        let assembled = assemble_secretary_prompt_with_budget(
+            &orch.home,
+            &bot,
+            PromptAssemblyContext {
+                user_prompt: "launch code",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!assembled
+            .system_prompt
+            .contains("Top secret core launch code"));
+
+        // H1 case 2: add -> compact -> forget removes from archive.md AND recall
+        let archived = orch
+            .memory_add(
+                "alpha",
+                "user",
+                "Archived billing password hint",
+                &[],
+                false,
+            )
+            .unwrap();
+        let c = orch.memory_compact("alpha", 0).unwrap();
+        assert_eq!(c.archived_lines, 1);
+        assert!(orch.memory_forget(&archived.id).unwrap());
+        let arch_path = orch.home.bot_dir("alpha").join("memory").join("archive.md");
+        assert!(!fs::read_to_string(&arch_path)
+            .unwrap()
+            .contains("Archived billing password hint"));
+        assert!(orch
+            .memory_search("billing", Some("alpha"), 5)
+            .unwrap()
+            .is_empty());
+
+        // M2: remove_bot purges SQLite memories and schedules so recreated slug starts clean
+        orch.memory_add("alpha", "user", "Legacy slug fact", &[], false)
+            .unwrap();
+        orch.schedule_add(
+            "alpha",
+            "legacy-job",
+            ScheduleKind::Interval,
+            None,
+            Some(60_000),
+            None,
+            "ping",
+            DeliveryMode::OnChange,
+            None,
+        )
+        .unwrap();
+        orch.remove_bot("alpha").unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        assert!(orch.memory_list(Some("alpha"), 10).unwrap().is_empty());
+        assert!(orch.schedule_list(Some("alpha")).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapping_schedule_tick_fires_once_rules_only_once() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "sched".into(),
+            slug: Some("sched".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let past = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        orch.schedule_add(
+            "sched",
+            "once-1",
+            ScheduleKind::Once,
+            None,
+            None,
+            Some(&past),
+            "first",
+            DeliveryMode::OnChange,
+            None,
+        )
+        .unwrap();
+        orch.schedule_add(
+            "sched",
+            "once-2",
+            ScheduleKind::Once,
+            None,
+            None,
+            Some(&past),
+            "second",
+            DeliveryMode::OnChange,
+            None,
+        )
+        .unwrap();
+
+        let home1 = orch.home.clone();
+        let home2 = orch.home.clone();
+        let t1 = std::thread::spawn(move || {
+            BotOrchestrator::new(home1)
+                .schedule_tick(
+                    &AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+        });
+        let t2 = std::thread::spawn(move || {
+            BotOrchestrator::new(home2)
+                .schedule_tick(
+                    &AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(
+            r1.ran + r2.ran,
+            2,
+            "expected exactly 2 total runs, got {r1:?} / {r2:?}"
+        );
+        for rule in orch.schedule_list(Some("sched")).unwrap() {
+            assert!(!rule.enabled);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
