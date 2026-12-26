@@ -236,6 +236,19 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`) + loopback HTTP/JSON-RPC daemon (`/healthz`, bearer auth, CSRF `Origin` block, rate limiter) |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
+## Evaluation & Benchmark Results
+
+Full structured tables, methodology notes, and the finding-by-finding cross-review tracker live in **[`docs/EVALUATION.md`](./docs/EVALUATION.md)** (Korean: **[`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)**).
+
+| Metric | Verified Result |
+|---|---|
+| Live Claude `ask` (`claude-opus-5-6`) | **2.2 s**, `dry_run: false`, exact answer verified |
+| Live 2-bot `room post` (`@mention` handoff) | **10.9 s**, 3 replies, 4 handoffs (3 `done`, 1 `quiet`), max hop 2 |
+| Token savings (`SKILL.toon` + Top-K + abstention) | **96%** live (`3,911 → 147`), **97%** multi-skill (`4,942 → 121`), **99%** abstention (`4,906 → 49`) |
+| Multi-process SQLite concurrency (`40p` same room) | `24/40` failed + 1 stuck `running` (`f7766c5`) → **`0/40` failed, 0 stuck `running`** (`652910d`) |
+| Multi-process SQLite concurrency (`10p × 10` sep. rooms) | `64/100` failed (`f7766c5`) → **`0/100` failed, 0 locked** (`652910d`) |
+| Round 1 Claude review status | `H1`, `H2`, `M2–M6`, `L1–L9` fixed in `e972c6c`; standalone decoupling in `652910d`; `M1` deferred to next release; Round 2 pending |
+
 ## Honest Rattle Verification Status
 
 > **Important**: `rattle/` contains 4 specification crates (`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`) following upstream [`anthropics/rattle`](https://github.com/anthropics/rattle) commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (`Apache-2.0`, research preview, not security audited).
@@ -255,6 +268,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## Documentation
 
+- [`docs/EVALUATION.md`](./docs/EVALUATION.md) · [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 - [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)
 - [`docs/NPM_RELEASE.md`](./docs/NPM_RELEASE.md)

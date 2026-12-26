@@ -235,6 +235,19 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`) + 루프백 HTTP/JSON-RPC 데몬 |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 및 대화형 비서 REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
+## 평가 및 벤치마크 결과
+
+상세 수치 표, 측정 방법론, 교차 리뷰 항목별 추적표는 **[`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)**(영문: **[`docs/EVALUATION.md`](./docs/EVALUATION.md)**)에서 확인할 수 있습니다.
+
+| 지표 | 검증 결과 |
+|---|---|
+| Claude 실질의 `ask` (`claude-opus-5-6`) | **2.2초**, `dry_run: false`, 정답 확인 |
+| 2-봇 룸 실연동 `room post` (`@mention` 핸드오프) | **10.9초**, 봇 응답 3건, 핸드오프 4건 (3 `done`, 1 `quiet`), 최대 hop 2 |
+| 토큰 절감률 (`SKILL.toon` + Top-K + 기권) | 실질의 **96%** (`3,911 → 147`), 다중 스킬 **97%** (`4,942 → 121`), 기권 **99%** (`4,906 → 49`) |
+| 멀티 프로세스 SQLite 동시성 (동일 룸 `40p`) | `24/40` 실패 + `running` 1건 고착 (`f7766c5`) → **`0/40` 실패, 고착 0건** (`652910d`) |
+| 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | `64/100` 실패 (`f7766c5`) → **`0/100` 실패, locked 0건** (`652910d`) |
+| Round 1 Claude 리뷰 조치 현황 | `H1`, `H2`, `M2–M6`, `L1–L9` 조치 완료(`e972c6c`), 독립 런타임 분리(`652910d`), `M1` 차기 릴리스 보류, Round 2 대기 |
+
 ## Rattle 검증 현황 (정직한 고지)
 
 > `rattle/`의 4개 명세 크레이트(`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`)는 [`anthropics/rattle`](https://github.com/anthropics/rattle) 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(`Apache-2.0`, 리서치 프리뷰, 보안 감사 미수행) 문법을 따릅니다.
@@ -254,6 +267,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## 문서
 
+- [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md) · [`docs/EVALUATION.md`](./docs/EVALUATION.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 - [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)
 - [`docs/NPM_RELEASE.md`](./docs/NPM_RELEASE.md)
