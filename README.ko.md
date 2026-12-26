@@ -167,9 +167,21 @@ jeo-bot room history "$ROOM_ID"
 jeo-bot room stop "$ROOM_ID"
 ```
 
-### 스케줄, 메모리, MCP, 오케스트레이션, 가져오기 및 데몬
+### 스케줄, Discord & Slack 채널, 메모리, MCP, 오케스트레이션, 가져오기 및 데몬
+
+Discord & Slack 설정, SSRF 호스트 핀닝, HMAC-SHA256 / Ed25519 검증, 로컬 폴링 및 서명 검증 HTTP 인그레스 상세 가이드는 **[`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)**(영문: **[`docs/CHANNELS.md`](./docs/CHANNELS.md)**)를 참고하세요.
 
 ```bash
+# Discord & Slack 채널 (환경 변수 이름만 저장, 평문 시크릿 금지)
+jeo-bot channel add ops-slack --kind slack --bot secretary \
+  --webhook-env SLACK_WEBHOOK_URL --token-env SLACK_BOT_TOKEN \
+  --signing-secret-env SLACK_SIGNING_SECRET --channel-id C01234567
+jeo-bot channel list
+jeo-bot channel show ops-slack
+jeo-bot channel test ops-slack --dry-run --json
+jeo-bot channel send ops-slack --message "일일 상태" --dry-run
+jeo-bot channel listen ops-slack --once --interval-secs 5 --dry-run
+
 # 3계층 비서 메모리 (Core / Recall FTS5 / Archival + 14일 삭제 가드)
 jeo-bot memory add secretary "간결한 아침 브리핑 선호" --tags schedule
 jeo-bot memory list --bot secretary
@@ -267,6 +279,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## 문서
 
+- [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md) · [`docs/CHANNELS.md`](./docs/CHANNELS.md)
 - [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md) · [`docs/EVALUATION.md`](./docs/EVALUATION.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 - [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)

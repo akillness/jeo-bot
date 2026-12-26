@@ -48,7 +48,7 @@ jobs:
       - name: Check npm package payload
         run: node scripts/check-package.mjs
 
-      - name: E2E npm CLI test (zero-Orca HOME)
+      - name: E2E npm CLI test (isolated standalone HOME)
         run: node --test test/npm-cli.test.mjs
 
       - name: Dry-run npm publish

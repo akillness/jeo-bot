@@ -1,0 +1,169 @@
+# Discord & Slack Channels
+
+`jeo-bot` supports first-class **Discord** and **Slack** channel integrations across outbound messaging, local polling bridges, scheduler deliveries, and signed HTTP webhook ingress on `jeo-bot serve` — while preserving `#![forbid(unsafe_code)]`, lean blocking dependencies, and env-var-only secret hygiene.
+
+[English](./CHANNELS.md) · [한국어](./CHANNELS.ko.md)
+
+## Quick Overview
+
+| Mode | Discord | Slack |
+|---|---|---|
+| Outbound Webhook | `https://discord.com/api/webhooks/...` or `discordapp.com` | `https://hooks.slack.com/services/...` |
+| Outbound Bot / Web API | `POST /api/v10/channels/{channel_id}/messages` (`Authorization: Bot`) | `POST /api/chat.postMessage` (`Authorization: Bearer`, checks `"ok": true`) |
+| Local Polling (`channel listen`) | `GET /api/v10/channels/{channel_id}/messages?after={cursor}` | `GET /api/conversations.history?channel={channel_id}&oldest={cursor}` |
+| Signed HTTP Ingress (`jeo-bot serve`) | `POST /v1/channels/discord/interactions` (Ed25519) | `POST /v1/channels/slack/events` (HMAC-SHA256) |
+| Scheduler Delivery | `--delivery discord --channel <name>` or `--webhook-env ENV` | `--delivery slack --channel <name>` or `--webhook-env ENV` |
+
+## Secret Model: Env-Var Names Only
+
+`jeo-bot` **never** stores raw tokens, webhook URLs, signing secrets, or Ed25519 keys in SQLite or JSON. Every secret flag accepts **only** an environment variable name matching `^[A-Z][A-Z0-9_]{1,63}$`. Raw values (`xoxb-...`, `https://...`, Discord dot-separated tokens, 64-char hex keys) are rejected immediately with an actionable error.
+
+`channel list` and `channel show` expose only the configured env-var **names** and boolean status (`set` / `missing`), never values.
+
+All `DISCORD_*`, `SLACK_*`, `TELEGRAM_*`, and linker-injection variables are excluded from `build_bot_child_env`, so LLM/MCP child processes never receive messaging credentials.
+
+## Setup Examples
+
+### Discord (Webhook + Bot Polling + Interactions Ingress)
+
+```bash
+export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/<id>/<token>"
+export DISCORD_BOT_TOKEN="<bot-token>"
+export DISCORD_PUBLIC_KEY="<64-hex-ed25519-public-key>"
+
+jeo-bot channel add ops-discord \
+  --kind discord \
+  --bot secretary \
+  --webhook-env DISCORD_WEBHOOK_URL \
+  --token-env DISCORD_BOT_TOKEN \
+  --public-key-env DISCORD_PUBLIC_KEY \
+  --channel-id 123456789012345678 \
+  --allowed-channels 123456789012345678 \
+  --allowed-users 987654321098765432 \
+  --require-mention
+
+jeo-bot channel show ops-discord
+jeo-bot channel test ops-discord --dry-run --json
+jeo-bot channel send ops-discord --message "Release checklist ready"
+```
+
+### Slack (Webhook + Web API Polling + Events Ingress)
+
+```bash
+export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/<T>/<B>/<X>"
+export SLACK_BOT_TOKEN="xoxb-<token>"
+export SLACK_SIGNING_SECRET="<signing-secret>"
+
+jeo-bot channel add ops-slack \
+  --kind slack \
+  --bot secretary \
+  --webhook-env SLACK_WEBHOOK_URL \
+  --token-env SLACK_BOT_TOKEN \
+  --signing-secret-env SLACK_SIGNING_SECRET \
+  --channel-id C01234567 \
+  --allowed-channels C01234567 \
+  --allowed-users U01234567 \
+  --require-mention
+
+jeo-bot channel show ops-slack
+jeo-bot channel test ops-slack --dry-run --json
+jeo-bot channel send ops-slack --message "Daily brief" --thread-ts 1700000000.000100
+```
+
+## Local Polling vs. Signed Webhook Ingress
+
+Choose **local polling** (`jeo-bot channel listen`) when running locally behind NAT/firewall with no public endpoint. Choose **signed webhook ingress** (`jeo-bot serve`) when exposing `POST /v1/channels/slack/events` or `POST /v1/channels/discord/interactions` behind a TLS reverse proxy or tunnel.
+
+| Aspect | Local Polling (`channel listen`) | Signed HTTP Ingress (`jeo-bot serve`) |
+|---|---|---|
+| Public endpoint required | No | Yes (behind TLS terminator) |
+| Replay / dedupe | `channel_cursors` + `channel_events` (`BEGIN IMMEDIATE`) | `±300s` timestamp window + `channel_events` dedupe |
+| Bot-loop suppression | Skips `author.bot`, `bot_id`, `subtype == "bot_message"` | Same checks before dispatching |
+| Minimum interval | `CHANNEL_POLL_MIN_INTERVAL_SECS = 5` | Event-driven |
+| Body size cap | N/A (outbound GET) | `MAX_CHANNEL_WEBHOOK_BODY_BYTES = 262144` (256 KiB) |
+| Reply behavior | Discord `message_reference`; Slack in-thread `thread_ts` | Discord `type: 4` interaction reply; Slack in-thread Web API reply |
+
+```bash
+# Local polling bridge (single poll dry-run or continuous loop)
+jeo-bot channel listen ops-discord --once --interval-secs 5 --dry-run --json
+jeo-bot channel listen ops-slack --interval-secs 10 --max-polls 12 --provider claude-cli
+
+# Scheduler delivery via channel name or env-var name
+jeo-bot schedule add --bot secretary --name daily-slack --cron "0 9 * * 1-5" \
+  --prompt "Morning brief" --delivery slack --channel ops-slack
+jeo-bot schedule add --bot secretary --name daily-discord --every-ms 60000 \
+  --prompt "Health summary" --delivery discord --webhook-env DISCORD_WEBHOOK_URL
+```
+
+## Inbound & Outbound Sequence
+
+```mermaid
+sequenceDiagram
+    participant Platform as Discord or Slack
+    participant Serve as jeo-bot serve
+    participant DB as SQLite WAL (BEGIN IMMEDIATE)
+    participant Bot as Bot or Room
+
+    Platform->>Serve: POST /v1/channels/... (raw body + signature headers)
+    Serve->>Serve: Check Origin, Transfer-Encoding, Content-Length <= 256 KiB
+    Serve->>Serve: Verify HMAC-SHA256 (ct_eq) or Ed25519 + +-300s window BEFORE JSON parse
+    alt Signature invalid, expired, missing, or unconfigured
+        Serve-->>Platform: 401 Unauthorized
+    else Valid Slack url_verification or Discord PING (type 1)
+        Serve-->>Platform: 200 challenge or type 1
+    else Valid message / app_mention / interaction event
+        Serve->>Serve: Suppress bot authors and enforce allowed_channels / allowed_users / require_mention
+        Serve->>DB: INSERT OR IGNORE channel_events (bounded pruning)
+        alt Duplicate event_id / interaction.id
+            Serve-->>Platform: 200 duplicate ack (no re-run)
+        else New event
+            Serve->>Bot: ask(bot) or room_post(room)
+            Bot-->>Serve: Reply text
+            Serve->>Serve: redact_secrets + mention neutralization + UTF-8 chunk (2000/3500)
+            Serve-->>Platform: 200 sanitized response (or Slack chat.postMessage thread reply)
+        end
+    end
+```
+
+## Security Model
+
+1. **SSRF Host Pinning (fail-closed)**:
+   - Discord webhooks: strictly `https://discord.com/api/webhooks/<id>/<token>` or `https://discordapp.com/api/webhooks/<id>/<token>`.
+   - Discord Bot API: strictly `https://discord.com/api/v10/...`.
+   - Slack webhooks: strictly `https://hooks.slack.com/services/<T>/<B>/<X>`.
+   - Slack Web API: strictly `https://slack.com/api/...`.
+   - Rejects `http://`, userinfo (`@`), explicit ports, IP literals, loopback/private IPs, fragments, backslashes, dot-traversal (`..`), and HTTP redirects (`redirects(0)`). Local mock URLs are restricted strictly to internal `#[cfg(test)]` helpers and cannot be enabled via CLI flags or environment variables.
+2. **Pre-Parse Cryptographic Verification**:
+   - **Slack**: Pure-Rust FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256 compared via constant-time `ct_eq` over `v0:{ts}:{raw_body}` within `±300s` (`WEBHOOK_REPLAY_WINDOW_SECS`).
+   - **Discord**: Audited `ed25519-dalek` v2 `verify_strict` over `{ts_bytes}{raw_body}` within `±300s`.
+   - Both run **before** `serde_json::from_slice` and fail closed with `401` if missing, expired, malformed, or unconfigured.
+3. **Outbound Safety**:
+   - Every outbound message (including `--dry-run` previews) passes through `redact_secrets`.
+   - UTF-8 char-boundary safe chunking (Korean Hangul & emoji safe): `DISCORD_MAX_MESSAGE_CHARS = 2000`, `SLACK_MAX_MESSAGE_CHARS = 3500`.
+   - Mention neutralization: Discord payloads always include `"allowed_mentions": { "parse": [] }`; Slack payloads escape `<!everyone>`, `<!channel>`, and `<!here>` (including labeled forms) to `&lt;!...&gt;` without invisible zero-width unicode.
+   - Bounded `429 Retry-After` handling (max 2 retries, wait capped at 5 s).
+4. **HTTP Smuggling & Abuse Defenses**:
+   - `Transfer-Encoding` rejected (`501`), duplicate `Host` / `Authorization` / `Content-Length` / signature headers rejected (`400`), browser `Origin` headers rejected (`403`, missing `Origin` allowed for webhook servers), per-IP rate limiting, and `256 KiB` body cap (`413`).
+5. **Fail-Closed Bot Removal**:
+   - `jeo-bot rm <bot>` refuses to delete a bot while any channel still references it; remove the referencing channel first via `jeo-bot channel remove <name>`.
+6. **Rattle Policy Parity**:
+   - The 5 channel policy constants (`DISCORD_MAX_MESSAGE_CHARS`, `SLACK_MAX_MESSAGE_CHARS`, `WEBHOOK_REPLAY_WINDOW_SECS`, `CHANNEL_POLL_MIN_INTERVAL_SECS`, `MAX_CHANNEL_WEBHOOK_BODY_BYTES`) are mirrored between `rattle/crates/policy_gate` and `crates/jeo-bot-policy` and checked by `node scripts/check-rattle-parity.mjs`. As on other Apple Silicon (`arm64`) hosts, formal `rattle`/`antt` proof compilation is **not executed** here (`rattleCompilerExecuted: false`).
+
+## CLI Reference
+
+```text
+jeo-bot channel add <name> --kind discord|slack --bot <slug>
+  [--room <room-id>] [--webhook-env ENV] [--token-env ENV]
+  [--signing-secret-env ENV] [--public-key-env ENV] [--channel-id ID]
+  [--allowed-channels CSV] [--allowed-users CSV]
+  [--require-mention | --no-require-mention] [--json]
+jeo-bot channel list [--json]
+jeo-bot channel show <name> [--json]
+jeo-bot channel remove <name> [--json]
+jeo-bot channel test <name> [--message '...'] [--dry-run] [--json]
+jeo-bot channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]
+jeo-bot channel listen <name> [--once] [--interval-secs N] [--max-polls N]
+  [--dry-run] [--provider ...] [--model ...] [--json]
+```
+
+All `channel` subcommands enforce strict flag validation and exit non-zero on unknown options.

@@ -168,9 +168,21 @@ jeo-bot room history "$ROOM_ID"
 jeo-bot room stop "$ROOM_ID"
 ```
 
-### Schedules, Memory, MCP, Orchestration, Import & Daemon
+### Schedules, Discord & Slack Channels, Memory, MCP, Orchestration, Import & Daemon
+
+See **[`docs/CHANNELS.md`](./docs/CHANNELS.md)** (Korean: **[`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)**) for full Discord & Slack setup, SSRF pinning, HMAC-SHA256 / Ed25519 verification, local polling, and signed HTTP ingress details.
 
 ```bash
+# Discord & Slack channels (env-var names only; zero raw secrets stored)
+jeo-bot channel add ops-slack --kind slack --bot secretary \
+  --webhook-env SLACK_WEBHOOK_URL --token-env SLACK_BOT_TOKEN \
+  --signing-secret-env SLACK_SIGNING_SECRET --channel-id C01234567
+jeo-bot channel list
+jeo-bot channel show ops-slack
+jeo-bot channel test ops-slack --dry-run --json
+jeo-bot channel send ops-slack --message "Daily status" --dry-run
+jeo-bot channel listen ops-slack --once --interval-secs 5 --dry-run
+
 # FTS5 persistent secretary memory (3-tier: Core / Recall FTS5 / Archival + 14-day tombstone)
 jeo-bot memory add secretary "Prefer concise morning briefs" --tags schedule
 jeo-bot memory list --bot secretary
@@ -268,6 +280,7 @@ Full structured tables, methodology notes, and the finding-by-finding cross-revi
 
 ## Documentation
 
+- [`docs/CHANNELS.md`](./docs/CHANNELS.md) · [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)
 - [`docs/EVALUATION.md`](./docs/EVALUATION.md) · [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 - [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)

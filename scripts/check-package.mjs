@@ -38,6 +38,8 @@ const required = [
   "rattle/BUILD.bazel",
   "scripts/check-rattle-parity.mjs",
   "docs/ARCHITECTURE.md",
+  "docs/CHANNELS.md",
+  "docs/CHANNELS.ko.md",
   "docs/EVALUATION.md",
   "docs/EVALUATION.ko.md",
   "docs/NPM_RELEASE.md",
