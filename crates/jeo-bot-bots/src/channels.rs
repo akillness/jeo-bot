@@ -1255,7 +1255,8 @@ impl BotOrchestrator {
             (id.parse::<u128>().unwrap_or(0), id.to_string())
         });
 
-        // First poll with no saved cursor seeds cursor to the latest ID without replying to history.
+        // First poll with no saved cursor seeds cursor to the latest ID (or "0" on an empty channel)
+        // without replying to historical messages.
         if seeding {
             let mut latest: Option<String> = None;
             for msg in &items {
@@ -1273,12 +1274,11 @@ impl BotOrchestrator {
                 report.messages_skipped += 1;
                 latest = Some(id.to_string());
             }
-            if let Some(seed_id) = latest {
-                if !opts.dry_run {
-                    db.set_channel_cursor(&cfg.name, &seed_id)?;
-                }
-                *cursor = Some(seed_id);
+            let seed_id = latest.unwrap_or_else(|| "0".to_string());
+            if !opts.dry_run {
+                db.set_channel_cursor(&cfg.name, &seed_id)?;
             }
+            *cursor = Some(seed_id);
             return Ok(());
         }
 
@@ -1300,22 +1300,13 @@ impl BotOrchestrator {
                 }
                 _ => id.to_string(),
             };
-            let is_new = if opts.dry_run {
-                let already = db.has_channel_event(&cfg.name, id)? || dry_run_seen.contains(id);
-                if !already {
-                    dry_run_seen.insert(id.to_string());
+            let already =
+                db.has_channel_event(&cfg.name, id)? || (opts.dry_run && dry_run_seen.contains(id));
+            if already {
+                if !opts.dry_run {
+                    db.set_channel_cursor(&cfg.name, &monotonic_cursor)?;
                 }
-                !already
-            } else {
-                db.record_event_and_advance_cursor(
-                    &cfg.name,
-                    id,
-                    &monotonic_cursor,
-                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
-                )?
-            };
-            *cursor = Some(monotonic_cursor);
-            if !is_new {
+                *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
             }
@@ -1341,6 +1332,17 @@ impl BotOrchestrator {
                     && !cfg.allowed_users.iter().any(|u| u == author_id))
                 || (cfg.require_mention && !text_has_mention(content, &cfg.bot_slug, has_mentions))
             {
+                if opts.dry_run {
+                    dry_run_seen.insert(id.to_string());
+                } else {
+                    db.record_event_and_advance_cursor(
+                        &cfg.name,
+                        id,
+                        &monotonic_cursor,
+                        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                    )?;
+                }
+                *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
             }
@@ -1352,14 +1354,28 @@ impl BotOrchestrator {
                 content,
                 &opts.ask_opts,
             )?;
-            report.messages_processed += 1;
+            let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
                 let res =
                     send_discord_with_transport(cfg, &reply, Some(id), opts.dry_run, transport)?;
                 if !opts.dry_run {
-                    report.replies_sent += res.chunks_sent;
+                    sent_chunks = res.chunks_sent;
                 }
             }
+            // Only record event and advance cursor after the turn and outbound reply succeed.
+            if opts.dry_run {
+                dry_run_seen.insert(id.to_string());
+            } else {
+                db.record_event_and_advance_cursor(
+                    &cfg.name,
+                    id,
+                    &monotonic_cursor,
+                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                )?;
+            }
+            *cursor = Some(monotonic_cursor);
+            report.messages_processed += 1;
+            report.replies_sent += sent_chunks;
         }
         Ok(())
     }
@@ -1414,7 +1430,8 @@ impl BotOrchestrator {
             parse_slack_ts_key(ts)
         });
 
-        // First poll with no saved cursor seeds cursor to the latest ts without replying to history.
+        // First poll with no saved cursor seeds cursor to the latest ts (or "0.0" on an empty channel)
+        // without replying to historical messages.
         if seeding {
             let mut latest: Option<String> = None;
             for msg in &items {
@@ -1432,12 +1449,11 @@ impl BotOrchestrator {
                 report.messages_skipped += 1;
                 latest = Some(ts.to_string());
             }
-            if let Some(seed_ts) = latest {
-                if !opts.dry_run {
-                    db.set_channel_cursor(&cfg.name, &seed_ts)?;
-                }
-                *cursor = Some(seed_ts);
+            let seed_ts = latest.unwrap_or_else(|| "0.0".to_string());
+            if !opts.dry_run {
+                db.set_channel_cursor(&cfg.name, &seed_ts)?;
             }
+            *cursor = Some(seed_ts);
             return Ok(());
         }
 
@@ -1457,22 +1473,13 @@ impl BotOrchestrator {
                 Some(cur) if parse_slack_ts_key(cur) > parse_slack_ts_key(ts) => cur.to_string(),
                 _ => ts.to_string(),
             };
-            let is_new = if opts.dry_run {
-                let already = db.has_channel_event(&cfg.name, ts)? || dry_run_seen.contains(ts);
-                if !already {
-                    dry_run_seen.insert(ts.to_string());
+            let already =
+                db.has_channel_event(&cfg.name, ts)? || (opts.dry_run && dry_run_seen.contains(ts));
+            if already {
+                if !opts.dry_run {
+                    db.set_channel_cursor(&cfg.name, &monotonic_cursor)?;
                 }
-                !already
-            } else {
-                db.record_event_and_advance_cursor(
-                    &cfg.name,
-                    ts,
-                    &monotonic_cursor,
-                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
-                )?
-            };
-            *cursor = Some(monotonic_cursor);
-            if !is_new {
+                *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
             }
@@ -1490,6 +1497,17 @@ impl BotOrchestrator {
                     && !cfg.allowed_users.iter().any(|u| u == author_id))
                 || (cfg.require_mention && !text_has_mention(text, &cfg.bot_slug, false))
             {
+                if opts.dry_run {
+                    dry_run_seen.insert(ts.to_string());
+                } else {
+                    db.record_event_and_advance_cursor(
+                        &cfg.name,
+                        ts,
+                        &monotonic_cursor,
+                        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                    )?;
+                }
+                *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
             }
@@ -1506,7 +1524,7 @@ impl BotOrchestrator {
                 text,
                 &opts.ask_opts,
             )?;
-            report.messages_processed += 1;
+            let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
                 let res = send_slack_with_transport(
                     cfg,
@@ -1517,9 +1535,23 @@ impl BotOrchestrator {
                     transport,
                 )?;
                 if !opts.dry_run {
-                    report.replies_sent += res.chunks_sent;
+                    sent_chunks = res.chunks_sent;
                 }
             }
+            // Only record event and advance cursor after the turn and outbound reply succeed.
+            if opts.dry_run {
+                dry_run_seen.insert(ts.to_string());
+            } else {
+                db.record_event_and_advance_cursor(
+                    &cfg.name,
+                    ts,
+                    &monotonic_cursor,
+                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                )?;
+            }
+            *cursor = Some(monotonic_cursor);
+            report.messages_processed += 1;
+            report.replies_sent += sent_chunks;
         }
         Ok(())
     }
@@ -2125,6 +2157,243 @@ mod tests {
         assert_eq!(r_d.chunks_sent, 1);
         assert_eq!(r_s.chunks_sent, 1);
         assert!(mock_reqs.lock().unwrap()[1].body.contains("&lt;!here&gt;"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polling_empty_channel_seeds_sentinel_and_answers_first_message() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_EMPTY_DISC_TOKEN", "disc-empty-tok");
+        std::env::set_var("TEST_EMPTY_SLACK_TOKEN", "xoxb-empty-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-empty".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_EMPTY_DISC_TOKEN".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "slack-empty".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_EMPTY_SLACK_TOKEN".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C555555".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+
+        // Discord empty poll 1 -> sentinel "0"; poll 2 -> first message answered.
+        let (d_url, d_reqs, d_handle) = spawn_mock_server(vec![
+            (200, vec![], "[]".into()),
+            (
+                200,
+                vec![],
+                r#"[{"id":"100001","author":{"id":"42","bot":false},"content":"first disc"}]"#
+                    .into(),
+            ),
+            (200, vec![], r#"{"id":"100002"}"#.into()),
+        ]);
+        let dt = ChannelTransport::for_test(d_url, "http://127.0.0.1:1".into());
+        let dr1 = orch
+            .channel_listen_with_transport("disc-empty", &opts, &dt)
+            .unwrap();
+        assert_eq!(dr1.cursor.as_deref(), Some("0"));
+        assert_eq!(dr1.messages_processed, 0);
+        let dr2 = orch
+            .channel_listen_with_transport("disc-empty", &opts, &dt)
+            .unwrap();
+        d_handle.join().unwrap();
+        assert_eq!(dr2.messages_processed, 1);
+        assert_eq!(dr2.replies_sent, 1);
+        assert_eq!(dr2.cursor.as_deref(), Some("100001"));
+        assert!(d_reqs.lock().unwrap()[1].target.contains("after=0"));
+
+        // Slack empty poll 1 -> sentinel "0.0"; poll 2 -> first message answered.
+        let (s_url, s_reqs, s_handle) = spawn_mock_server(vec![
+            (200, vec![], r#"{"ok":true,"messages":[]}"#.into()),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"messages":[{"ts":"1700000001.000100","user":"U1","text":"first slack"}]}"#
+                    .into(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000002.000100"}"#.into(),
+            ),
+        ]);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let sr1 = orch
+            .channel_listen_with_transport("slack-empty", &opts, &st)
+            .unwrap();
+        assert_eq!(sr1.cursor.as_deref(), Some("0.0"));
+        assert_eq!(sr1.messages_processed, 0);
+        let sr2 = orch
+            .channel_listen_with_transport("slack-empty", &opts, &st)
+            .unwrap();
+        s_handle.join().unwrap();
+        assert_eq!(sr2.messages_processed, 1);
+        assert_eq!(sr2.replies_sent, 1);
+        assert_eq!(sr2.cursor.as_deref(), Some("1700000001.000100"));
+        assert!(s_reqs.lock().unwrap()[1].target.contains("oldest=0.0"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polling_failed_turn_does_not_advance_cursor_and_retries_on_next_poll() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_RETRY_DISC_TOKEN", "disc-retry-tok");
+        std::env::set_var("TEST_RETRY_SLACK_TOKEN", "xoxb-retry-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-retry".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_RETRY_DISC_TOKEN".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "slack-retry".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_RETRY_SLACK_TOKEN".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C666666".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("disc-retry", "10").unwrap();
+        db.set_channel_cursor("slack-retry", "1700000010.000000")
+            .unwrap();
+
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+
+        // Pause bot so dispatch_channel_prompt fails.
+        let mut bot = orch.home.load_bot("ops").unwrap();
+        bot.paused = true;
+        orch.home.save_bot(&bot).unwrap();
+
+        let (d_url, _, d_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                r#"[{"id":"20","author":{"id":"42","bot":false},"content":"retry disc"}]"#.into(),
+            ),
+            (
+                200,
+                vec![],
+                r#"[{"id":"20","author":{"id":"42","bot":false},"content":"retry disc"}]"#.into(),
+            ),
+            (200, vec![], r#"{"id":"21"}"#.into()),
+        ]);
+        let dt = ChannelTransport::for_test(d_url, "http://127.0.0.1:1".into());
+        assert!(orch
+            .channel_listen_with_transport("disc-retry", &opts, &dt)
+            .is_err());
+        assert_eq!(
+            db.get_channel_cursor("disc-retry").unwrap().as_deref(),
+            Some("10")
+        );
+        assert!(!db.has_channel_event("disc-retry", "20").unwrap());
+
+        let (s_url, _, s_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"messages":[{"ts":"1700000020.000100","user":"U1","text":"retry slack"}]}"#
+                    .into(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"messages":[{"ts":"1700000020.000100","user":"U1","text":"retry slack"}]}"#
+                    .into(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000021.000100"}"#.into(),
+            ),
+        ]);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        assert!(orch
+            .channel_listen_with_transport("slack-retry", &opts, &st)
+            .is_err());
+        assert_eq!(
+            db.get_channel_cursor("slack-retry").unwrap().as_deref(),
+            Some("1700000010.000000")
+        );
+        assert!(!db
+            .has_channel_event("slack-retry", "1700000020.000100")
+            .unwrap());
+
+        // Unpause bot -> next poll retries and advances cursor.
+        bot.paused = false;
+        orch.home.save_bot(&bot).unwrap();
+        let dr = orch
+            .channel_listen_with_transport("disc-retry", &opts, &dt)
+            .unwrap();
+        let sr = orch
+            .channel_listen_with_transport("slack-retry", &opts, &st)
+            .unwrap();
+        d_handle.join().unwrap();
+        s_handle.join().unwrap();
+        assert_eq!(dr.messages_processed, 1);
+        assert_eq!(dr.replies_sent, 1);
+        assert_eq!(dr.cursor.as_deref(), Some("20"));
+        assert_eq!(sr.messages_processed, 1);
+        assert_eq!(sr.replies_sent, 1);
+        assert_eq!(sr.cursor.as_deref(), Some("1700000020.000100"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

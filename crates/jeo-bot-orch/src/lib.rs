@@ -12,14 +12,14 @@ use jeo_bot_store::{
 use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -32,6 +32,7 @@ pub const MAX_RATE_BUCKETS: usize = 1024;
 pub const MAX_CONNS: usize = 32;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
+pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
 pub const MAX_CHANNEL_BG_WORKERS: usize = 8;
 pub const MAX_CHANNEL_BG_QUEUE: usize = 64;
 const DRAIN_REJECT_MAX_BYTES: usize = 512 * 1024;
@@ -66,12 +67,24 @@ pub struct OrchStatus {
     pub room_count: usize,
 }
 
-struct ActiveConnGuard(Arc<Mutex<usize>>);
+struct ActiveConnGuard(Option<Arc<Mutex<usize>>>);
+
+impl ActiveConnGuard {
+    fn new(counter: Arc<Mutex<usize>>) -> Self {
+        Self(Some(counter))
+    }
+
+    fn release(&mut self) {
+        if let Some(counter) = self.0.take() {
+            let mut count = counter.lock().unwrap_or_else(|e| e.into_inner());
+            *count = count.saturating_sub(1);
+        }
+    }
+}
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        let mut count = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
+        self.release();
     }
 }
 
@@ -252,46 +265,134 @@ impl RateLimiters {
 
 type ChannelJob = Box<dyn FnOnce() + Send + 'static>;
 
+struct PoolState {
+    closed: bool,
+    queued_total: usize,
+    queue_cap: usize,
+    ready: VecDeque<(Option<String>, ChannelJob)>,
+    room_queues: BTreeMap<String, VecDeque<ChannelJob>>,
+    active_rooms: BTreeSet<String>,
+}
+
+struct RoomCompletionGuard {
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
+    room_key: Option<String>,
+}
+
+impl Drop for RoomCompletionGuard {
+    fn drop(&mut self) {
+        let Some(rk) = self.room_key.take() else {
+            return;
+        };
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(next_job) = state.room_queues.get_mut(&rk).and_then(VecDeque::pop_front) {
+            if state.room_queues.get(&rk).is_some_and(VecDeque::is_empty) {
+                state.room_queues.remove(&rk);
+            }
+            // Keep `rk` in `active_rooms` so the next FIFO job runs exclusively for this room.
+            state.ready.push_back((Some(rk), next_job));
+            cvar.notify_one();
+        } else {
+            state.room_queues.remove(&rk);
+            state.active_rooms.remove(&rk);
+            cvar.notify_all();
+        }
+    }
+}
+
 struct ChannelWorkerPool {
-    sender: Option<mpsc::SyncSender<ChannelJob>>,
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl ChannelWorkerPool {
     fn new(worker_count: usize, queue_cap: usize) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<ChannelJob>(queue_cap.max(1));
-        let rx = Arc::new(Mutex::new(rx));
+        let shared = Arc::new((
+            Mutex::new(PoolState {
+                closed: false,
+                queued_total: 0,
+                queue_cap: queue_cap.max(1),
+                ready: VecDeque::new(),
+                room_queues: BTreeMap::new(),
+                active_rooms: BTreeSet::new(),
+            }),
+            Condvar::new(),
+        ));
         let mut workers = Vec::with_capacity(worker_count.max(1));
         for _ in 0..worker_count.max(1) {
-            let rx_c = Arc::clone(&rx);
+            let shared_c = Arc::clone(&shared);
             workers.push(thread::spawn(move || loop {
-                let job = {
-                    let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
+                let (room_key, job) = {
+                    let (lock, cvar) = &*shared_c;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(item) = state.ready.pop_front() {
+                            state.queued_total = state.queued_total.saturating_sub(1);
+                            break item;
+                        }
+                        if state.closed && state.active_rooms.is_empty() {
+                            return;
+                        }
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
                 };
-                match job {
-                    Ok(task) => task(),
-                    Err(_) => break,
+                // Guard runs even if the job panics so per-room FIFO queues never stall.
+                let _room_guard = RoomCompletionGuard {
+                    shared: Arc::clone(&shared_c),
+                    room_key,
+                };
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic payload");
+                    eprintln!(
+                        "jeo-bot serve channel worker caught panic: {}",
+                        redact_secrets(msg).text
+                    );
                 }
             }));
         }
-        Self {
-            sender: Some(tx),
-            workers,
-        }
+        Self { shared, workers }
     }
 
-    fn try_submit(&self, job: ChannelJob) -> Result<(), ()> {
-        match self.sender {
-            Some(ref tx) => tx.try_send(job).map_err(|_| ()),
-            None => Err(()),
+    /// Submit a job. Jobs sharing the same `room_key` execute strictly FIFO (serialized per room);
+    /// lock ordering invariant: `PoolState` is never held while invoking a job, and workers never submit.
+    fn try_submit(&self, room_key: Option<String>, job: ChannelJob) -> Result<(), ()> {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.queued_total >= state.queue_cap {
+            return Err(());
         }
+        state.queued_total += 1;
+        match room_key {
+            Some(rk) if state.active_rooms.contains(&rk) => {
+                state.room_queues.entry(rk).or_default().push_back(job);
+            }
+            Some(rk) => {
+                state.active_rooms.insert(rk.clone());
+                state.ready.push_back((Some(rk), job));
+                cvar.notify_one();
+            }
+            None => {
+                state.ready.push_back((None, job));
+                cvar.notify_one();
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for ChannelWorkerPool {
     fn drop(&mut self) {
-        self.sender.take();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            cvar.notify_all();
+        }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -301,6 +402,7 @@ impl Drop for ChannelWorkerPool {
 #[derive(Debug, Clone)]
 struct RuntimeIngressConfig {
     read_deadline: Duration,
+    drain_deadline: Duration,
     #[cfg(test)]
     discord_api_base: Option<String>,
     #[cfg(test)]
@@ -309,12 +411,17 @@ struct RuntimeIngressConfig {
     has_provider_env_override: Option<bool>,
     #[cfg(test)]
     mock_replies: BTreeMap<String, String>,
+    #[cfg(test)]
+    turn_delay_ms: Option<u64>,
+    #[cfg(test)]
+    trace_events: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Default for RuntimeIngressConfig {
     fn default() -> Self {
         Self {
             read_deadline: Duration::from_secs(REQUEST_READ_DEADLINE_SECS),
+            drain_deadline: Duration::from_secs(DRAIN_REJECT_DEADLINE_SECS),
             #[cfg(test)]
             discord_api_base: None,
             #[cfg(test)]
@@ -323,8 +430,18 @@ impl Default for RuntimeIngressConfig {
             has_provider_env_override: None,
             #[cfg(test)]
             mock_replies: BTreeMap::new(),
+            #[cfg(test)]
+            turn_delay_ms: None,
+            #[cfg(test)]
+            trace_events: None,
         }
     }
+}
+
+fn format_sanitized_failure_notice(bot_slug: &str, err: &str) -> String {
+    let redacted = redact_secrets(err).text;
+    let short: String = redacted.trim().chars().take(180).collect();
+    format!("Unable to complete request for '{bot_slug}': {short}")
 }
 
 struct DeadlineReader {
@@ -465,11 +582,18 @@ fn serve_with_runtime(
         let limiters_c = Arc::clone(&limiters);
         let pool_c = Arc::clone(&pool);
         let runtime_c = Arc::clone(&runtime);
-        let guard = ActiveConnGuard(Arc::clone(&active));
+        let guard = ActiveConnGuard::new(Arc::clone(&active));
 
         let handle = thread::spawn(move || {
-            let _guard = guard;
-            let _ = handle_connection(&home_c, stream, &token_c, &limiters_c, &pool_c, &runtime_c);
+            let _ = handle_connection(
+                &home_c,
+                stream,
+                &token_c,
+                &limiters_c,
+                &pool_c,
+                &runtime_c,
+                guard,
+            );
         });
         if max_requests.is_some() {
             conn_handles.push(handle);
@@ -536,6 +660,7 @@ fn handle_connection(
     limiters: &RateLimiters,
     pool: &ChannelWorkerPool,
     runtime: &RuntimeIngressConfig,
+    mut conn_guard: ActiveConnGuard,
 ) -> Result<(), std::io::Error> {
     let deadline = Instant::now() + runtime.read_deadline;
     let _ = stream.set_read_timeout(Some(runtime.read_deadline));
@@ -684,13 +809,13 @@ fn handle_connection(
         );
     }
     if has_transfer_encoding {
-        return write_http_json_and_close(
+        return write_http_json_reject_and_drain(
             &stream,
             501,
             "Not Implemented",
             &json!({ "error": "transfer_encoding_not_supported" }),
-            None,
-            true,
+            &mut conn_guard,
+            runtime.drain_deadline,
         );
     }
 
@@ -757,13 +882,13 @@ fn handle_connection(
             }
         };
         if content_len > MAX_CHANNEL_WEBHOOK_BODY_BYTES as usize {
-            return write_http_json_and_close(
+            return write_http_json_reject_and_drain(
                 &stream,
                 413,
                 "Payload Too Large",
                 &json!({ "error": "channel_webhook_body_too_large" }),
-                None,
-                true,
+                &mut conn_guard,
+                runtime.drain_deadline,
             );
         }
         let mut body = vec![0u8; content_len];
@@ -829,13 +954,13 @@ fn handle_connection(
         }
     };
     if content_len > MAX_BODY_BYTES {
-        return write_http_json_and_close(
+        return write_http_json_reject_and_drain(
             &stream,
             413,
             "Payload Too Large",
             &json!({ "error": "body_too_large" }),
-            None,
-            true,
+            &mut conn_guard,
+            runtime.drain_deadline,
         );
     }
     let mut body = vec![0u8; content_len];
@@ -1395,6 +1520,7 @@ fn handle_slack_events(
 
     let home_bg = home.clone();
     let ch_bg = channel.clone();
+    let room_key = channel.room_id.as_ref().map(|r| format!("room:{r}"));
     let event_channel_bg = event_channel.to_string();
     let user_id_bg = user_id.to_string();
     let text_bg = text.to_string();
@@ -1409,98 +1535,116 @@ fn handle_slack_events(
     let slack_api_base_bg = runtime.slack_api_base.clone();
     #[cfg(test)]
     let mock_replies_bg = runtime.mock_replies.clone();
+    #[cfg(test)]
+    let turn_delay_bg = runtime.turn_delay_ms;
+    #[cfg(test)]
+    let trace_bg = runtime.trace_events.clone();
 
-    let submit_res = pool.try_submit(Box::new(move || {
-        let orch = BotOrchestrator::new(home_bg.clone());
-        let ask_opts = AskOptions {
-            fail_on_unconfigured_provider: true,
-            #[cfg(test)]
-            mock_replies: mock_replies_bg,
-            ..Default::default()
-        };
-        let raw_reply = match dispatch_channel_prompt(
-            &orch,
-            &ch_bg,
-            &format!("slack:{user_id_bg}"),
-            &text_bg,
-            &ask_opts,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                if let Ok(db) = home_bg.open_db() {
-                    let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
-                    let _ = db.append_audit_event(
-                        "channel",
-                        "ingress_error",
-                        Some(&ch_bg.bot_slug),
-                        ch_bg.room_id.as_deref(),
-                        json!({
-                            "channel": ch_bg.name,
-                            "kind": "slack",
-                            "event_id": event_id_bg,
-                            "error": redact_secrets(&e.to_string()).text,
-                        }),
-                    );
-                }
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<bool>(1);
+    let submit_res = pool.try_submit(
+        room_key,
+        Box::new(move || {
+            // Wait until the HTTP 200 ACK has been written and flushed to the socket.
+            if gate_rx.recv() != Ok(true) {
                 return;
             }
-        };
-        if raw_reply.trim().is_empty() || is_quiet_reply(&raw_reply) {
-            return;
-        }
-        let has_token = ch_bg
-            .token_env
-            .as_deref()
-            .and_then(|k| std::env::var(k).ok())
-            .is_some_and(|v| !v.trim().is_empty());
-        if has_token && !event_channel_bg.is_empty() {
-            let send_res = {
+            #[cfg(test)]
+            if let Some(ms) = turn_delay_bg {
+                thread::sleep(Duration::from_millis(ms));
+            }
+            let orch = BotOrchestrator::new(home_bg.clone());
+            let ask_opts = AskOptions {
+                fail_on_unconfigured_provider: true,
+                #[cfg(test)]
+                mock_replies: mock_replies_bg,
+                ..Default::default()
+            };
+            let has_token = ch_bg
+                .token_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+                .is_some_and(|v| !v.trim().is_empty());
+            let send_slack = |msg: &str| {
                 #[cfg(test)]
                 if let Some(ref base) = slack_api_base_bg {
-                    orch.send_slack_reply_to_target_with_base(
+                    return orch.send_slack_reply_to_target_with_base(
                         base,
                         &ch_bg,
                         &event_channel_bg,
-                        &raw_reply,
+                        msg,
                         thread_ts_bg.as_deref(),
                         false,
-                    )
-                } else {
-                    orch.send_slack_reply_to_target(
-                        &ch_bg,
-                        &event_channel_bg,
-                        &raw_reply,
-                        thread_ts_bg.as_deref(),
-                        false,
-                    )
+                    );
                 }
-                #[cfg(not(test))]
                 orch.send_slack_reply_to_target(
                     &ch_bg,
                     &event_channel_bg,
-                    &raw_reply,
+                    msg,
                     thread_ts_bg.as_deref(),
                     false,
                 )
             };
-            if let Err(e) = send_res {
-                if let Ok(db) = home_bg.open_db() {
-                    let _ = db.append_audit_event(
-                        "channel",
-                        "reply_error",
-                        Some(&ch_bg.bot_slug),
-                        ch_bg.room_id.as_deref(),
-                        json!({
-                            "channel": ch_bg.name,
-                            "kind": "slack",
-                            "event_id": event_id_bg,
-                            "error": redact_secrets(&e.to_string()).text,
-                        }),
-                    );
+            let raw_reply = match dispatch_channel_prompt(
+                &orch,
+                &ch_bg,
+                &format!("slack:{user_id_bg}"),
+                &text_bg,
+                &ask_opts,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_text = e.to_string();
+                    if let Ok(db) = home_bg.open_db() {
+                        let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
+                        let _ = db.append_audit_event(
+                            "channel",
+                            "ingress_error",
+                            Some(&ch_bg.bot_slug),
+                            ch_bg.room_id.as_deref(),
+                            json!({
+                                "channel": ch_bg.name,
+                                "kind": "slack",
+                                "event_id": event_id_bg,
+                                "error": redact_secrets(&err_text).text,
+                            }),
+                        );
+                    }
+                    if has_token && !event_channel_bg.is_empty() {
+                        let notice = format_sanitized_failure_notice(&ch_bg.bot_slug, &err_text);
+                        let _ = send_slack(&notice);
+                    }
+                    return;
+                }
+            };
+            if raw_reply.trim().is_empty() || is_quiet_reply(&raw_reply) {
+                return;
+            }
+            if has_token && !event_channel_bg.is_empty() {
+                if let Err(e) = send_slack(&raw_reply) {
+                    if let Ok(db) = home_bg.open_db() {
+                        let _ = db.append_audit_event(
+                            "channel",
+                            "reply_error",
+                            Some(&ch_bg.bot_slug),
+                            ch_bg.room_id.as_deref(),
+                            json!({
+                                "channel": ch_bg.name,
+                                "kind": "slack",
+                                "event_id": event_id_bg,
+                                "error": redact_secrets(&e.to_string()).text,
+                            }),
+                        );
+                    }
                 }
             }
-        }
-    }));
+            #[cfg(test)]
+            if let Some(ref t) = trace_bg {
+                t.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("slack_done:{event_id_bg}"));
+            }
+        }),
+    );
 
     if submit_res.is_err() {
         let _ = db.delete_channel_events(&channel.name, &claimed_keys);
@@ -1514,8 +1658,8 @@ fn handle_slack_events(
         );
     }
 
-    // Immediate ACK within Slack's 3-second deadline; work executes on the bounded background pool.
-    write_http_json_and_close(
+    // Immediate ACK within Slack's 3-second deadline; flush before releasing the worker job.
+    let write_res = write_http_json_and_close(
         stream,
         200,
         "OK",
@@ -1527,7 +1671,14 @@ fn handle_slack_events(
         }),
         None,
         false,
-    )
+    );
+    if write_res.is_ok() {
+        let _ = gate_tx.send(true);
+    } else {
+        let _ = db.delete_channel_events(&channel.name, &claimed_keys);
+        let _ = gate_tx.send(false);
+    }
+    write_res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1781,6 +1932,7 @@ fn handle_discord_interactions(
 
     let home_bg = home.clone();
     let ch_bg = channel.clone();
+    let room_key = channel.room_id.as_ref().map(|r| format!("room:{r}"));
     let author_id_bg = author_id.to_string();
     let app_id_bg = application_id.to_string();
     let tok_bg = interaction_token.to_string();
@@ -1790,69 +1942,86 @@ fn handle_discord_interactions(
     let discord_api_base_bg = runtime.discord_api_base.clone();
     #[cfg(test)]
     let mock_replies_bg = runtime.mock_replies.clone();
+    #[cfg(test)]
+    let turn_delay_bg = runtime.turn_delay_ms;
 
-    let submit_res = pool.try_submit(Box::new(move || {
-        let orch = BotOrchestrator::new(home_bg.clone());
-        let ask_opts = AskOptions {
-            fail_on_unconfigured_provider: true,
-            #[cfg(test)]
-            mock_replies: mock_replies_bg,
-            ..Default::default()
-        };
-        let deliver = |reply: &str| {
-            #[cfg(test)]
-            if let Some(ref base) = discord_api_base_bg {
-                return orch
-                    .deliver_discord_interaction_reply_with_base(base, &app_id_bg, &tok_bg, reply);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<bool>(1);
+    let submit_res = pool.try_submit(
+        room_key,
+        Box::new(move || {
+            // Wait until HTTP 200 {"type": 5} has been written and flushed to the socket (R3-L4).
+            if gate_rx.recv() != Ok(true) {
+                return;
             }
-            orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
-        };
-        match dispatch_channel_prompt(
-            &orch,
-            &ch_bg,
-            &format!("discord:{author_id_bg}"),
-            &prompt,
-            &ask_opts,
-        ) {
-            Ok(raw_reply) => {
-                if let Err(e) = deliver(&raw_reply) {
+            #[cfg(test)]
+            if let Some(ms) = turn_delay_bg {
+                thread::sleep(Duration::from_millis(ms));
+            }
+            let orch = BotOrchestrator::new(home_bg.clone());
+            let ask_opts = AskOptions {
+                fail_on_unconfigured_provider: true,
+                #[cfg(test)]
+                mock_replies: mock_replies_bg,
+                ..Default::default()
+            };
+            let deliver = |reply: &str| {
+                #[cfg(test)]
+                if let Some(ref base) = discord_api_base_bg {
+                    return orch.deliver_discord_interaction_reply_with_base(
+                        base, &app_id_bg, &tok_bg, reply,
+                    );
+                }
+                orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
+            };
+            match dispatch_channel_prompt(
+                &orch,
+                &ch_bg,
+                &format!("discord:{author_id_bg}"),
+                &prompt,
+                &ask_opts,
+            ) {
+                Ok(raw_reply) => {
+                    if let Err(e) = deliver(&raw_reply) {
+                        if let Ok(db) = home_bg.open_db() {
+                            let _ = db.append_audit_event(
+                                "channel",
+                                "reply_error",
+                                Some(&ch_bg.bot_slug),
+                                ch_bg.room_id.as_deref(),
+                                json!({
+                                    "channel": ch_bg.name,
+                                    "kind": "discord",
+                                    "interaction_id": interaction_id_bg,
+                                    "error": redact_secrets(&e.to_string()).text,
+                                }),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err_text = e.to_string();
                     if let Ok(db) = home_bg.open_db() {
+                        let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
                         let _ = db.append_audit_event(
                             "channel",
-                            "reply_error",
+                            "ingress_error",
                             Some(&ch_bg.bot_slug),
                             ch_bg.room_id.as_deref(),
                             json!({
                                 "channel": ch_bg.name,
                                 "kind": "discord",
                                 "interaction_id": interaction_id_bg,
-                                "error": redact_secrets(&e.to_string()).text,
+                                "error": redact_secrets(&err_text).text,
                             }),
                         );
                     }
+                    // Replace deferred "Thinking..." placeholder with a short sanitized failure notice.
+                    let notice = format_sanitized_failure_notice(&ch_bg.bot_slug, &err_text);
+                    let _ = deliver(&notice);
                 }
             }
-            Err(e) => {
-                // Release dedupe claim so Discord retries can recover, and delete deferred placeholder.
-                if let Ok(db) = home_bg.open_db() {
-                    let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
-                    let _ = db.append_audit_event(
-                        "channel",
-                        "ingress_error",
-                        Some(&ch_bg.bot_slug),
-                        ch_bg.room_id.as_deref(),
-                        json!({
-                            "channel": ch_bg.name,
-                            "kind": "discord",
-                            "interaction_id": interaction_id_bg,
-                            "error": redact_secrets(&e.to_string()).text,
-                        }),
-                    );
-                }
-                let _ = deliver("");
-            }
-        }
-    }));
+        }),
+    );
 
     if submit_res.is_err() {
         let _ = db.delete_channel_events(&channel.name, &claimed_keys);
@@ -1867,7 +2036,25 @@ fn handle_discord_interactions(
     }
 
     // Immediate type 5 DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE satisfies Discord's 3-second deadline.
-    write_http_json_and_close(stream, 200, "OK", &json!({ "type": 5 }), None, false)
+    // Flush strictly before releasing the background worker so PATCH/DELETE cannot race ahead.
+    let write_res =
+        write_http_json_and_close(stream, 200, "OK", &json!({ "type": 5 }), None, false);
+    #[cfg(test)]
+    if write_res.is_ok() {
+        if let Some(ref trace) = runtime.trace_events {
+            trace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("discord_type5_flushed".to_string());
+        }
+    }
+    if write_res.is_ok() {
+        let _ = gate_tx.send(true);
+    } else {
+        let _ = db.delete_channel_events(&channel.name, &claimed_keys);
+        let _ = gate_tx.send(false);
+    }
+    write_res
 }
 
 fn extract_discord_command_prompt(cmd_name: &str, data: &Value) -> String {
@@ -1919,21 +2106,45 @@ fn write_http_json_and_close(
     reason: &str,
     payload: &Value,
     extra_header: Option<(&str, &str)>,
-    drain_unread: bool,
+    _drain_unread: bool,
 ) -> Result<(), std::io::Error> {
     write_http_json(stream, status, reason, payload, extra_header)?;
     let _ = stream.shutdown(Shutdown::Write);
-    if drain_unread {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let mut drained = 0usize;
-        let mut buf = [0u8; 4096];
-        let mut reader = stream;
-        while drained < DRAIN_REJECT_MAX_BYTES {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => drained += n,
-                Err(_) => break,
-            }
+    Ok(())
+}
+
+/// Send an unread-body rejection (`413`/`501`), release the `MAX_CONNS` slot immediately,
+/// and drain up to `DRAIN_REJECT_MAX_BYTES` within a strict total wall-clock `drain_deadline`
+/// so clients receive the rejection cleanly without allowing slow-trickle slot exhaustion.
+fn write_http_json_reject_and_drain(
+    stream: &TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    conn_guard: &mut ActiveConnGuard,
+    drain_deadline: Duration,
+) -> Result<(), std::io::Error> {
+    write_http_json(stream, status, reason, payload, None)?;
+    let _ = stream.shutdown(Shutdown::Write);
+    conn_guard.release();
+
+    let deadline = Instant::now() + drain_deadline;
+    let mut drained = 0usize;
+    let mut buf = [0u8; 4096];
+    let mut reader = stream;
+    while drained < DRAIN_REJECT_MAX_BYTES {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
+        let _ = stream.set_read_timeout(Some(rem));
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(_) => break,
         }
     }
     Ok(())
@@ -2039,6 +2250,13 @@ mod tests {
 
     impl MockHttpServer {
         fn spawn(reply_body: &'static str) -> Self {
+            Self::spawn_with_trace(reply_body, None)
+        }
+
+        fn spawn_with_trace(
+            reply_body: &'static str,
+            trace: Option<Arc<Mutex<Vec<String>>>>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2077,6 +2295,11 @@ mod tests {
                             let mut body = vec![0u8; content_len];
                             if content_len > 0 {
                                 let _ = reader.read_exact(&mut body);
+                            }
+                            if let Some(ref t) = trace {
+                                t.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(format!("http_callback:{method}"));
                             }
                             hits_c.lock().unwrap().push(CapturedHttp {
                                 method,
@@ -2847,7 +3070,24 @@ mod tests {
         assert!(second.contains(r#""accepted":true"#), "got: {second}");
         assert!(!second.contains(r#""duplicate":true"#), "got: {second}");
         server3.join().unwrap();
-        assert_eq!(mock_slack2.take_hits().len(), 1);
+        let slack2_hits = mock_slack2.take_hits();
+        assert_eq!(
+            slack2_hits.len(),
+            2,
+            "expected sanitized failure notice + retry success reply, got: {slack2_hits:?}"
+        );
+        assert!(
+            slack2_hits[0]
+                .body
+                .contains("Unable to complete request for 'rbot'"),
+            "missing failure notice: {:?}",
+            slack2_hits[0]
+        );
+        assert!(
+            slack2_hits[1].body.contains("dry-run:rbot"),
+            "missing retry reply: {:?}",
+            slack2_hits[1]
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3345,6 +3585,400 @@ mod tests {
             mock_slack.take_hits().len(),
             1,
             "dual dedupe must only deliver 1 Slack reply"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slow_chunked_501_connections_release_slot_and_drain_deadline_never_starves_healthz() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-r3m1-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let server_start = Instant::now();
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(
+                home,
+                listener,
+                token,
+                100,
+                Some(MAX_CONNS + 3),
+                RuntimeIngressConfig::default(),
+            );
+        });
+
+        // Open MAX_CONNS (32) slow chunked 501 connections trickling 1 byte every 40ms.
+        let mut slow_clients = Vec::with_capacity(MAX_CONNS);
+        for _ in 0..MAX_CONNS {
+            slow_clients.push(thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.write_all(
+                    b"POST /v1/channels/slack/events HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                let _ = s.flush();
+                let trickle_end = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < trickle_end {
+                    if s.write_all(b"1").is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                    thread::sleep(Duration::from_millis(40));
+                }
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp
+            }));
+        }
+
+        // Wait briefly so all 32 have sent headers and received 501 (releasing slots before draining).
+        thread::sleep(Duration::from_millis(200));
+        for i in 0..3 {
+            let hz = send_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(
+                hz.starts_with("HTTP/1.1 200 OK"),
+                "healthz check {i} starved under 32 slow 501 clients: {hz}"
+            );
+        }
+
+        server.join().unwrap();
+        let total_elapsed = server_start.elapsed();
+        assert!(
+            total_elapsed < Duration::from_millis(2800),
+            "501 drain deadline failed to bound slow connections: {total_elapsed:?}"
+        );
+        for c in slow_clients {
+            let resp = c.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 501"), "unexpected: {resp}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_burst_eight_messages_serializes_in_order_and_worker_pool_survives_panic() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+        use jeo_bot_types::{AccessMode, HandoffStatus};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Worker pool catches panics and executes subsequent jobs on the surviving thread.
+        let survivor_ran = Arc::new(AtomicBool::new(false));
+        {
+            let pool = ChannelWorkerPool::new(1, 8);
+            pool.try_submit(
+                Some("room:panic".into()),
+                Box::new(|| panic!("boom sk-ant-secret123456")),
+            )
+            .unwrap();
+            let flag = Arc::clone(&survivor_ran);
+            pool.try_submit(
+                Some("room:panic".into()),
+                Box::new(move || flag.store(true, Ordering::SeqCst)),
+            )
+            .unwrap();
+        }
+        assert!(
+            survivor_ran.load(Ordering::SeqCst),
+            "worker pool must survive a panicked job and keep draining the room queue"
+        );
+
+        // 2. Unit check: 8 jobs for one room run strictly FIFO with max overlap 1.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        {
+            let pool = ChannelWorkerPool::new(4, 16);
+            for i in 0..8usize {
+                let ord = Arc::clone(&order);
+                let inf = Arc::clone(&in_flight);
+                let max_o = Arc::clone(&max_overlap);
+                pool.try_submit(
+                    Some("room:r1".into()),
+                    Box::new(move || {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_o.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(10));
+                        ord.lock().unwrap().push(i);
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                    }),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(max_overlap.load(Ordering::SeqCst), 1);
+
+        // 3. End-to-end HTTP: 8 concurrent signed Slack events on one room succeed 8/8 with 0 dead_mail.
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-r3m2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "burstbot".into(),
+            slug: Some("burstbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let room = orch
+            .room_create("burst-room", &["burstbot".into()], 2, 12)
+            .unwrap();
+        let secret_env = "TEST_ORCH_R3M2_SLACK_SECRET";
+        let token_env = "TEST_ORCH_R3M2_SLACK_TOKEN";
+        let secret = "r3m2-slack-secret-0123456789";
+        std::env::set_var(secret_env, secret);
+        std::env::set_var(token_env, "xoxb-test-token-r3m2");
+        orch.channel_add(AddChannelParams {
+            name: "burst-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "burstbot".into(),
+            room_id: Some(room.id.clone()),
+            webhook_env: None,
+            token_env: Some(token_env.into()),
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C888888".into()),
+            allowed_channels: vec!["C888888".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let mock_slack = MockHttpServer::spawn(r#"{"ok":true,"ts":"1700000900.0001"}"#);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            slack_api_base: Some(mock_slack.url.clone()),
+            turn_delay_ms: Some(30),
+            ..Default::default()
+        };
+        let home_srv = home.clone();
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(home_srv, listener, token, 100, Some(8), runtime);
+        });
+
+        let ts_now = unix_now_secs().to_string();
+        let mut clients = Vec::new();
+        for i in 0..8 {
+            let body = format!(
+                r#"{{"type":"event_callback","event_id":"EvBurst{i}","event":{{"type":"message","channel":"C888888","user":"U1","ts":"170000080{i}.000100","text":"burst msg {i}"}}}}"#
+            );
+            let sig = compute_slack_signature(secret, &ts_now, body.as_bytes());
+            let ts_c = ts_now.clone();
+            clients.push(thread::spawn(move || {
+                send_post_with_headers(
+                    addr,
+                    "/v1/channels/slack/events",
+                    &[
+                        ("X-Slack-Request-Timestamp", &ts_c),
+                        ("X-Slack-Signature", &sig),
+                    ],
+                    &body,
+                )
+            }));
+        }
+        for c in clients {
+            let resp = c.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+            assert!(resp.contains(r#""accepted":true"#), "got: {resp}");
+        }
+        server.join().unwrap();
+        assert_eq!(mock_slack.take_hits().len(), 8);
+        let db = home.open_db().unwrap();
+        let handoffs = db.room_handoffs(&room.id).unwrap();
+        assert_eq!(handoffs.len(), 8);
+        assert!(handoffs.iter().all(|h| h.status != HandoffStatus::DeadMail));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discord_type5_flushes_before_immediate_failure_or_quiet_callback() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::hex_encode;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-r3l4-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        for (slug, paused) in [("failbot", true), ("qbot", false)] {
+            orch.create_bot(CreateBotParams {
+                name: slug.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: Some("mock".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+            if paused {
+                let mut b = home.load_bot(slug).unwrap();
+                b.paused = true;
+                home.save_bot(&b).unwrap();
+            }
+        }
+        let sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let pk_env = "TEST_ORCH_R3L4_DISCORD_PK";
+        std::env::set_var(pk_env, hex_encode(sk.verifying_key().as_bytes()));
+        orch.channel_add(AddChannelParams {
+            name: "disc-fail".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "failbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("300001".into()),
+            allowed_channels: vec!["300001".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "disc-q".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "qbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("300002".into()),
+            allowed_channels: vec!["300002".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let sign = |ts: &str, body: &str| {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(ts.as_bytes());
+            msg.extend_from_slice(body.as_bytes());
+            hex_encode(&sk.sign(&msg).to_bytes())
+        };
+        let ts_now = unix_now_secs().to_string();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+
+        // (a) Immediate failure on paused bot: type:5 flushes BEFORE PATCH failure notice.
+        let trace_a = Arc::new(Mutex::new(Vec::new()));
+        let mock_a = MockHttpServer::spawn_with_trace(r#"{"id":"1"}"#, Some(Arc::clone(&trace_a)));
+        let (l_a, addr_a, tok_a) = bind_server(home.clone(), &cfg).unwrap();
+        let rt_a = RuntimeIngressConfig {
+            discord_api_base: Some(mock_a.url.clone()),
+            trace_events: Some(Arc::clone(&trace_a)),
+            ..Default::default()
+        };
+        let home_a = home.clone();
+        let srv_a = thread::spawn(move || {
+            let _ = serve_with_runtime(home_a, l_a, tok_a, 100, Some(1), rt_a);
+        });
+        let fail_req = r#"{"id":"r3l4-fail","application_id":"12345","token":"tok_fail","type":2,"channel_id":"300001","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let r_a = send_post_with_headers(
+            addr_a,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, fail_req)),
+            ],
+            fail_req,
+        );
+        srv_a.join().unwrap();
+        assert!(r_a.contains(r#"{"type":5}"#));
+        assert_eq!(
+            *trace_a.lock().unwrap(),
+            vec!["discord_type5_flushed", "http_callback:PATCH"]
+        );
+        let hits_a = mock_a.take_hits();
+        assert_eq!(hits_a.len(), 1);
+        assert!(hits_a[0]
+            .body
+            .contains("Unable to complete request for 'failbot'"));
+        assert!(hits_a[0]
+            .body
+            .contains(r#""allowed_mentions":{"parse":[]}"#));
+
+        // (b) NO_REPLY quiet turn: type:5 flushes BEFORE DELETE @original.
+        let trace_b = Arc::new(Mutex::new(Vec::new()));
+        let mock_b = MockHttpServer::spawn_with_trace(r#"{}"#, Some(Arc::clone(&trace_b)));
+        let (l_b, addr_b, tok_b) = bind_server(home.clone(), &cfg).unwrap();
+        let mut mock_replies = BTreeMap::new();
+        mock_replies.insert("qbot".to_string(), "NO_REPLY".to_string());
+        let rt_b = RuntimeIngressConfig {
+            discord_api_base: Some(mock_b.url.clone()),
+            mock_replies,
+            trace_events: Some(Arc::clone(&trace_b)),
+            ..Default::default()
+        };
+        let srv_b = thread::spawn(move || {
+            let _ = serve_with_runtime(home, l_b, tok_b, 100, Some(1), rt_b);
+        });
+        let q_req = r#"{"id":"r3l4-quiet","application_id":"12345","token":"tok_q","type":2,"channel_id":"300002","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let r_b = send_post_with_headers(
+            addr_b,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, q_req)),
+            ],
+            q_req,
+        );
+        srv_b.join().unwrap();
+        assert!(r_b.contains(r#"{"type":5}"#));
+        assert_eq!(
+            *trace_b.lock().unwrap(),
+            vec!["discord_type5_flushed", "http_callback:DELETE"]
         );
         let _ = fs::remove_dir_all(&base);
     }
