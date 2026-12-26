@@ -463,7 +463,7 @@ pub fn probe_stdio_server(
         "params": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": { "name": "jeo-bot", "version": "0.1.0" }
+            "clientInfo": { "name": "jeo-bot", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     stdin.write_all(&encode_ndjson_frame(&init)?)?;

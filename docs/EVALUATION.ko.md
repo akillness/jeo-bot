@@ -10,6 +10,7 @@
 - **Pass 2b 수정 대상**: 커밋 `8e5f2b9`, `1f5c7db`, `65ec8bb` (`R2-M1`..`R2-M3` 및 `R2-L1`..`R2-L13` 조치 완료)
 - **Round 3 독립 검증**: 커밋 `65ec8bb` — **PASS (공개 노출 조건부)** (**Critical 0 / High 0 / Medium 2 / Low 6**; `M1` 릴리스 드리프트는 별도 관리)
 - **Pass 2c 강화 대상**: 현재 `main` (`R3-M1`, `R3-M2`, 워커 패닉 가드, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6` 조치 완료; `R3-L3` 정직 문서화)
+- **릴리스 대상 (`v0.2.0`)**: `main`을 `0.2.0`으로 범프(`release/v0.2.0` + 태그 `v0.2.0`), `M1` 릴리스 드리프트 종결.
 
 ---
 
@@ -94,7 +95,7 @@
 |---|---|---|---|---|
 | **H1** | High | `memory forget` 이후에도 Core 사실이 `MEMORY.md`/`memory/archive.md`에 남아 프롬프트에 계속 주입됨 | `memory:{slug}` 리스 아래 `remove_memory_lines_matching`으로 두 파일에 대한 **파일별 원자적 임시파일+rename 쓰기 2회**를 수행하며 프롬프트 조립 시에도 활성 툼스톤 필터 적용 (`e972c6c`; `memory_forget_removes_core_and_archive_and_remove_bot_purges_db`) | **Fixed** (Pass 2b에서 SHA-256 해시 + `secure_delete` 강화) |
 | **H2** | High | 동시 프로세스에서 `database is locked` 다발 및 `running` 핸드오프 1건 고착 | 최외곽 `BEGIN IMMEDIATE`, `busy_timeout=10000`, `synchronous=NORMAL`, 마이그레이션 재검사, 프로세스 간 리스 백오프, 오류 경로 `fail_handoff` 가드 (`e972c6c`; `tests/concurrency.rs`, 표 3) | **Fixed** (`40×5` = `0/200`; 스레드 `serve` 경로는 `R2-M1`) |
-| **M1** | Medium | 배포된 `v0.1.0` 태그(`43bf048`)가 현재 `main`보다 구버전 | Round 3 PASS 및 소유자 승인 이후까지 의도적으로 보류 (버전 범프·태그·`npm publish` 미수행) | Open (소유자 승인 대기) |
+| **M1** | Medium | 배포된 `v0.1.0` 태그(`43bf048`)가 현재 `main`보다 구버전 | `v0.2.0`에서 해결 (`main`을 `0.2.0`으로 범프, `release/v0.2.0` + 태그 `v0.2.0` 생성, 4-OS GitHub Release 바이너리 첨부, npm `jeo-bot@0.2.0` 라이브 배포) | **Closed in `v0.2.0`** (`v0.2.0`에서 종결) |
 | **M2** | Medium | `remove_bot` 후 같은 슬러그 재생성 시 SQLite 메모리/FTS/스케줄 잔존 | `StateDb::purge_bot_data`로 메모리·FTS·스케줄·실행 이력·룸 멤버십·리스 삭제 및 대기/실행 핸드오프 `dead_mail` 전환 (`e972c6c`; `memory_forget_removes_core_and_archive_and_remove_bot_purges_db`) | **Fixed** |
 | **M3** | Medium | 마스킹기가 따옴표 PEM 및 `ENCRYPTION_KEY=`를 놓치고 `core_memory_budget_chars`, `task-management-overview`, `disk-utilization-reports`를 오탐 | 줄 내 임의 위치 PEM 매칭(따옴표·단일 줄 지원), `ENCRYPTION_KEY=` 및 일반 `*_KEY`/`*_SECRET`/`*_TOKEN` 할당 탐지, 접두어 매칭 전 단어 경계 검사 적용 (`e972c6c`; `redact_secrets_handles_quoted_pem_encryption_key_and_word_boundaries`) | **Fixed** |
 | **M4** | Medium | 시스템 프롬프트 argv 노출 및 `<group-room>` 문자 수 상한 부재 (13 × 90 KB 위험) | `--system-prompt-file`과 `0600` RAII 임시 파일로 전환(크기 제한 폴백 포함), `<group-room>`을 메시지 `16`개 및 `DEFAULT_ROOM_WINDOW_MAX_CHARS = 16384`(단일 메시지 4,096자 상한)로 제한 (`e972c6c`; `claude_cli_uses_private_0600_prompt_file_and_cleans_up`, `room_char_budget_and_turn_forgery_fence`) | **Fixed** (중단 시 임시 파일 정리는 `R2-L1`) |
@@ -156,6 +157,6 @@
 - **Rattle / AnTT 증명 실행 여부**: `rattle`/`antt` 컴파일러는 x86-64 Linux, AVX2, 32 GiB RAM, Bazel이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **실행하지 않았습니다**(`rattleCompilerExecuted: false`). 정적 패리티 검증(`node scripts/check-rattle-parity.mjs`)과 Rust 미러 런타임 테스트(`cargo test --workspace`, `jeo-bot policy verify`)만 통과한 상태입니다.
 - **목 서버 테스트 vs 외부 실제 Discord/Slack API 전달**: Round 3 및 Pass 2c 검증은 로컬 루프백 목 HTTP 서버(및 외부 전송 없는 라이브 `claude-cli` 턴)를 대상으로 수행했으며 실제 외부 Discord/Slack 서버로는 요청을 보내지 않았습니다.
 - **갑작스러운 서버 종료 (`R3-L3`)**: `200` ACK 이후 백그라운드 턴이 실행 중인 상태에서 `jeo-bot serve`가 중단되면 해당 턴은 유실되며 `channel_events` 기록이 남아 재시작 후 동일 이벤트 재전송은 중복으로 처리됩니다.
-- **릴리스 드리프트 (`M1`)**: 현재 배포된 `v0.1.0` 태그 및 npm 패키지(`43bf048`)는 `f7766c5`..Pass 2c 이전 커밋입니다. 버전 범프, 태그 생성 및 `npm publish`는 소유자 명시 승인 이후 진행합니다.
+- **릴리스 드리프트 (`M1`) — `v0.2.0`에서 종결 (Closed in `v0.2.0`)**: `v0.2.0` 릴리스(`release/v0.2.0`, 태그 `v0.2.0`, 4-OS GitHub Release 바이너리, npm `jeo-bot@0.2.0` 라이브 배포)로 기존 `v0.1.0`(`43bf048`) 드리프트를 해소했습니다.
 - **외부 오케스트레이터 완전 분리**: `652910d` 기준으로 `jeo-bot`은 외부 오케스트레이터 백엔드 결합이 없습니다(`orch backends`는 `tmux`와 `headless`만 제공, `import --source <dir>`는 범용 이식형 가져오기).
 - **Zero-`unsafe` 타임아웃 정책 (`L4`)**: 9개 전체 크레이트의 `#![forbid(unsafe_code)]`를 지키기 위해 원시 libc `killpg` 대신 직접 자식 종료·회수와 500 ms 파이프 드레인 상한을 사용합니다.
