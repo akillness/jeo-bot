@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   build-binaries:
@@ -86,7 +87,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Setup Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -104,7 +105,7 @@ jobs:
           fi
 
       - name: Upgrade npm for Trusted Publishing
-        run: npm install -g npm@11.6.2 && npm --version
+        run: npm install -g npm@latest && npm --version
 
       - name: Verify package, parity, and tests
         run: |
@@ -153,5 +154,14 @@ jobs:
         run: npm publish --dry-run --access public --registry https://registry.npmjs.org/
 
       - name: Publish to npm
+        id: publish
         if: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && steps.check_published.outputs.already_published != 'true' }}
-        run: npm publish --access public --registry https://registry.npmjs.org/ --provenance
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --access public --registry https://registry.npmjs.org/ --provenance
+
+      - name: Explain npm permission failures
+        if: ${{ failure() && steps.publish.outcome == 'failure' }}
+        run: |
+          echo "::error title=npm publish was rejected::An E404/E403 here usually means npmjs.com has no matching Trusted Publisher for this workflow. On npmjs.com open package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions and verify owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank. No NPM_TOKEN secret is used by this workflow."
+          exit 1
