@@ -32,6 +32,7 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_RATE_BUCKETS: usize = 1024;
 pub const MAX_CONNS: usize = 32;
+pub const MAX_PROXY_CONNS: usize = 16;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
@@ -414,6 +415,7 @@ impl Drop for ChannelWorkerPool {
 struct RuntimeIngressConfig {
     read_deadline: Duration,
     drain_deadline: Duration,
+    max_proxy_conns: usize,
     #[cfg(test)]
     discord_api_base: Option<String>,
     #[cfg(test)]
@@ -439,6 +441,7 @@ impl Default for RuntimeIngressConfig {
         Self {
             read_deadline: Duration::from_secs(REQUEST_READ_DEADLINE_SECS),
             drain_deadline: Duration::from_secs(DRAIN_REJECT_DEADLINE_SECS),
+            max_proxy_conns: MAX_PROXY_CONNS,
             #[cfg(test)]
             discord_api_base: None,
             #[cfg(test)]
@@ -576,6 +579,7 @@ fn serve_with_runtime(
     let runtime = Arc::new(runtime);
     let token = Arc::new(token);
     let active = Arc::new(Mutex::new(0usize));
+    let active_proxy = Arc::new(Mutex::new(0usize));
     let mut handled = 0usize;
     let mut conn_handles = Vec::new();
 
@@ -605,6 +609,7 @@ fn serve_with_runtime(
         let limiters_c = Arc::clone(&limiters);
         let pool_c = Arc::clone(&pool);
         let runtime_c = Arc::clone(&runtime);
+        let active_proxy_c = Arc::clone(&active_proxy);
         let guard = ActiveConnGuard::new(Arc::clone(&active));
 
         let handle = thread::spawn(move || {
@@ -615,6 +620,7 @@ fn serve_with_runtime(
                 &limiters_c,
                 &pool_c,
                 &runtime_c,
+                &active_proxy_c,
                 guard,
             );
         });
@@ -676,6 +682,16 @@ fn read_exact_with_deadline<R: Read>(
     reader.read_exact(buf)
 }
 
+fn try_acquire_proxy_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
+    let mut count = counter.lock().unwrap_or_else(|e| e.into_inner());
+    if *count >= cap {
+        return None;
+    }
+    *count += 1;
+    Some(ActiveConnGuard::new(Arc::clone(counter)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     home: &BotHome,
     stream: TcpStream,
@@ -683,6 +699,7 @@ fn handle_connection(
     limiters: &RateLimiters,
     pool: &ChannelWorkerPool,
     runtime: &RuntimeIngressConfig,
+    active_proxy: &Arc<Mutex<usize>>,
     mut conn_guard: ActiveConnGuard,
 ) -> Result<(), std::io::Error> {
     let deadline = Instant::now() + runtime.read_deadline;
@@ -735,6 +752,13 @@ fn handle_connection(
     }
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let is_proxy_route = matches!(
+        (method, path),
+        ("POST", "/v1/chat/completions")
+            | ("POST", "/v1/messages")
+            | ("GET", "/v1/models")
+            | ("GET", "/v1/router/status")
+    );
 
     let mut headers = BTreeMap::new();
     let mut total_hdr = request_line.len();
@@ -823,21 +847,34 @@ fn handle_connection(
     }
 
     if duplicate_cl || duplicate_auth_or_host {
-        return write_http_json_and_close(
-            &stream,
-            400,
-            "Bad Request",
-            &json!({ "error": "duplicate_header" }),
-            None,
-            false,
-        );
+        let payload = if is_proxy_route {
+            proxy::proxy_error_payload(
+                path,
+                "invalid_request_error",
+                "duplicate_header",
+                "duplicate_header",
+            )
+        } else {
+            json!({ "error": "duplicate_header" })
+        };
+        return write_http_json_and_close(&stream, 400, "Bad Request", &payload, None, false);
     }
     if has_transfer_encoding {
+        let payload = if is_proxy_route {
+            proxy::proxy_error_payload(
+                path,
+                "invalid_request_error",
+                "transfer_encoding_not_supported",
+                "transfer_encoding_not_supported",
+            )
+        } else {
+            json!({ "error": "transfer_encoding_not_supported" })
+        };
         return write_http_json_reject_and_drain(
             &stream,
             501,
             "Not Implemented",
-            &json!({ "error": "transfer_encoding_not_supported" }),
+            &payload,
             &mut conn_guard,
             runtime.drain_deadline,
         );
@@ -857,14 +894,17 @@ fn handle_connection(
 
     // CSRF guard for authenticated endpoints (before reading body)
     if headers.contains_key("origin") {
-        return write_http_json_and_close(
-            &stream,
-            403,
-            "Forbidden",
-            &json!({ "error": "browser_origin_forbidden" }),
-            None,
-            false,
-        );
+        let payload = if is_proxy_route {
+            proxy::proxy_error_payload(
+                path,
+                "invalid_request_error",
+                "browser_origin_forbidden",
+                "browser_origin_forbidden",
+            )
+        } else {
+            json!({ "error": "browser_origin_forbidden" })
+        };
+        return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
     }
 
     // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
@@ -943,26 +983,36 @@ fn handle_connection(
 
     // OpenAI & Anthropic compatible proxy routes: accept Authorization: Bearer or x-api-key,
     // verified via constant-time ct_eq against `serve`'s token, NEVER forwarded upstream.
-    let is_proxy_route = matches!(
-        (method, path),
-        ("POST", "/v1/chat/completions")
-            | ("POST", "/v1/messages")
-            | ("GET", "/v1/models")
-            | ("GET", "/v1/router/status")
-    );
     if is_proxy_route {
         let Some(candidate_tok) = extract_proxy_token(&headers) else {
-            return respond_unauth_rate_limited(&stream, limiters, &peer_ip, "invalid_api_key");
+            return respond_proxy_unauth_rate_limited(
+                &stream,
+                path,
+                limiters,
+                &peer_ip,
+                "invalid_api_key",
+            );
         };
         if !constant_time_eq(candidate_tok.as_bytes(), token.as_bytes()) {
-            return respond_unauth_rate_limited(&stream, limiters, &peer_ip, "invalid_api_key");
+            return respond_proxy_unauth_rate_limited(
+                &stream,
+                path,
+                limiters,
+                &peer_ip,
+                "invalid_api_key",
+            );
         }
         if !limiters.allow_proxy(&peer_ip) {
             return write_http_json_and_close(
                 &stream,
                 429,
                 "Too Many Requests",
-                &json!({ "error": "rate_limited" }),
+                &proxy::proxy_error_payload(
+                    path,
+                    "rate_limit_error",
+                    "rate_limited",
+                    "rate_limited",
+                ),
                 Some(("Retry-After", "60")),
                 false,
             );
@@ -974,7 +1024,12 @@ fn handle_connection(
                     &stream,
                     400,
                     "Bad Request",
-                    &json!({ "error": "invalid_content_length" }),
+                    &proxy::proxy_error_payload(
+                        path,
+                        "invalid_request_error",
+                        "invalid_content_length",
+                        "invalid_content_length",
+                    ),
                     None,
                     false,
                 );
@@ -985,11 +1040,34 @@ fn handle_connection(
                 &stream,
                 413,
                 "Payload Too Large",
-                &json!({ "error": "proxy_request_body_too_large" }),
+                &proxy::proxy_error_payload(
+                    path,
+                    "invalid_request_error",
+                    "proxy_request_body_too_large",
+                    "proxy_request_body_too_large",
+                ),
                 &mut conn_guard,
                 runtime.drain_deadline,
             );
         }
+        // Bound concurrent proxy slots below MAX_CONNS so slow proxy calls never starve
+        // /healthz or signed Discord/Slack webhooks.
+        let Some(_proxy_guard) = try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns)
+        else {
+            return write_http_json_and_close(
+                &stream,
+                503,
+                "Service Unavailable",
+                &proxy::proxy_error_payload(
+                    path,
+                    "overloaded_error",
+                    "proxy_busy",
+                    "proxy concurrency limit reached",
+                ),
+                Some(("Retry-After", "5")),
+                false,
+            );
+        };
         let mut body = vec![0u8; content_len];
         if content_len > 0 {
             if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
@@ -998,7 +1076,12 @@ fn handle_connection(
                         &stream,
                         408,
                         "Request Timeout",
-                        &json!({ "error": "request_timeout" }),
+                        &proxy::proxy_error_payload(
+                            path,
+                            "timeout_error",
+                            "request_timeout",
+                            "request_timeout",
+                        ),
                         None,
                         false,
                     );
@@ -1292,6 +1375,33 @@ fn unix_now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn respond_proxy_unauth_rate_limited(
+    stream: &TcpStream,
+    path: &str,
+    limiters: &RateLimiters,
+    peer_ip: &str,
+    error_code: &str,
+) -> Result<(), std::io::Error> {
+    if !limiters.allow_unauth(peer_ip) {
+        return write_http_json_and_close(
+            stream,
+            429,
+            "Too Many Requests",
+            &proxy::proxy_error_payload(path, "rate_limit_error", "rate_limited", "rate_limited"),
+            Some(("Retry-After", "60")),
+            false,
+        );
+    }
+    write_http_json_and_close(
+        stream,
+        401,
+        "Unauthorized",
+        &proxy::proxy_error_payload(path, "authentication_error", error_code, error_code),
+        None,
+        false,
+    )
 }
 
 fn respond_unauth_rate_limited(

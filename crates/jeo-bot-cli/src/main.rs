@@ -1614,6 +1614,15 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     let router_profile = flag_value(args, "--profile")
         .map(|s| RouterProfile::from_str(&s))
         .transpose()?;
+    let model = flag_value(args, "--model");
+    if provider == Some(ProviderKind::Router)
+        && model.as_deref().is_some_and(|m| !m.trim().is_empty())
+    {
+        return Err(
+            "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass an explicit --provider <name> --model <model>"
+                .to_string(),
+        );
+    }
     let timeout_secs = flag_value(args, "--timeout-secs")
         .map(|s| {
             s.parse::<u64>()
@@ -1627,7 +1636,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     Ok(AskOptions {
         dry_run: has_flag(args, "--dry-run"),
         provider,
-        model: flag_value(args, "--model"),
+        model,
         mock_replies,
         claude_config_dir: flag_value(args, "--claude-config-dir"),
         timeout_secs,
@@ -1816,7 +1825,7 @@ COMMANDS:
   chat [--bot <slug>] [--live] [options]     Interactive Secretary REPL
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
-  setup [--non-interactive|--yes] [options]  Guided setup wizard for smart router, default bot, and proxy
+  setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, default bot, and proxy
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   create <slug|name> [--name <display>] [options] Create a bot persona (default: readonly)
   list [--json]                              List registered bots
@@ -1838,15 +1847,20 @@ COMMANDS:
     );
 }
 
-fn prompt_line(label: &str, default_val: &str) -> Result<String, String> {
+fn prompt_line_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    label: &str,
+    default_val: &str,
+) -> Result<String, String> {
     if default_val.is_empty() {
-        print!("{label}: ");
+        write!(writer, "{label}: ").map_err(|e| e.to_string())?;
     } else {
-        print!("{label} [{default_val}]: ");
+        write!(writer, "{label} [{default_val}]: ").map_err(|e| e.to_string())?;
     }
-    io::stdout().flush().map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
     let mut buf = String::new();
-    io::stdin().read_line(&mut buf).map_err(|e| e.to_string())?;
+    reader.read_line(&mut buf).map_err(|e| e.to_string())?;
     let trimmed = buf.trim();
     if trimmed.is_empty() {
         Ok(default_val.to_string())
@@ -1856,12 +1870,27 @@ fn prompt_line(label: &str, default_val: &str) -> Result<String, String> {
 }
 
 fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    handle_setup_io(orch, args, is_tty, &mut reader, &mut stdout)
+}
+
+fn handle_setup_io<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    args: &[String],
+    stdin_is_tty: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
     validate_flags(
         args,
         &[
             "--non-interactive",
             "--yes",
             "-y",
+            "--force",
             "--dry-run",
             "--json",
             "--skip-ollama-probe",
@@ -1875,11 +1904,20 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         ],
     )?;
     let dry_run = has_flag(args, "--dry-run");
+    let force = has_flag(args, "--force");
     let json_out = has_flag(args, "--json");
-    let non_interactive = has_flag(args, "--non-interactive")
-        || has_flag(args, "--yes")
-        || has_flag(args, "-y")
-        || !io::stdin().is_terminal();
+    let explicit_non_interactive =
+        has_flag(args, "--non-interactive") || has_flag(args, "--yes") || has_flag(args, "-y");
+    if !dry_run && !stdin_is_tty && !explicit_non_interactive {
+        return Err(
+            "setup requires an interactive TTY, or pass --yes / --non-interactive (use --dry-run to preview)"
+                .to_string(),
+        );
+    }
+    if !dry_run && !force && orch.home.router_config_path().exists() {
+        return Err("router.json already exists; pass --force to overwrite".to_string());
+    }
+    let non_interactive = explicit_non_interactive || !stdin_is_tty;
     let skip_ollama = has_flag(args, "--skip-ollama-probe");
     let claude_cfg = flag_value(args, "--claude-config-dir");
 
@@ -1912,26 +1950,39 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
-        println!("jeo-bot v{VERSION} guided setup (env-var-only secrets; values never printed)");
-        println!(
+        writeln!(
+            writer,
+            "jeo-bot v{VERSION} guided setup (env-var-only secrets; values never printed)"
+        )
+        .map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
             "  Claude CLI: available={} logged_in={}",
             detection.claude_cli.available, detection.claude_cli.logged_in
-        );
+        )
+        .map_err(|e| e.to_string())?;
         for (k, v) in &detection.env_keys_present {
-            println!("  Env {k}: {}", if *v { "set" } else { "missing" });
+            writeln!(writer, "  Env {k}: {}", if *v { "set" } else { "missing" })
+                .map_err(|e| e.to_string())?;
         }
-        println!(
+        writeln!(
+            writer,
             "  Ollama: host_env={} reachable={}",
             detection.ollama_host_env_set, detection.ollama_reachable
-        );
-        let strat_in = prompt_line(
+        )
+        .map_err(|e| e.to_string())?;
+        let strat_in = prompt_line_io(
+            reader,
+            writer,
             "Routing strategy (task_auto|priority|cost|local_first)",
             strategy.as_str(),
         )?;
         strategy = RoutingStrategy::from_str(&strat_in)?;
 
         let prov_default = providers.join(",");
-        let prov_in = prompt_line(
+        let prov_in = prompt_line_io(
+            reader,
+            writer,
             "Primary/fallback providers (comma-separated)",
             &prov_default,
         )?;
@@ -1941,11 +1992,11 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             .filter(|p| !p.is_empty())
             .collect();
 
-        let bot_default = default_bot
-            .clone()
-            .unwrap_or_else(|| "secretary".to_string());
-        let bot_in = prompt_line(
-            "Create default router-backed bot slug (leave blank to skip)",
+        let bot_default = default_bot.clone().unwrap_or_default();
+        let bot_in = prompt_line_io(
+            reader,
+            writer,
+            "Create default router-backed bot slug (e.g. secretary, leave blank to skip)",
             &bot_default,
         )?;
         default_bot = if bot_in.trim().is_empty() {
@@ -1954,27 +2005,38 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Some(bot_in.trim().to_string())
         };
 
-        let ch_kind_in = prompt_line(
+        let ch_kind_in = prompt_line_io(
+            reader,
+            writer,
             "Optional channel binding (discord|slack, leave blank to skip)",
             "",
         )?;
         if !ch_kind_in.trim().is_empty() {
             let kind = ChannelKind::from_str(&ch_kind_in)?;
-            let ch_name = prompt_line(
+            let ch_name = prompt_line_io(
+                reader,
+                writer,
                 "Channel name",
                 match kind {
                     ChannelKind::Discord => "ops-discord",
                     ChannelKind::Slack => "ops-slack",
                 },
             )?;
-            let webhook_env = prompt_line(
+            let webhook_env = prompt_line_io(
+                reader,
+                writer,
                 "Webhook env var name (NOT the secret URL)",
                 match kind {
                     ChannelKind::Discord => "DISCORD_WEBHOOK_URL",
                     ChannelKind::Slack => "SLACK_WEBHOOK_URL",
                 },
             )?;
-            channel_to_bind = Some((ch_name, kind, webhook_env, bot_default));
+            let bind_bot = if let Some(ref b) = default_bot {
+                b.clone()
+            } else {
+                prompt_line_io(reader, writer, "Bot slug for channel binding", "secretary")?
+            };
+            channel_to_bind = Some((ch_name, kind, webhook_env, bind_bot));
         }
     }
 
@@ -1984,7 +2046,8 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 
     if dry_run {
         if json_out {
-            println!(
+            writeln!(
+                writer,
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
@@ -1995,12 +2058,16 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "router_path": orch.home.router_config_path().to_string_lossy(),
                 }))
                 .unwrap()
-            );
+            )
+            .map_err(|e| e.to_string())?;
         } else {
-            println!("Setup dry-run (no files created):");
-            println!("  Home:      {}", orch.home.root.display());
-            println!("  Strategy:  {}", planned_cfg.strategy.as_str());
-            println!(
+            writeln!(writer, "Setup dry-run (no files created):").map_err(|e| e.to_string())?;
+            writeln!(writer, "  Home:      {}", orch.home.root.display())
+                .map_err(|e| e.to_string())?;
+            writeln!(writer, "  Strategy:  {}", planned_cfg.strategy.as_str())
+                .map_err(|e| e.to_string())?;
+            writeln!(
+                writer,
                 "  Routes:    {}",
                 planned_cfg
                     .routes
@@ -2008,50 +2075,60 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     .map(|r| format!("{}/{}", r.provider, r.model))
                     .collect::<Vec<_>>()
                     .join(" -> ")
-            );
+            )
+            .map_err(|e| e.to_string())?;
             if let Some(ref b) = default_bot {
-                println!("  Bot:       {b} (provider=router)");
+                writeln!(writer, "  Bot:       {b} (provider=router)")
+                    .map_err(|e| e.to_string())?;
             }
         }
         return Ok(());
     }
 
-    orch.init().map_err(|e| e.to_string())?;
     let saved_cfg = orch
-        .home
-        .save_router_config(&planned_cfg)
+        .router_init(strategy, &providers, force)
         .map_err(|e| e.to_string())?;
 
-    let mut created_bot: Option<String> = None;
+    let mut bot_summary: Option<(String, String, bool)> = None;
     if let Some(ref slug) = default_bot {
-        if orch.show_bot(slug).is_err() {
-            let bot = orch
-                .create_bot(CreateBotParams {
-                    name: slug.clone(),
-                    slug: Some(slug.clone()),
-                    description: Some("Default smart-router secretary bot".to_string()),
-                    access_mode: AccessMode::Readonly,
-                    workspace,
-                    model: None,
-                    provider: Some("router".to_string()),
-                    thinking: None,
-                    template_id: Some("secretary".to_string()),
-                    soul: None,
-                    tools_allow: None,
-                    skills_allow: None,
-                    skills_dirs: None,
-                    allow_mcp_in_readonly: false,
-                })
-                .map_err(|e| e.to_string())?;
-            created_bot = Some(bot.slug);
-        } else {
-            created_bot = Some(slug.clone());
+        match orch.show_bot(slug) {
+            Ok(existing) => {
+                let prov = existing
+                    .provider
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string());
+                bot_summary = Some((existing.slug, prov, false));
+            }
+            Err(_) => {
+                let bot = orch
+                    .create_bot(CreateBotParams {
+                        name: slug.clone(),
+                        slug: Some(slug.clone()),
+                        description: Some("Default smart-router secretary bot".to_string()),
+                        access_mode: AccessMode::Readonly,
+                        workspace,
+                        model: None,
+                        provider: Some("router".to_string()),
+                        thinking: None,
+                        template_id: Some("secretary".to_string()),
+                        soul: None,
+                        tools_allow: None,
+                        skills_allow: None,
+                        skills_dirs: None,
+                        allow_mcp_in_readonly: false,
+                    })
+                    .map_err(|e| e.to_string())?;
+                bot_summary = Some((bot.slug, "router".to_string(), true));
+            }
         }
     }
 
     let mut bound_channel: Option<String> = None;
     if let Some((ch_name, kind, webhook_env, fallback_bot)) = channel_to_bind {
-        let target_bot = created_bot.clone().unwrap_or(fallback_bot);
+        let target_bot = bot_summary
+            .as_ref()
+            .map(|(s, _, _)| s.clone())
+            .unwrap_or(fallback_bot);
         if orch.show_bot(&target_bot).is_ok() {
             let summary = orch
                 .channel_add(AddChannelParams {
@@ -2073,8 +2150,13 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
     }
 
+    let default_bot_slug = bot_summary.as_ref().map(|(s, _, _)| s.as_str());
+    let default_bot_provider = bot_summary.as_ref().map(|(_, p, _)| p.as_str());
+    let default_bot_created = bot_summary.as_ref().map(|(_, _, c)| *c);
+
     if json_out {
-        println!(
+        writeln!(
+            writer,
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
@@ -2082,34 +2164,58 @@ fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 "home": orch.home.root.to_string_lossy(),
                 "router_path": orch.home.router_config_path().to_string_lossy(),
                 "router_config": saved_cfg,
-                "default_bot": created_bot,
+                "default_bot": default_bot_slug,
+                "default_bot_provider": default_bot_provider,
+                "default_bot_created": default_bot_created,
                 "bound_channel": bound_channel,
                 "detection": detection,
             }))
             .unwrap()
-        );
+        )
+        .map_err(|e| e.to_string())?;
     } else {
-        println!("Setup complete!");
-        println!(
+        writeln!(writer, "Setup complete!").map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
             "  Saved router config (0600): {}",
             orch.home.router_config_path().display()
-        );
-        if let Some(ref b) = created_bot {
-            println!("  Default bot ready: {b} (provider=router)");
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some((ref slug, ref prov, created)) = bot_summary {
+            if created {
+                writeln!(writer, "  Default bot created: {slug} (provider={prov})")
+                    .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(writer, "  Existing bot kept: {slug} (provider={prov})")
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if let Some(ref c) = bound_channel {
-            println!("  Channel bound: {c}");
+            writeln!(writer, "  Channel bound: {c}").map_err(|e| e.to_string())?;
         }
-        println!("\nNext steps:");
-        let ask_target = created_bot.as_deref().unwrap_or("secretary");
-        println!(
+        writeln!(writer, "\nNext steps:").map_err(|e| e.to_string())?;
+        let ask_target = default_bot_slug.unwrap_or("secretary");
+        writeln!(
+            writer,
             "  jeo-bot ask {ask_target} \"Summarize today's tasks\" --provider router --profile coding --dry-run"
-        );
-        println!("  jeo-bot serve --host 127.0.0.1 --port 7878");
-        println!("  export OPENAI_BASE_URL=http://127.0.0.1:7878/v1");
-        println!("  export OPENAI_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\"");
-        println!("  export ANTHROPIC_BASE_URL=http://127.0.0.1:7878");
-        println!("  export ANTHROPIC_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\"");
+        )
+        .map_err(|e| e.to_string())?;
+        writeln!(writer, "  jeo-bot serve --host 127.0.0.1 --port 7878")
+            .map_err(|e| e.to_string())?;
+        writeln!(writer, "  export OPENAI_BASE_URL=http://127.0.0.1:7878/v1")
+            .map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
+            "  export OPENAI_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\""
+        )
+        .map_err(|e| e.to_string())?;
+        writeln!(writer, "  export ANTHROPIC_BASE_URL=http://127.0.0.1:7878")
+            .map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
+            "  export ANTHROPIC_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\""
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -2426,5 +2532,170 @@ mod tests {
                 "unexpected error for {case:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ask_rejects_model_with_router_provider() {
+        let args: Vec<String> = ["--provider", "router", "--model", "opus"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let err = parse_ask_options(&args).unwrap_err();
+        assert!(err.contains("--profile"), "{err}");
+    }
+
+    #[test]
+    fn setup_requires_yes_on_non_tty_and_force_on_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-setup-l5-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        let ws_s = ws.to_string_lossy().to_string();
+
+        // Non-TTY without --yes / --non-interactive fails closed
+        let args_no_yes: Vec<String> = ["--skip-ollama-probe", "--providers", "openai"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut out = Vec::new();
+        let err = handle_setup_io(
+            &orch,
+            &args_no_yes,
+            false,
+            &mut io::Cursor::new(""),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+        assert!(!home.router_config_path().exists());
+
+        // First apply succeeds
+        let args_yes: Vec<String> = [
+            "--yes",
+            "--skip-ollama-probe",
+            "--providers",
+            "openai",
+            "--workspace",
+            &ws_s,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        out.clear();
+        handle_setup_io(&orch, &args_yes, false, &mut io::Cursor::new(""), &mut out).unwrap();
+        assert!(home.router_config_path().exists());
+
+        // Overwrite without --force fails
+        out.clear();
+        let err_ow = handle_setup_io(&orch, &args_yes, false, &mut io::Cursor::new(""), &mut out)
+            .unwrap_err();
+        assert!(err_ow.contains("--force"), "{err_ow}");
+
+        // Overwrite with --force succeeds
+        let mut args_force = args_yes;
+        args_force.push("--force".to_string());
+        out.clear();
+        handle_setup_io(
+            &orch,
+            &args_force,
+            false,
+            &mut io::Cursor::new(""),
+            &mut out,
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_interactive_blank_skips_bot_and_reports_existing_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-setup-l6-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home);
+        let ws_s = ws.to_string_lossy().to_string();
+
+        // Interactive answers: default strategy, default providers, blank bot (skip!), blank channel (skip!)
+        let args: Vec<String> = [
+            "--skip-ollama-probe",
+            "--providers",
+            "openai",
+            "--workspace",
+            &ws_s,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let mut out = Vec::new();
+        handle_setup_io(
+            &orch,
+            &args,
+            true,
+            &mut io::Cursor::new("\n\n\n\n"),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            orch.list_bots().unwrap().is_empty(),
+            "blank bot slug must skip default bot creation"
+        );
+
+        // Pre-existing openai bot reported accurately as provider=openai (not provider=router)
+        orch.create_bot(CreateBotParams {
+            name: "secretary".into(),
+            slug: Some("secretary".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("openai".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let args_existing: Vec<String> = [
+            "--yes",
+            "--force",
+            "--skip-ollama-probe",
+            "--providers",
+            "openai",
+            "--default-bot",
+            "secretary",
+            "--workspace",
+            &ws_s,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        out.clear();
+        handle_setup_io(
+            &orch,
+            &args_existing,
+            false,
+            &mut io::Cursor::new(""),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("provider=openai"), "{text}");
+        assert!(
+            !text.contains("Existing bot kept: secretary (provider=router)"),
+            "{text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

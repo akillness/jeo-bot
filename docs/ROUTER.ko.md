@@ -8,12 +8,12 @@
 
 ```mermaid
 flowchart TD
-    Clients["CLI / 룸 / 스케줄러 / 채널 / OpenAI & Anthropic SDK / Claude Code"] --> Entry["ask|room|schedule|channel 또는 /v1/chat/completions /v1/messages"]
-    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + 레이트 리밋 + 1 MiB 제한"]
+    Clients["CLI / 룸 / 스케줄러 / 채널 / OpenAI & Anthropic SDK (텍스트 채팅)"] --> Entry["ask|room|schedule|channel 또는 /v1/chat/completions /v1/messages"]
+    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + 레이트 리밋 + 1 MiB + 프록시 16슬롯 제한"]
     Auth --> Classify["Zero-LLM 작업 분류기 (Fast | Balanced | Coding | Reasoning)"]
     Classify --> Rank["전략 정렬기 (task_auto | priority | cost | local_first)"]
     Rank --> CB["서킷 브레이커 (router_health, threshold=3, cooldown=60s)"]
-    CB --> Chain["폴백 체인 (max_fallback_hops=5, 데드라인 예산)"]
+    CB --> Chain["폴백 체인 (max_fallback_hops=5, 기본 120s + 홉별 예산)"]
     Chain --> P1["claude-cli / anthropic"]
     Chain --> P2["openai / gemini / openrouter"]
     Chain --> P3["ollama (루프백 전용)"]
@@ -49,6 +49,8 @@ jeo-bot setup
 5. 원자적 `0600` `$JEO_BOT_HOME/router.json` 저장 및 즉시 실행 가능한 `ask` / `serve` 예제 출력
 
 ### 비대화형 및 읽기 전용 드라이런
+
+> 참고: `jeo-bot setup`은 stdin이 TTY가 아닐 때 `--yes` / `--non-interactive`(또는 미리보기용 `--dry-run`)를 요구하며, 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다.
 
 ```bash
 # 파일 생성 없이 탐지 결과 및 예정 설정만 확인
@@ -91,15 +93,17 @@ jeo-bot ask secretary "파서를 리팩토링해줘" --provider router --profile
 jeo-bot doctor --json   # router_configured 및 router_available_routes 포함
 ```
 
+> 참고: `--model`은 `--provider router`와 함께 사용할 수 없습니다. `--profile <default|fast|coding|reasoning|cheap|local>`을 선택하거나 명시적 `--provider <name> --model <model>`을 사용하세요. `claude-cli` 어댑터는 `max_tokens` 및 `temperature`를 무시합니다.
+
 `--json` 응답에는 시크릿이 없는 `router_trace`(`selected_provider`, `selected_model`, `profile`, `task_kind`, `strategy`, `fallback_attempts`, `fallback_used`, `latency_ms`, `attempts`)가 포함됩니다.
 
 ## 자동 폴백 및 서킷 브레이커 동작
 
-- **자동 전환 대상**: HTTP `429`, `408`, `500`, `502`, `503`, `504`, `529`, `401`, `403`, 타임아웃, 전송/연결 오류, CLI rate-limit/overloaded/auth 오류.
+- **자동 전환 대상**: HTTP `429`, `408`, `402`, `404`, `500`, `502`, `503`, `504`, `529`, `401`, `403`, 타임아웃, 전송/연결 오류, Claude CLI 한도/결제/API/연결 오류(`You've hit your limit`, `usage limit reached`, `5-hour limit`, `Credit balance is too low`, `quota exceeded`, `insufficient_quota`, `API Error: 500/502/503/504/529`, `internal server error`, `overloaded`, `Connection error`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `fetch failed`, rate-limit, auth 오류). 오류 분류는 시크릿 마스킹 **전에** 수행되어 API 키가 포함된 제한 메시지도 안전하게 폴백됩니다.
 - **결정론적 `400` 오류**: 무조건 재시도하지 않습니다. 컨텍스트/토큰 초과 오류이면서 뒤에 더 큰 `max_context_tokens`를 가진 라우트가 있을 때만 상위 컨텍스트 라우트로 전환합니다.
-- **서킷 브레이커**: 연속 `3`회(`ROUTER_CIRCUIT_BREAKER_THRESHOLD`) 실패 시 `cooldown_secs`(기본 `60`초) 동안 건너뛰며, 모든 가용 라우트가 쿨다운 상태일 때만 만료 시각이 가장 빠른 라우트로 폴백합니다. 1회 성공 시 연속 실패와 쿨다운이 즉시 해제됩니다.
-- **데드라인 예산**: 전체 남은 제한 시간을 각 폴백 시도에 전달하며 최대 `MAX_ROUTER_FALLBACK_HOPS`(`5`)회까지만 시도합니다.
-- **저장소**: `router_health`와 메타데이터 전용 `router_audit`(프롬프트 본문 및 평문 시크릿 제외)를 `PRAGMA secure_delete = ON` + `BEGIN IMMEDIATE` 트랜잭션으로 갱신합니다.
+- **서킷 브레이커**: 연속 `3`회(`ROUTER_CIRCUIT_BREAKER_THRESHOLD`) 실패 시 `cooldown_secs`(기본 `60`초) 동안 건너뛰며, 모든 가용 라우트가 쿨다운 상태일 때만 만료 시각이 가장 빠른 라우트로 폴백합니다. 1회 성공 시 연속 실패와 쿨다운이 즉시 해제됩니다. 명시적 `<provider>/<model>` 프록시 호출도 비활성 라우트 차단, 쿨다운 확인, `router_health`/`router_audit` 기록을 동일하게 적용합니다.
+- **기본 타임아웃 및 홉별 데드라인 예산**: 전체 타임아웃 기본값은 **`120초`**(`claude-cli` 기본값과 동일)이며 `router.json`의 `default_timeout_secs`, 환경 변수 `JEO_BOT_ROUTER_TIMEOUT_SECS`, 명시적 `--timeout-secs` 순으로 재정의할 수 있습니다. 남은 후보 홉이 2개 이상이면 마지막이 아닌 홉마다 남은 시간의 50%(최소 `250 ms`)로 제한하여 첫 요청에서도 응답 없는 기본 라우트가 폴백을 굶기지 않도록 하며 최대 `MAX_ROUTER_FALLBACK_HOPS`(`5`)회까지만 시도합니다.
+- **저장소**: `router_health`와 메타데이터 전용 `router_audit`(프롬프트 본문 및 평문 시크릿 제외)를 `PRAGMA secure_delete = ON` + `BEGIN IMMEDIATE` 트랜잭션으로 갱신합니다. `router.json` 변경(`setup`, `router init|add|remove`)은 `router-config` 리스로 직렬화됩니다.
 
 ## 보안 모델
 
@@ -108,7 +112,9 @@ jeo-bot doctor --json   # router_configured 및 router_available_routes 포함
 - **프록시 인증 격리**: `Authorization: Bearer <token>` 또는 `x-api-key: <token>`을 상수 시간(`ct_eq`)으로 검증하며, 두 헤더가 불일치하면 `401`로 차단합니다. 프록시 토큰은 업스트림으로 **절대** 전달되지 않습니다.
 - **오류 마스킹**: 모든 오류 응답과 감사 로그는 `env_filter::redact_secrets`를 거칩니다.
 
-## OpenAI & Anthropic 호환 프록시 (`jeo-bot serve`)
+## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jeo-bot serve`)
+
+> **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 프록시 호출이 `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 프록시 요청은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 `503`을 반환합니다.
 
 ```bash
 jeo-bot serve --host 127.0.0.1 --port 7878
@@ -153,7 +159,7 @@ curl -N http://127.0.0.1:7878/v1/messages \
   -d '{"model":"router","stream":true,"messages":[{"role":"user","content":"핑"}]}'
 ```
 
-### OpenAI SDK / Anthropic SDK / Claude Code
+### OpenAI SDK / Anthropic SDK (텍스트 전용 채팅)
 
 ```js
 import OpenAI from "openai";
@@ -176,8 +182,4 @@ msg = client.messages.create(
 print(msg.content[0].text)
 ```
 
-```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:7878"
-export ANTHROPIC_API_KEY="$(cat ~/.jeo-bot/daemon.token)"
-claude --model router:coding
-```
+> `tools` 기반 파일 읽기/수정 등 도구 호출형 코딩 에이전트 워크플로는 이 텍스트 전용 프록시에서 지원하지 않으며 HTTP `400`(`unsupported_feature`)으로 거부됩니다. 도구 호출이 필요한 작업은 `jeo-bot`을 직접 사용하거나 도구 지원 엔드포인트를 사용하세요.

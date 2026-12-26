@@ -9,7 +9,8 @@
 
 use crate::RuntimeIngressConfig;
 use jeo_bot_ai::{
-    default_route_for_provider, ChatMessage, ChatRequest, ChatResponse, SmartRouterProvider,
+    default_route_for_provider, resolve_router_timeout_secs, AiError, ChatMessage, ChatRequest,
+    ChatResponse, SmartRouterProvider,
 };
 use jeo_bot_bots::{
     assemble_secretary_prompt_with_budget, estimate_tokens, BotOrchestrator, PromptAssemblyContext,
@@ -33,6 +34,47 @@ enum ProxyTarget {
     Explicit { provider: String, model: String },
 }
 
+pub(crate) fn proxy_error_payload(path: &str, err_type: &str, code: &str, message: &str) -> Value {
+    if path == "/v1/messages" {
+        json!({
+            "type": "error",
+            "error": {
+                "type": err_type,
+                "message": message,
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "code": code,
+            }
+        })
+    }
+}
+
+struct ProxyInputError {
+    code: &'static str,
+    message: String,
+}
+
+impl ProxyInputError {
+    fn invalid(msg: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_request",
+            message: msg.into(),
+        }
+    }
+
+    fn unsupported(msg: impl Into<String>) -> Self {
+        Self {
+            code: "unsupported_feature",
+            message: msg.into(),
+        }
+    }
+}
+
 pub(crate) fn handle_proxy_request(
     home: &BotHome,
     runtime: &RuntimeIngressConfig,
@@ -50,7 +92,7 @@ pub(crate) fn handle_proxy_request(
             stream,
             404,
             "Not Found",
-            &json!({ "error": { "message": "not_found", "type": "invalid_request_error" } }),
+            &proxy_error_payload(path, "invalid_request_error", "not_found", "not_found"),
             &[],
         ),
     }
@@ -127,51 +169,128 @@ fn parse_proxy_model_target(
     ))
 }
 
-fn extract_content_text(value: &Value) -> Result<String, String> {
-    match value {
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(blocks) => {
-            let mut parts = Vec::new();
-            for block in blocks {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                } else if let Some(s) = block.as_str() {
-                    parts.push(s.to_string());
-                }
+fn reject_unsupported_tool_fields(parsed: &Value) -> Result<(), ProxyInputError> {
+    for key in ["tools", "functions"] {
+        if let Some(val) = parsed.get(key) {
+            if !val.is_null() && val.as_array().is_none_or(|a| !a.is_empty()) {
+                return Err(ProxyInputError::unsupported(format!(
+                    "unsupported_feature: '{key}' is not supported by this text-only proxy"
+                )));
             }
-            Ok(parts.join("\n"))
         }
-        _ => Err("message content must be a string or array of text blocks".to_string()),
+    }
+    for key in ["tool_choice", "function_call"] {
+        if let Some(val) = parsed.get(key) {
+            if !val.is_null() && val.as_str() != Some("none") {
+                return Err(ProxyInputError::unsupported(format!(
+                    "unsupported_feature: '{key}' is not supported by this text-only proxy"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_block_type_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "non-text".to_string()
+    } else {
+        cleaned
     }
 }
 
-fn parse_messages_array(raw: Option<&Value>) -> Result<(Vec<String>, Vec<ChatMessage>), String> {
+fn extract_content_text(value: &Value) -> Result<String, ProxyInputError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => {
+            let mut parts = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                let Some(obj) = block.as_object() else {
+                    return Err(ProxyInputError::unsupported(
+                        "unsupported_feature: only text content blocks are supported by this text-only proxy",
+                    ));
+                };
+                let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if btype != "text" {
+                    let label = sanitize_block_type_label(btype);
+                    return Err(ProxyInputError::unsupported(format!(
+                        "unsupported_feature: content block type '{label}' is not supported by this text-only proxy"
+                    )));
+                }
+                let Some(text) = obj.get("text").and_then(Value::as_str) else {
+                    return Err(ProxyInputError::invalid(
+                        "text content block must include a string 'text' field",
+                    ));
+                };
+                parts.push(text.to_string());
+            }
+            Ok(parts.join("\n"))
+        }
+        _ => Err(ProxyInputError::invalid(
+            "message content must be a string or array of text blocks",
+        )),
+    }
+}
+
+fn parse_messages_array(
+    raw: Option<&Value>,
+    allow_developer_role: bool,
+) -> Result<(Vec<String>, Vec<ChatMessage>), ProxyInputError> {
     let Some(arr) = raw.and_then(Value::as_array) else {
-        return Err("missing 'messages' array".to_string());
+        return Err(ProxyInputError::invalid("missing 'messages' array"));
     };
     if arr.is_empty() {
-        return Err("'messages' must not be empty".to_string());
+        return Err(ProxyInputError::invalid("'messages' must not be empty"));
     }
     if arr.len() > MAX_PROXY_MESSAGES as usize {
-        return Err(format!(
+        return Err(ProxyInputError::invalid(format!(
             "'messages' exceeds limit of {MAX_PROXY_MESSAGES} entries"
-        ));
+        )));
     }
     let mut system_parts = Vec::new();
     let mut chat_msgs = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(role_raw) = item.get("role").and_then(Value::as_str) else {
-            return Err("each message must have a string 'role'".to_string());
+            return Err(ProxyInputError::invalid(
+                "each message must have a string 'role'",
+            ));
         };
         let role = role_raw.trim().to_ascii_lowercase();
-        if !matches!(role.as_str(), "system" | "user" | "assistant") {
-            return Err(format!("unsupported message role '{role}'"));
+        if matches!(role.as_str(), "tool" | "function") {
+            return Err(ProxyInputError::unsupported(
+                "unsupported_feature: tool/function message roles are not supported by this text-only proxy",
+            ));
+        }
+        let is_system_role = role == "system" || (allow_developer_role && role == "developer");
+        if !is_system_role && !matches!(role.as_str(), "user" | "assistant") {
+            return Err(ProxyInputError::invalid(format!(
+                "unsupported message role '{role}'"
+            )));
+        }
+        if let Some(tc) = item.get("tool_calls") {
+            if !tc.is_null() && tc.as_array().is_none_or(|a| !a.is_empty()) {
+                return Err(ProxyInputError::unsupported(
+                    "unsupported_feature: 'tool_calls' is not supported by this text-only proxy",
+                ));
+            }
+        }
+        if let Some(fc) = item.get("function_call") {
+            if !fc.is_null() {
+                return Err(ProxyInputError::unsupported(
+                    "unsupported_feature: 'function_call' is not supported by this text-only proxy",
+                ));
+            }
         }
         let content_val = item
             .get("content")
-            .ok_or_else(|| "each message must have 'content'".to_string())?;
+            .ok_or_else(|| ProxyInputError::invalid("each message must have 'content'"))?;
         let text = extract_content_text(content_val)?;
-        if role == "system" {
+        if is_system_role {
             if !text.trim().is_empty() {
                 system_parts.push(text);
             }
@@ -183,7 +302,9 @@ fn parse_messages_array(raw: Option<&Value>) -> Result<(Vec<String>, Vec<ChatMes
         }
     }
     if chat_msgs.is_empty() {
-        return Err("'messages' must contain at least one user or assistant message".to_string());
+        return Err(ProxyInputError::invalid(
+            "'messages' must contain at least one user or assistant message",
+        ));
     }
     Ok((system_parts, chat_msgs))
 }
@@ -248,7 +369,7 @@ fn execute_proxy_target(
     home: &BotHome,
     runtime: &RuntimeIngressConfig,
     input: ProxyExecutionInput<'_>,
-) -> Result<ProxyExecutionOutput, (u16, &'static str, String)> {
+) -> Result<ProxyExecutionOutput, (u16, &'static str, &'static str, &'static str, String)> {
     let ProxyExecutionInput {
         target,
         router_cfg,
@@ -285,17 +406,35 @@ fn execute_proxy_target(
                 temperature,
                 router_profile: Some(*profile),
             };
-            let (r, _decision) = router
-                .complete(&req)
-                .map_err(|e| (502, "Bad Gateway", redact_secrets(&e.to_string()).text))?;
+            let (r, _decision) = router.complete(&req).map_err(|e| {
+                (
+                    502,
+                    "Bad Gateway",
+                    "api_error",
+                    "upstream_error",
+                    redact_secrets(&e.to_string()).text,
+                )
+            })?;
             r
         }
         ProxyTarget::Bot(slug) => {
-            let bot = home
-                .load_bot(slug)
-                .map_err(|e| (404, "Not Found", redact_secrets(&e.to_string()).text))?;
+            let bot = home.load_bot(slug).map_err(|e| {
+                (
+                    404,
+                    "Not Found",
+                    "invalid_request_error",
+                    "bot_not_found",
+                    redact_secrets(&e.to_string()).text,
+                )
+            })?;
             if bot.paused {
-                return Err((409, "Conflict", format!("bot '{slug}' is paused")));
+                return Err((
+                    409,
+                    "Conflict",
+                    "invalid_request_error",
+                    "bot_paused",
+                    format!("bot '{slug}' is paused"),
+                ));
             }
             let recall_hits = home
                 .open_db()
@@ -320,6 +459,8 @@ fn execute_proxy_target(
                 (
                     500,
                     "Internal Server Error",
+                    "api_error",
+                    "internal_error",
                     redact_secrets(&e.to_string()).text,
                 )
             })?;
@@ -333,7 +474,12 @@ fn execute_proxy_target(
                 .as_deref()
                 .and_then(|p| jeo_bot_ai::ProviderKind::from_str(p).ok());
             let use_router = bot_provider == Some(jeo_bot_ai::ProviderKind::Router)
-                || (bot_provider.is_none() && router_cfg.is_some());
+                || (bot_provider.is_none() && bot.model.is_none() && router_cfg.is_some());
+            let timeout = resolve_router_timeout_secs(
+                router_cfg.and_then(|c| c.default_timeout_secs),
+                std::env::var("JEO_BOT_ROUTER_TIMEOUT_SECS").ok().as_deref(),
+                None,
+            );
             let req = ChatRequest {
                 bot_slug: bot.slug.clone(),
                 system_prompt: combined_sys,
@@ -344,7 +490,7 @@ fn execute_proxy_target(
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: None,
                 workspace: Some(bot.workspace.clone()),
-                timeout_secs: None,
+                timeout_secs: Some(timeout),
                 fail_on_unconfigured_provider: true,
                 messages: Some(messages),
                 max_tokens,
@@ -352,14 +498,27 @@ fn execute_proxy_target(
                 router_profile: Some(RouterProfile::Default),
             };
             if use_router {
-                router
-                    .complete(&req)
-                    .map(|(r, _)| r)
-                    .map_err(|e| (502, "Bad Gateway", redact_secrets(&e.to_string()).text))?
+                router.complete(&req).map(|(r, _)| r).map_err(|e| {
+                    (
+                        502,
+                        "Bad Gateway",
+                        "api_error",
+                        "upstream_error",
+                        redact_secrets(&e.to_string()).text,
+                    )
+                })?
             } else {
-                jeo_bot_ai::AiRouter::new()
+                jeo_bot_ai::AiRouter::with_timeout(timeout)
                     .complete(&req)
-                    .map_err(|e| (502, "Bad Gateway", redact_secrets(&e.to_string()).text))?
+                    .map_err(|e| {
+                        (
+                            502,
+                            "Bad Gateway",
+                            "api_error",
+                            "upstream_error",
+                            redact_secrets(&e.to_string()).text,
+                        )
+                    })?
             }
         }
         ProxyTarget::Explicit { provider, model } => {
@@ -406,7 +565,26 @@ fn execute_proxy_target(
             };
             router
                 .complete_explicit_route(&route, &req)
-                .map_err(|e| (502, "Bad Gateway", redact_secrets(&e.to_string()).text))?
+                .map_err(|e| match e {
+                    AiError::Router(ref msg)
+                        if msg.contains("disabled") || msg.contains("cooldown") =>
+                    {
+                        (
+                            503,
+                            "Service Unavailable",
+                            "overloaded_error",
+                            "route_unavailable",
+                            redact_secrets(msg).text,
+                        )
+                    }
+                    other => (
+                        502,
+                        "Bad Gateway",
+                        "api_error",
+                        "upstream_error",
+                        redact_secrets(&other.to_string()).text,
+                    ),
+                })?
         }
     };
 
@@ -437,6 +615,7 @@ fn handle_openai_chat(
     body: &[u8],
     stream: &TcpStream,
 ) -> Result<(), std::io::Error> {
+    const PATH: &str = "/v1/chat/completions";
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -444,11 +623,30 @@ fn handle_openai_chat(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": { "message": "invalid_json_body", "type": "invalid_request_error" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_json_body",
+                    "invalid_json_body",
+                ),
                 &[],
             );
         }
     };
+    if let Err(err) = reject_unsupported_tool_fields(&parsed) {
+        return write_proxy_json(
+            stream,
+            400,
+            "Bad Request",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                err.code,
+                &redact_secrets(&err.message).text,
+            ),
+            &[],
+        );
+    }
     let router_cfg = load_router_config_for_runtime(home, runtime);
     let model_raw = parsed["model"].as_str().unwrap_or("");
     let target = match parse_proxy_model_target(model_raw, router_cfg.as_ref()) {
@@ -458,35 +656,69 @@ fn handle_openai_chat(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_model",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
     };
-    let (system_parts, messages) = match parse_messages_array(parsed.get("messages")) {
+    let (system_parts, messages) = match parse_messages_array(parsed.get("messages"), true) {
         Ok(res) => res,
-        Err(msg) => {
+        Err(err) => {
             return write_proxy_json(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    err.code,
+                    &redact_secrets(&err.message).text,
+                ),
                 &[],
             );
         }
     };
-    let max_tokens = match parse_optional_max_tokens(parsed.get("max_tokens")) {
+    let max_completion_tokens = match parse_optional_max_tokens(parsed.get("max_completion_tokens"))
+    {
         Ok(v) => v,
         Err(msg) => {
             return write_proxy_json(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
     };
+    let max_tokens_raw = match parse_optional_max_tokens(parsed.get("max_tokens")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+                &[],
+            );
+        }
+    };
+    let max_tokens = max_completion_tokens.or(max_tokens_raw);
     let temperature = match parse_optional_temperature(parsed.get("temperature")) {
         Ok(v) => v,
         Err(msg) => {
@@ -494,7 +726,12 @@ fn handle_openai_chat(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
@@ -524,12 +761,12 @@ fn handle_openai_chat(
         },
     ) {
         Ok(r) => r,
-        Err((status, reason, msg)) => {
+        Err((status, reason, err_type, code, msg)) => {
             return write_proxy_json(
                 stream,
                 status,
                 reason,
-                &json!({ "error": { "message": msg, "type": "upstream_error" } }),
+                &proxy_error_payload(PATH, err_type, code, &msg),
                 &[],
             );
         }
@@ -610,6 +847,7 @@ fn handle_anthropic_messages(
     body: &[u8],
     stream: &TcpStream,
 ) -> Result<(), std::io::Error> {
+    const PATH: &str = "/v1/messages";
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -617,11 +855,30 @@ fn handle_anthropic_messages(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "invalid_json_body" } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_json_body",
+                    "invalid_json_body",
+                ),
                 &[],
             );
         }
     };
+    if let Err(err) = reject_unsupported_tool_fields(&parsed) {
+        return write_proxy_json(
+            stream,
+            400,
+            "Bad Request",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                err.code,
+                &redact_secrets(&err.message).text,
+            ),
+            &[],
+        );
+    }
     let router_cfg = load_router_config_for_runtime(home, runtime);
     let model_raw = parsed["model"].as_str().unwrap_or("");
     let target = match parse_proxy_model_target(model_raw, router_cfg.as_ref()) {
@@ -631,27 +888,55 @@ fn handle_anthropic_messages(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_model",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
     };
-    let (mut system_parts, messages) = match parse_messages_array(parsed.get("messages")) {
+    let (mut system_parts, messages) = match parse_messages_array(parsed.get("messages"), false) {
         Ok(res) => res,
-        Err(msg) => {
+        Err(err) => {
             return write_proxy_json(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    err.code,
+                    &redact_secrets(&err.message).text,
+                ),
                 &[],
             );
         }
     };
     if let Some(sys_val) = parsed.get("system") {
-        if let Ok(sys_text) = extract_content_text(sys_val) {
-            if !sys_text.trim().is_empty() {
-                system_parts.insert(0, sys_text);
+        if !sys_val.is_null() {
+            match extract_content_text(sys_val) {
+                Ok(sys_text) => {
+                    if !sys_text.trim().is_empty() {
+                        system_parts.insert(0, sys_text);
+                    }
+                }
+                Err(err) => {
+                    return write_proxy_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &proxy_error_payload(
+                            PATH,
+                            "invalid_request_error",
+                            err.code,
+                            &redact_secrets(&err.message).text,
+                        ),
+                        &[],
+                    );
+                }
             }
         }
     }
@@ -662,7 +947,12 @@ fn handle_anthropic_messages(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
@@ -674,7 +964,12 @@ fn handle_anthropic_messages(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
                 &[],
             );
         }
@@ -704,12 +999,12 @@ fn handle_anthropic_messages(
         },
     ) {
         Ok(r) => r,
-        Err((status, reason, msg)) => {
+        Err((status, reason, err_type, code, msg)) => {
             return write_proxy_json(
                 stream,
                 status,
                 reason,
-                &json!({ "type": "error", "error": { "type": "api_error", "message": msg } }),
+                &proxy_error_payload(PATH, err_type, code, &msg),
                 &[],
             );
         }
@@ -1106,6 +1401,7 @@ mod tests {
             strategy: RoutingStrategy::Priority,
             default_profile: RouterProfile::Default,
             max_fallback_hops: 5,
+            default_timeout_secs: None,
             routes,
             updated_at: String::new(),
         };
@@ -1481,6 +1777,403 @@ mod tests {
         );
         assert!(v1.starts_with("HTTP/1.1 200 OK"));
 
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_rejects_tools_and_non_text_supports_developer_and_sdk_envelopes() {
+        let (u_ok, cap_ok, h_ok) = spawn_upstream(vec![
+            (200, "OK", openai_ok("dev-role-ok")),
+            (200, "OK", openai_ok("multiturn-bot-ok")),
+        ]);
+        let routes = vec![ProviderRouteEntry {
+            provider: "openai".into(),
+            model: "ok".into(),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some(u_ok),
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+        }];
+        let (base, home) = setup_proxy_env("m4-l10", routes);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            router_test_probes: Some((Some(false), Some(false))),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(12), runtime);
+        });
+
+        let post = |path: &str, tok: &str, body: Value| -> String {
+            let s = body.to_string();
+            send_http(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}",
+                    s.len()
+                ),
+            )
+        };
+        let json_body = |raw: &str| -> Value {
+            let b = raw.split_once("\r\n\r\n").unwrap().1;
+            serde_json::from_str(b).unwrap()
+        };
+
+        // 401 SDK error envelopes (OpenAI vs Anthropic)
+        let r_oai_401 = post(
+            "/v1/chat/completions",
+            "wrong",
+            json!({"model": "router", "messages": [{"role":"user","content":"hi"}]}),
+        );
+        assert!(r_oai_401.starts_with("HTTP/1.1 401 Unauthorized"));
+        let j_oai_401 = json_body(&r_oai_401);
+        assert_eq!(j_oai_401["error"]["type"], "authentication_error");
+        assert_eq!(j_oai_401["error"]["code"], "invalid_api_key");
+
+        let r_ant_401 = post(
+            "/v1/messages",
+            "wrong",
+            json!({"model": "router", "messages": [{"role":"user","content":"hi"}]}),
+        );
+        assert!(r_ant_401.starts_with("HTTP/1.1 401 Unauthorized"));
+        let j_ant_401 = json_body(&r_ant_401);
+        assert_eq!(j_ant_401["type"], "error");
+        assert_eq!(j_ant_401["error"]["type"], "authentication_error");
+
+        // OpenAI rejects tools, image_url, and role: tool with 400 unsupported_feature
+        for bad in [
+            json!({
+                "model": "openai/ok",
+                "tools": [{"type": "function", "function": {"name": "ls"}}],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            json!({
+                "model": "openai/ok",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
+            }),
+            json!({
+                "model": "openai/ok",
+                "messages": [{"role": "tool", "content": "RESULT-DATA"}]
+            }),
+        ] {
+            let r = post("/v1/chat/completions", PROXY_TOKEN, bad);
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{r}");
+            let j = json_body(&r);
+            assert_eq!(j["error"]["type"], "invalid_request_error");
+            assert_eq!(j["error"]["code"], "unsupported_feature");
+        }
+
+        // Anthropic rejects tools, tool_result, image, and non-string system with 400
+        for bad in [
+            json!({
+                "model": "openai/ok",
+                "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            json!({
+                "model": "openai/ok",
+                "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": "RESULT-DATA"}]}]
+            }),
+            json!({
+                "model": "openai/ok",
+                "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}]}]
+            }),
+            json!({
+                "model": "openai/ok",
+                "system": 12345,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ] {
+            let r = post("/v1/messages", PROXY_TOKEN, bad);
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{r}");
+            let j = json_body(&r);
+            assert_eq!(j["type"], "error");
+            assert_eq!(j["error"]["type"], "invalid_request_error");
+        }
+
+        // OpenAI 413 envelope
+        let r_413 = send_http(
+            addr,
+            &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Length: 1048577\r\n\r\n"),
+        );
+        assert!(r_413.starts_with("HTTP/1.1 413 Payload Too Large"));
+        assert_eq!(
+            json_body(&r_413)["error"]["code"],
+            "proxy_request_body_too_large"
+        );
+
+        // OpenAI developer role + max_completion_tokens
+        let r_dev = post(
+            "/v1/chat/completions",
+            PROXY_TOKEN,
+            json!({
+                "model": "openai/ok",
+                "max_completion_tokens": 256,
+                "messages": [
+                    {"role": "developer", "content": "Be brief."},
+                    {"role": "user", "content": "ping"}
+                ]
+            }),
+        );
+        assert!(r_dev.starts_with("HTTP/1.1 200 OK"), "{r_dev}");
+        assert!(r_dev.contains("dev-role-ok"));
+
+        // Multi-turn bot:<slug> preserves full history upstream
+        let r_bot = post(
+            "/v1/chat/completions",
+            PROXY_TOKEN,
+            json!({
+                "model": "bot:helper",
+                "messages": [
+                    {"role": "user", "content": "My codename is ZEBRA-42"},
+                    {"role": "assistant", "content": "Noted"},
+                    {"role": "user", "content": "What is my codename?"}
+                ]
+            }),
+        );
+        assert!(r_bot.starts_with("HTTP/1.1 200 OK"), "{r_bot}");
+
+        let caps = cap_ok.lock().unwrap();
+        assert_eq!(caps.len(), 2);
+        assert!(caps[0].contains("Be brief."), "{}", caps[0]);
+        assert!(caps[0].contains("\"max_tokens\":256"), "{}", caps[0]);
+        assert!(caps[1].contains("ZEBRA-42"), "{}", caps[1]);
+        assert!(caps[1].contains("Noted"), "{}", caps[1]);
+        assert!(caps[1].contains("What is my codename?"), "{}", caps[1]);
+
+        let _ = srv.join();
+        let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_explicit_route_respects_disabled_cooldown_and_records_health() {
+        let (u_ok, cap_ok, h_ok) = spawn_upstream(vec![(200, "OK", openai_ok("exp-proxy-ok"))]);
+        let routes = vec![
+            ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "off".into(),
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                base_url: Some(u_ok.clone()),
+                cost_tier: CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 1,
+                enabled: false,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default],
+            },
+            ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "live".into(),
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                base_url: Some(u_ok),
+                cost_tier: CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 2,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default],
+            },
+        ];
+        let (base, home) = setup_proxy_env("l8", routes);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            router_test_probes: Some((Some(false), Some(false))),
+            ..Default::default()
+        };
+        let home_srv = home.clone();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home_srv, listener, token, 100, Some(3), runtime);
+        });
+
+        let post_model = |m: &str| -> String {
+            let body = json!({
+                "model": m,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string();
+            send_http(
+                addr,
+                &format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // Disabled route -> 503 with zero upstream calls
+        let r_off = post_model("openai/off");
+        assert!(
+            r_off.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{r_off}"
+        );
+        assert_eq!(cap_ok.lock().unwrap().len(), 0);
+
+        // Live explicit route -> 200 and records health + audit
+        let r_live = post_model("openai/live");
+        assert!(r_live.starts_with("HTTP/1.1 200 OK"), "{r_live}");
+        let db = home.open_db().unwrap();
+        assert_eq!(db.list_router_health().unwrap().len(), 1);
+        assert_eq!(db.list_router_audit(10).unwrap().len(), 1);
+
+        // Trip cooldown -> 503 with zero extra upstream calls
+        for _ in 0..3 {
+            db.record_router_failure("openai", "live", "http_503", 10, 120, false)
+                .unwrap();
+        }
+        let r_cd = post_model("openai/live");
+        assert!(
+            r_cd.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{r_cd}"
+        );
+        assert_eq!(cap_ok.lock().unwrap().len(), 1);
+
+        let _ = srv.join();
+        let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_concurrency_cap_preserves_healthz_responsiveness() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_up = listener_up.local_addr().unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_c = Arc::clone(&entered);
+        thread::spawn(move || {
+            for incoming in listener_up.incoming().take(crate::MAX_PROXY_CONNS) {
+                let Ok(mut s) = incoming else {
+                    break;
+                };
+                let ent = Arc::clone(&entered_c);
+                thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    ent.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1200));
+                    let body = openai_ok("slow-ok");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(Shutdown::Write);
+                });
+            }
+        });
+
+        let routes = vec![ProviderRouteEntry {
+            provider: "openai".into(),
+            model: "slow".into(),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some(format!("http://{addr_up}")),
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+        }];
+        let (base, home) = setup_proxy_env("l12", routes);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            router_test_probes: Some((Some(false), Some(false))),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(
+                home,
+                listener,
+                token,
+                100,
+                Some(crate::MAX_PROXY_CONNS + 2),
+                runtime,
+            );
+        });
+
+        let body = json!({
+            "model": "openai/slow",
+            "messages": [{"role": "user", "content": "slow"}]
+        })
+        .to_string();
+        let req_str = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut workers = Vec::new();
+        for _ in 0..crate::MAX_PROXY_CONNS {
+            let r = req_str.clone();
+            workers.push(thread::spawn(move || send_http(addr, &r)));
+        }
+
+        // Wait until all MAX_PROXY_CONNS (16) requests are actively blocked inside upstream.
+        let wait_start = std::time::Instant::now();
+        while entered.load(Ordering::SeqCst) < crate::MAX_PROXY_CONNS {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "upstream slots never filled"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 17th proxy request must get immediate 503 proxy_busy
+        let r_busy = send_http(addr, &req_str);
+        assert!(
+            r_busy.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{r_busy}"
+        );
+        assert!(r_busy.contains("proxy_busy"), "{r_busy}");
+
+        // /healthz MUST stay fast and return 200 OK while all 16 proxy slots are occupied!
+        let h_start = std::time::Instant::now();
+        let r_health = send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r_health.starts_with("HTTP/1.1 200 OK"), "{r_health}");
+        assert!(h_start.elapsed() < Duration::from_millis(500));
+
+        for w in workers {
+            let resp = w.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        }
         let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
     }

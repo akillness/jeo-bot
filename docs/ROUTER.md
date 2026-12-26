@@ -8,12 +8,12 @@
 
 ```mermaid
 flowchart TD
-    Clients["CLI / Rooms / Scheduler / Channels / OpenAI & Anthropic SDK / Claude Code"] --> Entry["ask|room|schedule|channel or /v1/chat/completions /v1/messages"]
-    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + Rate Limit + 1 MiB Cap"]
+    Clients["CLI / Rooms / Scheduler / Channels / OpenAI & Anthropic SDK (text chat)"] --> Entry["ask|room|schedule|channel or /v1/chat/completions /v1/messages"]
+    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + Rate Limit + 1 MiB Cap + 16-slot Proxy Cap"]
     Auth --> Classify["Zero-LLM Task Classifier (Fast | Balanced | Coding | Reasoning)"]
     Classify --> Rank["Strategy Ranker (task_auto | priority | cost | local_first)"]
     Rank --> CB["Circuit Breaker (router_health, threshold=3, cooldown=60s)"]
-    CB --> Chain["Fallback Chain (max_fallback_hops=5, deadline budget)"]
+    CB --> Chain["Fallback Chain (max_fallback_hops=5, 120s default + per-hop budget)"]
     Chain --> P1["claude-cli / anthropic"]
     Chain --> P2["openai / gemini / openrouter"]
     Chain --> P3["ollama (loopback only)"]
@@ -49,6 +49,8 @@ The wizard performs safe boolean-only local detection (`claude auth status`, pre
 5. Writing atomic `0600` `$JEO_BOT_HOME/router.json` and printing ready-to-run `ask` and `serve` export snippets.
 
 ### Non-Interactive & Read-Only Dry-Run
+
+> Note: `jeo-bot setup` requires an interactive TTY unless you pass `--yes` / `--non-interactive` (or `--dry-run` to preview), and requires `--force` to overwrite an existing `router.json`.
 
 ```bash
 # Preview detection and planned config without writing any files
@@ -91,15 +93,17 @@ jeo-bot ask secretary "Refactor this parser" --provider router --profile coding 
 jeo-bot doctor --json   # includes router_configured and router_available_routes
 ```
 
+> Note: `--model` cannot be combined with `--provider router`; select a profile with `--profile <default|fast|coding|reasoning|cheap|local>` or pass an explicit `--provider <name> --model <model>`. When using `claude-cli`, `max_tokens` and `temperature` are ignored by the CLI adapter.
+
 All `--json` outputs include non-secret `router_trace` (`selected_provider`, `selected_model`, `profile`, `task_kind`, `strategy`, `fallback_attempts`, `fallback_used`, `latency_ms`, `attempts`).
 
 ## Auto-Fallback & Circuit Breaker Behavior
 
-- **Failover triggers**: HTTP `429`, `408`, `500`, `502`, `503`, `504`, `529`, `401`, `403`, timeouts, transport/connection errors, and CLI rate-limit/overloaded/auth errors.
+- **Failover triggers**: HTTP `429`, `408`, `402`, `404`, `500`, `502`, `503`, `504`, `529`, `401`, `403`, timeouts, transport/connection errors, and Claude CLI quota/billing/limit/API/connection errors (`You've hit your limit`, `usage limit reached`, `5-hour limit`, `Credit balance is too low`, `quota exceeded`, `insufficient_quota`, `API Error: 500/502/503/504/529`, `internal server error`, `overloaded`, `Connection error`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `fetch failed`, rate-limit, and auth errors). Error classification runs **before** secret redaction so lines containing API keys still fail over without leaking secrets.
 - **Deterministic `400` bad request**: Never blindly retried. Only falls over when the error indicates context/token-limit overflow **and** a later route offers strictly higher `max_context_tokens`.
-- **Circuit breaker**: After `ROUTER_CIRCUIT_BREAKER_THRESHOLD` (`3`) consecutive failures, a route enters cooldown for `cooldown_secs` (default `60`). Cooling routes are skipped; only if **every** available route is cooling down does the router pick the earliest-expiring route. A single success resets the failure streak and clears cooldown.
-- **Deadline budgeting**: Remaining request timeout is propagated across fallback hops up to `MAX_ROUTER_FALLBACK_HOPS` (`5`).
-- **Persistence**: `router_health` and bounded metadata-only `router_audit` (zero prompt bodies or raw secrets) update inside `BEGIN IMMEDIATE` with `PRAGMA secure_delete = ON`.
+- **Circuit breaker**: After `ROUTER_CIRCUIT_BREAKER_THRESHOLD` (`3`) consecutive failures, a route enters cooldown for `cooldown_secs` (default `60`). Cooling routes are skipped; only if **every** available route is cooling down does the router pick the earliest-expiring route. A single success resets the failure streak and clears cooldown. Explicit `<provider>/<model>` proxy requests also respect disabled routes, honor cooldown, and update `router_health` and `router_audit`.
+- **Timeout defaults & per-hop deadline budgeting**: Total timeout defaults to **`120 s`** (matching `claude-cli`'s default), configurable via `default_timeout_secs` in `router.json`, `JEO_BOT_ROUTER_TIMEOUT_SECS` env override, or explicit `--timeout-secs`. When more than one hop remains, each non-final hop is capped at 50% of remaining time (at least `250 ms`) so a hung primary fails over on the first request without starving fallbacks, up to `MAX_ROUTER_FALLBACK_HOPS` (`5`).
+- **Persistence**: `router_health` and bounded metadata-only `router_audit` (zero prompt bodies or raw secrets) update inside `BEGIN IMMEDIATE` with `PRAGMA secure_delete = ON`. `router.json` mutations (`setup`, `router init|add|remove`) are serialized under a `router-config` lease.
 
 ## Security Model
 
@@ -108,7 +112,9 @@ All `--json` outputs include non-secret `router_trace` (`selected_provider`, `se
 - **Proxy auth isolation**: `serve` verifies `Authorization: Bearer <token>` or `x-api-key: <token>` in constant time (`ct_eq`). Mismatched dual headers fail closed (`401`). The proxy token is **never** forwarded upstream.
 - **Redaction**: Error payloads and audit records pass through `env_filter::redact_secrets`.
 
-## OpenAI & Anthropic Compatible Proxy (`jeo-bot serve`)
+## OpenAI & Anthropic Compatible Text-Only Chat Proxy (`jeo-bot serve`)
+
+> **Scope & streaming note**: This is a **text-only OpenAI/Anthropic chat proxy**. Non-empty `tools`, `functions`, `tool_choice` / `function_call` (other than `"none"`), `tool` / `function` message roles, and non-text content blocks (`image`, `image_url`, `document`, `tool_use`, `tool_result`, etc.) fail closed with HTTP `400` (`unsupported_feature` / `invalid_request_error`). Multi-turn conversation history is forwarded across HTTP providers and serialized with escaped role fences for `claude-cli`. Setting `stream: true` emits valid **buffered SSE** (a single text delta after the upstream turn completes, not token-by-token streaming or keep-alive heartbeats). Concurrent proxy requests are capped at `16` slots out of `32` `MAX_CONNS` (returning `503` when full) so slow proxy calls never starve `/healthz` or signed Discord/Slack webhooks.
 
 Start the loopback proxy:
 
@@ -185,7 +191,7 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Anthropic SDK & Claude Code
+### Anthropic SDK & Text-Only CLI Usage
 
 ```python
 import anthropic
@@ -198,8 +204,4 @@ msg = client.messages.create(
 print(msg.content[0].text)
 ```
 
-```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:7878"
-export ANTHROPIC_API_KEY="$(cat ~/.jeo-bot/daemon.token)"
-claude --model router:coding
-```
+> Full tool-using coding-agent workflows (file editing/reading via `tools`) are **not** supported through this text-only proxy and return HTTP `400` (`unsupported_feature`). Use `jeo-bot` directly or a tool-capable endpoint for agentic tool calls.

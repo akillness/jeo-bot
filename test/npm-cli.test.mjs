@@ -552,6 +552,12 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
     assert.equal(dryJson.router_config.strategy, "task_auto");
     assert.equal(fs.existsSync(path.join(botHome, "router.json")), false);
 
+    // 2b. setup on piped stdin without --yes/--non-interactive fails closed (L5)
+    const setupNoYes = runCli(["setup", "--skip-ollama-probe", "--providers", "openai"], env);
+    assert.notEqual(setupNoYes.status, 0);
+    assert.match(setupNoYes.stderr, /--yes|--non-interactive/i);
+    assert.equal(fs.existsSync(path.join(botHome, "router.json")), false);
+
     // 3. setup --non-interactive --yes writes 0600 router.json and creates router-backed default bot
     const rEnv = {
       ...env,
@@ -586,6 +592,35 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
       assert.equal(mode, 0o600);
     }
 
+    // 3b. setup overwrite requires --force (L5)
+    const setupOverwriteNoForce = runCli(
+      [
+        "setup",
+        "--non-interactive",
+        "--yes",
+        "--skip-ollama-probe",
+        "--providers",
+        "openai,gemini",
+      ],
+      rEnv,
+    );
+    assert.notEqual(setupOverwriteNoForce.status, 0);
+    assert.match(setupOverwriteNoForce.stderr, /--force/i);
+
+    const setupOverwriteForce = runCli(
+      [
+        "setup",
+        "--non-interactive",
+        "--yes",
+        "--force",
+        "--skip-ollama-probe",
+        "--providers",
+        "openai,gemini",
+      ],
+      rEnv,
+    );
+    assert.equal(setupOverwriteForce.status, 0, setupOverwriteForce.stderr);
+
     // 4. doctor --json now reports router_configured=true and >= 2 available routes
     const docAfter = runCli(["doctor", "--json"], rEnv);
     assert.equal(docAfter.status, 0, docAfter.stderr);
@@ -593,7 +628,17 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
     assert.equal(docAfterJson.router_configured, true);
     assert.ok(docAfterJson.router_available_routes >= 2);
 
-    // 5. router show / add (reject raw secret without echo, reject SSRF, accept valid route)
+    // 5. router show / add (reject raw secret without echo, reject bad provider without echo, reject SSRF, accept valid route)
+    const badProv = runCli(
+      ["router", "add", "--provider", "sk-proj-KEYINPROVIDER999", "--model", "m"],
+      rEnv,
+    );
+    assert.notEqual(badProv.status, 0);
+    assert.ok(
+      !badProv.stderr.toLowerCase().includes("keyinprovider999"),
+      "router add must never echo rejected --provider value (L1)",
+    );
+
     const show = runCli(["router", "show", "--json"], rEnv);
     assert.equal(show.status, 0, show.stderr);
     assert.equal(JSON.parse(show.stdout).routes.length, 2);
@@ -720,6 +765,14 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
     assert.equal(askJson.router_trace.fallback_used, false);
     assert.ok(askJson.router_trace.selected_provider);
     assert.ok(askJson.router_trace.selected_model);
+
+    // 7b. ask --provider router --model <m> is rejected (L9)
+    const badRouterModel = runCli(
+      ["ask", "router-sec", "hi", "--provider", "router", "--model", "opus", "--dry-run"],
+      rEnv,
+    );
+    assert.notEqual(badRouterModel.status, 0);
+    assert.match(badRouterModel.stderr, /--profile/i);
 
     const rmRes = runCli(
       [

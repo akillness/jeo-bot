@@ -132,7 +132,7 @@ jeo-bot init
 - `ollama` (`OLLAMA_HOST`, default `http://127.0.0.1:11434`)
 - `router` (smart auto-routing & circuit-breaker fallback configured via `jeo-bot setup` or `jeo-bot router`)
 
-See **[`docs/ROUTER.md`](./docs/ROUTER.md)** (Korean: **[`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)**) for `jeo-bot setup`, `jeo-bot router`, auto-fallback, and OpenAI/Anthropic compatible proxy usage (`POST /v1/chat/completions`, `POST /v1/messages`, `GET /v1/models`, `GET /v1/router/status`).
+See **[`docs/ROUTER.md`](./docs/ROUTER.md)** (Korean: **[`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)**) for `jeo-bot setup`, `jeo-bot router`, auto-fallback, and text-only OpenAI/Anthropic compatible chat proxy usage (`POST /v1/chat/completions`, `POST /v1/messages`, `GET /v1/models`, `GET /v1/router/status`).
 
 ```bash
 # Create readonly secretary bots
