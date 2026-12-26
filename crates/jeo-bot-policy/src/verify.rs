@@ -15,19 +15,22 @@ use crate::policy_gate::{
     CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
     DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K, DEFAULT_ROOM_WINDOW_MAX_CHARS,
     DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS, DEFAULT_SKILL_TOP_K,
-    DISCORD_MAX_MESSAGE_CHARS, MAX_CHANNEL_WEBHOOK_BODY_BYTES, READONLY_BOT_TOOLS,
-    READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES, SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
+    DISCORD_MAX_MESSAGE_CHARS, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_MESSAGES,
+    MAX_PROXY_REQUEST_BODY_BYTES, MAX_ROUTER_FALLBACK_HOPS, READONLY_BOT_TOOLS,
+    READONLY_TOOL_COUNT, ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS, ROUTER_CIRCUIT_BREAKER_THRESHOLD,
+    SKILL_TOON_MAX_BYTES, SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
 };
 use crate::room_fsm::{
     compute_stop_cutoff, decide_handoff, extract_room_mentions, is_quiet_reply, HandoffDecision,
     DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS,
 };
+use crate::router::{classify_prompt_task, validate_provider_base_url};
 use crate::scheduler_fsm::{
     available_slots, effective_due_timestamp, is_minute_bucket_fresh, transition_after_failure,
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
-use jeo_bot_types::{AccessMode, ScheduleKind};
+use jeo_bot_types::{AccessMode, ScheduleKind, TaskKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -70,6 +73,11 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         && WEBHOOK_REPLAY_WINDOW_SECS == 300
         && CHANNEL_POLL_MIN_INTERVAL_SECS == 5
         && MAX_CHANNEL_WEBHOOK_BODY_BYTES == 262144
+        && MAX_ROUTER_FALLBACK_HOPS == 5
+        && ROUTER_CIRCUIT_BREAKER_THRESHOLD == 3
+        && ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS == 60
+        && MAX_PROXY_REQUEST_BODY_BYTES == 1048576
+        && MAX_PROXY_MESSAGES == 128
         && ro_tools == Some(vec!["read".to_string(), "jeox".to_string()])
         && !is_mcp_allowed(AccessMode::Readonly, false, false)
         && assert_no_raw_bot_secrets(&json!({"token": "bad"})).is_err();
@@ -202,6 +210,29 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "channels".to_string(),
         passed: ch_ok,
         detail: "env-var-only secrets, SSRF host pinning, Slack HMAC-SHA256, Discord Ed25519, mention neutralization"
+            .to_string(),
+    });
+
+    // 7. router
+    let router_ok = classify_prompt_task("hello", None) == TaskKind::Fast
+        && classify_prompt_task("```rust\nfn main(){}\n```", None) == TaskKind::Coding
+        && classify_prompt_task("compare trade-offs step by step", None) == TaskKind::Reasoning
+        && validate_provider_base_url("anthropic", "https://api.anthropic.com").is_ok()
+        && validate_provider_base_url("openai", "https://api.openai.com/v1").is_ok()
+        && validate_provider_base_url("gemini", "https://generativelanguage.googleapis.com")
+            .is_ok()
+        && validate_provider_base_url("openrouter", "https://openrouter.ai/api/v1").is_ok()
+        && validate_provider_base_url("ollama", "http://127.0.0.1:11434").is_ok()
+        && validate_provider_base_url("openai", "http://api.openai.com/v1").is_err()
+        && validate_provider_base_url("openai", "https://user@api.openai.com/v1").is_err()
+        && validate_provider_base_url("ollama", "http://169.254.169.254/latest/meta-data/")
+            .is_err()
+        && validate_env_var_name("api_key_env", "OPENAI_API_KEY").is_ok()
+        && validate_env_var_name("api_key_env", "sk-raw-secret-value").is_err();
+    checks.push(PolicyCheckResult {
+        crate_name: "router".to_string(),
+        passed: router_ok,
+        detail: "zero-LLM task classifier, SSRF host pinning (cloud HTTPS + ollama loopback), api_key_env validation"
             .to_string(),
     });
 

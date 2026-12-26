@@ -2,15 +2,17 @@
 
 use chrono::Utc;
 use jeo_bot_policy::{
-    assert_no_raw_bot_secrets, clamp_max_hops, clamp_max_turns, compute_stop_cutoff,
-    decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced, redact_secrets,
-    sha256_hex, validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
-    validate_env_var_name, validate_workspace_path, ChannelPolicyError, HandoffDecision,
-    PolicyGateError, SKILL_TOON_MAX_BYTES,
+    assert_no_raw_bot_secrets, clamp_fallback_hops, clamp_max_hops, clamp_max_turns,
+    compute_stop_cutoff, decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced,
+    redact_secrets, sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
+    validate_channel_id, validate_channel_name, validate_env_var_name, validate_router_config,
+    validate_workspace_path, ChannelPolicyError, HandoffDecision, PolicyGateError,
+    RouterPolicyError, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryEntry,
-    RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
+    RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig, RouterHealthRow,
+    ScheduleKind, ScheduleRule, ScheduleRun,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,8 +25,9 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
+pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_EXTERNAL_SKILLS_SCAN: usize = 512;
 
@@ -60,6 +63,8 @@ pub enum StoreError {
     Policy(#[from] PolicyGateError),
     #[error("channel policy error: {0}")]
     ChannelPolicy(#[from] ChannelPolicyError),
+    #[error("router policy error: {0}")]
+    RouterPolicy(#[from] RouterPolicyError),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -190,6 +195,55 @@ impl BotHome {
 
     pub fn token_path(&self) -> PathBuf {
         self.root.join("daemon.token")
+    }
+
+    pub fn router_config_path(&self) -> PathBuf {
+        self.root.join("router.json")
+    }
+
+    pub fn load_router_config(&self) -> Result<Option<RouterConfig>, StoreError> {
+        let path = self.router_config_path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(
+                "router.json must be a regular file".to_string(),
+            ));
+        }
+        let raw = fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_no_raw_bot_secrets(&value)?;
+        let cfg: RouterConfig = serde_json::from_value(value)?;
+        validate_router_config(&cfg)?;
+        Ok(Some(cfg))
+    }
+
+    pub fn save_router_config(&self, cfg: &RouterConfig) -> Result<RouterConfig, StoreError> {
+        let mut normalized = cfg.clone();
+        normalized.max_fallback_hops = clamp_fallback_hops(normalized.max_fallback_hops);
+        normalized.updated_at = now_iso();
+        validate_router_config(&normalized)?;
+        let value = serde_json::to_value(&normalized)?;
+        assert_no_raw_bot_secrets(&value)?;
+        let serialized = serde_json::to_vec_pretty(&normalized)?;
+        write_private_file(&self.router_config_path(), &serialized)?;
+        if let Ok(db) = self.open_db() {
+            let _ = db.append_audit_event(
+                "router",
+                "save_config",
+                None,
+                None,
+                json!({
+                    "strategy": normalized.strategy.as_str(),
+                    "default_profile": normalized.default_profile.as_str(),
+                    "route_count": normalized.routes.len(),
+                }),
+            );
+        }
+        Ok(normalized)
     }
 
     pub fn init(&self) -> Result<(), StoreError> {
@@ -1419,6 +1473,42 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        if version < 3 {
+            self.with_savepoint("sp_migrate_v3", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 3 {
+                    return Ok(());
+                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS router_health (
+                        provider TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                        cooldown_until TEXT,
+                        last_error_code TEXT,
+                        last_latency_ms INTEGER,
+                        total_requests INTEGER NOT NULL DEFAULT 0,
+                        total_fallbacks INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (provider, model)
+                    );
+                    CREATE TABLE IF NOT EXISTS router_audit (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        created_at TEXT NOT NULL,
+                        profile TEXT NOT NULL,
+                        selected_provider TEXT NOT NULL,
+                        selected_model TEXT NOT NULL,
+                        fallback_count INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        latency_ms INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_router_audit_created
+                        ON router_audit(id DESC);
+                    PRAGMA user_version = 3;",
+                )?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -2385,6 +2475,7 @@ impl StateDb {
             matched_due_at: matched_due_at.to_string(),
             started_at: ts.clone(),
             finished_at: Some(ts),
+            router_trace: None,
         })
     }
 
@@ -2431,6 +2522,7 @@ impl StateDb {
             matched_due_at: matched_due_at.to_string(),
             started_at: ts.clone(),
             finished_at: Some(ts),
+            router_trace: None,
         })
     }
 
@@ -2977,6 +3069,223 @@ impl StateDb {
             Ok(inserted > 0)
         })
     }
+
+    pub fn get_router_health(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<RouterHealthRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT provider, model, consecutive_failures, cooldown_until, last_error_code,
+                        last_latency_ms, total_requests, total_fallbacks, updated_at
+                 FROM router_health WHERE provider = ?1 AND model = ?2",
+                params![provider, model],
+                map_router_health_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_router_health(&self) -> Result<Vec<RouterHealthRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, model, consecutive_failures, cooldown_until, last_error_code,
+                    last_latency_ms, total_requests, total_fallbacks, updated_at
+             FROM router_health ORDER BY provider ASC, model ASC",
+        )?;
+        let rows = stmt.query_map([], map_router_health_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn record_router_success(
+        &self,
+        provider: &str,
+        model: &str,
+        latency_ms: u64,
+        used_fallback: bool,
+    ) -> Result<RouterHealthRow, StoreError> {
+        let ts = now_iso();
+        let fb_inc = i64::from(used_fallback);
+        let lat_i = latency_ms.min(i64::MAX as u64) as i64;
+        self.with_savepoint("sp_router_ok", |conn| {
+            conn.execute(
+                "INSERT INTO router_health(
+                    provider, model, consecutive_failures, cooldown_until, last_error_code,
+                    last_latency_ms, total_requests, total_fallbacks, updated_at
+                 ) VALUES (?1, ?2, 0, NULL, NULL, ?3, 1, ?4, ?5)
+                 ON CONFLICT(provider, model) DO UPDATE SET
+                    consecutive_failures = 0,
+                    cooldown_until = NULL,
+                    last_error_code = NULL,
+                    last_latency_ms = excluded.last_latency_ms,
+                    total_requests = router_health.total_requests + 1,
+                    total_fallbacks = router_health.total_fallbacks + ?4,
+                    updated_at = excluded.updated_at",
+                params![provider, model, lat_i, fb_inc, ts],
+            )?;
+            conn.query_row(
+                "SELECT provider, model, consecutive_failures, cooldown_until, last_error_code,
+                        last_latency_ms, total_requests, total_fallbacks, updated_at
+                 FROM router_health WHERE provider = ?1 AND model = ?2",
+                params![provider, model],
+                map_router_health_row,
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    pub fn record_router_failure(
+        &self,
+        provider: &str,
+        model: &str,
+        error_code: &str,
+        latency_ms: u64,
+        cooldown_secs: u64,
+        counted_as_fallback: bool,
+    ) -> Result<RouterHealthRow, StoreError> {
+        let now = Utc::now();
+        let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let lat_i = latency_ms.min(i64::MAX as u64) as i64;
+        let fb_inc = i64::from(counted_as_fallback);
+        let safe_code = sanitize_router_error_code(error_code);
+        let safe_cooldown = cooldown_secs.min(86_400) as i64;
+
+        self.with_savepoint("sp_router_fail", |conn| {
+            let prev_failures: u32 = conn
+                .query_row(
+                    "SELECT consecutive_failures FROM router_health WHERE provider = ?1 AND model = ?2",
+                    params![provider, model],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let next_failures = prev_failures.saturating_add(1);
+            let cooldown_until = if should_trip_circuit_breaker(next_failures) && safe_cooldown > 0
+            {
+                Some(
+                    (now + chrono::Duration::seconds(safe_cooldown))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                )
+            } else {
+                None
+            };
+            conn.execute(
+                "INSERT INTO router_health(
+                    provider, model, consecutive_failures, cooldown_until, last_error_code,
+                    last_latency_ms, total_requests, total_fallbacks, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+                 ON CONFLICT(provider, model) DO UPDATE SET
+                    consecutive_failures = ?3,
+                    cooldown_until = COALESCE(?4, router_health.cooldown_until),
+                    last_error_code = excluded.last_error_code,
+                    last_latency_ms = excluded.last_latency_ms,
+                    total_requests = router_health.total_requests + 1,
+                    total_fallbacks = router_health.total_fallbacks + ?7,
+                    updated_at = excluded.updated_at",
+                params![
+                    provider,
+                    model,
+                    next_failures,
+                    cooldown_until,
+                    safe_code,
+                    lat_i,
+                    fb_inc,
+                    ts
+                ],
+            )?;
+            conn.query_row(
+                "SELECT provider, model, consecutive_failures, cooldown_until, last_error_code,
+                        last_latency_ms, total_requests, total_fallbacks, updated_at
+                 FROM router_health WHERE provider = ?1 AND model = ?2",
+                params![provider, model],
+                map_router_health_row,
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    pub fn reset_router_health(&self, provider: Option<&str>) -> Result<usize, StoreError> {
+        self.with_savepoint("sp_router_reset", |conn| {
+            let count = if let Some(p) = provider {
+                conn.execute("DELETE FROM router_health WHERE provider = ?1", params![p])?
+            } else {
+                conn.execute("DELETE FROM router_health", [])?
+            };
+            Ok(count)
+        })
+    }
+
+    pub fn append_router_audit(
+        &self,
+        profile: &str,
+        selected_provider: &str,
+        selected_model: &str,
+        fallback_count: u32,
+        status: &str,
+        latency_ms: u64,
+    ) -> Result<RouterAuditRow, StoreError> {
+        let ts = now_iso();
+        let safe_status = sanitize_router_error_code(status);
+        let lat_i = latency_ms.min(i64::MAX as u64) as i64;
+        self.with_savepoint("sp_router_audit", |conn| {
+            conn.execute(
+                "INSERT INTO router_audit(
+                    created_at, profile, selected_provider, selected_model,
+                    fallback_count, status, latency_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    ts,
+                    profile,
+                    selected_provider,
+                    selected_model,
+                    fallback_count,
+                    safe_status,
+                    lat_i
+                ],
+            )?;
+            let id = conn.last_insert_rowid() as u64;
+            conn.execute(
+                "DELETE FROM router_audit
+                 WHERE id NOT IN (
+                     SELECT id FROM router_audit ORDER BY id DESC LIMIT ?1
+                 )",
+                params![ROUTER_AUDIT_MAX_ROWS as i64],
+            )?;
+            Ok(RouterAuditRow {
+                id,
+                created_at: ts,
+                profile: profile.to_string(),
+                selected_provider: selected_provider.to_string(),
+                selected_model: selected_model.to_string(),
+                fallback_count,
+                status: safe_status,
+                latency_ms,
+            })
+        })
+    }
+
+    pub fn list_router_audit(&self, limit: usize) -> Result<Vec<RouterAuditRow>, StoreError> {
+        let capped = limit.min(ROUTER_AUDIT_MAX_ROWS);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, profile, selected_provider, selected_model,
+                    fallback_count, status, latency_ms
+             FROM router_audit ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![capped as i64], |r| {
+            let lat: i64 = r.get(7)?;
+            Ok(RouterAuditRow {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                profile: r.get(2)?,
+                selected_provider: r.get(3)?,
+                selected_model: r.get(4)?,
+                fallback_count: r.get(5)?,
+                status: r.get(6)?,
+                latency_ms: lat.max(0) as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3244,6 +3553,37 @@ fn map_channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelConfig> {
         require_mention: require_mention_i != 0,
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
+    })
+}
+
+fn sanitize_router_error_code(raw: &str) -> String {
+    let redacted = redact_secrets(raw).text;
+    let filtered: String = redacted
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | ':' | '.'))
+        .take(64)
+        .collect();
+    if filtered.is_empty() {
+        "error".to_string()
+    } else {
+        filtered
+    }
+}
+
+fn map_router_health_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RouterHealthRow> {
+    let lat: Option<i64> = r.get(5)?;
+    let total_req: i64 = r.get(6)?;
+    let total_fb: i64 = r.get(7)?;
+    Ok(RouterHealthRow {
+        provider: r.get(0)?,
+        model: r.get(1)?,
+        consecutive_failures: r.get(2)?,
+        cooldown_until: r.get(3)?,
+        last_error_code: r.get(4)?,
+        last_latency_ms: lat.map(|v| v.max(0) as u64),
+        total_requests: total_req.max(0) as u64,
+        total_fallbacks: total_fb.max(0) as u64,
+        updated_at: r.get(8)?,
     })
 }
 
@@ -3604,6 +3944,101 @@ mod tests {
             .unwrap());
 
         home.remove_bot("ops").unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_config_persistence_health_circuit_breaker_and_audit() {
+        use jeo_bot_types::{CostTier, ProviderRouteEntry, RouterProfile, RoutingStrategy};
+
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-rtr-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+
+        assert!(home.load_router_config().unwrap().is_none());
+
+        let raw_cfg = RouterConfig {
+            version: 1,
+            strategy: RoutingStrategy::TaskAuto,
+            default_profile: RouterProfile::Default,
+            max_fallback_hops: 5,
+            routes: vec![ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "gpt-4o-mini".into(),
+                api_key_env: Some("sk-raw-secret-key-should-fail".into()),
+                base_url: None,
+                cost_tier: CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 20,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default, RouterProfile::Fast],
+            }],
+            updated_at: String::new(),
+        };
+        assert!(home.save_router_config(&raw_cfg).is_err());
+
+        let mut valid_cfg = raw_cfg;
+        valid_cfg.routes[0].api_key_env = Some("OPENAI_API_KEY".into());
+        let saved = home.save_router_config(&valid_cfg).unwrap();
+        assert!(!saved.updated_at.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(home.router_config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = home.load_router_config().unwrap().unwrap();
+        assert_eq!(loaded.routes.len(), 1);
+        assert_eq!(
+            loaded.routes[0].api_key_env.as_deref(),
+            Some("OPENAI_API_KEY")
+        );
+
+        let db = home.open_db().unwrap();
+        let f1 = db
+            .record_router_failure("openai", "gpt-4o-mini", "http_429", 120, 60, false)
+            .unwrap();
+        assert_eq!(f1.consecutive_failures, 1);
+        assert!(f1.cooldown_until.is_none());
+
+        let f2 = db
+            .record_router_failure("openai", "gpt-4o-mini", "http_503", 90, 60, true)
+            .unwrap();
+        assert_eq!(f2.consecutive_failures, 2);
+        assert!(f2.cooldown_until.is_none());
+
+        let f3 = db
+            .record_router_failure("openai", "gpt-4o-mini", "http_500", 80, 60, false)
+            .unwrap();
+        assert_eq!(f3.consecutive_failures, 3);
+        assert!(f3.cooldown_until.is_some());
+
+        // Recovery clears failure streak and cooldown
+        let ok = db
+            .record_router_success("openai", "gpt-4o-mini", 45, true)
+            .unwrap();
+        assert_eq!(ok.consecutive_failures, 0);
+        assert!(ok.cooldown_until.is_none());
+        assert_eq!(ok.total_requests, 4);
+        assert_eq!(ok.total_fallbacks, 2);
+
+        let a1 = db
+            .append_router_audit("coding", "openai", "gpt-4o-mini", 1, "ok", 45)
+            .unwrap();
+        assert_eq!(a1.selected_provider, "openai");
+        assert_eq!(db.list_router_audit(10).unwrap().len(), 1);
+
+        assert_eq!(db.reset_router_health(Some("openai")).unwrap(), 1);
+        assert!(db.list_router_health().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

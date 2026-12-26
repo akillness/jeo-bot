@@ -339,6 +339,8 @@ pub struct ScheduleRun {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_trace: Option<RouterExecutionTrace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,4 +639,349 @@ pub struct ChannelListenReport {
     pub dry_run: bool,
     #[serde(default)]
     pub poll_errors: usize,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum RouterProfile {
+    #[default]
+    Default,
+    Fast,
+    Coding,
+    Reasoning,
+    Cheap,
+    Local,
+}
+
+impl RouterProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Fast => "fast",
+            Self::Coding => "coding",
+            Self::Reasoning => "reasoning",
+            Self::Cheap => "cheap",
+            Self::Local => "local",
+        }
+    }
+
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Fast,
+        Self::Coding,
+        Self::Reasoning,
+        Self::Cheap,
+        Self::Local,
+    ];
+}
+
+impl fmt::Display for RouterProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RouterProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "auto" | "balanced" => Ok(Self::Default),
+            "fast" => Ok(Self::Fast),
+            "coding" | "code" => Ok(Self::Coding),
+            "reasoning" | "reason" | "deep" => Ok(Self::Reasoning),
+            "cheap" | "budget" | "economy" => Ok(Self::Cheap),
+            "local" => Ok(Self::Local),
+            other => Err(format!(
+                "invalid router profile '{other}' (expected: default, fast, coding, reasoning, cheap, local)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    Fast,
+    Balanced,
+    Coding,
+    Reasoning,
+}
+
+impl TaskKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Coding => "coding",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+impl fmt::Display for TaskKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Self::Fast),
+            "balanced" => Ok(Self::Balanced),
+            "coding" | "code" => Ok(Self::Coding),
+            "reasoning" | "reason" => Ok(Self::Reasoning),
+            other => Err(format!(
+                "invalid task kind '{other}' (expected: fast, balanced, coding, reasoning)"
+            )),
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum CostTier {
+    Free = 0,
+    Low = 1,
+    #[default]
+    Medium = 2,
+    High = 3,
+}
+
+impl CostTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl fmt::Display for CostTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CostTier {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "free" => Ok(Self::Free),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(format!(
+                "invalid cost tier '{other}' (expected: free, low, medium, high)"
+            )),
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    #[default]
+    TaskAuto,
+    Priority,
+    Cost,
+    LocalFirst,
+}
+
+impl RoutingStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskAuto => "task_auto",
+            Self::Priority => "priority",
+            Self::Cost => "cost",
+            Self::LocalFirst => "local_first",
+        }
+    }
+}
+
+impl fmt::Display for RoutingStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoutingStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "task_auto" | "task-auto" => Ok(Self::TaskAuto),
+            "priority" => Ok(Self::Priority),
+            "cost" => Ok(Self::Cost),
+            "local_first" | "local-first" => Ok(Self::LocalFirst),
+            other => Err(format!(
+                "invalid routing strategy '{other}' (expected: task_auto, priority, cost, local_first)"
+            )),
+        }
+    }
+}
+
+const fn default_max_context_tokens() -> u32 {
+    128_000
+}
+
+const fn default_route_priority() -> u32 {
+    100
+}
+
+const fn default_route_cooldown_secs() -> u64 {
+    60
+}
+
+const fn default_router_version() -> u32 {
+    1
+}
+
+const fn default_max_fallback_hops() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRouteEntry {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub cost_tier: CostTier,
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: u32,
+    #[serde(default = "default_route_priority")]
+    pub priority: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_route_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default)]
+    pub profiles: Vec<RouterProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterConfig {
+    #[serde(default = "default_router_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub strategy: RoutingStrategy,
+    #[serde(default)]
+    pub default_profile: RouterProfile,
+    #[serde(default = "default_max_fallback_hops")]
+    pub max_fallback_hops: u32,
+    #[serde(default)]
+    pub routes: Vec<ProviderRouteEntry>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            version: default_router_version(),
+            strategy: RoutingStrategy::TaskAuto,
+            default_profile: RouterProfile::Default,
+            max_fallback_hops: default_max_fallback_hops(),
+            routes: Vec::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCandidateInfo {
+    pub provider: String,
+    pub model: String,
+    pub priority: u32,
+    pub cost_tier: CostTier,
+    pub max_context_tokens: u32,
+    pub available: bool,
+    pub in_cooldown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteDecision {
+    pub strategy: RoutingStrategy,
+    pub profile: RouterProfile,
+    pub task_kind: TaskKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub candidates: Vec<RouteCandidateInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterAttemptRecord {
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterExecutionTrace {
+    pub selected_provider: String,
+    pub selected_model: String,
+    pub profile: RouterProfile,
+    pub task_kind: TaskKind,
+    pub strategy: RoutingStrategy,
+    pub fallback_attempts: usize,
+    pub fallback_used: bool,
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub attempts: Vec<RouterAttemptRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterHealthRow {
+    pub provider: String,
+    pub model: String,
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_latency_ms: Option<u64>,
+    pub total_requests: u64,
+    pub total_fallbacks: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterAuditRow {
+    pub id: u64,
+    pub created_at: String,
+    pub profile: String,
+    pub selected_provider: String,
+    pub selected_model: String,
+    pub fallback_count: u32,
+    pub status: String,
+    pub latency_ms: u64,
 }

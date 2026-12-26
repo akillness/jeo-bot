@@ -58,6 +58,9 @@ fn env_hint_for_field(field: &str) -> &'static str {
         "token_env" | "token-env" => "DISCORD_BOT_TOKEN or SLACK_BOT_TOKEN",
         "signing_secret_env" | "signing-secret-env" => "SLACK_SIGNING_SECRET",
         "public_key_env" | "public-key-env" => "DISCORD_PUBLIC_KEY",
+        "api_key_env" | "api-key-env" => {
+            "ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY"
+        }
         _ => "MY_CHANNEL_SECRET",
     }
 }
