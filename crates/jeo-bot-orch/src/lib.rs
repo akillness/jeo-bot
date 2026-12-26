@@ -51,7 +51,6 @@ pub struct OrchStatus {
     pub configured: OrchBackendKind,
     pub resolved: OrchBackendKind,
     pub tmux_available: bool,
-    pub orca_opt_in_only: bool,
     pub bot_count: usize,
     pub room_count: usize,
 }
@@ -72,7 +71,7 @@ pub fn probe_tmux() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// Resolve backend strictly without auto-selecting `orca`.
+/// Resolve native standalone backend.
 /// Order: explicit non-`auto` → `JEO_BOT_ORCH_BACKEND` → `JEO_ORCH_BACKEND` → `tmux` → `headless`.
 pub fn resolve_backend(
     requested: Option<OrchBackendKind>,
@@ -118,13 +117,6 @@ pub fn list_backends() -> Vec<BackendDescriptor> {
                 "Always-available background process fallback (zero external dependencies)"
                     .to_string(),
         },
-        BackendDescriptor {
-            kind: OrchBackendKind::Orca,
-            available: false,
-            opt_in_only: true,
-            description: "Explicit opt-in only; never auto-selected or required by jeo-bot"
-                .to_string(),
-        },
     ]
 }
 
@@ -149,7 +141,6 @@ pub fn orch_status(home: &BotHome, requested: Option<OrchBackendKind>) -> OrchSt
         configured,
         resolved,
         tmux_available,
-        orca_opt_in_only: true,
         bot_count,
         room_count,
     }
@@ -787,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_resolver_never_auto_selects_orca() {
+    fn backend_resolver_selects_native_standalone_backends() {
         let env = BTreeMap::new();
         assert_eq!(resolve_backend(None, &env, true), OrchBackendKind::Tmux);
         assert_eq!(
@@ -795,8 +786,8 @@ mod tests {
             OrchBackendKind::Headless
         );
         assert_eq!(
-            resolve_backend(Some(OrchBackendKind::Orca), &env, true),
-            OrchBackendKind::Orca
+            resolve_backend(Some(OrchBackendKind::Headless), &env, true),
+            OrchBackendKind::Headless
         );
     }
 

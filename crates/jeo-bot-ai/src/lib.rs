@@ -1108,8 +1108,8 @@ mod tests {
         base.insert("PATH".into(), "/usr/bin".into());
         base.insert("HOME".into(), "/tmp/home".into());
         base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/parent-claude-cfg".into());
-        base.insert("ORCA_SESSION_ID".into(), "orca-secret".into());
-        base.insert("ORCA_TOKEN".into(), "orca-tok".into());
+        base.insert("HARNESS_SESSION_ID".into(), "harness-secret".into());
+        base.insert("HARNESS_TOKEN".into(), "harness-tok".into());
         base.insert("DISCORD_BOT_TOKEN".into(), "disc-tok".into());
         base.insert("GITHUB_TOKEN".into(), "ghp_secret".into());
         base.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into());
@@ -1121,15 +1121,15 @@ mod tests {
         base.insert("CODEX_HOME".into(), "/tmp/codex-home".into());
         base.insert("JEO_PROVIDER_FOO".into(), "bar".into());
 
-        // Inherits non-empty parent CLAUDE_CONFIG_DIR while stripping ORCA_* & unrelated keys
+        // Inherits non-empty parent CLAUDE_CONFIG_DIR while stripping ambient harness & unrelated keys
         let inherited = build_claude_cli_env_from_base(&base, None).unwrap();
         assert_eq!(
             inherited.get("CLAUDE_CONFIG_DIR").map(String::as_str),
             Some("/tmp/parent-claude-cfg")
         );
         for blocked in [
-            "ORCA_SESSION_ID",
-            "ORCA_TOKEN",
+            "HARNESS_SESSION_ID",
+            "HARNESS_TOKEN",
             "DISCORD_BOT_TOKEN",
             "GITHUB_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
@@ -1209,11 +1209,11 @@ mod tests {
 PROMPT=$(cat)
 ARGS="$*"
 OUT_CFG="${CLAUDE_CONFIG_DIR:-MISSING}"
-OUT_ORCA="${ORCA_SESSION_ID:-ABSENT}"
+OUT_HARNESS="${HARNESS_SESSION_ID:-ABSENT}"
 OUT_DISC="${DISCORD_BOT_TOKEN:-ABSENT}"
 OUT_GH="${GITHUB_TOKEN:-ABSENT}"
 OUT_CC="${CLAUDECODE:-ABSENT}"
-if [ -n "$OUT_CFG" ] && [ "$OUT_ORCA" = "ABSENT" ] && [ "$OUT_DISC" = "ABSENT" ] && [ "$OUT_GH" = "ABSENT" ] && [ "$OUT_CC" = "ABSENT" ]; then
+if [ -n "$OUT_CFG" ] && [ "$OUT_HARNESS" = "ABSENT" ] && [ "$OUT_DISC" = "ABSENT" ] && [ "$OUT_GH" = "ABSENT" ] && [ "$OUT_CC" = "ABSENT" ]; then
   case "$ARGS" in
     *"--safe-mode"*--tools\ *)
       printf '{"is_error":false,"result":"OK:%s|cfg=%s","modelUsage":{"claude-sonnet-test":{}}}\n' "$PROMPT" "$OUT_CFG"
@@ -1221,7 +1221,7 @@ if [ -n "$OUT_CFG" ] && [ "$OUT_ORCA" = "ABSENT" ] && [ "$OUT_DISC" = "ABSENT" ]
       ;;
   esac
 fi
-printf 'bad env/args: orca=%s disc=%s gh=%s cc=%s args=%s\n' "$OUT_ORCA" "$OUT_DISC" "$OUT_GH" "$OUT_CC" "$ARGS" >&2
+printf 'bad env/args: harness=%s disc=%s gh=%s cc=%s args=%s\n' "$OUT_HARNESS" "$OUT_DISC" "$OUT_GH" "$OUT_CC" "$ARGS" >&2
 exit 2"#,
             );
             // Set blocked vars only for assertions if absent; avoid mutating process env unsafely.

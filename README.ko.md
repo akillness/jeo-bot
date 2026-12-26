@@ -6,7 +6,7 @@
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 그대로 미러링하면서, 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재아키텍처링한 비서 봇 프레임워크입니다. 경량 SQLite WAL 저장소, `ureq` + `rustls` 기반 멀티 프로바이더 LLM 라우터(로컬 `claude-cli` 어댑터 포함), 스코프 제한 MCP stdio 전송, Orca 없이 동작하는 오케스트레이션 백엔드(`tmux` → `headless`), 그리고 얇은 npm 런처(`jeo-bot` / `jb`)를 제공합니다.
+`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 그대로 미러링하면서, 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재아키텍처링한 비서 봇 프레임워크입니다. 경량 SQLite WAL 저장소, `ureq` + `rustls` 기반 멀티 프로바이더 LLM 라우터(로컬 `claude-cli` 어댑터 포함), 스코프 제한 MCP stdio 전송, 독립 실행 네이티브 오케스트레이션 백엔드(`tmux` → `headless`), 그리고 얇은 npm 런처(`jeo-bot` / `jb`)를 제공합니다.
 
 ## 아키텍처
 
@@ -188,12 +188,12 @@ jeo-bot schedule remove <rule-id>
 jeo-bot mcp list secretary
 jeo-bot mcp check secretary
 
-# Orca 없이 동작하는 오케스트레이션 백엔드 확인 (tmux -> headless, orca 옵트인 전용)
+# 독립 실행 네이티브 오케스트레이션 백엔드 확인 (tmux -> headless)
 jeo-bot orch backends
 jeo-bot orch status
 
-# ~/.jeo/bots 또는 ~/.orca/bots에서 시크릿 마스킹 가져오기(옵트인)
-jeo-bot import --dry-run --json
+# 이식형 봇 디렉터리 시크릿 마스킹 가져오기 (SOUL.md, MEMORY.md, bot.json)
+jeo-bot import --source /path/to/bot-dir --dry-run --json
 
 # 루프백 HTTP/JSON-RPC 데몬 (/healthz + CSPRNG bearer 토큰)
 jeo-bot serve --host 127.0.0.1 --port 7878
@@ -206,7 +206,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## 토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)
 
-`jeo-bot`은 `jeo-skills`나 Orca에 대한 런타임 의존성 없이, 순수 zero-`unsafe` Rust로 토큰 절감 및 3계층 메모리를 구현합니다.
+`jeo-bot`은 `jeo-skills`나 외부 오케스트레이터에 대한 런타임 의존성 없이, 순수 zero-`unsafe` Rust로 토큰 절감 및 3계층 메모리를 구현합니다.
 
 1. **Tier-1 `SKILL.toon` 우선 + Top-K 라우팅 및 기권(Abstention)**:
    - `skills/<name>/SKILL.toon`(`SKILL_TOON_MAX_BYTES = 1536` 상한)을 `SKILL.md`보다 우선 로드하며, 플랫 `.toon`/`.md` 파일도 지원합니다.
@@ -226,13 +226,13 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | `jeo-code` 경로 | `jeo-bot` 크레이트 | 역할 |
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | 공용 도메인 타입 (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
-| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` 파서/상한, `ORCA_` 제거 환경 필터, 시크릿 마스킹, 크론 FSM, CUA 위험 정책, SHA-256/HMAC |
+| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` 파서/상한, 엄격 화이트리스트 환경 필터(`LD_*` / 메신저 토큰 제거), 시크릿 마스킹, 크론 FSM, CUA 위험 정책, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL(`busy_timeout` 선적용), `SAVEPOINT` 트랜잭션, 봇 레지스트리(`0700`/`0600`), FTS5 메모리 및 14일 삭제 가드, 감사 로그 |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | `ureq` + `rustls` 기반 멀티 프로바이더 라우터(Anthropic, OpenAI, Gemini, Ollama), 격리 실행 로컬 `claude-cli` 어댑터, 오프라인 `--dry-run` 목 모드 |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, URL/시크릿 검사, JSON-RPC 2.0 stdio 전송(NDJSON + `Content-Length`), 허용 목록 필터 |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md`(200줄 제한) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` 라우팅, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, 웹훅 훅, 시크릿 마스킹 `import` |
-| `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Orca-free 백엔드 리졸버(`tmux` → `headless`, `orca`는 명시적 옵트인 전용) + 루프백 HTTP/JSON-RPC 데몬 |
+| `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`) + 루프백 HTTP/JSON-RPC 데몬 |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 및 대화형 비서 REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
 ## Rattle 검증 현황 (정직한 고지)
@@ -245,7 +245,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 - 9개 전체 Rust 크레이트에 `#![forbid(unsafe_code)]` 강제.
 - `readonly` 모드에서 `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합 적용.
-- `build_bot_child_env`가 `ORCA_*`, 메신저 토큰(`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), 링커 인젝션 변수, 미등록 호스트 시크릿(`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE` 등)을 모두 제거.
+- `build_bot_child_env` 엄격 화이트리스트가 메신저 토큰(`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), 링커 인젝션 변수(`LD_*`, `DYLD_*`, `NODE_OPTIONS`), 외부 하네스 변수, 미등록 호스트 시크릿(`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE` 등)을 모두 제거.
 - `claude-cli`는 셸 보간 없이 명시적 argv로 실행하며 사용자 프롬프트는 stdin, 시스템 프롬프트는 `0600` RAII 임시 파일(`--system-prompt-file`)로 전달합니다(`--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, `--safe-mode` 및 구버전 `--setting-sources ""` 폴백, 타임아웃/출력 상한, 오류 시크릿 마스킹).
 - `bot.json` / `tools.json` 내 평문 시크릿 키 저장 금지 및 Unix `0600`/`0700` 권한 적용.
 - 기본 루프백 바인드, 상수 시간 bearer 토큰 검증, `Origin` CSRF 차단, IP별 레이트 리미트 적용.

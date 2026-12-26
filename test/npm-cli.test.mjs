@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const binScript = path.join(root, "bin/jeo-bot.mjs");
 
-function makeZeroOrcaEnv(tmpBase) {
+function makeIsolatedEnv(tmpBase) {
   const fakeHome = path.join(tmpBase, "home");
   const botHome = path.join(tmpBase, "jeo-bot-home");
   const workspace = path.join(tmpBase, "workspace");
@@ -18,17 +18,13 @@ function makeZeroOrcaEnv(tmpBase) {
 
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (k.toUpperCase().startsWith("ORCA_")) continue;
+    if (k.toUpperCase().startsWith("HARNESS_")) continue;
     if (k === "JEO_BOTS_HOME" || k === "JEO_CONFIG_DIR") continue;
     env[k] = v;
   }
   env.HOME = fakeHome;
   env.USERPROFILE = fakeHome;
   env.JEO_BOT_HOME = botHome;
-  env.PATH = (process.env.PATH || "")
-    .split(path.delimiter)
-    .filter((seg) => !seg.toLowerCase().includes("orca"))
-    .join(path.delimiter);
   return { env, fakeHome, botHome, workspace };
 }
 
@@ -40,10 +36,10 @@ function runCli(args, env) {
   return res;
 }
 
-test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
+test("jeo-bot npm CLI E2E in isolated standalone temp HOME", () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-e2e-"));
   try {
-    const { env, workspace } = makeZeroOrcaEnv(tmpBase);
+    const { env, workspace } = makeIsolatedEnv(tmpBase);
 
     // 1. version & help
     const ver = runCli(["--version"], env);
@@ -58,7 +54,7 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
     const doc = runCli(["doctor", "--json"], env);
     assert.equal(doc.status, 0, doc.stderr);
     const docJson = JSON.parse(doc.stdout);
-    assert.equal(docJson.orca_required, false);
+    assert.equal(docJson.standalone, true);
     assert.equal(docJson.policy_all_passed, true);
     assert.equal(docJson.rattle_compiler_executed, false);
     assert.equal(typeof docJson.claude_cli_available, "boolean");
@@ -196,23 +192,30 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
     assert.equal(polJson.all_passed, true);
     assert.equal(polJson.rattle_compiler_executed, false);
 
-    // 10. orch backends & status
+    // 10. orch backends & status (native standalone only: tmux + headless)
     const backends = runCli(["orch", "backends", "--json"], env);
     assert.equal(backends.status, 0, backends.stderr);
     const bList = JSON.parse(backends.stdout).backends;
-    const orca = bList.find((b) => b.kind === "orca");
-    assert.equal(orca.opt_in_only, true);
+    assert.deepEqual(
+      bList.map((b) => b.kind).sort(),
+      ["headless", "tmux"],
+    );
 
     const orchStatus = runCli(["orch", "status", "--json"], env);
     assert.equal(orchStatus.status, 0, orchStatus.stderr);
-    assert.notEqual(JSON.parse(orchStatus.stdout).resolved, "orca");
+    assert.ok(["tmux", "headless"].includes(JSON.parse(orchStatus.stdout).resolved));
 
-    // 11. import --dry-run with zero ~/.jeo/bots or ~/.orca/bots
+    // 11. import --dry-run with no source dirs
     const imp = runCli(["import", "--dry-run", "--json"], env);
     assert.equal(imp.status, 0, imp.stderr);
     const impJson = JSON.parse(imp.stdout);
     assert.deepEqual(impJson.sources, []);
     assert.deepEqual(impJson.imported, []);
+
+    // 11b. unknown flag typo --dryrun rejected non-zero
+    const badTypo = runCli(["ask", "alpha", "hi", "--dryrun"], env);
+    assert.notEqual(badTypo.status, 0);
+    assert.match(badTypo.stderr, /unknown option '--dryrun'/);
 
     // 12. claude-cli provider validation on create and ask
     const ccCreate = runCli(
@@ -309,7 +312,7 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
     assert.equal(recallBudget.core_memory_lines, 1);
     assert.ok(recallBudget.recall_hits >= 1);
 
-    // 14. CLAUDE_CONFIG_DIR parent-env pass-through with ORCA_* stripped on claude-cli spawn
+    // 14. CLAUDE_CONFIG_DIR parent-env pass-through with ambient harness & secrets stripped, plus --system-prompt-file
     if (process.platform !== "win32") {
       const stubBinDir = path.join(tmpBase, "stub-bin");
       fs.mkdirSync(stubBinDir, { recursive: true });
@@ -318,7 +321,11 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
         stubPath,
         `#!/bin/sh
 cat >/dev/null
-if [ "\${CLAUDE_CONFIG_DIR:-MISSING}" = "/tmp/expected-cfg-dir" ] && [ -z "\${ORCA_SESSION_ID:-}" ] && [ -z "\${GITHUB_TOKEN:-}" ]; then
+HAS_PFILE=0
+for arg in "$@"; do
+  if [ "$arg" = "--system-prompt-file" ]; then HAS_PFILE=1; fi
+done
+if [ "$HAS_PFILE" = "1" ] && [ "\${CLAUDE_CONFIG_DIR:-MISSING}" = "/tmp/expected-cfg-dir" ] && [ -z "\${HARNESS_SESSION_ID:-}" ] && [ -z "\${GITHUB_TOKEN:-}" ]; then
   printf '{"is_error":false,"result":"CFG_OK"}\\n'
   exit 0
 fi
@@ -331,7 +338,7 @@ exit 2
         ...env,
         PATH: `${stubBinDir}${path.delimiter}${env.PATH}`,
         CLAUDE_CONFIG_DIR: "/tmp/expected-cfg-dir",
-        ORCA_SESSION_ID: "must-be-stripped",
+        HARNESS_SESSION_ID: "must-be-stripped",
         GITHUB_TOKEN: "ghp_must_be_stripped",
       };
       const ccLive = runCli(["ask", "ccbot", "ping", "--provider", "claude-cli", "--json"], cliEnv);

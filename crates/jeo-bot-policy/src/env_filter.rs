@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-pub const ORCA_PREFIX_BYTES: [u8; 5] = [79, 82, 67, 65, 95]; // "ORCA_"
-pub const FORBIDDEN_ENV_PREFIXES: [&str; 4] = ["ORCA_", "DISCORD_", "TELEGRAM_", "SLACK_"];
+pub const LINKER_PREFIX_BYTES: [u8; 3] = [76, 68, 95]; // "LD_"
+pub const FORBIDDEN_ENV_PREFIXES: [&str; 4] = ["DISCORD_", "TELEGRAM_", "SLACK_", "LD_"];
 pub const ALLOWED_ENV_PREFIXES: [&str; 3] = ["LC_", "XDG_", "JEO_PROVIDER_"];
 pub const REDACTED_LINE_MARKER: &str = "[line left out: it looked like it held a secret]";
 
@@ -88,12 +88,12 @@ pub const NEVER_READ_FOLDERS: &[&str] = &[
     ".config",
 ];
 
-pub fn has_orca_prefix(key: &str) -> bool {
+pub fn has_ld_prefix(key: &str) -> bool {
     let bytes = key.as_bytes();
-    bytes.len() >= ORCA_PREFIX_BYTES.len()
-        && bytes[..ORCA_PREFIX_BYTES.len()]
+    bytes.len() >= LINKER_PREFIX_BYTES.len()
+        && bytes[..LINKER_PREFIX_BYTES.len()]
             .iter()
-            .zip(ORCA_PREFIX_BYTES.iter())
+            .zip(LINKER_PREFIX_BYTES.iter())
             .all(|(a, b)| a.to_ascii_uppercase() == *b)
 }
 
@@ -137,8 +137,8 @@ pub fn is_env_key_allowed(key: &str) -> bool {
 
 /// Build a minimal, isolated child process environment for bot turns.
 /// Both `base_env` and `extra` are strictly restricted to `is_env_key_allowed`,
-/// ensuring `ORCA_*`, messaging tokens, linker-injection vars, and unlisted
-/// host secrets can never enter child processes.
+/// ensuring messaging tokens, linker-injection vars, ambient harness vars,
+/// and unlisted host secrets can never enter child processes.
 pub fn build_bot_child_env(
     base_env: &BTreeMap<String, String>,
     extra: &BTreeMap<String, Option<String>>,
@@ -712,12 +712,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_bot_child_env_strips_orca_extra_and_host_secrets() {
+    fn build_bot_child_env_strips_ambient_harness_extra_and_host_secrets() {
         let mut base = BTreeMap::new();
         base.insert("PATH".into(), "/usr/bin".into());
         base.insert("HOME".into(), "/tmp/home".into());
-        base.insert("ORCA_SESSION_ID".into(), "secret".into());
-        base.insert("ORCA_TOKEN".into(), "tok".into());
+        base.insert("HARNESS_SESSION_ID".into(), "secret".into());
+        base.insert("HARNESS_TOKEN".into(), "tok".into());
         base.insert("DISCORD_BOT_TOKEN".into(), "disc".into());
         base.insert("TELEGRAM_TOKEN".into(), "tg".into());
         base.insert("SLACK_BOT_TOKEN".into(), "sl".into());
@@ -727,7 +727,7 @@ mod tests {
         base.insert("ANTHROPIC_API_KEY".into(), "sk-ant-ok".into());
 
         let mut extra = BTreeMap::new();
-        extra.insert("ORCA_INJECTED".into(), Some("nope".into()));
+        extra.insert("HARNESS_INJECTED".into(), Some("nope".into()));
         extra.insert("GITHUB_TOKEN".into(), Some("inject-nope".into()));
         extra.insert("LD_PRELOAD".into(), Some("/tmp/evil.so".into()));
         extra.insert("JEO_BOT_TURN_SLUG".into(), Some("sec".into()));
@@ -742,7 +742,10 @@ mod tests {
             filtered.get("JEO_BOT_TURN_SLUG").map(String::as_str),
             Some("sec")
         );
-        assert!(!filtered.keys().any(|k| has_orca_prefix(k)));
+        assert!(!filtered.keys().any(|k| has_ld_prefix(k)));
+        assert!(!filtered.contains_key("HARNESS_SESSION_ID"));
+        assert!(!filtered.contains_key("HARNESS_TOKEN"));
+        assert!(!filtered.contains_key("HARNESS_INJECTED"));
         assert!(!filtered.contains_key("DISCORD_BOT_TOKEN"));
         assert!(!filtered.contains_key("TELEGRAM_TOKEN"));
         assert!(!filtered.contains_key("SLACK_BOT_TOKEN"));
@@ -807,7 +810,7 @@ https://example.com/cb#access_token=xyz
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
             "1".into(),
         );
-        base.insert("ORCA_SESSION_ID".into(), "strip".into());
+        base.insert("HARNESS_SESSION_ID".into(), "strip".into());
         base.insert("CLAUDECODE".into(), "1".into());
         base.insert("ANTIGRAVITY_CSRF_TOKEN".into(), "strip".into());
         base.insert("DISCORD_BOT_TOKEN".into(), "strip".into());
@@ -832,7 +835,7 @@ https://example.com/cb#access_token=xyz
             Some("1")
         );
         for blocked in [
-            "ORCA_SESSION_ID",
+            "HARNESS_SESSION_ID",
             "CLAUDECODE",
             "ANTIGRAVITY_CSRF_TOKEN",
             "DISCORD_BOT_TOKEN",

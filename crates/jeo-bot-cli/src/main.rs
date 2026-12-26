@@ -94,7 +94,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         "claude_cli_logged_in": claude_cli.logged_in,
                         "claude_cli_auth_method": claude_cli.auth_method,
                         "orch_backend": status.resolved.as_str(),
-                        "orca_required": false,
+                        "standalone": true,
                         "policy_all_passed": policy.all_passed,
                         "rattle_upstream_commit": RATTLE_UPSTREAM_COMMIT,
                         "rattle_compiler_executed": false,
@@ -130,7 +130,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 );
                 println!(
-                    "  Orch backend:   {} (Orca never required)",
+                    "  Orch backend:   {} (standalone native runtime)",
                     status.resolved.as_str()
                 );
                 println!(
@@ -1060,7 +1060,7 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
                         "missing"
                     }
                 );
-                println!("Orca: explicit opt-in only (never auto-selected)");
+                println!("Mode: standalone native orchestrator");
                 println!("Bots: {} | Rooms: {}", status.bot_count, status.room_count);
             }
             Ok(())
@@ -1487,9 +1487,9 @@ COMMANDS:
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
-  orch status|backends [--json]              Orca-free orchestration backend status
+  orch status|backends [--json]              Standalone native orchestration backend status
   serve [--host 127.0.0.1] [--port 7878]     Local loopback HTTP/JSON-RPC daemon
-  import [--source <dir>] [--dry-run]        Opt-in secret-redacted import (~/.jeo/bots, ~/.orca/bots)
+  import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"
     );

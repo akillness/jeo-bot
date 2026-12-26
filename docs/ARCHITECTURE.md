@@ -1,7 +1,7 @@
 # `jeo-bot` Architecture
 
-`jeo-bot` is a standalone, Orca-free Rust workspace mirroring `jeo-code`'s bot,
-room, memory, scheduler, MCP, orchestration, and CUA security domains.
+`jeo-bot` is a standalone Rust workspace mirroring `jeo-code`'s bot,
+room, memory, scheduler, MCP, orchestration, and CUA security domains with zero external orchestrator coupling.
 
 ## Crate Graph
 
@@ -12,7 +12,7 @@ room, memory, scheduler, MCP, orchestration, and CUA security domains.
 5. `jeo-bot-mcp` — per-bot `tools.json` validation, URL/secret checks, stripped stdio child environment, JSON-RPC 2.0 NDJSON & `Content-Length` framing, and `mcp__<server>__<tool>` allowlist filtering.
 6. `jeo-bot-agent` — `jeo-skills`-inspired prompt assembler ordered strictly from static to dynamic (`<bot-persona>` → bounded tombstone-filtered Core `MEMORY.md` → top-K routed Tier-1 `SKILL.toon` skills with abstention & optional read-only `--skills-dir` → deduped/tombstone-checked FTS5 Recall hits → `<group-room>` bounded by both `16` messages and `16384` chars in `<room-message>` tags), closing-tag fence escaping, `PromptBudgetStats` telemetry (SQL-backed `room_messages_omitted`), step/repeat `LoopGuard`, and `ToolGate` (integrating `CuaRiskEvaluator`).
 7. `jeo-bot-bots` — high-level orchestrator managing CRUD, `ask` (with Recall FTS5 + `PromptBudgetStats`), atomic WAL `room` `@mention` handoffs (`max_hops = 4`, `max_turns = 12`, `NO_REPLY`, sequence-fenced `stop`), 3-tier memory (`memory stats` / atomic `memory compact` to Recall FTS5 + `memory/archive.md`), cron/interval/once scheduler ticks (`pending_due_at`, `matched_due_at`, failure streak pause, `on_change` SHA-256 dedupe), HTTPS/loopback webhooks, and opt-in secret-redacted `import`.
-8. `jeo-bot-orch` — Orca-free backend resolver (`tmux` → `headless`; `orca` strictly opt-in) and stdlib `TcpListener` loopback HTTP/JSON-RPC daemon (`/healthz`, CSPRNG bearer token, `Origin` CSRF block, bounded per-IP rate limiter).
+8. `jeo-bot-orch` — standalone native backend resolver (`tmux` → `headless`) and stdlib `TcpListener` loopback HTTP/JSON-RPC daemon (`/healthz`, CSPRNG bearer token, `Origin` CSRF block, bounded per-IP rate limiter).
 9. `jeo-bot-cli` — `jeo-bot` binary and interactive Secretary REPL.
 
 ## Disk & Dependency Discipline

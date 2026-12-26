@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Orca-free orchestration backend resolver and loopback HTTP/JSON-RPC daemon"
+description = "Standalone native orchestration backend resolver and loopback HTTP/JSON-RPC daemon"
 
 [lints]
 workspace = true

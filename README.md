@@ -6,7 +6,7 @@
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`), paired with a lean SQLite WAL store, multi-provider LLM router (`ureq` + `rustls` plus local `claude-cli`), scoped MCP stdio transport, Orca-free orchestration backend resolver (`tmux` → `headless`), and a thin cross-platform npm launcher (`jeo-bot` / `jb`).
+`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`), paired with a lean SQLite WAL store, multi-provider LLM router (`ureq` + `rustls` plus local `claude-cli`), scoped MCP stdio transport, standalone native orchestration backend resolver (`tmux` → `headless`), and a thin cross-platform npm launcher (`jeo-bot` / `jb`).
 
 ## Architecture
 
@@ -124,7 +124,7 @@ jeo-bot init
 
 `jeo-bot` supports:
 - `mock` (offline `--dry-run`)
-- `claude-cli` (uses your locally authenticated Claude Code CLI via `claude auth login`; zero copied tokens, isolated child env stripping `ORCA_*` and unrelated secrets)
+- `claude-cli` (uses your locally authenticated Claude Code CLI via `claude auth login`; zero copied tokens, isolated allowlist child env stripping ambient harness vars and unrelated secrets)
 - `anthropic` (`ANTHROPIC_API_KEY`)
 - `openai` (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
 - `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`)
@@ -189,12 +189,12 @@ jeo-bot schedule remove <rule-id>
 jeo-bot mcp list secretary
 jeo-bot mcp check secretary
 
-# Orca-free orchestration backends (tmux -> headless; orca opt-in only)
+# Standalone native orchestration backends (tmux -> headless)
 jeo-bot orch backends
 jeo-bot orch status
 
-# Opt-in secret-redacted import from ~/.jeo/bots or ~/.orca/bots
-jeo-bot import --dry-run --json
+# Portable secret-redacted import from any bot directory (SOUL.md, MEMORY.md, bot.json)
+jeo-bot import --source /path/to/bot-dir --dry-run --json
 
 # Loopback HTTP/JSON-RPC daemon (/healthz + CSPRNG bearer token)
 jeo-bot serve --host 127.0.0.1 --port 7878
@@ -207,7 +207,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## Token Optimization & 3-Tier Memory (`jeo-skills`-Inspired)
 
-`jeo-bot` implements native, zero-`unsafe` token-budgeting and tiered memory inspired by `jeo-skills` with zero runtime dependency on `jeo-skills` or Orca:
+`jeo-bot` implements native, zero-`unsafe` token-budgeting and tiered memory inspired by `jeo-skills` with zero runtime dependency on `jeo-skills` or any external orchestrator:
 
 1. **Tier-1 `SKILL.toon` First + Top-K Routing with Abstention**:
    - Supports `skills/<name>/SKILL.toon` (capped at `SKILL_TOON_MAX_BYTES = 1536`) preferred over `SKILL.md`, plus flat `.toon`/`.md` files.
@@ -227,13 +227,13 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | `jeo-code` Source | `jeo-bot` Crate | Responsibility |
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | Shared domain types (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
-| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` parser & caps, `ORCA_`-stripping env filter, secret redactor, cron FSM, CUA risk policy, SHA-256/HMAC |
+| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` parser & caps, strict allowlist env filter (`LD_*` / messaging token strip), secret redactor, cron FSM, CUA risk policy, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL (`busy_timeout` before `WAL`), `SAVEPOINT` transactions, bot registry (`0700`/`0600`), FTS5 memory + 14-day tombstone, audit ledger |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | Lean `ureq` + `rustls` router (Anthropic, OpenAI/Codex-compat, Gemini, Ollama), env-isolated local `claude-cli` subprocess adapter, and deterministic offline `--dry-run` mock mode |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | Per-bot `tools.json` validation, clean URL/secret checks, JSON-RPC 2.0 stdio transport (NDJSON + `Content-Length`), allowlist filtering |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` (200-line cap) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` routing, fence escaping, repeat/step loop guard, tool/CUA gate |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, atomic WAL room handoffs, isolated child env, scheduler tick loop, webhook hook, opt-in secret-redacted `import` |
-| `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Orca-free backend resolver (`tmux` → `headless`; `orca` opt-in only) + loopback HTTP/JSON-RPC daemon (`/healthz`, bearer auth, CSRF `Origin` block, rate limiter) |
+| `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`) + loopback HTTP/JSON-RPC daemon (`/healthz`, bearer auth, CSRF `Origin` block, rate limiter) |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
 
 ## Honest Rattle Verification Status
@@ -246,7 +246,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 - `#![forbid(unsafe_code)]` enforced across all 9 Rust crates.
 - Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` intersection in `readonly` mode.
-- `build_bot_child_env` allowlist strips `ORCA_*`, messaging tokens (`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), linker-injection vars, and unlisted host secrets (`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE`, etc.).
+- `build_bot_child_env` strict allowlist strips messaging tokens (`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), linker-injection vars (`LD_*`, `DYLD_*`, `NODE_OPTIONS`), ambient harness vars, and unlisted host secrets (`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE`, etc.).
 - Local `claude-cli` invokes `claude` directly via explicit argv (no shell interpolation, prompt on stdin, system prompt passed via a `0600` RAII temp file with `--system-prompt-file`, `--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, `--safe-mode` with `--setting-sources ""` fallback on older CLI versions, bounded timeout & output, secret-redacted errors).
 - Zero raw secret keys allowed in `bot.json` or `tools.json`; private file/dir modes (`0600`/`0700`) on Unix.
 - Loopback-only daemon bind by default, CSPRNG bearer token verified in constant time, browser `Origin` CSRF guard, and bounded per-IP rate limiting.

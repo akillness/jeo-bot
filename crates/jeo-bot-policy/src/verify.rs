@@ -5,7 +5,7 @@
 //! which require x86-64 Linux with Bazel.
 
 use crate::cua_risk::{is_destructive_chord, CuaRiskEvaluator, CuaSecurityContext};
-use crate::env_filter::{build_bot_child_env, has_orca_prefix, redact_secrets, ORCA_PREFIX_BYTES};
+use crate::env_filter::{build_bot_child_env, has_ld_prefix, redact_secrets, LINKER_PREFIX_BYTES};
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
     DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
@@ -107,16 +107,18 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
     let mut base = BTreeMap::new();
     base.insert("PATH".into(), "/usr/bin".into());
     base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/claude-cfg".into());
-    base.insert("ORCA_SESSION_ID".into(), "strip-me".into());
+    base.insert("HARNESS_SESSION_ID".into(), "strip-me".into());
+    base.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
     base.insert("DISCORD_BOT_TOKEN".into(), "strip-me".into());
     base.insert("GITHUB_TOKEN".into(), "strip-me".into());
     base.insert("CLAUDECODE".into(), "1".into());
     let filtered = build_bot_child_env(&base, &BTreeMap::new());
     let red = redact_secrets("api_key: secret12345");
-    let env_ok = ORCA_PREFIX_BYTES == *b"ORCA_"
-        && has_orca_prefix("ORCA_FOO")
+    let env_ok = LINKER_PREFIX_BYTES == *b"LD_"
+        && has_ld_prefix("LD_PRELOAD")
         && filtered.get("CLAUDE_CONFIG_DIR").map(String::as_str) == Some("/tmp/claude-cfg")
-        && !filtered.contains_key("ORCA_SESSION_ID")
+        && !filtered.contains_key("HARNESS_SESSION_ID")
+        && !filtered.contains_key("LD_PRELOAD")
         && !filtered.contains_key("DISCORD_BOT_TOKEN")
         && !filtered.contains_key("GITHUB_TOKEN")
         && !filtered.contains_key("CLAUDECODE")
@@ -125,7 +127,7 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
     checks.push(PolicyCheckResult {
         crate_name: "env_filter".to_string(),
         passed: env_ok,
-        detail: "ORCA_* prefix strip, CLAUDE_CONFIG_DIR pass-through, minimal allowlist, secret line redaction".to_string(),
+        detail: "LD_* linker prefix strip, CLAUDE_CONFIG_DIR pass-through, strict allowlist, secret line redaction".to_string(),
     });
 
     // 4. scheduler_fsm

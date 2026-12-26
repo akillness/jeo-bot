@@ -979,8 +979,9 @@ impl BotOrchestrator {
         Ok(list_bot_mcp_summaries(&self.home, &bot)?)
     }
 
-    /// Opt-in, secret-redacted import from `~/.jeo/bots` or `~/.orca/bots` (or explicit source).
-    /// Returns `{ sources: [], imported: [] }` cleanly when neither directory exists.
+    /// Generic portable bot directory importer (`--source <dir>` reading `SOUL.md`, `MEMORY.md`,
+    /// and redacted `bot.json` metadata; falls back to optional `~/.jeo/bots` when `--source` is omitted).
+    /// Returns `{ sources: [], imported: [] }` cleanly when no candidate directory exists.
     pub fn import_bots(
         &self,
         source_override: Option<&Path>,
@@ -1018,25 +1019,23 @@ impl BotOrchestrator {
             std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
         {
             let h = PathBuf::from(user_home);
-            for (vendor, rel) in [("jeo", ".jeo/bots"), ("orca", ".orca/bots")] {
-                let root = h.join(rel);
-                if root.is_dir() {
-                    if let Ok(entries) = fs::read_dir(&root) {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            if name.starts_with('.') {
-                                continue;
-                            }
-                            let path = entry.path();
-                            let Ok(meta) = fs::symlink_metadata(&path) else {
-                                continue;
-                            };
-                            if !meta.file_type().is_symlink()
-                                && meta.file_type().is_dir()
-                                && !is_never_read_import_path(Path::new(&name))
-                            {
-                                candidates.push((vendor.to_string(), path));
-                            }
+            let root = h.join(".jeo/bots");
+            if root.is_dir() {
+                if let Ok(entries) = fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.file_type().is_symlink()
+                            && meta.file_type().is_dir()
+                            && !is_never_read_import_path(Path::new(&name))
+                        {
+                            candidates.push(("jeo".to_string(), path));
                         }
                     }
                 }
@@ -1057,6 +1056,8 @@ impl BotOrchestrator {
             let slug = slugify_bot_name(&dir_name);
             let mut soul = String::new();
             let mut memory_lines = Vec::new();
+            let mut imported_name = dir_name.clone();
+            let mut imported_desc = format!("Imported from {vendor} (readonly)");
             let mut redacted_lines = 0usize;
             let mut dropped_key_blocks = 0usize;
             let mut scrubbed_urls = 0usize;
@@ -1111,6 +1112,23 @@ impl BotOrchestrator {
                                 .take(200)
                                 .map(str::to_string),
                         );
+                    } else if lower == "bot.json" {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&report.text) {
+                            if let Some(n) = val["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                imported_name = n.chars().take(64).collect();
+                            }
+                            if let Some(d) = val["description"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                imported_desc = d.chars().take(240).collect();
+                            }
+                        }
                     }
                 }
             }
@@ -1139,8 +1157,8 @@ impl BotOrchestrator {
                 let cfg = BotConfig {
                     version: 1,
                     slug: slug.clone(),
-                    name: dir_name.clone(),
-                    description: format!("Imported from {vendor} (readonly)"),
+                    name: imported_name,
+                    description: imported_desc,
                     access_mode: AccessMode::Readonly,
                     workspace: ws_target.to_string_lossy().to_string(),
                     model: None,
@@ -1294,7 +1312,7 @@ pub fn dispatch_webhook(url: &str, content: &str) -> Result<(), BotsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jeo_bot_policy::has_orca_prefix;
+    use jeo_bot_policy::has_ld_prefix;
 
     fn temp_orch() -> (PathBuf, PathBuf, BotOrchestrator) {
         let base = std::env::temp_dir().join(format!(
@@ -1377,9 +1395,10 @@ mod tests {
         let stop = orch.room_stop(&room.id).unwrap();
         assert!(stop.stopped_through_seq >= out_q.human_message.sequence);
 
-        // Child env strips ORCA_*
+        // Child env strips LD_* and unlisted ambient harness vars
         let env = orch.prepare_child_env("alpha");
-        assert!(!env.keys().any(|k| has_orca_prefix(k)));
+        assert!(!env.keys().any(|k| has_ld_prefix(k)));
+        assert!(!env.contains_key("HARNESS_SESSION_ID"));
 
         let _ = fs::remove_dir_all(&base);
     }

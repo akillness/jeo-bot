@@ -3,30 +3,24 @@
 
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use Bool, eqb, false, true, ◌&&◌
-from Rattle.env_filter.types use AllowedBase, AllowedProvider, EnvKeyClass, MessagingToken, OrcaPrefixed, UnlistedSecret
+from Rattle.env_filter.types use AllowedBase, AllowedProvider, EnvKeyClass, LinkerInjection, MessagingToken, UnlistedSecret
 
-abbrev pub orca_b0 : ℕ
-orca_b0 = 79
+abbrev pub ld_b0 : ℕ
+ld_b0 = 76
 
-abbrev pub orca_b1 : ℕ
-orca_b1 = 82
+abbrev pub ld_b1 : ℕ
+ld_b1 = 68
 
-abbrev pub orca_b2 : ℕ
-orca_b2 = 67
+abbrev pub ld_b2 : ℕ
+ld_b2 = 95
 
-abbrev pub orca_b3 : ℕ
-orca_b3 = 65
-
-abbrev pub orca_b4 : ℕ
-orca_b4 = 95
-
-abbrev pub has_orca_prefix_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
-has_orca_prefix_spec b0 b1 b2 b3 b4 =
-  eqb b0 orca_b0 && eqb b1 orca_b1 && eqb b2 orca_b2 && eqb b3 orca_b3 && eqb b4 orca_b4
+abbrev pub has_ld_prefix_spec : ℕ → ℕ → ℕ → Bool
+has_ld_prefix_spec b0 b1 b2 =
+  eqb b0 ld_b0 && eqb b1 ld_b1 && eqb b2 ld_b2
 
 abbrev pub is_env_class_allowed_spec : EnvKeyClass → Bool
 is_env_class_allowed_spec AllowedBase = true
 is_env_class_allowed_spec AllowedProvider = true
-is_env_class_allowed_spec OrcaPrefixed = false
+is_env_class_allowed_spec LinkerInjection = false
 is_env_class_allowed_spec MessagingToken = false
 is_env_class_allowed_spec UnlistedSecret = false

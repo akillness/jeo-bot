@@ -473,7 +473,6 @@ pub enum OrchBackendKind {
     Auto,
     Tmux,
     Headless,
-    Orca,
 }
 
 impl OrchBackendKind {
@@ -482,7 +481,6 @@ impl OrchBackendKind {
             Self::Auto => "auto",
             Self::Tmux => "tmux",
             Self::Headless => "headless",
-            Self::Orca => "orca",
         }
     }
 }
@@ -501,9 +499,8 @@ impl FromStr for OrchBackendKind {
             "auto" => Ok(Self::Auto),
             "tmux" => Ok(Self::Tmux),
             "headless" => Ok(Self::Headless),
-            "orca" => Ok(Self::Orca),
             other => Err(format!(
-                "invalid orch backend '{other}' (expected: auto, tmux, headless, orca)"
+                "invalid orch backend '{other}' (expected: auto, tmux, headless)"
             )),
         }
     }
