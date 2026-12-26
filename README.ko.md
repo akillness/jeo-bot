@@ -37,21 +37,21 @@ flowchart TD
 sequenceDiagram
     participant H as 사용자
     participant CLI as jeo-bot CLI
-    participant DB as SQLite WAL (SAVEPOINT)
+    participant DB as SQLite WAL (BEGIN IMMEDIATE)
     participant A as alpha 봇
     participant B as beta 봇
 
     H->>CLI: room post <room_id> check @alpha
-    CLI->>DB: SAVEPOINT 메시지 1 저장 및 @alpha 예약 (hop 1/4)
+    CLI->>DB: BEGIN IMMEDIATE 메시지 1 저장 및 @alpha 예약 (hop 1/4)
     DB-->>CLI: 핸드오프 ho-1 큐잉 (source_seq=1)
     CLI->>A: group-room 컨텍스트로 턴 실행
     A-->>CLI: over to @beta 응답
-    CLI->>DB: SAVEPOINT 메시지 2 저장 및 @beta 예약 (hop 2/4)
+    CLI->>DB: BEGIN IMMEDIATE 메시지 2 저장 및 @beta 예약 (hop 2/4)
     CLI->>B: group-room 컨텍스트로 턴 실행
     B-->>CLI: NO_REPLY 응답 (무음 억제)
     CLI->>DB: 핸드오프를 quiet 상태로 기록 (메시지 미추가)
     H->>CLI: room stop <room_id>
-    CLI->>DB: SAVEPOINT stopped_through_seq = MAX(seq) 갱신 및 대기/실행 취소
+    CLI->>DB: BEGIN IMMEDIATE stopped_through_seq = MAX(seq) 갱신 및 대기/실행 취소
 ```
 
 ## 설치방법
@@ -239,7 +239,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | 공용 도메인 타입 (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
 | `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` 파서/상한, 엄격 화이트리스트 환경 필터(`LD_*` / 메신저 토큰 제거), 시크릿 마스킹, 크론 FSM, CUA 위험 정책, SHA-256/HMAC |
-| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL(`busy_timeout` 선적용), `SAVEPOINT` 트랜잭션, 봇 레지스트리(`0700`/`0600`), FTS5 메모리 및 14일 삭제 가드, 감사 로그 |
+| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL(`busy_timeout` 선적용), `BEGIN IMMEDIATE` 트랜잭션, 봇 레지스트리(`0700`/`0600`), FTS5 메모리 및 14일 삭제 가드, 감사 로그 |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | `ureq` + `rustls` 기반 멀티 프로바이더 라우터(Anthropic, OpenAI, Gemini, Ollama), 격리 실행 로컬 `claude-cli` 어댑터, 오프라인 `--dry-run` 목 모드 |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, URL/시크릿 검사, JSON-RPC 2.0 stdio 전송(NDJSON + `Content-Length`), 허용 목록 필터 |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md`(200줄 제한) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` 라우팅, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
@@ -258,7 +258,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | 토큰 절감률 (`SKILL.toon` + Top-K + 기권) | 실질의 **96%** (`3,911 → 147`), 다중 스킬 **97%** (`4,942 → 121`), 기권 **99%** (`4,906 → 49`) |
 | 멀티 프로세스 SQLite 동시성 (동일 룸 `40p`) | `24/40` 실패 + `running` 1건 고착 (`f7766c5`) → **`0/40` 실패, 고착 0건** (`652910d`) |
 | 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | `64/100` 실패 (`f7766c5`) → **`0/100` 실패, locked 0건** (`652910d`) |
-| Round 1 Claude 리뷰 조치 현황 | `H1`, `H2`, `M2–M6`, `L1–L9` 조치 완료(`e972c6c`), 독립 런타임 분리(`652910d`), `M1` 차기 릴리스 보류, Round 2 대기 |
+| Round 2 Claude 리뷰 및 Pass 2b | Round 1 코드 지적 전체 **수정 완료** (`0C / 0H`); Round 2 Claude 실연동 **2.68초**, 토큰 절감 **97%**, `40×5` 동시성 **`0/200`** 실패; `R2-M1..M3` 및 `R2-L1..L13` Pass 2b 조치 완료; `M1` 릴리스는 Round 3 통과 이후 진행 |
 
 ## Rattle 검증 현황 (정직한 고지)
 

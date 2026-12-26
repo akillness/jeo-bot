@@ -37,21 +37,21 @@ flowchart TD
 sequenceDiagram
     participant H as Human
     participant CLI as jeo-bot CLI
-    participant DB as SQLite WAL (SAVEPOINT)
+    participant DB as SQLite WAL (BEGIN IMMEDIATE)
     participant A as Bot alpha
     participant B as Bot beta
 
     H->>CLI: room post <room_id> check @alpha
-    CLI->>DB: SAVEPOINT insert msg 1 and reserve @alpha (hop 1/4)
+    CLI->>DB: BEGIN IMMEDIATE insert msg 1 and reserve @alpha (hop 1/4)
     DB-->>CLI: queued handoff ho-1 (source_seq=1)
     CLI->>A: turn with group-room context
     A-->>CLI: reply over to @beta
-    CLI->>DB: SAVEPOINT append msg 2 and reserve @beta (hop 2/4)
+    CLI->>DB: BEGIN IMMEDIATE append msg 2 and reserve @beta (hop 2/4)
     CLI->>B: turn with group-room context
     B-->>CLI: reply NO_REPLY (quiet suppression)
     CLI->>DB: mark handoff quiet (no message appended)
     H->>CLI: room stop <room_id>
-    CLI->>DB: SAVEPOINT set stopped_through_seq = MAX(seq) and cancel queued/running
+    CLI->>DB: BEGIN IMMEDIATE set stopped_through_seq = MAX(seq) and cancel queued/running
 ```
 
 ## Installation
@@ -240,7 +240,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | Shared domain types (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
 | `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` parser & caps, strict allowlist env filter (`LD_*` / messaging token strip), secret redactor, cron FSM, CUA risk policy, SHA-256/HMAC |
-| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL (`busy_timeout` before `WAL`), `SAVEPOINT` transactions, bot registry (`0700`/`0600`), FTS5 memory + 14-day tombstone, audit ledger |
+| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL (`busy_timeout` before `WAL`), `BEGIN IMMEDIATE` transactions, bot registry (`0700`/`0600`), FTS5 memory + 14-day tombstone, audit ledger |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | Lean `ureq` + `rustls` router (Anthropic, OpenAI/Codex-compat, Gemini, Ollama), env-isolated local `claude-cli` subprocess adapter, and deterministic offline `--dry-run` mock mode |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | Per-bot `tools.json` validation, clean URL/secret checks, JSON-RPC 2.0 stdio transport (NDJSON + `Content-Length`), allowlist filtering |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` (200-line cap) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` routing, fence escaping, repeat/step loop guard, tool/CUA gate |
@@ -259,7 +259,7 @@ Full structured tables, methodology notes, and the finding-by-finding cross-revi
 | Token savings (`SKILL.toon` + Top-K + abstention) | **96%** live (`3,911 → 147`), **97%** multi-skill (`4,942 → 121`), **99%** abstention (`4,906 → 49`) |
 | Multi-process SQLite concurrency (`40p` same room) | `24/40` failed + 1 stuck `running` (`f7766c5`) → **`0/40` failed, 0 stuck `running`** (`652910d`) |
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | `64/100` failed (`f7766c5`) → **`0/100` failed, 0 locked** (`652910d`) |
-| Round 1 Claude review status | `H1`, `H2`, `M2–M6`, `L1–L9` fixed in `e972c6c`; standalone decoupling in `652910d`; `M1` deferred to next release; Round 2 pending |
+| Round 2 Claude review & Pass 2b | All Round 1 code items **Fixed** (`0C / 0H`); Round 2 live Claude **2.68 s**, **97%** token savings, `40×5` concurrency **`0/200`** failed; `R2-M1..M3` & `R2-L1..L13` fixed in Pass 2b; `M1` release deferred until Round 3 PASS |
 
 ## Honest Rattle Verification Status
 

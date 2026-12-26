@@ -353,6 +353,36 @@ exit 2
     );
     assert.notEqual(rawSecretAdd.status, 0);
     assert.match(rawSecretAdd.stderr, /raw secret|environment variable/i);
+    assert.ok(!rawSecretAdd.stderr.includes("xoxb-raw-secret"), "R2-L9: must not echo raw secret");
+
+    const badEnvName = "alphaSecretNotEnv99";
+    const badEnvAdd = runCli(
+      ["channel", "add", "bad-name", "--kind", "slack", "--bot", "alpha", "--token-env", badEnvName],
+      env,
+    );
+    assert.notEqual(badEnvAdd.status, 0);
+    assert.ok(!badEnvAdd.stderr.includes(badEnvName), "R2-L9: must not echo invalid env name value");
+
+    // R2-L10: schedule add --delivery discord|slack requires a target/channel
+    const badSchedDisc = runCli(
+      [
+        "schedule",
+        "add",
+        "--bot",
+        "alpha",
+        "--name",
+        "bad-disc",
+        "--every-ms",
+        "60000",
+        "--prompt",
+        "hi",
+        "--delivery",
+        "discord",
+      ],
+      env,
+    );
+    assert.notEqual(badSchedDisc.status, 0);
+    assert.match(badSchedDisc.stderr, /target|channel|webhook/i);
 
     const badChFlag = runCli(["channel", "list", "--bogus"], env);
     assert.notEqual(badChFlag.status, 0);
@@ -416,13 +446,15 @@ exit 2
     assert.deepEqual(chTestJson.payloads[0].allowed_mentions, { parse: [] });
 
     const longKo = "한글🚀".repeat(1200);
+    const fakeDiscHook = "https://discord.com/api/webhooks/123456789/SECRETTOKEN_XYZ";
+    const fakeSlackHook = "https://hooks.slack.com/services/T111/B222/SECRET_SLACK_XYZ";
     const chSend = runCli(
       [
         "channel",
         "send",
         "ops-slack",
         "--message",
-        `ping <!everyone>\napi_key: leaked-val\n${longKo}`,
+        `ping <!everyone> <!subteam^S12345|@eng>\napi_key: leaked-val\n${fakeDiscHook}\n${fakeSlackHook}\n${longKo}`,
         "--dry-run",
         "--json",
       ],
@@ -431,10 +463,13 @@ exit 2
     assert.equal(chSend.status, 0, chSend.stderr);
     const chSendJson = JSON.parse(chSend.stdout);
     assert.ok(chSendJson.payloads.length >= 2);
-    assert.ok(chSendJson.redacted_lines >= 1);
+    assert.ok(chSendJson.redacted_lines >= 3);
     const joinedSlack = chSendJson.payloads.map((p) => p.text).join("");
     assert.ok(!joinedSlack.includes("leaked-val"));
+    assert.ok(!joinedSlack.includes("SECRETTOKEN_XYZ"), "R2-L2: discord webhook URL must be redacted");
+    assert.ok(!joinedSlack.includes("SECRET_SLACK_XYZ"), "R2-L2: slack webhook URL must be redacted");
     assert.ok(joinedSlack.includes("&lt;!everyone&gt;"));
+    assert.ok(joinedSlack.includes("&lt;!subteam^S12345|@eng&gt;"), "R2-L3: subteam mention must be neutralized");
 
     // Interval guard < 5s
     const badInterval = runCli(
