@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-test-loopback = []
+test-loopback = ["jeo-bot-ai/test-loopback"]
 
 [dependencies]
 chrono.workspace = true

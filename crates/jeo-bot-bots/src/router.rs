@@ -1,0 +1,485 @@
+//! Smart router orchestration, setup environment detection (boolean-only),
+//! and `router` management helpers on `BotOrchestrator`.
+
+use crate::{BotOrchestrator, BotsError};
+use chrono::{DateTime, Utc};
+use jeo_bot_ai::{
+    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatRequest,
+    ChatResponse, ClaudeCliStatus, ProviderKind, SmartRouterProvider, DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+};
+use jeo_bot_policy::{
+    clamp_fallback_hops, validate_env_var_name, validate_provider_base_url, validate_router_config,
+    validate_router_model_name, validate_router_provider_name, MAX_ROUTER_FALLBACK_HOPS,
+};
+use jeo_bot_types::{
+    CostTier, ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
+    RoutingStrategy,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupDetectionReport {
+    pub home_exists: bool,
+    pub router_configured: bool,
+    pub claude_cli: ClaudeCliStatus,
+    pub env_keys_present: BTreeMap<String, bool>,
+    pub ollama_host_env_set: bool,
+    pub ollama_reachable: bool,
+    pub discord_env_present: BTreeMap<String, bool>,
+    pub slack_env_present: BTreeMap<String, bool>,
+    pub suggested_providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterRouteStatus {
+    pub provider: String,
+    pub model: String,
+    pub enabled: bool,
+    pub available: bool,
+    pub availability_reason: String,
+    pub priority: u32,
+    pub cost_tier: CostTier,
+    pub max_context_tokens: u32,
+    pub cooldown_secs: u64,
+    pub profiles: Vec<RouterProfile>,
+    pub consecutive_failures: u32,
+    pub in_cooldown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_latency_ms: Option<u64>,
+    pub total_requests: u64,
+    pub total_fallbacks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterStatusReport {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<RoutingStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<RouterProfile>,
+    pub max_fallback_hops: u32,
+    pub total_routes: usize,
+    pub available_routes: usize,
+    pub routes: Vec<RouterRouteStatus>,
+    #[serde(default)]
+    pub recent_audit: Vec<RouterAuditRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterTestResult {
+    pub dry_run: bool,
+    pub decision: RouteDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<ChatResponse>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddRouteParams {
+    pub provider: String,
+    pub model: String,
+    pub profiles: Vec<RouterProfile>,
+    pub priority: Option<u32>,
+    pub cost_tier: Option<CostTier>,
+    pub api_key_env: Option<String>,
+    pub base_url: Option<String>,
+    pub max_context_tokens: Option<u32>,
+    pub cooldown_secs: Option<u64>,
+}
+
+fn env_present(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+impl BotOrchestrator {
+    pub(crate) fn complete_chat(&self, req: &ChatRequest) -> Result<ChatResponse, BotsError> {
+        let should_use_router = if req.provider == Some(ProviderKind::Router) {
+            true
+        } else if req.provider.is_none() {
+            let has_cfg = self.home.load_router_config()?.is_some();
+            if req.dry_run {
+                has_cfg && req.router_profile.is_some()
+            } else {
+                has_cfg
+            }
+        } else {
+            false
+        };
+        if should_use_router {
+            let router = SmartRouterProvider::new(self.home.clone());
+            let (resp, _decision) = router.complete(req)?;
+            Ok(resp)
+        } else {
+            Ok(self.ai.complete(req)?)
+        }
+    }
+
+    pub fn detect_local_environment(
+        &self,
+        probe_ollama: bool,
+        claude_config_dir: Option<&str>,
+    ) -> SetupDetectionReport {
+        let claude_cli = probe_claude_cli(claude_config_dir);
+        let mut env_keys_present = BTreeMap::new();
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+        ] {
+            env_keys_present.insert(key.to_string(), env_present(key));
+        }
+        let ollama_host_env_set = env_present("OLLAMA_HOST");
+        let ollama_reachable = if probe_ollama {
+            let host = std::env::var("OLLAMA_HOST")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
+            probe_ollama_reachable(&host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
+        } else {
+            false
+        };
+
+        let mut discord_env_present = BTreeMap::new();
+        for key in [
+            "DISCORD_WEBHOOK_URL",
+            "DISCORD_BOT_TOKEN",
+            "DISCORD_PUBLIC_KEY",
+        ] {
+            discord_env_present.insert(key.to_string(), env_present(key));
+        }
+        let mut slack_env_present = BTreeMap::new();
+        for key in [
+            "SLACK_WEBHOOK_URL",
+            "SLACK_BOT_TOKEN",
+            "SLACK_SIGNING_SECRET",
+        ] {
+            slack_env_present.insert(key.to_string(), env_present(key));
+        }
+
+        let mut suggested_providers = Vec::new();
+        if claude_cli.available && claude_cli.logged_in {
+            suggested_providers.push("claude-cli".to_string());
+        }
+        if env_keys_present.get("ANTHROPIC_API_KEY") == Some(&true) {
+            suggested_providers.push("anthropic".to_string());
+        }
+        if env_keys_present.get("OPENAI_API_KEY") == Some(&true) {
+            suggested_providers.push("openai".to_string());
+        }
+        if env_keys_present.get("GEMINI_API_KEY") == Some(&true) || env_present("GOOGLE_API_KEY") {
+            suggested_providers.push("gemini".to_string());
+        }
+        if env_keys_present.get("OPENROUTER_API_KEY") == Some(&true) {
+            suggested_providers.push("openrouter".to_string());
+        }
+        if ollama_reachable {
+            suggested_providers.push("ollama".to_string());
+        }
+
+        let router_configured = self.home.load_router_config().ok().flatten().is_some();
+
+        SetupDetectionReport {
+            home_exists: self.home.root.is_dir(),
+            router_configured,
+            claude_cli,
+            env_keys_present,
+            ollama_host_env_set,
+            ollama_reachable,
+            discord_env_present,
+            slack_env_present,
+            suggested_providers,
+        }
+    }
+
+    pub fn build_router_config_from_providers(
+        &self,
+        strategy: RoutingStrategy,
+        providers: &[String],
+    ) -> Result<RouterConfig, BotsError> {
+        let mut routes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (idx, raw) in providers.iter().enumerate() {
+            let norm = validate_router_provider_name(raw)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            let mut entry = default_route_for_provider(&norm).ok_or_else(|| {
+                BotsError::InvalidArg(format!("unsupported router provider '{norm}'"))
+            })?;
+            entry.priority = ((idx + 1) as u32) * 10;
+            routes.push(entry);
+        }
+        if routes.is_empty() {
+            return Err(BotsError::InvalidArg(
+                "at least one provider route is required".to_string(),
+            ));
+        }
+        let cfg = RouterConfig {
+            version: 1,
+            strategy,
+            default_profile: RouterProfile::Default,
+            max_fallback_hops: MAX_ROUTER_FALLBACK_HOPS,
+            routes,
+            updated_at: String::new(),
+        };
+        validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        Ok(cfg)
+    }
+
+    pub fn router_init(
+        &self,
+        strategy: RoutingStrategy,
+        providers: &[String],
+        force: bool,
+    ) -> Result<RouterConfig, BotsError> {
+        if !force && self.home.router_config_path().exists() {
+            return Err(BotsError::InvalidArg(
+                "router.json already exists; pass --force to overwrite".to_string(),
+            ));
+        }
+        let cfg = self.build_router_config_from_providers(strategy, providers)?;
+        self.home.init()?;
+        Ok(self.home.save_router_config(&cfg)?)
+    }
+
+    pub fn router_show(&self) -> Result<RouterConfig, BotsError> {
+        self.home.load_router_config()?.ok_or_else(|| {
+            BotsError::InvalidArg(
+                "router.json is not configured; run `jeo-bot setup` or `jeo-bot router init`"
+                    .to_string(),
+            )
+        })
+    }
+
+    pub fn router_add(&self, params: AddRouteParams) -> Result<RouterConfig, BotsError> {
+        let norm_provider = validate_router_provider_name(&params.provider)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        validate_router_model_name(&params.model)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if let Some(ref env_name) = params.api_key_env {
+            validate_env_var_name("api_key_env", env_name)?;
+        }
+        if let Some(ref url) = params.base_url {
+            validate_provider_base_url(&norm_provider, url)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        }
+        let base_default = default_route_for_provider(&norm_provider);
+        let entry = ProviderRouteEntry {
+            provider: norm_provider.clone(),
+            model: params.model.trim().to_string(),
+            api_key_env: params
+                .api_key_env
+                .or_else(|| base_default.as_ref().and_then(|d| d.api_key_env.clone())),
+            base_url: params
+                .base_url
+                .or_else(|| base_default.as_ref().and_then(|d| d.base_url.clone())),
+            cost_tier: params.cost_tier.unwrap_or_else(|| {
+                base_default
+                    .as_ref()
+                    .map_or(CostTier::Medium, |d| d.cost_tier)
+            }),
+            max_context_tokens: params.max_context_tokens.unwrap_or_else(|| {
+                base_default
+                    .as_ref()
+                    .map_or(128_000, |d| d.max_context_tokens)
+            }),
+            priority: params
+                .priority
+                .unwrap_or_else(|| base_default.as_ref().map_or(100, |d| d.priority)),
+            enabled: true,
+            cooldown_secs: params.cooldown_secs.unwrap_or(60),
+            profiles: if params.profiles.is_empty() {
+                vec![RouterProfile::Default]
+            } else {
+                params.profiles
+            },
+        };
+
+        let mut cfg = self.home.load_router_config()?.unwrap_or_default();
+        cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
+        if let Some(existing) = cfg
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == entry.provider && r.model == entry.model)
+        {
+            *existing = entry;
+        } else {
+            cfg.routes.push(entry);
+        }
+        self.home.init()?;
+        Ok(self.home.save_router_config(&cfg)?)
+    }
+
+    pub fn router_remove(&self, provider: &str, model: &str) -> Result<RouterConfig, BotsError> {
+        let norm_provider = validate_router_provider_name(provider)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let mut cfg = self.router_show()?;
+        let before = cfg.routes.len();
+        cfg.routes
+            .retain(|r| !(r.provider == norm_provider && r.model == model.trim()));
+        if cfg.routes.len() == before {
+            return Err(BotsError::InvalidArg(format!(
+                "route '{norm_provider}/{model}' not found in router.json"
+            )));
+        }
+        Ok(self.home.save_router_config(&cfg)?)
+    }
+
+    pub fn router_test(
+        &self,
+        prompt: &str,
+        profile: Option<RouterProfile>,
+        dry_run: bool,
+        timeout_secs: Option<u64>,
+        claude_config_dir: Option<&str>,
+    ) -> Result<RouterTestResult, BotsError> {
+        let router = SmartRouterProvider::new(self.home.clone());
+        let cfg = router.load_config_or_err()?;
+        if dry_run {
+            let (decision, _exec) =
+                router.plan_routes(&cfg, prompt, profile, true, claude_config_dir)?;
+            return Ok(RouterTestResult {
+                dry_run: true,
+                decision,
+                response: None,
+            });
+        }
+        let (resp, decision) = router.complete_with_config(
+            &cfg,
+            &ChatRequest {
+                bot_slug: "router-test".to_string(),
+                system_prompt: String::new(),
+                user_prompt: prompt.to_string(),
+                model: None,
+                provider: Some(ProviderKind::Router),
+                dry_run: false,
+                mock_replies: BTreeMap::new(),
+                claude_config_dir: claude_config_dir.map(str::to_string),
+                workspace: None,
+                timeout_secs,
+                fail_on_unconfigured_provider: false,
+                messages: None,
+                max_tokens: None,
+                temperature: None,
+                router_profile: profile,
+            },
+        )?;
+        Ok(RouterTestResult {
+            dry_run: false,
+            decision,
+            response: Some(resp),
+        })
+    }
+
+    pub fn router_status(
+        &self,
+        probe_ollama: bool,
+        audit_limit: usize,
+        claude_config_dir: Option<&str>,
+    ) -> Result<RouterStatusReport, BotsError> {
+        let Some(cfg) = self.home.load_router_config()? else {
+            return Ok(RouterStatusReport {
+                configured: false,
+                strategy: None,
+                default_profile: None,
+                max_fallback_hops: MAX_ROUTER_FALLBACK_HOPS,
+                total_routes: 0,
+                available_routes: 0,
+                routes: Vec::new(),
+                recent_audit: Vec::new(),
+            });
+        };
+        let (health_rows, recent_audit) = if self.home.db_path().exists() {
+            let db = self.home.open_db()?;
+            (
+                db.list_router_health().unwrap_or_default(),
+                db.list_router_audit(audit_limit).unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let health_map: BTreeMap<(String, String), _> = health_rows
+            .into_iter()
+            .map(|r| ((r.provider.clone(), r.model.clone()), r))
+            .collect();
+        let router = SmartRouterProvider::new(self.home.clone());
+        let mut claude_cache = None;
+        let mut ollama_cache = BTreeMap::new();
+        let now = Utc::now();
+
+        let mut routes = Vec::with_capacity(cfg.routes.len());
+        let mut available_routes = 0usize;
+        for r in &cfg.routes {
+            let (available, availability_reason) = router.is_route_available(
+                r,
+                &mut claude_cache,
+                &mut ollama_cache,
+                probe_ollama,
+                claude_config_dir,
+            );
+            if available {
+                available_routes += 1;
+            }
+            let h = health_map.get(&(r.provider.clone(), r.model.clone()));
+            let cooldown_until = h.and_then(|row| row.cooldown_until.clone());
+            let in_cooldown = cooldown_until
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) > now);
+            routes.push(RouterRouteStatus {
+                provider: r.provider.clone(),
+                model: r.model.clone(),
+                enabled: r.enabled,
+                available,
+                availability_reason,
+                priority: r.priority,
+                cost_tier: r.cost_tier,
+                max_context_tokens: r.max_context_tokens,
+                cooldown_secs: r.cooldown_secs,
+                profiles: r.profiles.clone(),
+                consecutive_failures: h.map_or(0, |row| row.consecutive_failures),
+                in_cooldown,
+                cooldown_until: if in_cooldown { cooldown_until } else { None },
+                last_error_code: h.and_then(|row| row.last_error_code.clone()),
+                last_latency_ms: h.and_then(|row| row.last_latency_ms),
+                total_requests: h.map_or(0, |row| row.total_requests),
+                total_fallbacks: h.map_or(0, |row| row.total_fallbacks),
+            });
+        }
+
+        Ok(RouterStatusReport {
+            configured: true,
+            strategy: Some(cfg.strategy),
+            default_profile: Some(cfg.default_profile),
+            max_fallback_hops: cfg.max_fallback_hops,
+            total_routes: routes.len(),
+            available_routes,
+            routes,
+            recent_audit,
+        })
+    }
+
+    pub fn router_reset_health(&self, provider: Option<&str>) -> Result<usize, BotsError> {
+        let norm = match provider {
+            Some(p) => Some(
+                validate_router_provider_name(p)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?,
+            ),
+            None => None,
+        };
+        if !self.home.db_path().exists() {
+            return Ok(0);
+        }
+        let db = self.home.open_db()?;
+        Ok(db.reset_router_health(norm.as_deref())?)
+    }
+}

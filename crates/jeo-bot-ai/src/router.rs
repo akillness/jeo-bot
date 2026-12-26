@@ -1,0 +1,1621 @@
+//! Smart router provider & auto-fallback engine with circuit breaker,
+//! deterministic zero-LLM task classification, deadline budgeting,
+//! SSRF host pinning, and metadata-only audit persistence.
+
+use crate::{
+    probe_claude_cli_with_bin, scrub_key, AiError, AiRouter, ChatRequest, ChatResponse,
+    ProviderKind, DEFAULT_CLAUDE_BIN, DEFAULT_HTTP_TIMEOUT_SECS, MAX_CLI_TIMEOUT_SECS,
+};
+use chrono::{DateTime, Utc};
+use jeo_bot_policy::{
+    clamp_fallback_hops, classify_prompt_task, default_api_key_env_for_provider, redact_secrets,
+    validate_provider_base_url, validate_router_config, validate_router_provider_name,
+};
+#[cfg(any(test, feature = "test-loopback"))]
+use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
+use jeo_bot_store::BotHome;
+use jeo_bot_types::{
+    CostTier, ProviderRouteEntry, RouteCandidateInfo, RouteDecision, RouterAttemptRecord,
+    RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind,
+};
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
+pub const DEFAULT_OLLAMA_PROBE_TIMEOUT_MS: u64 = 500;
+
+pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> {
+    let norm = validate_router_provider_name(provider).ok()?;
+    let entry = match norm.as_str() {
+        "claude-cli" => ProviderRouteEntry {
+            provider: "claude-cli".to_string(),
+            model: "sonnet".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 200_000,
+            priority: 10,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+        },
+        "anthropic" => ProviderRouteEntry {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::High,
+            max_context_tokens: 200_000,
+            priority: 20,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+        },
+        "openai" => ProviderRouteEntry {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 30,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Coding,
+            ],
+        },
+        "gemini" => ProviderRouteEntry {
+            provider: "gemini".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            api_key_env: Some("GEMINI_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::Low,
+            max_context_tokens: 1_000_000,
+            priority: 40,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Reasoning,
+            ],
+        },
+        "openrouter" => ProviderRouteEntry {
+            provider: "openrouter".to_string(),
+            model: "anthropic/claude-3.5-sonnet".to_string(),
+            api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::Medium,
+            max_context_tokens: 200_000,
+            priority: 50,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+        },
+        "ollama" => ProviderRouteEntry {
+            provider: "ollama".to_string(),
+            model: "llama3.2".to_string(),
+            api_key_env: None,
+            base_url: Some(DEFAULT_OLLAMA_HOST.to_string()),
+            cost_tier: CostTier::Free,
+            max_context_tokens: 32_768,
+            priority: 60,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Local,
+            ],
+        },
+        "mock" => ProviderRouteEntry {
+            provider: "mock".to_string(),
+            model: "mock-offline-v1".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 128_000,
+            priority: 100,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: RouterProfile::ALL.to_vec(),
+        },
+        _ => return None,
+    };
+    Some(entry)
+}
+
+pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
+    if validate_provider_base_url("ollama", base_url).is_err() {
+        return false;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(timeout_ms.max(50)))
+        .redirects(0)
+        .build();
+    let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    agent.get(&url).call().is_ok_and(|resp| resp.status() < 500)
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartRouterProvider {
+    home: BotHome,
+    claude_bin: String,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_loopback: bool,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_env: Option<BTreeMap<String, String>>,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_claude_logged_in: Option<bool>,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_ollama_reachable: Option<bool>,
+}
+
+impl SmartRouterProvider {
+    pub fn new(home: BotHome) -> Self {
+        Self {
+            home,
+            claude_bin: DEFAULT_CLAUDE_BIN.to_string(),
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_loopback: false,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_env: None,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_claude_logged_in: None,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_ollama_reachable: None,
+        }
+    }
+
+    pub fn with_claude_bin(mut self, bin: impl Into<String>) -> Self {
+        self.claude_bin = bin.into();
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_loopback(mut self, enabled: bool) -> Self {
+        self.test_loopback = enabled;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.test_env = Some(env);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_probes(
+        mut self,
+        claude_logged_in: Option<bool>,
+        ollama_reachable: Option<bool>,
+    ) -> Self {
+        self.test_claude_logged_in = claude_logged_in;
+        self.test_ollama_reachable = ollama_reachable;
+        self
+    }
+
+    fn read_env(&self, key: &str) -> Option<String> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if let Some(ref map) = self.test_env {
+            return map
+                .get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn verify_url(&self, provider: &str, url: &str) -> Result<(), AiError> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if self.test_loopback {
+            if validate_provider_base_url(provider, url).is_ok() {
+                return Ok(());
+            }
+            if let Some((scheme, host, has_query)) = parse_http_url_host(url) {
+                if !has_query && scheme == "http" && is_exact_loopback_host(&host) {
+                    return Ok(());
+                }
+            }
+            return Err(AiError::Router(format!(
+                "test loopback rejected URL for provider '{provider}'"
+            )));
+        }
+        validate_provider_base_url(provider, url).map_err(|e| AiError::Router(e.to_string()))
+    }
+
+    fn validate_config_for_runtime(&self, cfg: &RouterConfig) -> Result<(), AiError> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if self.test_loopback {
+            for route in &cfg.routes {
+                if let Some(ref base_url) = route.base_url {
+                    self.verify_url(&route.provider, base_url)?;
+                }
+            }
+            return Ok(());
+        }
+        validate_router_config(cfg).map_err(|e| AiError::Router(e.to_string()))
+    }
+
+    pub fn load_config_or_err(&self) -> Result<RouterConfig, AiError> {
+        let cfg = self
+            .home
+            .load_router_config()
+            .map_err(|e| AiError::Router(e.to_string()))?
+            .ok_or_else(|| {
+                AiError::Router(
+                    "router.json is not configured; run `jeo-bot setup` or `jeo-bot router init`"
+                        .to_string(),
+                )
+            })?;
+        self.validate_config_for_runtime(&cfg)?;
+        Ok(cfg)
+    }
+
+    pub fn is_route_available(
+        &self,
+        route: &ProviderRouteEntry,
+        claude_cache: &mut Option<bool>,
+        ollama_cache: &mut BTreeMap<String, bool>,
+        probe_ollama: bool,
+        claude_config_dir: Option<&str>,
+    ) -> (bool, String) {
+        if !route.enabled {
+            return (false, "disabled".to_string());
+        }
+        match route.provider.as_str() {
+            "mock" => (true, "mock always available".to_string()),
+            "claude-cli" => {
+                #[cfg(any(test, feature = "test-loopback"))]
+                if let Some(forced) = self.test_claude_logged_in {
+                    return (
+                        forced,
+                        if forced {
+                            "claude-cli logged in (test)"
+                        } else {
+                            "claude-cli not logged in (test)"
+                        }
+                        .to_string(),
+                    );
+                }
+                let ok = *claude_cache.get_or_insert_with(|| {
+                    let st = probe_claude_cli_with_bin(&self.claude_bin, claude_config_dir);
+                    st.available && st.logged_in
+                });
+                (
+                    ok,
+                    if ok {
+                        "claude-cli logged in"
+                    } else {
+                        "claude-cli unavailable or not logged in"
+                    }
+                    .to_string(),
+                )
+            }
+            "ollama" => {
+                let host = route
+                    .base_url
+                    .clone()
+                    .or_else(|| self.read_env("OLLAMA_HOST"))
+                    .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
+                if self.verify_url("ollama", &host).is_err() {
+                    return (false, "ollama base_url rejected by SSRF policy".to_string());
+                }
+                #[cfg(any(test, feature = "test-loopback"))]
+                if let Some(forced) = self.test_ollama_reachable {
+                    return (
+                        forced,
+                        if forced {
+                            "ollama reachable (test)"
+                        } else {
+                            "ollama unreachable (test)"
+                        }
+                        .to_string(),
+                    );
+                }
+                if !probe_ollama {
+                    return (true, "ollama configured (probe skipped)".to_string());
+                }
+                let ok = *ollama_cache.entry(host.clone()).or_insert_with(|| {
+                    probe_ollama_reachable(&host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
+                });
+                (
+                    ok,
+                    if ok {
+                        "ollama reachable"
+                    } else {
+                        "ollama unreachable"
+                    }
+                    .to_string(),
+                )
+            }
+            "anthropic" | "openai" | "gemini" | "openrouter" => {
+                let primary_env = route
+                    .api_key_env
+                    .as_deref()
+                    .or_else(|| default_api_key_env_for_provider(&route.provider));
+                let has_key = primary_env.is_some_and(|k| self.read_env(k).is_some())
+                    || (route.provider == "gemini"
+                        && route.api_key_env.is_none()
+                        && self.read_env("GOOGLE_API_KEY").is_some());
+                if has_key {
+                    (true, "api key env set".to_string())
+                } else {
+                    (
+                        false,
+                        format!("missing env {}", primary_env.unwrap_or("API_KEY")),
+                    )
+                }
+            }
+            other => (false, format!("unsupported provider '{other}'")),
+        }
+    }
+
+    pub fn plan_routes(
+        &self,
+        cfg: &RouterConfig,
+        prompt: &str,
+        profile_override: Option<RouterProfile>,
+        dry_run: bool,
+        claude_config_dir: Option<&str>,
+    ) -> Result<(RouteDecision, Vec<ProviderRouteEntry>), AiError> {
+        let profile = profile_override.unwrap_or(cfg.default_profile);
+        let task_kind = classify_prompt_task(prompt, Some(profile));
+        let health_rows = if self.home.db_path().exists() {
+            self.home
+                .open_db()
+                .and_then(|db| db.list_router_health())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let health_map: BTreeMap<(String, String), RouterHealthRow> = health_rows
+            .into_iter()
+            .map(|r| ((r.provider.clone(), r.model.clone()), r))
+            .collect();
+        let now = Utc::now();
+
+        let mut claude_cache = None;
+        let mut ollama_cache = BTreeMap::new();
+
+        struct EvaluatedRoute {
+            entry: ProviderRouteEntry,
+            available: bool,
+            in_cooldown: bool,
+            cooldown_until: Option<String>,
+            cooldown_dt: Option<DateTime<Utc>>,
+            reason: String,
+        }
+
+        let mut evaluated = Vec::with_capacity(cfg.routes.len());
+        for route in &cfg.routes {
+            if profile == RouterProfile::Local && !is_local_route(route) {
+                continue;
+            }
+            let (mut available, mut reason) = self.is_route_available(
+                route,
+                &mut claude_cache,
+                &mut ollama_cache,
+                !dry_run,
+                claude_config_dir,
+            );
+            if dry_run && route.enabled && !available {
+                // Dry-run still shows routes in decision chain while recording actual availability.
+                reason = format!("{reason} (dry-run preview)");
+            }
+            let health = health_map.get(&(route.provider.clone(), route.model.clone()));
+            let cooldown_dt = health
+                .and_then(|h| h.cooldown_until.as_deref())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let in_cooldown = cooldown_dt.is_some_and(|dt| dt > now);
+            let cooldown_until = if in_cooldown {
+                health.and_then(|h| h.cooldown_until.clone())
+            } else {
+                None
+            };
+            if in_cooldown {
+                reason = format!(
+                    "circuit breaker cooldown until {}",
+                    cooldown_until.as_deref().unwrap_or("later")
+                );
+            }
+            // In dry-run when no live env vars are configured, treat enabled routes as eligible for planning preview
+            if available && !route.enabled {
+                available = false;
+            }
+            evaluated.push(EvaluatedRoute {
+                entry: route.clone(),
+                available,
+                in_cooldown,
+                cooldown_until,
+                cooldown_dt,
+                reason,
+            });
+        }
+
+        // Rank routes by effective strategy + profile + task kind.
+        let effective_strategy = cfg.strategy;
+        evaluated.sort_by(|a, b| {
+            let a_prof = profile_match_rank(&a.entry, profile);
+            let b_prof = profile_match_rank(&b.entry, profile);
+            let key_a = ranking_key(&a.entry, effective_strategy, profile, task_kind, a_prof);
+            let key_b = ranking_key(&b.entry, effective_strategy, profile, task_kind, b_prof);
+            key_a.cmp(&key_b)
+        });
+
+        let healthy_available: Vec<&EvaluatedRoute> = evaluated
+            .iter()
+            .filter(|e| e.available && !e.in_cooldown)
+            .collect();
+        let cooling_available: Vec<&EvaluatedRoute> = evaluated
+            .iter()
+            .filter(|e| e.available && e.in_cooldown)
+            .collect();
+
+        let mut executable: Vec<ProviderRouteEntry> = Vec::new();
+        let decision_reason: String;
+
+        if !healthy_available.is_empty() {
+            for e in &healthy_available {
+                executable.push(e.entry.clone());
+            }
+            decision_reason = format!(
+                "strategy={} profile={} task={}",
+                effective_strategy.as_str(),
+                profile.as_str(),
+                task_kind.as_str()
+            );
+        } else if !cooling_available.is_empty() {
+            let mut sorted_cooling = cooling_available;
+            sorted_cooling.sort_by_key(|e| e.cooldown_dt);
+            for e in &sorted_cooling {
+                executable.push(e.entry.clone());
+            }
+            decision_reason =
+                "all available routes are in cooldown; falling back to earliest-expiring route"
+                    .to_string();
+        } else if dry_run {
+            for e in &evaluated {
+                if e.entry.enabled {
+                    executable.push(e.entry.clone());
+                }
+            }
+            decision_reason =
+                "dry-run preview (no live routes available; showing ranked enabled routes)"
+                    .to_string();
+        } else {
+            decision_reason = "no available routes configured".to_string();
+        }
+
+        // Order candidate info so executable routes appear first in exact execution order.
+        let mut candidates = Vec::with_capacity(evaluated.len());
+        let mut emitted = std::collections::BTreeSet::new();
+        for exec in &executable {
+            if let Some(ev) = evaluated
+                .iter()
+                .find(|e| e.entry.provider == exec.provider && e.entry.model == exec.model)
+            {
+                emitted.insert((exec.provider.clone(), exec.model.clone()));
+                candidates.push(RouteCandidateInfo {
+                    provider: ev.entry.provider.clone(),
+                    model: ev.entry.model.clone(),
+                    priority: ev.entry.priority,
+                    cost_tier: ev.entry.cost_tier,
+                    max_context_tokens: ev.entry.max_context_tokens,
+                    available: ev.available,
+                    in_cooldown: ev.in_cooldown,
+                    cooldown_until: ev.cooldown_until.clone(),
+                    reason: ev.reason.clone(),
+                });
+            }
+        }
+        for ev in &evaluated {
+            if emitted.insert((ev.entry.provider.clone(), ev.entry.model.clone())) {
+                candidates.push(RouteCandidateInfo {
+                    provider: ev.entry.provider.clone(),
+                    model: ev.entry.model.clone(),
+                    priority: ev.entry.priority,
+                    cost_tier: ev.entry.cost_tier,
+                    max_context_tokens: ev.entry.max_context_tokens,
+                    available: ev.available,
+                    in_cooldown: ev.in_cooldown,
+                    cooldown_until: ev.cooldown_until.clone(),
+                    reason: ev.reason.clone(),
+                });
+            }
+        }
+
+        let selected = executable.first();
+        let decision = RouteDecision {
+            strategy: effective_strategy,
+            profile,
+            task_kind,
+            selected_provider: selected.map(|r| r.provider.clone()),
+            selected_model: selected.map(|r| r.model.clone()),
+            reason: decision_reason,
+            candidates,
+        };
+        Ok((decision, executable))
+    }
+
+    pub fn complete(&self, req: &ChatRequest) -> Result<(ChatResponse, RouteDecision), AiError> {
+        let cfg = {
+            #[cfg(any(test, feature = "test-loopback"))]
+            {
+                if self.test_loopback {
+                    let path = self.home.router_config_path();
+                    let raw = std::fs::read_to_string(&path)
+                        .map_err(|e| AiError::Router(format!("failed to read router.json: {e}")))?;
+                    let cfg: RouterConfig = serde_json::from_str(&raw)
+                        .map_err(|e| AiError::Router(format!("invalid router.json: {e}")))?;
+                    self.validate_config_for_runtime(&cfg)?;
+                    cfg
+                } else {
+                    self.load_config_or_err()?
+                }
+            }
+            #[cfg(not(any(test, feature = "test-loopback")))]
+            {
+                self.load_config_or_err()?
+            }
+        };
+        self.complete_with_config(&cfg, req)
+    }
+
+    pub fn complete_with_config(
+        &self,
+        cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<(ChatResponse, RouteDecision), AiError> {
+        self.validate_config_for_runtime(cfg)?;
+        let (decision, candidates) = self.plan_routes(
+            cfg,
+            &req.user_prompt,
+            req.router_profile,
+            req.dry_run,
+            req.claude_config_dir.as_deref(),
+        )?;
+
+        if let Some(selected) = candidates.first() {
+            if !req.dry_run {
+                let _ = selected;
+            }
+        }
+        if req.dry_run {
+            let selected = candidates.first().ok_or_else(|| {
+                AiError::Router("no enabled routes available for dry-run".to_string())
+            })?;
+            let preview: String = req.user_prompt.trim().chars().take(120).collect();
+            let text = if let Some(custom) = req.mock_replies.get(&req.bot_slug) {
+                custom.clone()
+            } else {
+                format!(
+                    "[dry-run:{}:{}/{}] acknowledged: {}",
+                    req.bot_slug, selected.provider, selected.model, preview
+                )
+            };
+            let provider_kind =
+                ProviderKind::from_str(&selected.provider).unwrap_or(ProviderKind::Mock);
+            let trace = RouterExecutionTrace {
+                selected_provider: selected.provider.clone(),
+                selected_model: selected.model.clone(),
+                profile: decision.profile,
+                task_kind: decision.task_kind,
+                strategy: decision.strategy,
+                fallback_attempts: 0,
+                fallback_used: false,
+                latency_ms: 0,
+                attempts: vec![RouterAttemptRecord {
+                    provider: selected.provider.clone(),
+                    model: selected.model.clone(),
+                    status: "dry_run".to_string(),
+                    error_code: None,
+                    error: None,
+                    latency_ms: 0,
+                }],
+            };
+            return Ok((
+                ChatResponse {
+                    provider: provider_kind,
+                    model: selected.model.clone(),
+                    text,
+                    dry_run: true,
+                    budget: None,
+                    router_trace: Some(trace),
+                },
+                decision,
+            ));
+        }
+
+        if candidates.is_empty() {
+            return Err(AiError::Router(format!(
+                "no available routes for profile '{}' (strategy '{}')",
+                decision.profile.as_str(),
+                decision.strategy.as_str()
+            )));
+        }
+
+        let max_hops = clamp_fallback_hops(cfg.max_fallback_hops) as usize;
+        let total_timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let overall_start = Instant::now();
+        let deadline = overall_start + Duration::from_secs(total_timeout_secs);
+
+        let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
+        let mut last_err: Option<AiError> = None;
+        let mut hop_count = 0usize;
+        let mut idx = 0usize;
+
+        while idx < candidates.len() && hop_count < max_hops {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err = Some(AiError::Timeout {
+                    provider: "router",
+                    timeout_secs: total_timeout_secs,
+                });
+                break;
+            }
+            let route = &candidates[idx];
+            hop_count += 1;
+            let attempt_start = Instant::now();
+
+            match self.execute_single_route(route, req, remaining) {
+                Ok(mut resp) => {
+                    let lat_ms = attempt_start.elapsed().as_millis() as u64;
+                    let total_lat = overall_start.elapsed().as_millis() as u64;
+                    let fallback_attempts = hop_count.saturating_sub(1);
+                    let fallback_used = fallback_attempts > 0;
+                    attempts.push(RouterAttemptRecord {
+                        provider: route.provider.clone(),
+                        model: resp.model.clone(),
+                        status: "ok".to_string(),
+                        error_code: None,
+                        error: None,
+                        latency_ms: lat_ms,
+                    });
+                    if let Ok(db) = self.home.open_db() {
+                        let _ = db.record_router_success(
+                            &route.provider,
+                            &route.model,
+                            lat_ms,
+                            fallback_used,
+                        );
+                        let _ = db.append_router_audit(
+                            decision.profile.as_str(),
+                            &route.provider,
+                            &route.model,
+                            fallback_attempts as u32,
+                            "ok",
+                            total_lat,
+                        );
+                    }
+                    resp.router_trace = Some(RouterExecutionTrace {
+                        selected_provider: route.provider.clone(),
+                        selected_model: resp.model.clone(),
+                        profile: decision.profile,
+                        task_kind: decision.task_kind,
+                        strategy: decision.strategy,
+                        fallback_attempts,
+                        fallback_used,
+                        latency_ms: total_lat,
+                        attempts,
+                    });
+                    return Ok((resp, decision));
+                }
+                Err(err) => {
+                    let lat_ms = attempt_start.elapsed().as_millis() as u64;
+                    let action = classify_failure(&err);
+                    let err_code = failure_code(&err);
+                    let safe_err = redact_secrets(&err.to_string()).text;
+                    let has_more_hops = hop_count < max_hops && idx + 1 < candidates.len();
+
+                    match action {
+                        FailureAction::FailoverRecordHealth => {
+                            if let Ok(db) = self.home.open_db() {
+                                let _ = db.record_router_failure(
+                                    &route.provider,
+                                    &route.model,
+                                    &err_code,
+                                    lat_ms,
+                                    route.cooldown_secs,
+                                    has_more_hops,
+                                );
+                            }
+                            attempts.push(RouterAttemptRecord {
+                                provider: route.provider.clone(),
+                                model: route.model.clone(),
+                                status: "failed".to_string(),
+                                error_code: Some(err_code),
+                                error: Some(safe_err),
+                                latency_ms: lat_ms,
+                            });
+                            last_err = Some(err);
+                            idx += 1;
+                        }
+                        FailureAction::BadRequestCheckContext => {
+                            let next_higher = if hop_count < max_hops {
+                                (idx + 1..candidates.len()).find(|&j| {
+                                    candidates[j].max_context_tokens > route.max_context_tokens
+                                })
+                            } else {
+                                None
+                            };
+                            attempts.push(RouterAttemptRecord {
+                                provider: route.provider.clone(),
+                                model: route.model.clone(),
+                                status: "bad_request".to_string(),
+                                error_code: Some(err_code),
+                                error: Some(safe_err),
+                                latency_ms: lat_ms,
+                            });
+                            last_err = Some(err);
+                            if let Some(next_idx) = next_higher {
+                                idx = next_idx;
+                            } else {
+                                break;
+                            }
+                        }
+                        FailureAction::StopNoRetry => {
+                            attempts.push(RouterAttemptRecord {
+                                provider: route.provider.clone(),
+                                model: route.model.clone(),
+                                status: "error".to_string(),
+                                error_code: Some(err_code),
+                                error: Some(safe_err),
+                                latency_ms: lat_ms,
+                            });
+                            last_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_lat = overall_start.elapsed().as_millis() as u64;
+        if let Ok(db) = self.home.open_db() {
+            let last_attempt = attempts.last();
+            let p = last_attempt.map(|a| a.provider.as_str()).unwrap_or("none");
+            let m = last_attempt.map(|a| a.model.as_str()).unwrap_or("none");
+            let _ = db.append_router_audit(
+                decision.profile.as_str(),
+                p,
+                m,
+                hop_count.saturating_sub(1) as u32,
+                "error",
+                total_lat,
+            );
+        }
+        Err(last_err
+            .unwrap_or_else(|| AiError::Router("all router fallback attempts failed".to_string())))
+    }
+
+    pub fn complete_explicit_route(
+        &self,
+        route: &ProviderRouteEntry,
+        req: &ChatRequest,
+    ) -> Result<ChatResponse, AiError> {
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let start = Instant::now();
+        let mut resp = self.execute_single_route(route, req, Duration::from_secs(timeout_secs))?;
+        let lat_ms = start.elapsed().as_millis() as u64;
+        resp.router_trace = Some(RouterExecutionTrace {
+            selected_provider: route.provider.clone(),
+            selected_model: resp.model.clone(),
+            profile: req.router_profile.unwrap_or(RouterProfile::Default),
+            task_kind: classify_prompt_task(&req.user_prompt, req.router_profile),
+            strategy: RoutingStrategy::Priority,
+            fallback_attempts: 0,
+            fallback_used: false,
+            latency_ms: lat_ms,
+            attempts: vec![RouterAttemptRecord {
+                provider: route.provider.clone(),
+                model: resp.model.clone(),
+                status: "ok".to_string(),
+                error_code: None,
+                error: None,
+                latency_ms: lat_ms,
+            }],
+        });
+        Ok(resp)
+    }
+
+    fn execute_single_route(
+        &self,
+        route: &ProviderRouteEntry,
+        base_req: &ChatRequest,
+        remaining: Duration,
+    ) -> Result<ChatResponse, AiError> {
+        let mut req = base_req.clone();
+        req.model = Some(route.model.clone());
+        req.timeout_secs = Some(remaining.as_secs().max(1));
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(remaining.max(Duration::from_millis(100)))
+            .redirects(0)
+            .build();
+        let ai = AiRouter::with_claude_bin(&self.claude_bin);
+
+        match route.provider.as_str() {
+            "mock" => {
+                req.dry_run = true;
+                req.provider = Some(ProviderKind::Mock);
+                ai.complete(&req)
+            }
+            "claude-cli" => {
+                req.provider = Some(ProviderKind::ClaudeCli);
+                ai.complete(&req)
+            }
+            "anthropic" => {
+                let env_name = route.api_key_env.as_deref().unwrap_or("ANTHROPIC_API_KEY");
+                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
+                    "missing env var '{env_name}' for provider 'anthropic'"
+                )))?;
+                let base = route
+                    .base_url
+                    .clone()
+                    .or_else(|| self.read_env("ANTHROPIC_BASE_URL"))
+                    .unwrap_or_else(|| "https://api.anthropic.com".to_string());
+                self.verify_url("anthropic", &base)?;
+                ai.complete_anthropic_with_target(&agent, &req, &base, &key)
+                    .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "openai" => {
+                let env_name = route.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
+                    "missing env var '{env_name}' for provider 'openai'"
+                )))?;
+                let base = route
+                    .base_url
+                    .clone()
+                    .or_else(|| self.read_env("OPENAI_BASE_URL"))
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                self.verify_url("openai", &base)?;
+                ai.complete_openai_with_target(&agent, &req, &base, &key)
+                    .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "gemini" => {
+                let key = if let Some(env_name) = route.api_key_env.as_deref() {
+                    self.read_env(env_name)
+                        .or_else(|| {
+                            if env_name == "GEMINI_API_KEY" {
+                                self.read_env("GOOGLE_API_KEY")
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or(AiError::Router(format!(
+                            "missing env var '{env_name}' for provider 'gemini'"
+                        )))?
+                } else {
+                    self.read_env("GEMINI_API_KEY")
+                        .or_else(|| self.read_env("GOOGLE_API_KEY"))
+                        .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?
+                };
+                let base = route
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+                self.verify_url("gemini", &base)?;
+                ai.complete_gemini_with_target(&agent, &req, &base, &key)
+                    .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "openrouter" => {
+                let env_name = route.api_key_env.as_deref().unwrap_or("OPENROUTER_API_KEY");
+                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
+                    "missing env var '{env_name}' for provider 'openrouter'"
+                )))?;
+                let base = route
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+                self.verify_url("openrouter", &base)?;
+                ai.complete_openrouter_with_target(&agent, &req, &base, &key)
+                    .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "ollama" => {
+                let base = route
+                    .base_url
+                    .clone()
+                    .or_else(|| self.read_env("OLLAMA_HOST"))
+                    .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
+                self.verify_url("ollama", &base)?;
+                ai.complete_ollama_with_target(&agent, &req, &base)
+            }
+            other => Err(AiError::Router(format!(
+                "unsupported route provider '{other}'"
+            ))),
+        }
+    }
+}
+
+fn is_local_route(route: &ProviderRouteEntry) -> bool {
+    route.provider == "ollama"
+        || (route.profiles.contains(&RouterProfile::Local)
+            && route.provider != "anthropic"
+            && route.provider != "openai"
+            && route.provider != "gemini"
+            && route.provider != "openrouter")
+}
+
+fn profile_match_rank(route: &ProviderRouteEntry, profile: RouterProfile) -> u8 {
+    if profile == RouterProfile::Default {
+        return 0;
+    }
+    if route.profiles.contains(&profile) {
+        0
+    } else if route.profiles.is_empty() {
+        1
+    } else {
+        2
+    }
+}
+
+fn task_affinity_rank(route: &ProviderRouteEntry, task: TaskKind) -> u8 {
+    match task {
+        TaskKind::Fast => match route.cost_tier {
+            CostTier::Free => 0,
+            CostTier::Low => 1,
+            CostTier::Medium => 2,
+            CostTier::High => 3,
+        },
+        TaskKind::Coding => match route.provider.as_str() {
+            "claude-cli" | "anthropic" => 0,
+            "openai" | "openrouter" => 1,
+            "gemini" => 2,
+            "ollama" => 3,
+            _ => 4,
+        },
+        TaskKind::Reasoning => match route.provider.as_str() {
+            "anthropic" | "claude-cli" => 0,
+            "gemini" | "openai" | "openrouter" => 1,
+            "ollama" => 2,
+            _ => 3,
+        },
+        TaskKind::Balanced => 0,
+    }
+}
+
+fn ranking_key(
+    route: &ProviderRouteEntry,
+    strategy: RoutingStrategy,
+    profile: RouterProfile,
+    task: TaskKind,
+    prof_rank: u8,
+) -> (u8, u8, u8, u32, String, String) {
+    if profile == RouterProfile::Cheap {
+        return (
+            prof_rank,
+            route.cost_tier as u8,
+            0,
+            route.priority,
+            route.provider.clone(),
+            route.model.clone(),
+        );
+    }
+    match strategy {
+        RoutingStrategy::Priority => (
+            0,
+            prof_rank,
+            0,
+            route.priority,
+            route.provider.clone(),
+            route.model.clone(),
+        ),
+        RoutingStrategy::Cost => (
+            0,
+            route.cost_tier as u8,
+            prof_rank,
+            route.priority,
+            route.provider.clone(),
+            route.model.clone(),
+        ),
+        RoutingStrategy::LocalFirst => {
+            let local_rank = if is_local_route(route) { 0 } else { 1 };
+            (
+                local_rank,
+                prof_rank,
+                route.cost_tier as u8,
+                route.priority,
+                route.provider.clone(),
+                route.model.clone(),
+            )
+        }
+        RoutingStrategy::TaskAuto => {
+            let aff = task_affinity_rank(route, task);
+            (
+                prof_rank,
+                aff,
+                route.cost_tier as u8,
+                route.priority,
+                route.provider.clone(),
+                route.model.clone(),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureAction {
+    FailoverRecordHealth,
+    BadRequestCheckContext,
+    StopNoRetry,
+}
+
+fn is_context_overflow_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "context",
+        "too long",
+        "too many tokens",
+        "maximum token",
+        "max_tokens",
+        "token limit",
+        "input length",
+        "length_exceeded",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn classify_failure(err: &AiError) -> FailureAction {
+    match err {
+        AiError::HttpStatus {
+            status, message, ..
+        } => match *status {
+            429 | 408 | 500 | 502 | 503 | 504 | 529 | 401 | 403 => {
+                FailureAction::FailoverRecordHealth
+            }
+            400 => {
+                if is_context_overflow_message(message) {
+                    FailureAction::BadRequestCheckContext
+                } else {
+                    FailureAction::StopNoRetry
+                }
+            }
+            _ => FailureAction::StopNoRetry,
+        },
+        AiError::Timeout { .. } | AiError::Http { .. } => FailureAction::FailoverRecordHealth,
+        AiError::Cli { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if [
+                "rate limit",
+                "rate_limit",
+                "overloaded",
+                "429",
+                "529",
+                "503",
+                "timeout",
+                "timed out",
+                "auth",
+                "unauthorized",
+                "login",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            {
+                FailureAction::FailoverRecordHealth
+            } else {
+                FailureAction::StopNoRetry
+            }
+        }
+        AiError::MissingApiKey(_, _) => FailureAction::FailoverRecordHealth,
+        AiError::NoProviderConfigured(_) | AiError::BadResponse { .. } | AiError::Router(_) => {
+            FailureAction::StopNoRetry
+        }
+    }
+}
+
+fn failure_code(err: &AiError) -> String {
+    match err {
+        AiError::HttpStatus { status, .. } => format!("http_{status}"),
+        AiError::Timeout { .. } => "timeout".to_string(),
+        AiError::Http { .. } => "transport_error".to_string(),
+        AiError::Cli { .. } => "cli_error".to_string(),
+        AiError::MissingApiKey(_, _) => "missing_api_key".to_string(),
+        AiError::NoProviderConfigured(_) => "no_provider".to_string(),
+        AiError::BadResponse { .. } => "bad_response".to_string(),
+        AiError::Router(_) => "router_error".to_string(),
+    }
+}
+
+fn scrub_ai_error(err: AiError, key: &str) -> AiError {
+    match err {
+        AiError::Http { provider, message } => AiError::Http {
+            provider,
+            message: redact_secrets(&scrub_key(&message, key)).text,
+        },
+        AiError::HttpStatus {
+            provider,
+            status,
+            message,
+        } => AiError::HttpStatus {
+            provider,
+            status,
+            message: redact_secrets(&scrub_key(&message, key)).text,
+        },
+        AiError::BadResponse { provider, message } => AiError::BadResponse {
+            provider,
+            message: redact_secrets(&scrub_key(&message, key)).text,
+        },
+        AiError::Cli { provider, message } => AiError::Cli {
+            provider,
+            message: redact_secrets(&scrub_key(&message, key)).text,
+        },
+        AiError::Router(msg) => AiError::Router(redact_secrets(&scrub_key(&msg, key)).text),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn spawn_mock_http(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (String, Arc<Mutex<usize>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_c = Arc::clone(&count);
+        let handle = thread::spawn(move || {
+            for (status, reason, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                read_http_request(&mut stream);
+                *count_c.lock().unwrap() += 1;
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (format!("http://{addr}"), count, handle)
+    }
+
+    fn make_temp_home(prefix: &str) -> (std::path::PathBuf, BotHome) {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-router-test-{prefix}-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        (dir, home)
+    }
+
+    fn openai_ok(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "content": text } }]
+        })
+        .to_string()
+    }
+
+    fn make_route(
+        provider: &str,
+        model: &str,
+        base_url: Option<String>,
+        priority: u32,
+        cost_tier: CostTier,
+        max_context_tokens: u32,
+    ) -> ProviderRouteEntry {
+        ProviderRouteEntry {
+            provider: provider.into(),
+            model: model.into(),
+            api_key_env: match provider {
+                "openai" => Some("OPENAI_API_KEY".into()),
+                "anthropic" => Some("ANTHROPIC_API_KEY".into()),
+                "gemini" => Some("GEMINI_API_KEY".into()),
+                "openrouter" => Some("OPENROUTER_API_KEY".into()),
+                _ => None,
+            },
+            base_url,
+            cost_tier,
+            max_context_tokens,
+            priority,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+        }
+    }
+
+    #[test]
+    fn strategy_ordering_priority_cost_local_first_and_dry_run_non_mutating() {
+        let (dir, home) = make_temp_home("order");
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-openai-key".into());
+        env.insert("ANTHROPIC_API_KEY".into(), "test-anthropic-key".into());
+
+        let routes = vec![
+            make_route(
+                "anthropic",
+                "claude-sonnet-4-20250514",
+                None,
+                10,
+                CostTier::High,
+                200_000,
+            ),
+            make_route("openai", "gpt-4o-mini", None, 20, CostTier::Low, 128_000),
+            make_route(
+                "ollama",
+                "llama3.2",
+                Some("http://127.0.0.1:11434".into()),
+                30,
+                CostTier::Free,
+                32_768,
+            ),
+        ];
+
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_env(env)
+            .with_test_probes(Some(false), Some(true));
+
+        let cfg_prio = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: routes.clone(),
+            ..Default::default()
+        };
+        let (d_prio, _) = router
+            .plan_routes(&cfg_prio, "hello", None, true, None)
+            .unwrap();
+        assert_eq!(d_prio.selected_provider.as_deref(), Some("anthropic"));
+
+        let cfg_cost = RouterConfig {
+            strategy: RoutingStrategy::Cost,
+            routes: routes.clone(),
+            ..Default::default()
+        };
+        let (d_cost, _) = router
+            .plan_routes(&cfg_cost, "hello", None, true, None)
+            .unwrap();
+        assert_eq!(d_cost.selected_provider.as_deref(), Some("ollama"));
+
+        let cfg_local = RouterConfig {
+            strategy: RoutingStrategy::LocalFirst,
+            routes: routes.clone(),
+            ..Default::default()
+        };
+        let (d_local, _) = router
+            .plan_routes(&cfg_local, "hello", None, true, None)
+            .unwrap();
+        assert_eq!(d_local.selected_provider.as_deref(), Some("ollama"));
+
+        // Local profile excludes cloud providers completely
+        let (d_only_local, exec_local) = router
+            .plan_routes(&cfg_prio, "hello", Some(RouterProfile::Local), true, None)
+            .unwrap();
+        assert_eq!(d_only_local.selected_provider.as_deref(), Some("ollama"));
+        assert_eq!(exec_local.len(), 1);
+
+        // Non-mutating dry-run leaves router_health and router_audit completely empty
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg_prio,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "ping".into(),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(resp.dry_run);
+        assert!(resp.router_trace.is_some());
+        let db = home.open_db().unwrap();
+        assert!(db.list_router_health().unwrap().is_empty());
+        assert!(db.list_router_audit(10).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_chain_handles_429_503_500_401_and_respects_max_hops() {
+        let (dir, home) = make_temp_home("fb");
+        let (u1, c1, h1) = spawn_mock_http(vec![(
+            429,
+            "Too Many Requests",
+            r#"{"error":"rate"}"#.into(),
+        )]);
+        let (u2, c2, h2) = spawn_mock_http(vec![(
+            503,
+            "Service Unavailable",
+            r#"{"error":"down"}"#.into(),
+        )]);
+        let (u3, c3, h3) = spawn_mock_http(vec![(
+            500,
+            "Internal Server Error",
+            r#"{"error":"boom"}"#.into(),
+        )]);
+        let (u4, c4, h4) = spawn_mock_http(vec![(
+            401,
+            "Unauthorized",
+            r#"{"error":"bad key sk-ant-SECRET1234567890"}"#.into(),
+        )]);
+        let (u5, c5, h5) = spawn_mock_http(vec![(200, "OK", openai_ok("recovered-on-5"))]);
+        let (u6, c6, _h6) = spawn_mock_http(vec![(200, "OK", openai_ok("never-called"))]);
+
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key-openai".into());
+
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            max_fallback_hops: 5,
+            routes: vec![
+                make_route("openai", "m1", Some(u1), 1, CostTier::Low, 128_000),
+                make_route("openai", "m2", Some(u2), 2, CostTier::Low, 128_000),
+                make_route("openai", "m3", Some(u3), 3, CostTier::Low, 128_000),
+                make_route("openai", "m4", Some(u4), 4, CostTier::Low, 128_000),
+                make_route("openai", "m5", Some(u5), 5, CostTier::Low, 128_000),
+                make_route("openai", "m6", Some(u6), 6, CostTier::Low, 128_000),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "test fallback".into(),
+                    timeout_secs: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "recovered-on-5");
+        let trace = resp.router_trace.unwrap();
+        assert_eq!(trace.selected_model, "m5");
+        assert_eq!(trace.fallback_attempts, 4);
+        assert!(trace.fallback_used);
+        assert!(!format!("{trace:?}").contains("SECRET1234567890"));
+        assert_eq!(*c1.lock().unwrap(), 1);
+        assert_eq!(*c2.lock().unwrap(), 1);
+        assert_eq!(*c3.lock().unwrap(), 1);
+        assert_eq!(*c4.lock().unwrap(), 1);
+        assert_eq!(*c5.lock().unwrap(), 1);
+        assert_eq!(*c6.lock().unwrap(), 0);
+
+        for h in [h1, h2, h3, h4, h5] {
+            let _ = h.join();
+        }
+
+        // Verify MAX_ROUTER_FALLBACK_HOPS = 5 stops even if 6 routes fail
+        let mut servers = Vec::new();
+        let mut routes_fail = Vec::new();
+        for i in 1..=6u32 {
+            let (u, c, _h) =
+                spawn_mock_http(vec![(502, "Bad Gateway", r#"{"error":"gw"}"#.into())]);
+            routes_fail.push(make_route(
+                "openai",
+                &format!("f{i}"),
+                Some(u),
+                i,
+                CostTier::Low,
+                128_000,
+            ));
+            servers.push(c);
+        }
+        let cfg_fail = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            max_fallback_hops: 5,
+            routes: routes_fail,
+            ..Default::default()
+        };
+        let err = router
+            .complete_with_config(
+                &cfg_fail,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "all fail".into(),
+                    timeout_secs: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, AiError::HttpStatus { status: 502, .. }));
+        let total_hits: usize = servers.iter().map(|c| *c.lock().unwrap()).sum();
+        assert_eq!(total_hits, 5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_request_400_no_retry_vs_context_overflow_fallback() {
+        let (dir, home) = make_temp_home("400");
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+
+        // Deterministic 400 (non-context) must NOT retry next route
+        let (u1, c1, h1) = spawn_mock_http(vec![(
+            400,
+            "Bad Request",
+            r#"{"error":"invalid temperature"}"#.into(),
+        )]);
+        let (u2, c2, _h2) = spawn_mock_http(vec![(200, "OK", openai_ok("should-not-hit"))]);
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("openai", "small", Some(u1), 1, CostTier::Low, 32_000),
+                make_route("openai", "large", Some(u2), 2, CostTier::Medium, 200_000),
+            ],
+            ..Default::default()
+        };
+        let err = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, AiError::HttpStatus { status: 400, .. }),
+            "unexpected error: {err}"
+        );
+        assert_eq!(*c1.lock().unwrap(), 1);
+        assert_eq!(*c2.lock().unwrap(), 0);
+        let _ = h1.join();
+
+        // 400 context overflow MUST jump to higher-context route
+        let (u3, c3, h3) = spawn_mock_http(vec![(
+            400,
+            "Bad Request",
+            r#"{"error":"maximum context length exceeded: too many tokens"}"#.into(),
+        )]);
+        let (u4, c4, _h4) = spawn_mock_http(vec![(400, "Bad Request", "unused".into())]);
+        let (u5, c5, h5) = spawn_mock_http(vec![(200, "OK", openai_ok("big-ctx-ok"))]);
+        let cfg_ctx = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("openai", "ctx-32k", Some(u3), 1, CostTier::Low, 32_000),
+                make_route("openai", "ctx-16k", Some(u4), 2, CostTier::Low, 16_000),
+                make_route("openai", "ctx-200k", Some(u5), 3, CostTier::Medium, 200_000),
+            ],
+            ..Default::default()
+        };
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg_ctx,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "huge prompt".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "big-ctx-ok");
+        assert_eq!(*c3.lock().unwrap(), 1);
+        assert_eq!(*c4.lock().unwrap(), 0);
+        assert_eq!(*c5.lock().unwrap(), 1);
+        let _ = h3.join();
+        let _ = h5.join();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn circuit_breaker_skips_cooling_route_and_falls_back_when_all_cooling() {
+        let (dir, home) = make_temp_home("cb");
+        let db = home.open_db().unwrap();
+        for _ in 0..3 {
+            db.record_router_failure("openai", "r1", "http_503", 50, 120, false)
+                .unwrap();
+        }
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+
+        let routes = vec![
+            make_route("openai", "r1", None, 1, CostTier::Low, 128_000),
+            make_route("openai", "r2", None, 2, CostTier::Low, 128_000),
+        ];
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: routes.clone(),
+            ..Default::default()
+        };
+
+        // r1 is cooling down -> r2 is selected first
+        let (decision, exec) = router
+            .plan_routes(&cfg, "hello", None, false, None)
+            .unwrap();
+        assert_eq!(decision.selected_model.as_deref(), Some("r2"));
+        assert_eq!(exec.len(), 1);
+
+        // Put r2 into shorter cooldown (15s) than r1 (120s) -> earliest-expiring r2 chosen
+        for _ in 0..3 {
+            db.record_router_failure("openai", "r2", "http_429", 50, 15, false)
+                .unwrap();
+        }
+        let (decision_all, exec_all) = router
+            .plan_routes(&cfg, "hello", None, false, None)
+            .unwrap();
+        assert_eq!(decision_all.selected_model.as_deref(), Some("r2"));
+        assert_eq!(exec_all[0].model, "r2");
+        assert!(decision_all.reason.contains("earliest-expiring"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

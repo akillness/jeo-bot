@@ -473,8 +473,10 @@ dependencies = [
 name = "jeo-bot-ai"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "getrandom 0.2.17",
  "jeo-bot-policy",
+ "jeo-bot-store",
  "jeo-bot-types",
  "serde",
  "serde_json",
@@ -528,6 +530,7 @@ name = "jeo-bot-orch"
 version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
+ "jeo-bot-ai",
  "jeo-bot-bots",
  "jeo-bot-policy",
  "jeo-bot-store",

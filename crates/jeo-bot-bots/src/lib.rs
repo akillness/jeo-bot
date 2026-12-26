@@ -2,12 +2,17 @@
 
 pub mod channels;
 pub use channels::*;
+pub mod router;
+pub use router::*;
 
 use chrono::{DateTime, TimeZone, Utc};
-use jeo_bot_agent::{
+pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, estimate_tokens, AgentError, PromptAssemblyContext,
 };
-pub use jeo_bot_ai::{probe_claude_cli, ClaudeCliStatus, ProviderKind};
+pub use jeo_bot_ai::{
+    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatMessage,
+    ClaudeCliStatus, ProviderKind, SmartRouterProvider,
+};
 use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
@@ -21,8 +26,8 @@ use jeo_bot_policy::{
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
     AccessMode, BotConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryCompactResult,
-    MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule,
-    ScheduleRun, ThinkingLevel,
+    MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState, RouterExecutionTrace,
+    RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -105,6 +110,7 @@ pub struct AskOptions {
     pub timeout_secs: Option<u64>,
     pub skills_dirs: Vec<PathBuf>,
     pub fail_on_unconfigured_provider: bool,
+    pub router_profile: Option<RouterProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +118,8 @@ pub struct RoomPostOutcome {
     pub human_message: RoomMessage,
     pub bot_messages: Vec<RoomMessage>,
     pub handoffs: Vec<RoomHandoff>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub router_traces: BTreeMap<u64, RouterExecutionTrace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,20 +340,28 @@ impl BotOrchestrator {
             workspace: Some(bot.workspace.clone()),
             timeout_secs: opts.timeout_secs,
             fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
+            messages: None,
+            max_tokens: None,
+            temperature: None,
+            router_profile: opts.router_profile,
         };
-        let mut resp = self.ai.complete(&req)?;
+        let mut resp = self.complete_chat(&req)?;
         resp.budget = Some(assembled.stats.clone());
-        let _ = db.append_audit_event(
-            "bot",
-            "ask",
-            Some(&bot.slug),
-            None,
-            json!({
-                "provider": resp.provider.as_str(),
-                "dry_run": resp.dry_run,
-                "budget": assembled.stats,
-            }),
-        );
+        let mut audit_detail = json!({
+            "provider": resp.provider.as_str(),
+            "dry_run": resp.dry_run,
+            "budget": assembled.stats,
+        });
+        if let Some(ref trace) = resp.router_trace {
+            audit_detail["router_trace"] = json!({
+                "selected_provider": trace.selected_provider,
+                "selected_model": trace.selected_model,
+                "profile": trace.profile.as_str(),
+                "fallback_attempts": trace.fallback_attempts,
+                "fallback_used": trace.fallback_used,
+            });
+        }
+        let _ = db.append_audit_event("bot", "ask", Some(&bot.slug), None, audit_detail);
         Ok(resp)
     }
 
@@ -396,6 +412,7 @@ impl BotOrchestrator {
             db.post_human_message_and_reserve(room_id, sender, text, &mentions)?;
         let root_human_seq = human_msg.sequence;
         let mut bot_messages = Vec::new();
+        let mut router_traces: BTreeMap<u64, RouterExecutionTrace> = BTreeMap::new();
         let mut all_handoffs: Vec<RoomHandoff> =
             initial_reserved.into_iter().map(|r| r.handoff).collect();
 
@@ -516,10 +533,13 @@ impl BotOrchestrator {
                                         timeout_secs: opts.timeout_secs,
                                         fail_on_unconfigured_provider: opts
                                             .fail_on_unconfigured_provider,
+                                        messages: None,
+                                        max_tokens: None,
+                                        temperature: None,
+                                        router_profile: opts.router_profile,
                                     };
-                                    self.ai
-                                        .complete(&req)
-                                        .map(|r| r.text)
+                                    self.complete_chat(&req)
+                                        .map(|r| (r.text, r.router_trace))
                                         .map_err(|e| e.to_string())
                                 }
                             }
@@ -537,7 +557,7 @@ impl BotOrchestrator {
                     failed.error = Some(err_msg);
                     update_handoff_list(&mut all_handoffs, failed);
                 }
-                Ok(reply_text) => {
+                Ok((reply_text, trace_opt)) => {
                     let quiet = is_quiet_reply(&reply_text);
                     let followups = if quiet {
                         Vec::new()
@@ -564,6 +584,9 @@ impl BotOrchestrator {
                     }
                     if let Some(reply_msg) = maybe_msg {
                         updated.reply_seq = Some(reply_msg.sequence);
+                        if let Some(trace) = trace_opt {
+                            router_traces.insert(reply_msg.sequence, trace);
+                        }
                         for r in reserved {
                             update_handoff_list(&mut all_handoffs, r.handoff);
                         }
@@ -578,6 +601,7 @@ impl BotOrchestrator {
             human_message: human_msg,
             bot_messages,
             handoffs: all_handoffs,
+            router_traces,
         })
     }
 
@@ -816,7 +840,7 @@ impl BotOrchestrator {
                     } else {
                         None
                     };
-                    runs.push(db.record_schedule_run_success(
+                    let mut run = db.record_schedule_run_success(
                         &rule.id,
                         &rule.slug,
                         status,
@@ -827,7 +851,9 @@ impl BotOrchestrator {
                         &matched_due_at,
                         disable_after,
                         pause_reason,
-                    )?);
+                    )?;
+                    run.router_trace = resp.router_trace;
+                    runs.push(run);
                 }
                 Err(err) => {
                     let trans = transition_after_failure(

@@ -929,7 +929,22 @@ impl BotOrchestrator {
         has_provider_env: bool,
     ) -> Result<(), BotsError> {
         let bot = self.home.load_bot(&channel.bot_slug)?;
-        if bot.provider.is_none() && !has_provider_env {
+        let router_ready = self
+            .home
+            .load_router_config()
+            .ok()
+            .flatten()
+            .is_some_and(|cfg| cfg.routes.iter().any(|r| r.enabled));
+        if bot.provider.as_deref() == Some("router") {
+            if !router_ready {
+                return Err(BotsError::Ai(AiError::Router(format!(
+                    "bot '{}' uses provider 'router' but router.json has no enabled routes",
+                    bot.slug
+                ))));
+            }
+            return Ok(());
+        }
+        if bot.provider.is_none() && !has_provider_env && !router_ready {
             return Err(BotsError::Ai(AiError::NoProviderConfigured(bot.slug)));
         }
         Ok(())

@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
-use jeo_bot_policy::{build_bot_child_env, redact_secrets};
-use jeo_bot_types::PromptBudgetStats;
+pub mod router;
+pub use router::*;
+
+use jeo_bot_policy::{build_bot_child_env, redact_secrets, validate_provider_base_url};
+use jeo_bot_types::{PromptBudgetStats, RouterExecutionTrace, RouterProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -33,7 +36,9 @@ pub enum ProviderKind {
     ClaudeCli,
     OpenAi,
     Gemini,
+    OpenRouter,
     Ollama,
+    Router,
 }
 
 impl ProviderKind {
@@ -44,7 +49,9 @@ impl ProviderKind {
             Self::ClaudeCli => "claude-cli",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
             Self::Ollama => "ollama",
+            Self::Router => "router",
         }
     }
 }
@@ -59,7 +66,9 @@ impl FromStr for ProviderKind {
             "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => Ok(Self::ClaudeCli),
             "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
             "gemini" | "google" => Ok(Self::Gemini),
+            "openrouter" => Ok(Self::OpenRouter),
             "ollama" | "local" => Ok(Self::Ollama),
+            "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => Err(format!("unknown provider '{other}'")),
         }
     }
@@ -74,6 +83,12 @@ pub enum AiError {
     #[error("http error from provider '{provider}': {message}")]
     Http {
         provider: &'static str,
+        message: String,
+    },
+    #[error("http {status} from provider '{provider}': {message}")]
+    HttpStatus {
+        provider: &'static str,
+        status: u16,
         message: String,
     },
     #[error("cli error from provider '{provider}': {message}")]
@@ -91,6 +106,14 @@ pub enum AiError {
         provider: &'static str,
         message: String,
     },
+    #[error("router error: {0}")]
+    Router(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +147,14 @@ pub struct ChatRequest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub fail_on_unconfigured_provider: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<ChatMessage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_profile: Option<RouterProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +165,8 @@ pub struct ChatResponse {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<PromptBudgetStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_trace: Option<RouterExecutionTrace>,
 }
 
 #[derive(Debug, Clone)]
@@ -403,6 +436,7 @@ impl AiRouter {
             || has_env("OPENAI_API_KEY")
             || has_env("GEMINI_API_KEY")
             || has_env("GOOGLE_API_KEY")
+            || has_env("OPENROUTER_API_KEY")
             || has_env("OLLAMA_HOST")
     }
 
@@ -429,6 +463,9 @@ impl AiRouter {
         if check_env("GEMINI_API_KEY") || check_env("GOOGLE_API_KEY") {
             return Ok(ProviderKind::Gemini);
         }
+        if check_env("OPENROUTER_API_KEY") {
+            return Ok(ProviderKind::OpenRouter);
+        }
         if check_env("OLLAMA_HOST") {
             return Ok(ProviderKind::Ollama);
         }
@@ -450,7 +487,11 @@ impl AiRouter {
             ProviderKind::ClaudeCli => self.complete_claude_cli(req),
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
+            ProviderKind::OpenRouter => self.complete_openrouter(req),
             ProviderKind::Ollama => self.complete_ollama(req),
+            ProviderKind::Router => Err(AiError::Router(
+                "provider 'router' requires SmartRouterProvider with BotHome".to_string(),
+            )),
         }
     }
 
@@ -470,6 +511,7 @@ impl AiRouter {
             text,
             dry_run: true,
             budget: None,
+            router_trace: None,
         }
     }
 
@@ -480,31 +522,45 @@ impl AiRouter {
             .ok_or(AiError::MissingApiKey("ANTHROPIC_API_KEY", "anthropic"))?;
         let base = std::env::var("ANTHROPIC_BASE_URL")
             .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+        self.complete_anthropic_with_target(&self.agent, req, &base, &key)
+    }
+
+    pub(crate) fn complete_anthropic_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: &str,
+    ) -> Result<ChatResponse, AiError> {
         let url = format!("{}/v1/messages", base.trim_end_matches('/'));
         let model = req
             .model
             .clone()
             .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
-        let body = json!({
+        let messages_json = build_anthropic_messages(req);
+        let mut body = json!({
             "model": model,
-            "max_tokens": 1024,
-            "system": req.system_prompt,
-            "messages": [{ "role": "user", "content": req.user_prompt }],
+            "max_tokens": req.max_tokens.unwrap_or(1024),
+            "messages": messages_json,
         });
-        let resp = self
-            .agent
+        if !req.system_prompt.trim().is_empty() {
+            body["system"] = json!(req.system_prompt);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let resp = agent
             .post(&url)
-            .set("x-api-key", &key)
+            .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(|e| AiError::Http {
-                provider: "anthropic",
-                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
-            })?;
+            .map_err(|e| map_ureq_err("anthropic", e, Some(key), req.timeout_secs))?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "anthropic",
-            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
+            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
         let text = parsed["content"][0]["text"]
             .as_str()
@@ -519,6 +575,7 @@ impl AiRouter {
             text,
             dry_run: false,
             budget: None,
+            router_trace: None,
         })
     }
 
@@ -690,6 +747,7 @@ impl AiRouter {
                 text,
                 dry_run: false,
                 budget: None,
+                router_trace: None,
             });
         }
 
@@ -706,6 +764,7 @@ impl AiRouter {
                 text: trimmed_out.to_string(),
                 dry_run: false,
                 budget: None,
+                router_trace: None,
             });
         }
 
@@ -729,31 +788,47 @@ impl AiRouter {
             .ok_or(AiError::MissingApiKey("OPENAI_API_KEY", "openai"))?;
         let base = std::env::var("OPENAI_BASE_URL")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-        let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+        self.complete_openai_with_target(&self.agent, req, &base, &key)
+    }
+
+    pub(crate) fn complete_openai_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: &str,
+    ) -> Result<ChatResponse, AiError> {
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
         let model = req
             .model
             .clone()
             .unwrap_or_else(|| "gpt-4o-mini".to_string());
-        let body = json!({
+        let mut body = json!({
             "model": model,
-            "messages": [
-                { "role": "system", "content": req.system_prompt },
-                { "role": "user", "content": req.user_prompt },
-            ],
+            "messages": build_openai_messages(req),
         });
-        let resp = self
-            .agent
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let resp = agent
             .post(&url)
             .set("authorization", &format!("Bearer {key}"))
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(|e| AiError::Http {
-                provider: "openai",
-                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
-            })?;
+            .map_err(|e| map_ureq_err("openai", e, Some(key), req.timeout_secs))?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "openai",
-            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
+            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
@@ -768,6 +843,73 @@ impl AiRouter {
             text,
             dry_run: false,
             budget: None,
+            router_trace: None,
+        })
+    }
+
+    fn complete_openrouter(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let key = std::env::var("OPENROUTER_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(AiError::MissingApiKey("OPENROUTER_API_KEY", "openrouter"))?;
+        self.complete_openrouter_with_target(&self.agent, req, "https://openrouter.ai/api/v1", &key)
+    }
+
+    pub(crate) fn complete_openrouter_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: &str,
+    ) -> Result<ChatResponse, AiError> {
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/api/v1") || trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/api/v1/chat/completions")
+        };
+        let model = req
+            .model
+            .clone()
+            .unwrap_or_else(|| "anthropic/claude-3.5-sonnet".to_string());
+        let mut body = json!({
+            "model": model,
+            "messages": build_openai_messages(req),
+        });
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let resp = agent
+            .post(&url)
+            .set("authorization", &format!("Bearer {key}"))
+            .set("http-referer", "https://github.com/akillness/jeo-bot")
+            .set("x-title", "jeo-bot")
+            .set("content-type", "application/json")
+            .send_json(body)
+            .map_err(|e| map_ureq_err("openrouter", e, Some(key), req.timeout_secs))?;
+        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+            provider: "openrouter",
+            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
+        })?;
+        let text = parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| AiError::BadResponse {
+                provider: "openrouter",
+                message: "missing choices[0].message.content".to_string(),
+            })?
+            .to_string();
+        Ok(ChatResponse {
+            provider: ProviderKind::OpenRouter,
+            model,
+            text,
+            dry_run: false,
+            budget: None,
+            router_trace: None,
         })
     }
 
@@ -777,6 +919,21 @@ impl AiRouter {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
+        self.complete_gemini_with_target(
+            &self.agent,
+            req,
+            "https://generativelanguage.googleapis.com",
+            &key,
+        )
+    }
+
+    pub(crate) fn complete_gemini_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: &str,
+    ) -> Result<ChatResponse, AiError> {
         let model = req
             .model
             .clone()
@@ -792,25 +949,39 @@ impl AiRouter {
             });
         }
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            "{}/v1beta/models/{model}:generateContent",
+            base.trim_end_matches('/')
         );
-        let body = json!({
-            "system_instruction": { "parts": [{ "text": req.system_prompt }] },
-            "contents": [{ "role": "user", "parts": [{ "text": req.user_prompt }] }],
+        let contents = build_gemini_contents(req);
+        let mut body = json!({
+            "contents": contents,
         });
-        let resp = self
-            .agent
+        if !req.system_prompt.trim().is_empty() {
+            body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
+        }
+        if req.max_tokens.is_some() || req.temperature.is_some() {
+            let mut gen_cfg = serde_json::Map::new();
+            if let Some(mt) = req.max_tokens {
+                gen_cfg.insert("maxOutputTokens".to_string(), json!(mt));
+            }
+            if let Some(temp) = req.temperature {
+                if temp.is_finite() {
+                    gen_cfg.insert("temperature".to_string(), json!(temp));
+                }
+            }
+            if !gen_cfg.is_empty() {
+                body["generationConfig"] = serde_json::Value::Object(gen_cfg);
+            }
+        }
+        let resp = agent
             .post(&url)
-            .set("x-goog-api-key", &key)
+            .set("x-goog-api-key", key)
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(|e| AiError::Http {
-                provider: "gemini",
-                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
-            })?;
+            .map_err(|e| map_ureq_err("gemini", e, Some(key), req.timeout_secs))?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "gemini",
-            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
+            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
         let text = parsed["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
@@ -825,30 +996,42 @@ impl AiRouter {
             text,
             dry_run: false,
             budget: None,
+            router_trace: None,
         })
     }
 
     fn complete_ollama(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let host =
             std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+        validate_provider_base_url("ollama", &host).map_err(|e| AiError::Router(e.to_string()))?;
+        self.complete_ollama_with_target(&self.agent, req, &host)
+    }
+
+    pub(crate) fn complete_ollama_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        host: &str,
+    ) -> Result<ChatResponse, AiError> {
         let url = format!("{}/v1/chat/completions", host.trim_end_matches('/'));
         let model = req.model.clone().unwrap_or_else(|| "llama3.2".to_string());
-        let body = json!({
+        let mut body = json!({
             "model": model,
-            "messages": [
-                { "role": "system", "content": req.system_prompt },
-                { "role": "user", "content": req.user_prompt },
-            ],
+            "messages": build_openai_messages(req),
         });
-        let resp = self
-            .agent
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let resp = agent
             .post(&url)
             .set("content-type", "application/json")
             .send_json(body)
-            .map_err(|e| AiError::Http {
-                provider: "ollama",
-                message: redact_secrets(&e.to_string()).text,
-            })?;
+            .map_err(|e| map_ureq_err("ollama", e, None, req.timeout_secs))?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "ollama",
             message: redact_secrets(&e.to_string()).text,
@@ -866,7 +1049,119 @@ impl AiRouter {
             text,
             dry_run: false,
             budget: None,
+            router_trace: None,
         })
+    }
+}
+
+fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
+    let mut msgs = Vec::new();
+    if !req.system_prompt.trim().is_empty() {
+        msgs.push(json!({ "role": "system", "content": req.system_prompt }));
+    }
+    if let Some(ref history) = req.messages {
+        for m in history {
+            msgs.push(json!({ "role": m.role, "content": m.content }));
+        }
+    } else {
+        msgs.push(json!({ "role": "user", "content": req.user_prompt }));
+    }
+    msgs
+}
+
+fn build_anthropic_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
+    if let Some(ref history) = req.messages {
+        let mut out: Vec<serde_json::Value> = history
+            .iter()
+            .filter(|m| m.role != "system")
+            .map(|m| {
+                let role = if m.role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                json!({ "role": role, "content": m.content })
+            })
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+        out.push(json!({ "role": "user", "content": req.user_prompt }));
+        out
+    } else {
+        vec![json!({ "role": "user", "content": req.user_prompt })]
+    }
+}
+
+fn build_gemini_contents(req: &ChatRequest) -> Vec<serde_json::Value> {
+    if let Some(ref history) = req.messages {
+        let mut out: Vec<serde_json::Value> = history
+            .iter()
+            .filter(|m| m.role != "system")
+            .map(|m| {
+                let role = if m.role == "assistant" {
+                    "model"
+                } else {
+                    "user"
+                };
+                json!({ "role": role, "parts": [{ "text": m.content }] })
+            })
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+        out.push(json!({ "role": "user", "parts": [{ "text": req.user_prompt }] }));
+        out
+    } else {
+        vec![json!({ "role": "user", "parts": [{ "text": req.user_prompt }] })]
+    }
+}
+
+fn map_ureq_err(
+    provider: &'static str,
+    err: ureq::Error,
+    key: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> AiError {
+    match err {
+        ureq::Error::Status(status, resp) => {
+            let mut buf = Vec::new();
+            let _ = resp.into_reader().take(4096).read_to_end(&mut buf);
+            let raw_body = String::from_utf8_lossy(&buf);
+            let scrubbed = match key {
+                Some(k) => scrub_key(&raw_body, k),
+                None => raw_body.into_owned(),
+            };
+            let msg = redact_secrets(&scrubbed)
+                .text
+                .chars()
+                .take(400)
+                .collect::<String>();
+            AiError::HttpStatus {
+                provider,
+                status,
+                message: msg,
+            }
+        }
+        ureq::Error::Transport(tr) => {
+            let raw = tr.to_string();
+            let lower = raw.to_ascii_lowercase();
+            let scrubbed = match key {
+                Some(k) => scrub_key(&raw, k),
+                None => raw,
+            };
+            if lower.contains("timed out") || lower.contains("timeout") {
+                AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS),
+                }
+            } else {
+                AiError::Http {
+                    provider,
+                    message: redact_secrets(&scrubbed).text,
+                }
+            }
+        }
     }
 }
 
