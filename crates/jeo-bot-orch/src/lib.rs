@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod proxy;
+
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
 use jeo_bot_policy::{
     constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
     validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
-    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
@@ -238,6 +240,7 @@ impl RateLimiter {
 struct RateLimiters {
     unauth: Mutex<RateLimiter>,
     verified: Mutex<RateLimiter>,
+    proxy: Mutex<RateLimiter>,
 }
 
 impl RateLimiters {
@@ -245,6 +248,7 @@ impl RateLimiters {
         Self {
             unauth: Mutex::new(RateLimiter::new(limit_per_min)),
             verified: Mutex::new(RateLimiter::new(limit_per_min)),
+            proxy: Mutex::new(RateLimiter::new(limit_per_min)),
         }
     }
 
@@ -257,6 +261,13 @@ impl RateLimiters {
 
     fn allow_verified(&self, ip: &str) -> bool {
         self.verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(ip)
+    }
+
+    fn allow_proxy(&self, ip: &str) -> bool {
+        self.proxy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .allow(ip)
@@ -415,6 +426,12 @@ struct RuntimeIngressConfig {
     turn_delay_ms: Option<u64>,
     #[cfg(test)]
     trace_events: Option<Arc<Mutex<Vec<String>>>>,
+    #[cfg(test)]
+    router_test_loopback: bool,
+    #[cfg(test)]
+    router_test_env: Option<BTreeMap<String, String>>,
+    #[cfg(test)]
+    router_test_probes: Option<(Option<bool>, Option<bool>)>,
 }
 
 impl Default for RuntimeIngressConfig {
@@ -434,6 +451,12 @@ impl Default for RuntimeIngressConfig {
             turn_delay_ms: None,
             #[cfg(test)]
             trace_events: None,
+            #[cfg(test)]
+            router_test_loopback: false,
+            #[cfg(test)]
+            router_test_env: None,
+            #[cfg(test)]
+            router_test_probes: None,
         }
     }
 }
@@ -786,6 +809,7 @@ fn handle_connection(
         } else if matches!(
             kl.as_str(),
             "authorization"
+                | "x-api-key"
                 | "host"
                 | "x-slack-signature"
                 | "x-slack-request-timestamp"
@@ -915,6 +939,74 @@ fn handle_connection(
         return handle_discord_interactions(
             home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,
         );
+    }
+
+    // OpenAI & Anthropic compatible proxy routes: accept Authorization: Bearer or x-api-key,
+    // verified via constant-time ct_eq against `serve`'s token, NEVER forwarded upstream.
+    let is_proxy_route = matches!(
+        (method, path),
+        ("POST", "/v1/chat/completions")
+            | ("POST", "/v1/messages")
+            | ("GET", "/v1/models")
+            | ("GET", "/v1/router/status")
+    );
+    if is_proxy_route {
+        let Some(candidate_tok) = extract_proxy_token(&headers) else {
+            return respond_unauth_rate_limited(&stream, limiters, &peer_ip, "invalid_api_key");
+        };
+        if !constant_time_eq(candidate_tok.as_bytes(), token.as_bytes()) {
+            return respond_unauth_rate_limited(&stream, limiters, &peer_ip, "invalid_api_key");
+        }
+        if !limiters.allow_proxy(&peer_ip) {
+            return write_http_json_and_close(
+                &stream,
+                429,
+                "Too Many Requests",
+                &json!({ "error": "rate_limited" }),
+                Some(("Retry-After", "60")),
+                false,
+            );
+        }
+        let content_len = match parse_content_length(&headers) {
+            Ok(n) => n,
+            Err(()) => {
+                return write_http_json_and_close(
+                    &stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_content_length" }),
+                    None,
+                    false,
+                );
+            }
+        };
+        if content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize {
+            return write_http_json_reject_and_drain(
+                &stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "proxy_request_body_too_large" }),
+                &mut conn_guard,
+                runtime.drain_deadline,
+            );
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+                if is_timeout_error(&e) {
+                    return write_http_json_and_close(
+                        &stream,
+                        408,
+                        "Request Timeout",
+                        &json!({ "error": "request_timeout" }),
+                        None,
+                        false,
+                    );
+                }
+                return Err(e);
+            }
+        }
+        return proxy::handle_proxy_request(home, runtime, method, path, &body, &stream);
     }
 
     // Bearer auth verified in constant time (before charging verified bucket or reading body)
@@ -1160,6 +1252,26 @@ fn handle_connection(
             &json!({ "error": "not_found" }),
             None,
         ),
+    }
+}
+
+fn extract_proxy_token(headers: &BTreeMap<String, String>) -> Option<&str> {
+    let bearer = headers.get("authorization").and_then(|v| {
+        v.strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+    });
+    let api_key = headers.get("x-api-key").map(String::as_str);
+    match (bearer, api_key) {
+        (Some(b), Some(k)) => {
+            if constant_time_eq(b.as_bytes(), k.as_bytes()) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        (Some(b), None) => Some(b),
+        (None, Some(k)) => Some(k),
+        (None, None) => None,
     }
 }
 

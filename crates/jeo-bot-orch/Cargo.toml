@@ -11,6 +11,7 @@ description = "Standalone native orchestration backend resolver and loopback HTT
 workspace = true
 
 [dependencies]
+jeo-bot-ai.workspace = true
 jeo-bot-bots.workspace = true
 jeo-bot-policy.workspace = true
 jeo-bot-store.workspace = true
@@ -21,4 +22,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+jeo-bot-ai = { path = "../jeo-bot-ai", features = ["test-loopback"] }
 jeo-bot-bots = { path = "../jeo-bot-bots", features = ["test-loopback"] }
