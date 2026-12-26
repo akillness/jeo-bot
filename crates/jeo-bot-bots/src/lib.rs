@@ -205,6 +205,16 @@ impl BotOrchestrator {
                     .map_err(BotsError::InvalidArg)
             })
             .transpose()?;
+        let model = params
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if provider.as_deref() == Some("router") && model.is_some() {
+            return Err(BotsError::InvalidArg(
+                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> when routing, or pass --model '' to leave the model unset"
+                    .to_string(),
+            ));
+        }
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
@@ -213,7 +223,7 @@ impl BotOrchestrator {
             description: params.description.unwrap_or_default(),
             access_mode: params.access_mode,
             workspace: params.workspace.to_string_lossy().to_string(),
-            model: params.model,
+            model,
             provider,
             thinking: params.thinking,
             tools_allow: params.tools_allow,
@@ -251,12 +261,33 @@ impl BotOrchestrator {
         if let Some(v) = params.workspace {
             bot.workspace = v.to_string_lossy().to_string();
         }
-        if let Some(v) = params.model {
-            bot.model = Some(v);
+        let new_provider = params
+            .provider
+            .map(|v| {
+                ProviderKind::from_str(&v)
+                    .map(|k| k.as_str().to_string())
+                    .map_err(BotsError::InvalidArg)
+            })
+            .transpose()?;
+        let effective_provider = new_provider.as_deref().or(bot.provider.as_deref());
+        if let Some(raw_m) = params.model {
+            let trimmed = raw_m.trim();
+            if !trimmed.is_empty() && effective_provider == Some("router") {
+                return Err(BotsError::InvalidArg(
+                    "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> when routing, or pass --model '' to clear the saved model"
+                        .to_string(),
+                ));
+            }
+            bot.model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        } else if new_provider.as_deref() == Some("router") {
+            bot.model = None;
         }
-        if let Some(v) = params.provider {
-            let kind = ProviderKind::from_str(&v).map_err(BotsError::InvalidArg)?;
-            bot.provider = Some(kind.as_str().to_string());
+        if let Some(p) = new_provider {
+            bot.provider = Some(p);
         }
         if let Some(v) = params.paused {
             bot.paused = v;
@@ -328,11 +359,28 @@ impl BotOrchestrator {
                 .map(|p| ProviderKind::from_str(p).map_err(BotsError::InvalidArg))
                 .transpose()?,
         };
+        let explicit_model = opts
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let req_model = if provider == Some(ProviderKind::Router) {
+            if explicit_model.is_some() {
+                return Err(BotsError::InvalidArg(
+                    "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
+                        .to_string(),
+                ));
+            }
+            None
+        } else {
+            explicit_model.or_else(|| bot.model.clone())
+        };
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: assembled.system_prompt,
             user_prompt: prompt.to_string(),
-            model: opts.model.clone().or_else(|| bot.model.clone()),
+            model: req_model,
             provider,
             dry_run: opts.dry_run,
             mock_replies: opts.mock_replies.clone(),
@@ -520,11 +568,28 @@ impl BotOrchestrator {
                             match resolved_provider {
                                 Err(e) => Err(e),
                                 Ok(provider) => {
+                                    let explicit_model = opts
+                                        .model
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|m| !m.is_empty())
+                                        .map(str::to_string);
+                                    let req_model = if provider == Some(ProviderKind::Router) {
+                                        if explicit_model.is_some() {
+                                            return Err(BotsError::InvalidArg(
+                                                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        None
+                                    } else {
+                                        explicit_model.or_else(|| bot.model.clone())
+                                    };
                                     let req = ChatRequest {
                                         bot_slug: bot.slug.clone(),
                                         system_prompt,
                                         user_prompt: trigger_text,
-                                        model: opts.model.clone().or_else(|| bot.model.clone()),
+                                        model: req_model,
                                         provider,
                                         dry_run: opts.dry_run,
                                         mock_replies: opts.mock_replies.clone(),

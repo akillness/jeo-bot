@@ -152,6 +152,39 @@
 
 ---
 
+## 표 7 — 스마트 라우터 및 호환 프록시 평가 (Item 60)
+
+Round 2 독립 검증 시 커밋 `b969aa2` 릴리스 바이너리(`sha256: 4622ba64bb85a1d6398d5a6c862df7d297b486aac98ef02a607b4f2878874cd9`)와 로컬 인증된 `claude-cli` 세션(계정은 불리언 일치 여부만 확인, 이메일·토큰 미기록)으로 측정했습니다.
+
+| 점검 항목 | 엔드포인트 / 시나리오 | 결과 | 소요 시간 / 근거 |
+|---|---|---|---|
+| 라이브 `ask --provider router` | `17*23` → `391` | PASS | **2.3초** (`latency_ms: 2034`), `dry_run: false`, `49/49` 예산 토큰, `claude-cli` / `claude-sonnet-5-6`, 폴백 `0`회 |
+| OpenAI 프록시 단건 | `POST /v1/chat/completions` (`12*12` → `144`) | PASS | **2.3초**, 폴백 `0`회 |
+| OpenAI 프록시 2턴 | `POST /v1/chat/completions` (`ZEBRA-42`) | PASS | **2.3초**, `Your codename is ZEBRA-42.` |
+| Anthropic 프록시 단건 | `POST /v1/messages` (`x-api-key`, `15*15` → `225`) | PASS | **2.3초**, 폴백 `0`회 |
+| Anthropic 프록시 2턴 | `POST /v1/messages` (`ZEBRA-42`) | PASS | **2.3초**, `Your codename is **ZEBRA-42**.` |
+| 봇 프록시 2턴 | `model: "bot:assistant"` (`ZEBRA-42`) | PASS | **2.3초**, `Your codename is ZEBRA-42.` |
+| 무응답 HTTP 기본 라우트 폴백 | `6초` 제한 + 즉시 폴백 | PASS | **3.0초** (첫 호출에서 폴백 성공) |
+| 무응답 `claude-cli` 기본 라우트 폴백 | `8초` 제한 + `2초` 폴백 | PASS | **5.2초** (첫 호출에서 폴백 성공) |
+| 패리티 / 패키지 / 스캔 | `check-rattle-parity`, `check-package`, 개인정보·외부 오케스트레이터 | PASS | `58` 체크 (`rattleCompilerExecuted: false`), `79` 파일, 개인정보 **0건**, 외부 오케스트레이터 **0건** |
+
+### Round 1 (`ebac791`) → Round 2 (`b969aa2`) → Pass 1c 종결 추적표
+
+| ID | Round 1 / 2 요약 | 조치 내용 | 상태 |
+|---|---|---|---|
+| **H1** | `claude-cli`가 이전 대화 턴을 버림 | `req.messages`를 대소문자 보존 닫힘 태그 이스케이프(`</turn>`, `</conversation-history>`)와 함께 stdin 직렬화 | **Fixed (Round 2 검증 완료)** |
+| **M1** | 무응답 기본 라우트가 전체 데드라인 소진 | 홉별 50% 예산 예약 (`compute_hop_budget`) | **Fixed (Round 2 검증 완료)** |
+| **M2** | 라우터/프록시 `30초` 고정 타임아웃 | 기본 `120초` 상향 + `router.json` `default_timeout_secs` + `JEO_BOT_ROUTER_TIMEOUT_SECS` | **Fixed (Round 2 검증 완료)** |
+| **M3** | Claude 한도·결제·API 오류 미폴백 | 재시도 가능 CLI 패턴 확장 (JSON + stderr, 곡선 아포스트로피) | **Fixed (Round 2 검증 완료)** |
+| **M4** | 도구·비텍스트 블록을 무음 폐기 후 `200` 반환 | `400 unsupported_feature` 차단 및 텍스트 전용 프록시 정직 문서화 | **Fixed (Round 2 검증 완료)** |
+| **L1–L12** | 에코 차단, 마스킹 전 분류, `402`/`404`, `OLLAMA_HOST`, `setup` 가드, 빈 봇 스킵, `router-config` 리스, 명시적 라우트 헬스, `--model` 가드, SDK 오류/역할, 버퍼형 SSE 문서, 16슬롯 제한 | 12건 모두 수정 및 Round 2 검증 완료 (`L13`은 `.github/workflows/npm-publish.yml` 범위) | **Fixed (Round 2 검증 완료)** |
+| **N1** | 레거시 `bot.json`에 저장된 `model` 때문에 라우터 봇이 매번 실패 | `create`/`edit`/`ask`의 명시적 `--provider router --model <m>` 차단, `edit --provider router` 시 모델 자동 해제, `jeo-bot-bots`/`proxy.rs`에서 라우팅 전 저장 모델 제거(`router.rs`는 차단 제거) | **Pass 1c 수정 완료** |
+| **N2** | 추가 Claude 제한 문자열(`session limit`, `usage limit`, `monthly spend limit`, `out of usage credits`, `limit reached`) | `is_retryable_cli_error_raw`에 추가 및 단위/심 폴백 테스트 보강 | **Pass 1c 수정 완료** |
+| **N3** | 16슬롯 포화 시 `900 KB` 프록시 본문이 `503` 대신 TCP RST 수신 | `503` 경로에 슬롯 선반환 `1초` 제한 드레인(`DRAIN_REJECT_MAX_BYTES = 1 MiB`) + `shutdown(Shutdown::Write)` 적용 | **Pass 1c 수정 완료** |
+| **N4** | 읽기 전용 `GET /v1/models`, `GET /v1/router/status`가 16개 완료 슬롯에 막힘 | 슬롯 제한을 `POST /v1/chat/completions`, `POST /v1/messages`로 한정 | **Pass 1c 수정 완료** |
+
+---
+
 ## 정직한 검증 경계
 
 - **Rattle / AnTT 증명 실행 여부**: `rattle`/`antt` 컴파일러는 x86-64 Linux, AVX2, 32 GiB RAM, Bazel이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **실행하지 않았습니다**(`rattleCompilerExecuted: false`). 정적 패리티 검증(`node scripts/check-rattle-parity.mjs`)과 Rust 미러 런타임 테스트(`cargo test --workspace`, `jeo-bot policy verify`)만 통과한 상태입니다.

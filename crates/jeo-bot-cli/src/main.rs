@@ -1619,7 +1619,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         && model.as_deref().is_some_and(|m| !m.trim().is_empty())
     {
         return Err(
-            "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass an explicit --provider <name> --model <model>"
+            "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
                 .to_string(),
         );
     }
@@ -2542,6 +2542,84 @@ mod tests {
             .collect();
         let err = parse_ask_options(&args).unwrap_err();
         assert!(err.contains("--profile"), "{err}");
+        assert!(err.contains("--model ''"), "{err}");
+    }
+
+    #[test]
+    fn create_and_edit_validate_router_model_combination() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-n1-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home);
+        let ws_s = ws.to_string_lossy().to_string();
+
+        let err_create = orch
+            .create_bot(CreateBotParams {
+                name: "bad".into(),
+                slug: Some("bad".into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: Some("opus".into()),
+                provider: Some("router".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap_err();
+        assert!(err_create.to_string().contains("--profile"), "{err_create}");
+
+        orch.create_bot(CreateBotParams {
+            name: "mig".into(),
+            slug: Some("mig".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: Some("opus".into()),
+            provider: Some("claude-cli".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let err_edit = orch
+            .edit_bot(
+                "mig",
+                EditBotParams {
+                    provider: Some("router".into()),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err_edit.to_string().contains("--profile"), "{err_edit}");
+
+        let cleared = orch
+            .edit_bot(
+                "mig",
+                EditBotParams {
+                    provider: Some("router".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared.provider.as_deref(), Some("router"));
+        assert_eq!(cleared.model, None);
+        let _ = ws_s;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

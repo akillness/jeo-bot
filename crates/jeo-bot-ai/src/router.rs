@@ -651,12 +651,6 @@ impl SmartRouterProvider {
         cfg: &RouterConfig,
         req: &ChatRequest,
     ) -> Result<(ChatResponse, RouteDecision), AiError> {
-        if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-            return Err(AiError::Router(
-                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass an explicit --provider <name> --model <model>"
-                    .to_string(),
-            ));
-        }
         self.validate_config_for_runtime(cfg)?;
         let (decision, candidates) = self.plan_routes(
             cfg,
@@ -1879,6 +1873,11 @@ mod tests {
         for msg in [
             "You've hit your limit · resets 3pm",
             "You\u{2019}ve hit your limit · resets 3pm",
+            "You've hit your session limit",
+            "You've hit your usage limit",
+            "You've hit your monthly spend limit",
+            "You're out of usage credits",
+            "Weekly limit reached",
             "Claude AI usage limit reached",
             "5-hour limit reached",
             "Credit balance is too low",
@@ -1948,12 +1947,20 @@ mod tests {
 
         for (label, err_line) in [
             ("limit", "You've hit your limit · resets 3pm"),
+            ("session-limit", "You've hit your session limit"),
+            ("usage-limit", "You've hit your usage limit"),
+            ("spend-limit", "You've hit your monthly spend limit"),
+            ("out-of-credits", "You're out of usage credits"),
+            ("weekly-limit", "Weekly limit reached"),
             ("credit", "Credit balance is too low"),
             (
                 "redacted-rate-limit",
                 "Rate limit exceeded for key sk-ant-api03-DUMMYSECRET987654321",
             ),
         ] {
+            if let Ok(db) = home.open_db() {
+                let _ = db.reset_router_health(None);
+            }
             let shim = dir.join(format!("claude-{label}"));
             let script = format!(
                 "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n{{\"is_error\":true,\"result\":\"{}\"}}\nEOF\nexit 1\n",
@@ -2147,8 +2154,8 @@ mod tests {
     }
 
     #[test]
-    fn router_provider_rejects_explicit_model_override() {
-        let (dir, home) = make_temp_home("l9");
+    fn router_ignores_legacy_saved_model_in_chat_request() {
+        let (dir, home) = make_temp_home("n1-legacy-model");
         let cfg = RouterConfig {
             strategy: RoutingStrategy::Priority,
             routes: vec![make_route(
@@ -2162,7 +2169,7 @@ mod tests {
             ..Default::default()
         };
         let router = SmartRouterProvider::new(home);
-        let err = router
+        let (resp, _) = router
             .complete_with_config(
                 &cfg,
                 &ChatRequest {
@@ -2173,8 +2180,8 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .unwrap_err();
-        assert!(err.to_string().contains("--profile"), "{err}");
+            .unwrap();
+        assert_eq!(resp.provider, ProviderKind::Mock);
         let _ = fs::remove_dir_all(&dir);
     }
 }

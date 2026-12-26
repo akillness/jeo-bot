@@ -152,6 +152,39 @@ Root cause fixed in `e972c6c`: `StateDb::with_savepoint` previously opened a def
 
 ---
 
+## Table 7 — Smart Router & Compatible Proxy Evaluation (Item 60)
+
+Measured during Round 2 independent verification on commit `b969aa2` using the compiled release binary (`sha256: 4622ba64bb85a1d6398d5a6c862df7d297b486aac98ef02a607b4f2878874cd9`) and the locally authenticated `claude-cli` session (account checked as boolean only; zero emails or tokens recorded).
+
+| Check | Endpoint / Scenario | Result | Elapsed / Evidence |
+|---|---|---|---|
+| Live `ask --provider router` | `17*23` → `391` | PASS | **2.3 s** (`latency_ms: 2034`), `dry_run: false`, `49/49` budget tokens, `claude-cli` / `claude-sonnet-5-6`, `0` fallbacks |
+| OpenAI proxy single-turn | `POST /v1/chat/completions` (`12*12` → `144`) | PASS | **2.3 s**, `0` fallbacks |
+| OpenAI proxy two-turn | `POST /v1/chat/completions` (`ZEBRA-42`) | PASS | **2.3 s**, `Your codename is ZEBRA-42.` |
+| Anthropic proxy single-turn | `POST /v1/messages` (`x-api-key`, `15*15` → `225`) | PASS | **2.3 s**, `0` fallbacks |
+| Anthropic proxy two-turn | `POST /v1/messages` (`ZEBRA-42`) | PASS | **2.3 s**, `Your codename is **ZEBRA-42**.` |
+| Bot proxy two-turn | `model: "bot:assistant"` (`ZEBRA-42`) | PASS | **2.3 s**, `Your codename is ZEBRA-42.` |
+| Hung HTTP primary failover | `6 s` limit + instant fallback | PASS | **3.0 s** on call 1 (before breaker trip) |
+| Hung `claude-cli` primary failover | `8 s` limit + `2 s` fallback | PASS | **5.2 s** on call 1 |
+| Parity / package / greps | `check-rattle-parity`, `check-package`, privacy, external-orchestrator | PASS | `58` checks (`rattleCompilerExecuted: false`), `79` files, **0** privacy hits, **0** external-orchestrator hits |
+
+### Round 1 (`ebac791`) → Round 2 (`b969aa2`) → Pass 1c Closure Tracker
+
+| ID | Round 1 / 2 Summary | Resolution | Status |
+|---|---|---|---|
+| **H1** | `claude-cli` dropped prior conversation turns | Serialized `req.messages` onto stdin with case-preserving closing-tag escaping (`</turn>`, `</conversation-history>`) | **Fixed (verified Round 2)** |
+| **M1** | Hung primary consumed full deadline | 50% per-hop timeout budget reservation (`compute_hop_budget`) | **Fixed (verified Round 2)** |
+| **M2** | Hard `30 s` router/proxy timeout | Raised default to `120 s` + `router.json` `default_timeout_secs` + `JEO_BOT_ROUTER_TIMEOUT_SECS` | **Fixed (verified Round 2)** |
+| **M3** | Claude limit/credit/API errors skipped failover | Expanded retryable CLI patterns (JSON + stderr, curly apostrophe) | **Fixed (verified Round 2)** |
+| **M4** | Tools & non-text blocks silently discarded (`200`) | Fail closed with `400 unsupported_feature`; docs updated to text-only proxy | **Fixed (verified Round 2)** |
+| **L1–L12** | Echo, pre-redaction classify, `402`/`404`, `OLLAMA_HOST`, `setup` guards, blank bot skip, `router-config` lease, explicit route health, `--model` guard, SDK envelopes/roles, buffered SSE docs, 16-slot proxy cap | All 12 fixed and verified in Round 2 (`L13` belongs to `.github/workflows/npm-publish.yml`) | **Fixed (verified Round 2)** |
+| **N1** | Legacy `bot.json` saved `model` caused router bots to fail on every call | Reject explicit `--provider router --model <m>` in `create`/`edit`/`ask`; auto-clear saved model on `edit --provider router`; clear saved `bot.model` before calling router in `jeo-bot-bots` & `proxy.rs` (no error inside `router.rs`) | **Fixed in Pass 1c** |
+| **N2** | Additional Claude limit strings (`session limit`, `usage limit`, `monthly spend limit`, `out of usage credits`, `limit reached`) | Added to `is_retryable_cli_error_raw` with unit + shim failover tests | **Fixed in Pass 1c** |
+| **N3** | `900 KB` proxy body got TCP RST instead of `503` when 16 slots were full | `503` path uses slot-released `1 s` bounded drain (`DRAIN_REJECT_MAX_BYTES = 1 MiB`) + `shutdown(Shutdown::Write)` | **Fixed in Pass 1c** |
+| **N4** | Read-only `GET /v1/models` and `GET /v1/router/status` blocked by 16 completion slots | Slot cap scoped strictly to `POST /v1/chat/completions` and `POST /v1/messages` | **Fixed in Pass 1c** |
+
+---
+
 ## Honest Boundaries
 
 - **Rattle / AnTT Proof Execution**: The `rattle` and `antt` proof-checking compilers require x86-64 Linux, AVX2, 32 GiB RAM, and Bazel. They were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). Only static parity (`node scripts/check-rattle-parity.mjs`) and Rust mirror runtime tests (`cargo test --workspace`, `jeo-bot policy verify`) were executed.

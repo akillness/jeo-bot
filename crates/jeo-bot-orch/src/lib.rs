@@ -38,7 +38,7 @@ pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
 pub const MAX_CHANNEL_BG_WORKERS: usize = 8;
 pub const MAX_CHANNEL_BG_QUEUE: usize = 64;
-const DRAIN_REJECT_MAX_BYTES: usize = 512 * 1024;
+const DRAIN_REJECT_MAX_BYTES: usize = MAX_PROXY_REQUEST_BODY_BYTES as usize;
 
 #[derive(Debug, Error)]
 pub enum OrchError {
@@ -875,6 +875,7 @@ fn handle_connection(
             501,
             "Not Implemented",
             &payload,
+            None,
             &mut conn_guard,
             runtime.drain_deadline,
         );
@@ -951,6 +952,7 @@ fn handle_connection(
                 413,
                 "Payload Too Large",
                 &json!({ "error": "channel_webhook_body_too_large" }),
+                None,
                 &mut conn_guard,
                 runtime.drain_deadline,
             );
@@ -1046,27 +1048,39 @@ fn handle_connection(
                     "proxy_request_body_too_large",
                     "proxy_request_body_too_large",
                 ),
+                None,
                 &mut conn_guard,
                 runtime.drain_deadline,
             );
         }
-        // Bound concurrent proxy slots below MAX_CONNS so slow proxy calls never starve
-        // /healthz or signed Discord/Slack webhooks.
-        let Some(_proxy_guard) = try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns)
-        else {
-            return write_http_json_and_close(
-                &stream,
-                503,
-                "Service Unavailable",
-                &proxy::proxy_error_payload(
-                    path,
-                    "overloaded_error",
-                    "proxy_busy",
-                    "proxy concurrency limit reached",
-                ),
-                Some(("Retry-After", "5")),
-                false,
-            );
+        // Bound concurrent LLM completion slots below MAX_CONNS so slow proxy completions never
+        // starve /healthz, read-only GET /v1/models & /v1/router/status, or signed webhooks.
+        let is_proxy_completion = matches!(
+            (method, path),
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages")
+        );
+        let _proxy_guard = if is_proxy_completion {
+            match try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns) {
+                Some(g) => Some(g),
+                None => {
+                    return write_http_json_reject_and_drain(
+                        &stream,
+                        503,
+                        "Service Unavailable",
+                        &proxy::proxy_error_payload(
+                            path,
+                            "overloaded_error",
+                            "proxy_busy",
+                            "proxy concurrency limit reached",
+                        ),
+                        Some(("Retry-After", "5")),
+                        &mut conn_guard,
+                        runtime.drain_deadline,
+                    );
+                }
+            }
+        } else {
+            None
         };
         let mut body = vec![0u8; content_len];
         if content_len > 0 {
@@ -1134,6 +1148,7 @@ fn handle_connection(
             413,
             "Payload Too Large",
             &json!({ "error": "body_too_large" }),
+            None,
             &mut conn_guard,
             runtime.drain_deadline,
         );
@@ -2335,7 +2350,7 @@ fn write_http_json_and_close(
     Ok(())
 }
 
-/// Send an unread-body rejection (`413`/`501`), release the `MAX_CONNS` slot immediately,
+/// Send an unread-body rejection (`413`/`501`/`503`), release the `MAX_CONNS` slot immediately,
 /// and drain up to `DRAIN_REJECT_MAX_BYTES` within a strict total wall-clock `drain_deadline`
 /// so clients receive the rejection cleanly without allowing slow-trickle slot exhaustion.
 fn write_http_json_reject_and_drain(
@@ -2343,10 +2358,11 @@ fn write_http_json_reject_and_drain(
     status: u16,
     reason: &str,
     payload: &Value,
+    extra_header: Option<(&str, &str)>,
     conn_guard: &mut ActiveConnGuard,
     drain_deadline: Duration,
 ) -> Result<(), std::io::Error> {
-    write_http_json(stream, status, reason, payload, None)?;
+    write_http_json(stream, status, reason, payload, extra_header)?;
     let _ = stream.shutdown(Shutdown::Write);
     conn_guard.release();
 

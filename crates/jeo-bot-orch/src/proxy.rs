@@ -484,7 +484,7 @@ fn execute_proxy_target(
                 bot_slug: bot.slug.clone(),
                 system_prompt: combined_sys,
                 user_prompt: last_user_prompt,
-                model: bot.model.clone(),
+                model: if use_router { None } else { bot.model.clone() },
                 provider: bot_provider,
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
@@ -2074,9 +2074,39 @@ mod tests {
                 };
                 let ent = Arc::clone(&entered_c);
                 thread::spawn(move || {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if buf.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     ent.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(1200));
                     let body = openai_ok("slow-ok");
@@ -2126,7 +2156,7 @@ mod tests {
                 listener,
                 token,
                 100,
-                Some(crate::MAX_PROXY_CONNS + 2),
+                Some(crate::MAX_PROXY_CONNS + 5),
                 runtime,
             );
         });
@@ -2164,6 +2194,37 @@ mod tests {
         );
         assert!(r_busy.contains("proxy_busy"), "{r_busy}");
 
+        // N3: 900 KB proxy POST body during slot saturation must receive 503 (not TCP RST)
+        let big_pad = "a".repeat(900 * 1024);
+        let big_body = json!({
+            "model": "openai/slow",
+            "messages": [{"role": "user", "content": big_pad}]
+        })
+        .to_string();
+        let big_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let r_big_busy = send_http(addr, &big_req);
+        assert!(
+            r_big_busy.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503 for 900 KB body, got: {}",
+            &r_big_busy[..r_big_busy.len().min(200)]
+        );
+        assert!(r_big_busy.contains("proxy_busy"));
+
+        // N4: GET /v1/models and GET /v1/router/status bypass the 16-slot LLM completion cap
+        let r_models = send_http(
+            addr,
+            &format!("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\n\r\n"),
+        );
+        assert!(r_models.starts_with("HTTP/1.1 200 OK"), "{r_models}");
+        let r_status = send_http(
+            addr,
+            &format!("GET /v1/router/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\n\r\n"),
+        );
+        assert!(r_status.starts_with("HTTP/1.1 200 OK"), "{r_status}");
+
         // /healthz MUST stay fast and return 200 OK while all 16 proxy slots are occupied!
         let h_start = std::time::Instant::now();
         let r_health = send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -2175,6 +2236,85 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         }
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_legacy_router_bot_with_saved_model_succeeds() {
+        let (u_ok, cap_ok, h_ok) = spawn_upstream(vec![(200, "OK", openai_ok("legacy-bot-ok"))]);
+        let routes = vec![ProviderRouteEntry {
+            provider: "openai".into(),
+            model: "ok".into(),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some(u_ok),
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+        }];
+        let (base, home) = setup_proxy_env("n1-legacy", routes);
+        let ws = base.join("ws");
+        let legacy = BotConfig {
+            version: 1,
+            slug: "legacy".into(),
+            name: "Legacy".into(),
+            description: "".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: Some("opus".into()),
+            provider: Some("router".into()),
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: None,
+            imported_from: None,
+            created_at: jeo_bot_store::now_iso(),
+            updated_at: jeo_bot_store::now_iso(),
+        };
+        home.create_bot(&legacy, "Be helpful.").unwrap();
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            router_test_probes: Some((Some(false), Some(false))),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(1), runtime);
+        });
+
+        let body = json!({
+            "model": "bot:legacy",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let r = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("legacy-bot-ok"), "{r}");
+        assert_eq!(cap_ok.lock().unwrap().len(), 1);
+        let _ = srv.join();
+        let _ = h_ok.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

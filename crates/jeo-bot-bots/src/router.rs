@@ -589,4 +589,165 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn router_model_guard_blocks_explicit_flags_clears_on_edit_and_supports_legacy_bot() {
+        use crate::{AskOptions, CreateBotParams, EditBotParams};
+        use jeo_bot_types::AccessMode;
+
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-router-n1-{}", random_hex(6).unwrap()));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        // Configure a mock router route so dry_run and live router asks succeed deterministically.
+        orch.router_init(RoutingStrategy::Priority, &["mock".to_string()], true)
+            .unwrap();
+
+        // (a) create with provider=router + model=opus rejected
+        let err_create = orch
+            .create_bot(CreateBotParams {
+                name: "bad".into(),
+                slug: Some("bad".into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: Some("opus".into()),
+                provider: Some("router".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap_err();
+        assert!(err_create.to_string().contains("--profile"), "{err_create}");
+
+        // (b) edit --provider router clears previously saved model; router + model rejected; --model '' clears
+        orch.create_bot(CreateBotParams {
+            name: "cc".into(),
+            slug: Some("cc".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: Some("opus".into()),
+            provider: Some("claude-cli".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // Explicit ask --provider router --model opus is rejected
+        let err_ask = orch
+            .ask(
+                "cc",
+                "hi",
+                &AskOptions {
+                    provider: Some(ProviderKind::Router),
+                    model: Some("opus".into()),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err_ask.to_string().contains("--profile"), "{err_ask}");
+
+        // ask --provider router on a claude-cli bot with saved model=opus succeeds (clears saved model)
+        let resp_override = orch
+            .ask(
+                "cc",
+                "hi",
+                &AskOptions {
+                    provider: Some(ProviderKind::Router),
+                    dry_run: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp_override.provider, ProviderKind::Mock);
+        assert!(resp_override.router_trace.is_some());
+
+        // edit --provider router + --model opus rejected
+        let err_edit = orch
+            .edit_bot(
+                "cc",
+                EditBotParams {
+                    provider: Some("router".into()),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err_edit.to_string().contains("--profile"), "{err_edit}");
+
+        // edit --provider router without --model clears saved model
+        let edited = orch
+            .edit_bot(
+                "cc",
+                EditBotParams {
+                    provider: Some("router".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(edited.provider.as_deref(), Some("router"));
+        assert_eq!(edited.model, None);
+
+        // edit --model '' clears model on any bot
+        let mut with_m = orch
+            .edit_bot(
+                "cc",
+                EditBotParams {
+                    provider: Some("claude-cli".into()),
+                    model: Some("sonnet".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(with_m.model.as_deref(), Some("sonnet"));
+        with_m = orch
+            .edit_bot(
+                "cc",
+                EditBotParams {
+                    model: Some("".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(with_m.model, None);
+
+        // (c) legacy bot.json with provider="router" + saved model="opus" succeeds in ask (live + dry_run)
+        let mut legacy = edited;
+        legacy.model = Some("opus".into());
+        home.save_bot(&legacy).unwrap();
+
+        let resp_dry = orch
+            .ask(
+                "cc",
+                "hi",
+                &AskOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(resp_dry.dry_run);
+        assert!(resp_dry.router_trace.is_some());
+
+        let resp_live = orch.ask("cc", "hi", &AskOptions::default()).unwrap();
+        assert_eq!(resp_live.provider, ProviderKind::Mock);
+        assert!(resp_live.router_trace.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

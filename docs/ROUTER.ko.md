@@ -114,7 +114,7 @@ jeo-bot doctor --json   # router_configured 및 router_available_routes 포함
 
 ## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jeo-bot serve`)
 
-> **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 프록시 호출이 `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 프록시 요청은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 `503`을 반환합니다.
+> **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 LLM 완료 요청이 `GET /v1/models`, `GET /v1/router/status`, `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 완료 요청(`POST /v1/chat/completions`, `POST /v1/messages`)은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 슬롯 선반환 `1초` 드레인과 함께 `503`을 반환합니다.
 
 ```bash
 jeo-bot serve --host 127.0.0.1 --port 7878

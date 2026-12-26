@@ -766,13 +766,56 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
     assert.ok(askJson.router_trace.selected_provider);
     assert.ok(askJson.router_trace.selected_model);
 
-    // 7b. ask --provider router --model <m> is rejected (L9)
+    // 7b. ask --provider router --model <m> is rejected (L9/N1)
     const badRouterModel = runCli(
       ["ask", "router-sec", "hi", "--provider", "router", "--model", "opus", "--dry-run"],
       rEnv,
     );
     assert.notEqual(badRouterModel.status, 0);
     assert.match(badRouterModel.stderr, /--profile/i);
+
+    // 7c. create --provider router --model opus rejected; edit --provider router clears model; legacy bot.json works (N1)
+    const badCreateRouter = runCli(
+      ["create", "bad-rtr", "--workspace", workspace, "--provider", "router", "--model", "opus"],
+      rEnv,
+    );
+    assert.notEqual(badCreateRouter.status, 0);
+    assert.match(badCreateRouter.stderr, /--profile/i);
+
+    const createCc = runCli(
+      [
+        "create",
+        "edit-rtr",
+        "--slug",
+        "edit-rtr",
+        "--workspace",
+        workspace,
+        "--provider",
+        "claude-cli",
+        "--model",
+        "opus",
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(createCc.status, 0, createCc.stderr);
+    assert.equal(JSON.parse(createCc.stdout).model, "opus");
+
+    const editToRouter = runCli(["edit", "edit-rtr", "--provider", "router", "--json"], rEnv);
+    assert.equal(editToRouter.status, 0, editToRouter.stderr);
+    const editedBot = JSON.parse(editToRouter.stdout);
+    assert.equal(editedBot.provider, "router");
+    assert.equal(editedBot.model ?? null, null);
+
+    // Simulate legacy bot.json with provider="router" and saved model="opus"
+    const legacyBotPath = path.join(botHome, "bots", "edit-rtr", "bot.json");
+    const legacyBot = JSON.parse(fs.readFileSync(legacyBotPath, "utf8"));
+    legacyBot.model = "opus";
+    fs.writeFileSync(legacyBotPath, JSON.stringify(legacyBot, null, 2));
+
+    const askLegacy = runCli(["ask", "edit-rtr", "hello", "--dry-run", "--json"], rEnv);
+    assert.equal(askLegacy.status, 0, askLegacy.stderr);
+    assert.ok(JSON.parse(askLegacy.stdout).router_trace, "legacy router bot must succeed on ask");
 
     const rmRes = runCli(
       [
