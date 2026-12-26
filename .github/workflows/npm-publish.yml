@@ -16,7 +16,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   build-binaries:
@@ -104,8 +103,8 @@ jobs:
             exit 1
           fi
 
-      - name: Upgrade npm for Trusted Publishing
-        run: npm install -g npm@latest && npm --version
+      - name: Pin npm 12.2.3 for Trusted Publishing
+        run: npm install -g npm@12.2.3 && npm --version
 
       - name: Verify package, parity, and tests
         run: |
@@ -163,5 +162,5 @@ jobs:
       - name: Explain npm permission failures
         if: ${{ failure() && steps.publish.outcome == 'failure' }}
         run: |
-          echo "::error title=npm publish was rejected::An E404/E403 here usually means npmjs.com has no matching Trusted Publisher for this workflow. On npmjs.com open package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions and verify owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank. No NPM_TOKEN secret is used by this workflow."
+          echo "::error title=npm publish was rejected::An E404/E403 here usually means either (1) npmjs.com has no matching Trusted Publisher for this workflow (check package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions: owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank; no NPM_TOKEN secret is used), or (2) upstream npm/cli#9969 (GitHub immutable OIDC sub claim mismatch on repositories created after 2026-07-15). As a fallback, publish locally from clean main with 2FA: npm publish --access public --registry https://registry.npmjs.org/"
           exit 1

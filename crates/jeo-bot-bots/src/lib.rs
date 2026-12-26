@@ -455,6 +455,18 @@ impl BotOrchestrator {
     ) -> Result<RoomPostOutcome, BotsError> {
         let db = self.home.open_db()?;
         let room = db.get_room(room_id)?;
+        let explicit_model = opts
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        if opts.provider == Some(ProviderKind::Router) && explicit_model.is_some() {
+            return Err(BotsError::InvalidArg(
+                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
+                    .to_string(),
+            ));
+        }
         let mentions = extract_room_mentions(text, &room.members, Some(sender));
         let (human_msg, initial_reserved) =
             db.post_human_message_and_reserve(room_id, sender, text, &mentions)?;
@@ -568,44 +580,41 @@ impl BotOrchestrator {
                             match resolved_provider {
                                 Err(e) => Err(e),
                                 Ok(provider) => {
-                                    let explicit_model = opts
-                                        .model
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|m| !m.is_empty())
-                                        .map(str::to_string);
-                                    let req_model = if provider == Some(ProviderKind::Router) {
-                                        if explicit_model.is_some() {
-                                            return Err(BotsError::InvalidArg(
-                                                "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
-                                                    .to_string(),
-                                            ));
-                                        }
-                                        None
+                                    if provider == Some(ProviderKind::Router)
+                                        && explicit_model.is_some()
+                                    {
+                                        Err(
+                                            "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
+                                                .to_string(),
+                                        )
                                     } else {
-                                        explicit_model.or_else(|| bot.model.clone())
-                                    };
-                                    let req = ChatRequest {
-                                        bot_slug: bot.slug.clone(),
-                                        system_prompt,
-                                        user_prompt: trigger_text,
-                                        model: req_model,
-                                        provider,
-                                        dry_run: opts.dry_run,
-                                        mock_replies: opts.mock_replies.clone(),
-                                        claude_config_dir: opts.claude_config_dir.clone(),
-                                        workspace: Some(bot.workspace.clone()),
-                                        timeout_secs: opts.timeout_secs,
-                                        fail_on_unconfigured_provider: opts
-                                            .fail_on_unconfigured_provider,
-                                        messages: None,
-                                        max_tokens: None,
-                                        temperature: None,
-                                        router_profile: opts.router_profile,
-                                    };
-                                    self.complete_chat(&req)
-                                        .map(|r| (r.text, r.router_trace))
-                                        .map_err(|e| e.to_string())
+                                        let req_model = if provider == Some(ProviderKind::Router) {
+                                            None
+                                        } else {
+                                            explicit_model.clone().or_else(|| bot.model.clone())
+                                        };
+                                        let req = ChatRequest {
+                                            bot_slug: bot.slug.clone(),
+                                            system_prompt,
+                                            user_prompt: trigger_text,
+                                            model: req_model,
+                                            provider,
+                                            dry_run: opts.dry_run,
+                                            mock_replies: opts.mock_replies.clone(),
+                                            claude_config_dir: opts.claude_config_dir.clone(),
+                                            workspace: Some(bot.workspace.clone()),
+                                            timeout_secs: opts.timeout_secs,
+                                            fail_on_unconfigured_provider: opts
+                                                .fail_on_unconfigured_provider,
+                                            messages: None,
+                                            max_tokens: None,
+                                            temperature: None,
+                                            router_profile: opts.router_profile,
+                                        };
+                                        self.complete_chat(&req)
+                                            .map(|r| (r.text, r.router_trace))
+                                            .map_err(|e| e.to_string())
+                                    }
                                 }
                             }
                         }
@@ -1834,6 +1843,97 @@ mod tests {
         for rule in orch.schedule_list(Some("sched")).unwrap() {
             assert!(!rule.enabled);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_post_model_with_router_bot_fails_handoff_cleanly_and_runs_subsequent_bots() {
+        let (base, ws, orch) = temp_orch();
+        for (name, provider) in [("rbot", Some("router".into())), ("helper", None)] {
+            orch.create_bot(CreateBotParams {
+                name: name.into(),
+                slug: Some(name.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+        let room = orch
+            .room_create("mixed", &["rbot".into(), "helper".into()], 2, 12)
+            .unwrap();
+
+        let mut mock = BTreeMap::new();
+        mock.insert("helper".into(), "helper answered".into());
+        let out = orch
+            .room_post(
+                &room.id,
+                "human",
+                "@rbot @helper status check",
+                &AskOptions {
+                    dry_run: true,
+                    model: Some("opus".into()),
+                    mock_replies: mock,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out.bot_messages.len(), 1);
+        assert_eq!(out.bot_messages[0].sender, "helper");
+        assert_eq!(out.bot_messages[0].text, "helper answered");
+
+        let (_, msgs_before, persisted) = orch.room_history(&room.id, 20).unwrap();
+        for handoffs in [&out.handoffs, &persisted] {
+            assert!(
+                handoffs
+                    .iter()
+                    .all(|h| !matches!(h.status, HandoffStatus::Running | HandoffStatus::Queued)),
+                "no handoff may remain running or queued: {handoffs:?}"
+            );
+            let rbot_h = handoffs
+                .iter()
+                .find(|h| h.to_bot == "rbot")
+                .expect("rbot handoff present");
+            assert_eq!(rbot_h.status, HandoffStatus::DeadMail);
+            let err_text = rbot_h.error.as_deref().unwrap_or("");
+            assert!(
+                err_text.contains("--model") && err_text.contains("--profile"),
+                "unexpected rbot error: {err_text}"
+            );
+            let helper_h = handoffs
+                .iter()
+                .find(|h| h.to_bot == "helper")
+                .expect("helper handoff present");
+            assert_eq!(helper_h.status, HandoffStatus::Done);
+        }
+
+        let err = orch
+            .room_post(
+                &room.id,
+                "human",
+                "@helper should not store",
+                &AskOptions {
+                    dry_run: true,
+                    provider: Some(ProviderKind::Router),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, BotsError::InvalidArg(_)), "{err}");
+        let (_, msgs_after, handoffs_after) = orch.room_history(&room.id, 20).unwrap();
+        assert_eq!(msgs_after.len(), msgs_before.len());
+        assert_eq!(handoffs_after.len(), persisted.len());
 
         let _ = fs::remove_dir_all(&base);
     }

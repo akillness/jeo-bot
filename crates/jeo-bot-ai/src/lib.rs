@@ -1267,7 +1267,7 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
         "out of usage credits",
         "limit reached",
         "5-hour limit",
-        "credit balance is too low",
+        "credit balance",
         "quota exceeded",
         "insufficient_quota",
         "api error: 500",
@@ -2263,5 +2263,13 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             AiRouter::resolve_provider_checked_with_env(&explicit, no_env).unwrap(),
             ProviderKind::Mock
         );
+    }
+
+    #[test]
+    fn is_retryable_cli_error_raw_matches_credit_balance_variants() {
+        assert!(is_retryable_cli_error_raw("Credit balance too low"));
+        assert!(is_retryable_cli_error_raw("Credit balance is too low"));
+        assert!(is_retryable_cli_error_raw("credit balance exhausted"));
+        assert!(!is_retryable_cli_error_raw("invalid json syntax"));
     }
 }

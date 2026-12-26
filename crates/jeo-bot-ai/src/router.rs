@@ -1881,6 +1881,7 @@ mod tests {
             "Claude AI usage limit reached",
             "5-hour limit reached",
             "Credit balance is too low",
+            "Credit balance too low",
             "API Error: 500 Internal server error",
             "API Error: 502 Bad Gateway",
             "API Error: 503 Service Unavailable",
