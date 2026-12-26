@@ -351,12 +351,9 @@ fn has_secret_token_shape(line: &str) -> bool {
 }
 
 fn has_webhook_secret_url(lower: &str) -> bool {
-    const PATTERNS: &[(&str, usize, usize)] = &[
-        ("discord.com/api/webhooks/", 2, 4),
-        ("discordapp.com/api/webhooks/", 2, 4),
-        ("hooks.slack.com/services/", 3, 1),
-    ];
-    for &(marker, min_segments, min_last_len) in PATTERNS {
+    // Slack incoming webhook URLs: http(s)://hooks.slack.com/services/<T>/<B>/<X>
+    {
+        let marker = "hooks.slack.com/services/";
         let mut cursor = 0;
         while let Some(rel) = lower[cursor..].find(marker) {
             let abs = cursor + rel;
@@ -371,13 +368,54 @@ fn has_webhook_secret_url(lower: &str) -> bool {
                     .map_or(lower.len(), |off| tail_start + off);
                 let tail = &lower[tail_start..tail_end];
                 let segs: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
-                if segs.len() >= min_segments
-                    && segs.last().is_some_and(|last| last.len() >= min_last_len)
-                {
+                if segs.len() >= 3 && segs.last().is_some_and(|last| !last.is_empty()) {
                     return true;
                 }
             }
             cursor = tail_start;
+        }
+    }
+
+    // Discord webhook URLs across standard, ptb, and canary hosts and optional /api/v<N>/ prefixes.
+    const DISCORD_API_MARKERS: &[&str] = &[
+        "discord.com/api/",
+        "discordapp.com/api/",
+        "ptb.discord.com/api/",
+        "canary.discord.com/api/",
+        "ptb.discordapp.com/api/",
+        "canary.discordapp.com/api/",
+    ];
+    for &marker in DISCORD_API_MARKERS {
+        let mut cursor = 0;
+        while let Some(rel) = lower[cursor..].find(marker) {
+            let abs = cursor + rel;
+            let scheme_ok = lower[..abs].ends_with("https://") || lower[..abs].ends_with("http://");
+            let after_api = abs + marker.len();
+            if scheme_ok {
+                let mut rem = &lower[after_api..];
+                if let Some(after_v) = rem.strip_prefix('v') {
+                    let digit_len = after_v.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digit_len > 0 && after_v[digit_len..].starts_with('/') {
+                        rem = &after_v[digit_len + 1..];
+                    }
+                }
+                if let Some(tail_full) = rem.strip_prefix("webhooks/") {
+                    let tail_end = tail_full
+                        .find(|c: char| {
+                            c.is_ascii_whitespace()
+                                || matches!(c, '?' | '#' | ')' | ']' | '"' | '\'' | '>')
+                        })
+                        .unwrap_or(tail_full.len());
+                    let segs: Vec<&str> = tail_full[..tail_end]
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if segs.len() >= 2 && segs.last().is_some_and(|last| last.len() >= 4) {
+                        return true;
+                    }
+                }
+            }
+            cursor = after_api;
         }
     }
     false
@@ -989,6 +1027,13 @@ https://example.com/cb#access_token=xyz
         for secret_url in [
             "https://discord.com/api/webhooks/123456789/abc_DEF-secret",
             "https://discordapp.com/api/webhooks/123456789/token12345?wait=true",
+            "https://ptb.discord.com/api/webhooks/123456789/ptbSecret1",
+            "https://canary.discord.com/api/webhooks/123456789/canarySecret1",
+            "https://ptb.discordapp.com/api/webhooks/123456789/ptbLegacy1",
+            "https://canary.discordapp.com/api/webhooks/123456789/canaryLegacy1",
+            "https://discord.com/api/v10/webhooks/123456789/v10Secret1",
+            "https://ptb.discord.com/api/v9/webhooks/123456789/v9PtbSecret",
+            "https://canary.discord.com/api/v10/webhooks/123456789/v10Canary",
             "https://hooks.slack.com/services/T0001/B0002/SECRETTOKEN",
         ] {
             let report = redact_secrets(&format!("webhook: {secret_url}"));
@@ -996,12 +1041,29 @@ https://example.com/cb#access_token=xyz
                 report.redacted_lines, 1,
                 "expected redaction for {secret_url}"
             );
-            assert!(!report.text.contains("abc_DEF-secret"));
-            assert!(!report.text.contains("token12345"));
-            assert!(!report.text.contains("SECRETTOKEN"));
+            for leak in [
+                "abc_DEF-secret",
+                "token12345",
+                "ptbSecret1",
+                "canarySecret1",
+                "ptbLegacy1",
+                "canaryLegacy1",
+                "v10Secret1",
+                "v9PtbSecret",
+                "v10Canary",
+                "SECRETTOKEN",
+            ] {
+                assert!(
+                    !report.text.contains(leak),
+                    "leaked '{leak}' for {secret_url}: {}",
+                    report.text
+                );
+            }
         }
         for safe_url in [
             "https://discord.com/developers/docs",
+            "https://discord.com/api/v10/channels/123456789",
+            "https://docs.discord.com/webhooks/overview",
             "https://hooks.slack.com/",
             "https://example.com/api/webhooks/123/abc",
         ] {

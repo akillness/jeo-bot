@@ -159,22 +159,49 @@ struct PrivatePromptFile {
     path: PathBuf,
 }
 
+fn resolve_prompt_tmp_dir(
+    jeo_bot_home: Option<std::ffi::OsString>,
+    user_home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(home) = jeo_bot_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("tmp");
+    }
+    if let Some(home) = user_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".jeo-bot").join("tmp");
+    }
+    std::env::temp_dir().join("jeo-bot-tmp")
+}
+
 impl PrivatePromptFile {
     fn create(content: &str) -> Result<Self, AiError> {
-        let dir = match std::env::var_os("JEO_BOT_HOME").filter(|v| !v.is_empty()) {
-            Some(home) => PathBuf::from(home).join("tmp"),
-            None => std::env::temp_dir().join(format!("jeo-bot-tmp-{}", std::process::id())),
-        };
-        fs::create_dir_all(&dir).map_err(|e| AiError::Cli {
+        let dir = resolve_prompt_tmp_dir(
+            std::env::var_os("JEO_BOT_HOME"),
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        );
+        Self::create_in_dir(&dir, content)
+    }
+
+    fn create_in_dir(dir: &Path, content: &str) -> Result<Self, AiError> {
+        fs::create_dir_all(dir).map_err(|e| AiError::Cli {
             provider: "claude-cli",
             message: format!("failed to create private prompt dir: {e}"),
         })?;
+        let meta = fs::symlink_metadata(dir).map_err(|e| AiError::Cli {
+            provider: "claude-cli",
+            message: format!("failed to inspect private prompt dir: {e}"),
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AiError::Cli {
+                provider: "claude-cli",
+                message: "private prompt dir must be a real directory (not a symlink)".to_string(),
+            });
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
-        sweep_stale_prompt_files(&dir, STALE_PROMPT_FILE_MAX_AGE);
+        sweep_stale_prompt_files(dir, STALE_PROMPT_FILE_MAX_AGE);
         let mut rand_bytes = [0u8; 8];
         getrandom::getrandom(&mut rand_bytes).map_err(|e| AiError::Cli {
             provider: "claude-cli",
@@ -1589,6 +1616,47 @@ exit 3"#,
             );
             assert!(live_file.exists(), "current-PID prompt file must be kept");
             let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn unset_jeo_bot_home_uses_shared_tmp_dir_and_sweeps_stale_files() {
+            let fake_home = std::env::temp_dir().join(format!(
+                "jeo-bot-shared-home-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let resolved = resolve_prompt_tmp_dir(None, Some(fake_home.clone().into_os_string()));
+            assert_eq!(resolved, fake_home.join(".jeo-bot").join("tmp"));
+            assert!(
+                !resolved
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(&std::process::id().to_string()),
+                "shared temp dir must not include PID"
+            );
+            let fallback = resolve_prompt_tmp_dir(None, None);
+            assert_eq!(fallback, std::env::temp_dir().join("jeo-bot-tmp"));
+
+            fs::create_dir_all(&resolved).unwrap();
+            let stale = resolved.join("prompt-999999-leftover.txt");
+            fs::write(&stale, "old secret memory").unwrap();
+
+            let fresh_path = {
+                let pf = PrivatePromptFile::create_in_dir(&resolved, "fresh secret").unwrap();
+                assert!(!stale.exists(), "stale dead-PID file must be swept");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let dir_mode = fs::metadata(&resolved).unwrap().permissions().mode() & 0o777;
+                    let file_mode = fs::metadata(pf.path()).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(dir_mode, 0o700);
+                    assert_eq!(file_mode, 0o600);
+                }
+                pf.path().to_path_buf()
+            };
+            assert!(!fresh_path.exists(), "Drop must remove fresh prompt file");
+            let _ = fs::remove_dir_all(&fake_home);
         }
     }
 
