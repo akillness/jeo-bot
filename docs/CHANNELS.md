@@ -77,11 +77,11 @@ Choose **local polling** (`jeo-bot channel listen`) when running locally behind 
 | Aspect | Local Polling (`channel listen`) | Signed HTTP Ingress (`jeo-bot serve`) |
 |---|---|---|
 | Public endpoint required | No | Yes (behind TLS terminator) |
-| Replay / dedupe | `channel_cursors` (initial poll seeds latest without backfilling history) + `channel_events` (`BEGIN IMMEDIATE`; `--dry-run` is read-only) | `±300s` timestamp window + `channel_events` dedupe (Slack dual-key `event_id` + `slack_msg:{channel}:{ts}`; released on failure so retries recover) |
+| Replay / dedupe | `channel_cursors` (empty channel seeds sentinel `"0"` / `"0.0"` so the first new message is answered; non-empty seeds latest ID/ts) + `channel_events` (`BEGIN IMMEDIATE`; cursor advances only after turn + reply succeed so failed turns retry; `--dry-run` is read-only) | `±300s` timestamp window + `channel_events` dedupe (Slack dual-key `event_id` + `slack_msg:{channel}:{ts}`) |
 | Bot-loop suppression | Skips `author.bot`, `bot_id`, `subtype == "bot_message"` | Same checks before dispatching |
-| Minimum interval / errors | `CHANNEL_POLL_MIN_INTERVAL_SECS = 5`; transient multi-poll errors warn, sleep & retry (`--once` returns error) | Event-driven; bounded worker pool (`8` workers, queue `64`) |
-| Body size / timeout | N/A (outbound GET) | `MAX_CHANNEL_WEBHOOK_BODY_BYTES = 262144` (256 KiB, drained clean `413`), `10 s` total request read deadline (`408`) |
-| Reply behavior | Discord `message_reference`; Slack in-thread `thread_ts` | Discord immediate `type: 5` deferred ACK (< 3 s) then `PATCH .../messages/@original` / overflow `POST` / `DELETE` on `NO_REPLY`; Slack immediate `200 {"ok": true, "accepted": true}` (< 3 s) then background `chat.postMessage` |
+| Minimum interval / errors | `CHANNEL_POLL_MIN_INTERVAL_SECS = 5`; transient multi-poll errors warn, sleep & retry (`--once` returns error) | Event-driven; bounded worker pool (`8` workers, queue `64`, FIFO serialized per room, panic-guarded via `catch_unwind`) |
+| Body size / timeout | N/A (outbound GET) | `MAX_CHANNEL_WEBHOOK_BODY_BYTES = 262144` (256 KiB, `413`/`501` slot-released `1 s` drain deadline), `10 s` total request read deadline (`408`) |
+| Reply behavior | Discord `message_reference`; Slack in-thread `thread_ts` | Discord flushes `type: 5` (< 3 s) before releasing worker, then `PATCH .../messages/@original` / overflow `POST` / `DELETE` on `NO_REPLY` / sanitized failure `PATCH` on error; Slack flushes `200 {"ok": true, "accepted": true}` (< 3 s) before releasing worker, then `chat.postMessage` reply or sanitized failure notice |
 
 ```bash
 # Local polling bridge (single poll dry-run or continuous loop)
@@ -106,7 +106,7 @@ sequenceDiagram
     participant Bot as Bot or Room
 
     Platform->>Serve: POST /v1/channels/... (raw body + signature headers, 10s read deadline)
-    Serve->>Serve: Check Origin, Transfer-Encoding, Content-Length <= 256 KiB (clean drain on 413)
+    Serve->>Serve: Check Origin, Transfer-Encoding, Content-Length <= 256 KiB (slot-released 1s drain on 413/501)
     Serve->>Serve: Verify HMAC-SHA256 (ct_eq) or Ed25519 + +-300s window BEFORE JSON parse
     alt Signature invalid, expired, missing, or unconfigured
         Serve-->>Platform: 401 (isolated unauth rate-limit bucket)
@@ -119,14 +119,15 @@ sequenceDiagram
         alt Duplicate event
             Serve-->>Platform: 200 duplicate ack (no re-run)
         else New event
-            Serve->>Pool: Enqueue turn (503 + release claim if queue full)
-            Serve-->>Platform: Immediate ACK (< 3s): Discord type 5 or Slack ok+accepted
-            Pool->>Bot: ask(bot) or room_post(room) (bounded in-process lease wait)
+            Serve->>Pool: Enqueue gated turn (per-room FIFO; 503 + release claim if queue full)
+            Serve-->>Platform: Flush immediate ACK (< 3s): Discord type 5 or Slack ok+accepted
+            Serve->>Pool: Release worker gate after ACK flush
+            Pool->>Bot: ask(bot) or room_post(room) (panic-guarded; serialized per room)
             alt Dispatch error (e.g. paused bot)
-                Pool->>DB: Release channel_events claim for retry + redacted audit log
-                Pool->>Platform: Discord DELETE .../messages/@original (best-effort)
+                Pool->>DB: Release channel_events claim + redacted audit log
+                Pool->>Platform: Post sanitized failure notice (Discord PATCH @original or Slack chat.postMessage)
             else Reply ready
-                Pool->>Pool: redact_secrets (incl. webhook URLs) + mention neutralize + UTF-8 chunk
+                Pool->>Pool: redact_secrets (incl. webhook URL variants) + mention neutralize + UTF-8 chunk
                 Pool->>Platform: Discord PATCH @original / overflow POST / DELETE on NO_REPLY; Slack chat.postMessage
             end
         end
@@ -146,21 +147,25 @@ sequenceDiagram
    - **Discord**: Audited `ed25519-dalek` v2 `verify_strict` over `{ts_bytes}{raw_body}` within `±300s`.
    - Both run **before** `serde_json::from_slice` and fail closed with `401` if missing, expired, malformed, or unconfigured.
 3. **Outbound Safety**:
-   - Every outbound message (including `--dry-run` previews) passes through `redact_secrets`, which also redacts Discord (`discord.com`/`discordapp.com/api/webhooks/...`) and Slack (`hooks.slack.com/services/...`) webhook URLs.
+   - Every outbound message (including `--dry-run` previews) passes through `redact_secrets`, which also redacts Slack (`hooks.slack.com/services/...`) and Discord (`discord.com`, `discordapp.com`, `ptb.discord.com`, `canary.discord.com`, `ptb.discordapp.com`, `canary.discordapp.com`, including `/api/v<N>/webhooks/...`) webhook URLs.
    - UTF-8 char-boundary safe chunking (Korean Hangul & emoji safe): `DISCORD_MAX_MESSAGE_CHARS = 2000`, `SLACK_MAX_MESSAGE_CHARS = 3500`.
    - Mention neutralization: Discord payloads always include `"allowed_mentions": { "parse": [] }`; Slack payloads escape `<!everyone>`, `<!channel>`, `<!here>`, `<!group>`, and `<!subteam^...>` (including labeled forms) to `&lt;!...&gt;` without invisible zero-width unicode.
    - Quiet replies (`NO_REPLY`) delete the deferred Discord placeholder via `DELETE .../messages/@original` instead of emitting literal `NO_REPLY`.
    - Bounded `429 Retry-After` handling (max 2 retries, wait capped at 5 s).
 4. **HTTP Smuggling, Deadlines & Abuse Defenses**:
-   - `Transfer-Encoding` rejected (`501`), duplicate `Host` / `Authorization` / `Content-Length` / signature headers rejected (`400`), browser `Origin` headers rejected (`403`, missing `Origin` allowed for webhook servers), `256 KiB` body cap (`413`, drained cleanly before close to prevent TCP RST), and a `10 s` total request read deadline (`408`) across headers and body.
+   - `Transfer-Encoding` rejected (`501`), duplicate `Host` / `Authorization` / `Content-Length` / signature headers rejected (`400`), browser `Origin` headers rejected (`403`, missing `Origin` allowed for webhook servers), `256 KiB` body cap (`413`), and a `10 s` total request read deadline (`408`) across request headers and body.
+   - For unread-body rejections (`413` and `501`), the server writes the response, shuts down the write half, **releases the `MAX_CONNS` slot immediately**, and drains up to `512 KiB` under a separate **`1 s` total post-rejection drain deadline** (per-read timeout capped at remaining time / `100 ms`), preventing slow-trickle slot exhaustion while reliably delivering `413`/`501`.
    - Rate limiting isolates unauthenticated / invalid-signature traffic from verified signed webhooks and bearer-authenticated traffic so unsigned floods from the same IP never cause valid Slack/Discord webhooks to hit `429`.
    - Fail-closed channel selection: when `--channel-id` is set and `allowed_channels` is empty, ingress accepts only that `channel_id` and never falls back to another channel config. Live ingress with no configured provider fails closed with `503 no_provider_configured`.
    - Env-var validation errors never echo back rejected secret-like values.
-5. **Deferred 3-Second Compliance (Discord & Slack)**:
-   - Both platforms require an HTTP acknowledgment within **3 seconds**. `jeo-bot serve` validates signature, allowlists, live provider availability, and deduplication synchronously, then dispatches work to a bounded background pool (`8` workers, queue capacity `64`; returns `503` and releases the dedupe claim if full).
-   - **Discord**: validates `application_id` (`^[0-9]{1,32}$`) and `token` (`^[A-Za-z0-9._-]{1,256}$`), immediately responds `200 {"type": 5}`, then executes `PATCH /api/v10/webhooks/{application_id}/{token}/messages/@original` (+ overflow `POST` chunks beyond 2,000 chars, or `DELETE .../messages/@original` on `NO_REPLY`).
-   - **Slack**: `url_verification` stays synchronous; `event_callback` deduplicates on both `event_id` and `slack_msg:{channel}:{ts}`, immediately responds `200 {"ok": true, "accepted": true}`, then posts the reply in-thread via `chat.postMessage`.
-   - Failed background turns release their `channel_events` claim so platform retries can recover.
+5. **Deferred 3-Second Compliance, Per-Room Ordering & Panic Safety (Discord & Slack)**:
+   - Both platforms require an HTTP acknowledgment within **3 seconds**. `jeo-bot serve` validates signature, allowlists, live provider availability, and deduplication synchronously, then queues work on a bounded background pool (`8` workers, queue capacity `64`; returns `503` and releases the dedupe claim if full).
+   - Jobs sharing a `room_id` execute strictly **FIFO (serialized per room)** inside the worker pool so room bursts do not time out fighting for the bot lease, and worker threads wrap every job in `std::panic::catch_unwind` (logging a redacted message) so a panic never kills a pool thread or stalls a room queue.
+   - The immediate HTTP `200` ACK (`type: 5` on Discord, `{"ok": true, "accepted": true}` on Slack) is **written and flushed to the socket before the background worker gate is released**, ensuring follow-up `PATCH`/`POST`/`DELETE` callbacks never race ahead of `type: 5`.
+   - **Discord**: validates `application_id` (`^[0-9]{1,32}$`) and `token` (`^[A-Za-z0-9._-]{1,256}$`), flushes `200 {"type": 5}`, then executes `PATCH /api/v10/webhooks/{application_id}/{token}/messages/@original` (+ overflow `POST` chunks beyond 2,000 chars, or `DELETE .../messages/@original` on `NO_REPLY`).
+   - **Slack**: `url_verification` stays synchronous; `event_callback` deduplicates on both `event_id` and `slack_msg:{channel}:{ts}`, flushes `200 {"ok": true, "accepted": true}`, then posts the reply in-thread via `chat.postMessage`.
+   - Because the platform already received HTTP `200`, it will **not** retry an acknowledged turn that later fails in the background; instead, `jeo-bot serve` releases the local `channel_events` claim, writes a redacted `ingress_error` audit entry, and posts a **short sanitized failure notice** back to the user (`PATCH .../messages/@original` on Discord or in-thread `chat.postMessage` on Slack).
+   - **Graceful shutdown limitation (`R3-L3`)**: Stopping `jeo-bot serve` abruptly during an acknowledged in-flight turn loses that turn, and its `channel_events` ID remains recorded across restart so a resent event is treated as a duplicate.
 6. **Fail-Closed Bot Removal & Scheduled Delivery Validation**:
    - `jeo-bot rm <bot>` refuses to delete a bot while any channel still references it; remove the referencing channel first via `jeo-bot channel remove <name>`.
    - `jeo-bot schedule add --delivery discord|slack` rejects missing target/channel configurations at CLI/store validation time.

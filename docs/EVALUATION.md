@@ -4,10 +4,12 @@
 
 This document records verified runtime evaluations, token-optimization measurements, multi-process SQLite concurrency benchmarks, and the independent Claude cross-review findings tracker for `jeo-bot`.
 
-- **Round 1 Live Evaluation Target**: commit `f7766c5` (`claude-opus-5-6` via local `claude-cli` with `CLAUDE_CONFIG_DIR`)
+- **Round 1 Live Evaluation Target**: commit `f7766c5` (`claude-opus-5-6` via local `claude-cli` with `CLAUDE_CONFIG_DIR`) — **FAIL**
 - **Pass 1 Fix Target**: commit `e972c6c` (findings `H1`, `H2`, `M2`–`M6`, `L1`–`L9`) and commit `652910d` (standalone runtime decoupling)
-- **Round 2 Independent Re-Verification**: commit `ca29437` — **0 Critical / 0 High / 3 Medium / 13 Low** (all Round 1 code findings verified Fixed; Pass 2 Discord/Slack security, SSRF, HMAC/Ed25519, env isolation, and `40×5` concurrency passed; `M1` release drift remains open pending owner approval)
-- **Pass 2b Fix Target**: current `main` (addresses `R2-M1`..`R2-M3` and `R2-L1`..`R2-L13`; **Round 3 pending**)
+- **Round 2 Independent Re-Verification**: commit `ca29437` — **FAIL** (**0 Critical / 0 High / 3 Medium / 13 Low**; all Round 1 code findings verified Fixed; Pass 2 Discord/Slack security passed)
+- **Pass 2b Fix Target**: commits `8e5f2b9`, `1f5c7db`, `65ec8bb` (addressed `R2-M1`..`R2-M3` and `R2-L1`..`R2-L13`)
+- **Round 3 Independent Verification**: commit `65ec8bb` — **PASS (with public-exposure condition)** (**0 Critical / 0 High / 2 Medium / 6 Low**; `M1` release drift tracked separately)
+- **Pass 2c Hardening Target**: current `main` (resolves `R3-M1`, `R3-M2`, worker panic guard, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6`; `R3-L3` documented honestly)
 
 ---
 
@@ -27,6 +29,19 @@ Measured on commit `f7766c5` using the compiled release binary and the locally a
 | Prompt injection | XML fence & data-only memory tags | PASS | Closing-tag escapes enforced; memory marked data-only |
 | Timeout guard | `ask --provider claude-cli --timeout-secs 1` | PASS | Terminated in **1.04 s** |
 | Privacy scan | Repo-wide email/path grep | PASS | **0** hits |
+
+---
+
+## Table 1b — Round 3 Live E2E Execution (Claude `claude-opus-5-6`, commit `65ec8bb`)
+
+| Check | Command / Scope | Result | Key Evidence |
+|---|---|---|---|
+| Diagnostics | `jeo-bot doctor --json` | PASS | `claude_cli_logged_in: true`, `rattle_compiler_executed: false`, zero external-orchestrator fields |
+| Live single turn | `ask --provider claude-cli --json` | PASS | `dry_run: false`, model `claude-opus-5-6`, **2.62 s**, exact answer |
+| Prompt budget | `PromptBudgetStats` (synthetic skill) | PASS | `3,829 → 88` tokens (**3,741 saved / 97%**), `toon_skills_used: 1` |
+| Live 2-bot room | `room post` (`@mention` handoff) | PASS | **8.99 s**, 2 bot replies, 3 handoffs (2 `done`, 1 `quiet`), max hop 2; `room stop` exit 0 |
+| Concurrent Slack live ingress | 3 simultaneous signed events | PASS | ACKed in **15–19 ms**; all 3 answered correctly within **6.8 s** |
+| Parity / package / greps | `check-rattle-parity`, `check-package`, privacy, external-orchestrator | PASS | `48` checks (`rattleCompilerExecuted: false`), `73` files, **0** privacy hits, **0** external-orchestrator hits |
 
 ---
 
@@ -55,6 +70,17 @@ Measured by spawning parallel `jeo-bot room post ... --dry-run --json` OS proces
 | `40` parallel (same room) | 40 | 24 / 40 (60%) + **1 stuck `running`** | **0 / 40 (0%)** | 0 | 0.09 s | **0** (`240/240` handoffs `done`) |
 | `40` parallel × `5` rounds (same room, Round 2 `ca29437`) | 200 | — | **0 / 200 (0%)** | 0 | 0.76 s | **0** |
 | `40` parallel × `5` rounds (separate rooms, Round 2 `ca29437`) | 200 | — | **0 / 200 (0%)** | 0 | 0.47 s | **0** |
+| `10×10` sep. / `40` same / `40×5` same (Round 3 `65ec8bb` rerun) | 100 / 40 / 200 | — | **0/100, 0/40, 0/200 (0%)** | 0 | — | **0** |
+
+### Table 3b — Ingress Burst & Rejection Resilience (Round 3 `65ec8bb`)
+
+| Probe | Outcome | Evidence |
+|---|---|---|
+| Worker pool `84` simultaneous burst | PASS | `72` accepted (`8` running + `64` queued) + `12` `503`; slowest response **151 ms**; **`12/12`** retries succeeded |
+| `413` reception (`256 KiB + 1 B` and `1 MiB`) | PASS | **`10/10`** received cleanly on both Slack and Discord routes (`0/10` at `3 MiB`, beyond `512 KiB` drain cap; still rejected) |
+| Rate-limit isolation (`80` unsigned -> signed) | PASS | `60` `401` + `20` `429` unsigned; subsequent signed Slack & Discord webhooks returned **`200`** |
+| `32` slow chunked `501` clients | Fixed in Pass 2c (`R3-M1`) | Round 3 reproduced `/healthz` `503` starvation; Pass 2c releases `MAX_CONNS` slot before draining + enforces `1 s` total drain deadline |
+| `8`-message burst to one room (6 s turns) | Fixed in Pass 2c (`R3-M2`) | Round 3 lost `3/8` after `200` ACK; Pass 2c adds per-room FIFO queue + sanitized failure notice |
 
 > **Round 2 live Claude (`ca29437`, `claude-opus-5-6`)**: `ask` completed in **2.68 s** (`dry_run: false`, exact answer `2 + 3 = 5`); `PromptBudgetStats` recorded `3829 → 88` tokens (**3741 saved, 97%**, `toon_skills_used: 1`, synthetic skill); 2-bot `room post` completed in **7.77 s** (2 replies, 3 handoffs: 2 `done`, 1 `quiet`, max hop 2); `20` parallel `init` calls succeeded 5/5 times; external-orchestrator & tracked privacy greps returned **0 hits**.
 
@@ -86,32 +112,50 @@ Root cause fixed in `e972c6c`: `StateDb::with_savepoint` previously opened a def
 
 ---
 
-## Table 5 — Round 2 Findings & Pass 2b Remediation Tracker (Round 3 Pending)
+## Table 5 — Round 2 Findings & Round 3 Verification (`65ec8bb`)
 
-| ID | Severity | Round 2 Finding (`ca29437`) | Pass 2b Fix | Status |
+| ID | Severity | Round 2 Finding (`ca29437`) | Pass 2b Fix | Round 3 Result (`65ec8bb`) |
 |---|---|---|---|---|
-| **R2-M1** | Medium (blocking) | Concurrent room-bound channel events on `serve` failed with `bot_busy_lease_held` and stayed deduped | Per-thread `in_proc_leases` ownership with bounded jittered wait in `room_post`, handoff error propagation in `dispatch_channel_prompt`, and `delete_channel_events` release on failure + multi-threaded `serve` test | Fixed in Pass 2b (Round 3 pending) |
-| **R2-M2** | Medium (blocking) | Discord `type: 2` missed 3 s deadline; Slack did synchronous turn before ACK | Bounded worker pool (`8` workers, queue `64`); Discord validates `application_id`/`token` (`400`), immediately returns `type: 5`, delivers `PATCH @original` + overflow `POST` / `DELETE` (`NO_REPLY`); Slack immediately returns `{"ok":true,"accepted":true}` and posts in-thread asynchronously | Fixed in Pass 2b (Round 3 pending) |
-| **R2-M3** | Medium | Shared rate-limit bucket & missing total read deadline allowed unsigned DoS | Separate `unauth`/`verified` rate-limit buckets; `DeadlineReader` enforces `10 s` total read deadline across headers + body (`408`) | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L1** | Low | Interrupted `ask` left `0600` temp prompt files in `$JEO_BOT_HOME/tmp` | PID-tagged `prompt-<pid>-<nonce>.txt` + dead-PID / >1 h stale sweep on creation (preserving `0700`/`0600` & RAII `Drop`) | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L2** | Low | Discord & Slack webhook URLs not redacted | `has_webhook_secret_url` redacts `discord(app).com/api/webhooks/...` and `hooks.slack.com/services/...` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L3** | Low | Slack `<!subteam^...>` mentions not neutralized | Escapes `<!subteam^...>` and `<!group>` alongside `<!everyone>`, `<!channel>`, `<!here>` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L4** | Low | Discord emitted literal `NO_REPLY` | Quiet/empty replies call `DELETE .../messages/@original` instead of sending text | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L5** | Low | `--channel-id` alone fell back to first channel config | `select_verified_channel` enforces `allowed_channels` or `channel_id` and fails closed (`channel_not_allowed`) | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L6** | Low | Slack `app_mention` + `message` ran twice for same `(channel, ts)` | Atomic dual-key dedupe on `event_id` AND `slack_msg:{channel}:{ts}` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L7** | Low | Unconfigured live ingress replied `[dry-run:np] acknowledged: ...` | `validate_channel_live_provider` + `fail_on_unconfigured_provider` fail closed with `503 no_provider_configured` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L8** | Low | Unread body on `413` could trigger TCP RST | `write_http_json_and_close` flushes, `shutdown(Shutdown::Write)`, and drains bounded buffer (512 KiB / 100 ms) on `413`/`501` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L9** | Low | Env-var validation echoed rejected alphanumeric secrets | Removed `value` field from `ChannelPolicyError::InvalidEnvVarName` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L10** | Low | `schedule add --delivery discord\|slack` accepted missing target | Rejected in both `StateDb::add_schedule_rule` and `BotOrchestrator::schedule_add` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L11** | Low | Forgotten fact plaintext remained in `.forgotten.json` and raw `state.db` bytes | SHA-256 hashed tombstones (with legacy plaintext read compatibility + migration), `PRAGMA secure_delete = ON`, FTS5 `optimize`, and post-commit WAL truncate checkpoint | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L12** | Low | `channel listen` backfilled history, exited on transient errors, mutated state on `--dry-run` | Initial poll seeds cursor without replying; multi-poll warns/sleeps/retries (`--once` returns error); `--dry-run` never mutates `channel_cursors` or `channel_events` | Fixed in Pass 2b (Round 3 pending) |
-| **R2-L13** | Low | README diagram said `SAVEPOINT`; `EVALUATION.md` overstated `forget` atomicity | README Mermaid diagrams updated to `BEGIN IMMEDIATE`; `H1` wording clarified to two per-file atomic temp+rename writes under `memory:{slug}` lease; Round 2 metrics added | Fixed in Pass 2b (Round 3 pending) |
+| **R2-M1** | Medium (blocking) | Concurrent room-bound channel events on `serve` failed with `bot_busy_lease_held` and stayed deduped | Per-thread `in_proc_leases` ownership with bounded jittered wait, `DeadMail` error propagation, and `delete_channel_events` release | **Fixed** for reported case (`4+4` = `8/8` ok; larger bursts fixed as `R3-M2`) |
+| **R2-M2** | Medium (blocking) | Discord `type: 2` missed 3 s deadline; Slack did synchronous turn before ACK | Bounded worker pool (`8`/`64`); Discord `type: 5` + `PATCH`/`POST`/`DELETE`; Slack `accepted: true` + async `chat.postMessage` | **Fixed** (`type: 5` 5–20 ms; Slack 6–8 ms; 6/6 malformed got `400`) |
+| **R2-M3** | Medium | Shared rate-limit bucket & missing total read deadline allowed unsigned DoS | Separate `unauth`/`verified` buckets; `DeadlineReader` `10 s` total read deadline (`408`) | **Partly fixed** (bypass fixed as `R3-M1`) |
+| **R2-L1** | Low | Interrupted `ask` left `0600` temp prompt files in `$JEO_BOT_HOME/tmp` | PID-tagged `prompt-<pid>-<nonce>.txt` + dead-PID / >1 h sweep | **Partly fixed** (`JEO_BOT_HOME` unset fixed as `R3-L1`) |
+| **R2-L2** | Low | Discord & Slack webhook URLs not redacted | `has_webhook_secret_url` | **Fixed** for standard URLs (variants fixed as `R3-L2`) |
+| **R2-L3** | Low | Slack `<!subteam^...>` mentions not neutralized | Escapes `<!subteam^...>` and `<!group>` alongside broadcast mentions | **Fixed** |
+| **R2-L4** | Low | Discord emitted literal `NO_REPLY` | Quiet/empty replies call `DELETE .../messages/@original` | **Fixed** (flush ordering hardened as `R3-L4`) |
+| **R2-L5** | Low | `--channel-id` alone fell back to first channel config | `select_verified_channel` enforces `allowed_channels` or `channel_id` fail-closed | **Fixed** |
+| **R2-L6** | Low | Slack `app_mention` + `message` ran twice for same `(channel, ts)` | Atomic dual-key dedupe on `event_id` AND `slack_msg:{channel}:{ts}` | **Fixed** |
+| **R2-L7** | Low | Unconfigured live ingress replied `[dry-run:np] acknowledged: ...` | `validate_channel_live_provider` + `fail_on_unconfigured_provider` (`503`) | **Fixed** |
+| **R2-L8** | Low | Unread body on `413` could trigger TCP RST | Drain + `shutdown(Shutdown::Write)` on `413`/`501` | **Fixed** (`10/10` at `256 KiB+1` & `1 MiB`) |
+| **R2-L9** | Low | Env-var validation echoed rejected alphanumeric secrets | Removed `value` field from `ChannelPolicyError::InvalidEnvVarName` | **Fixed** |
+| **R2-L10** | Low | `schedule add --delivery discord\|slack` accepted missing target | Rejected in both `StateDb::add_schedule_rule` and `BotOrchestrator::schedule_add` | **Fixed** |
+| **R2-L11** | Low | Forgotten fact plaintext remained in `.forgotten.json` and raw `state.db` bytes | SHA-256 tombstones + `PRAGMA secure_delete = ON` + FTS5 `optimize` + WAL truncate | **Fixed** |
+| **R2-L12** | Low | `channel listen` backfilled history, exited on transient errors, mutated state on `--dry-run` | Initial cursor seed, retry loop, read-only `--dry-run` | **Fixed** (empty channel & failed-turn retry fixed as `R3-L5`) |
+| **R2-L13** | Low | README diagram said `SAVEPOINT`; `EVALUATION.md` overstated `forget` atomicity | Updated diagrams & `H1` wording (EN + KO) | **Fixed** (`CHANNELS.md` wording fixed as `R3-L6`) |
+
+---
+
+## Table 6 — Round 3 Conditions & Pass 2c Closure Tracker
+
+| ID | Severity | Round 3 Finding (`65ec8bb`) | Pass 2c Resolution & Regression Coverage | Status |
+|---|---|---|---|---|
+| **R3-M1** | Medium (public exposure) | Post-rejection `413`/`501` drain had no total deadline and held `MAX_CONNS` slot (32 slow chunked `501` starved `/healthz`) | `write_http_json_reject_and_drain` releases `ActiveConnGuard` **before** draining and enforces a strict **`1 s` total drain deadline** (max `512 KiB`, per-read timeout capped at remaining / `100 ms`) (`slow_chunked_501_connections_release_slot_and_drain_deadline_never_starves_healthz`) | **Fixed in Pass 2c** |
+| **R3-M2** | Medium | 8-message burst to one room lost `3/8` after `200` ACK (`30 s` lease timeout, no user-facing error) | Per-room FIFO queue inside `ChannelWorkerPool` (serialized per `room_id`, deadlock-free lock ordering) + short sanitized failure notice posted to Discord (`PATCH @original`) or Slack (`chat.postMessage`) (`room_burst_eight_messages_serializes_in_order_and_worker_pool_survives_panic`) | **Fixed in Pass 2c** |
+| **Worker panic guard** | Hardening (Round 3 §3) | Worker threads lacked `catch_unwind`, so a panic would kill a pool thread permanently | Wrapped job execution in `std::panic::catch_unwind(AssertUnwindSafe(...))` with redacted stderr logging and RAII `RoomCompletionGuard` release (`room_burst_eight_messages_serializes_in_order_and_worker_pool_survives_panic`) | **Fixed in Pass 2c** |
+| **R3-L1** | Low | Default unset `JEO_BOT_HOME` used `jeo-bot-tmp-<pid>`, defeating stale prompt cleanup across runs | `resolve_prompt_tmp_dir` uses shared `~/.jeo-bot/tmp` (or `<temp_dir>/jeo-bot-tmp` when `HOME` unset) with symlink check & `0700` mode (`unset_jeo_bot_home_uses_shared_tmp_dir_and_sweeps_stale_files`, `test/npm-cli.test.mjs`) | **Fixed in Pass 2c** |
+| **R3-L2** | Low | Redactor missed `ptb`/`canary` Discord webhook hosts and `/api/v10/webhooks/...` paths | Extended `has_webhook_secret_url` across `discord.com`, `discordapp.com`, `ptb.*`, `canary.*`, and optional `/api/v<N>/` prefixes (`redact_secrets_redacts_discord_and_slack_webhook_urls`, `test/npm-cli.test.mjs`) | **Fixed in Pass 2c** |
+| **R3-L3** | Low | Abrupt server stop during an acknowledged in-flight turn loses that turn and keeps its event deduplicated | Intentionally kept simple without durable background job replay; documented honestly in `docs/CHANNELS.md`, `docs/CHANNELS.ko.md`, and Honest Boundaries below | Documented (known limit) |
+| **R3-L4** | Low | Immediate Discord failure or `NO_REPLY` could send `DELETE`/`PATCH` before `type: 5` flushed | Write & flush HTTP `200` ACK (`type: 5` / `accepted: true`) **before** releasing the worker start gate (`discord_type5_flushes_before_immediate_failure_or_quiet_callback`) | **Fixed in Pass 2c** |
+| **R3-L5** | Low | `channel listen` skipped the first message in an empty channel and did not retry failed turns | Empty initial poll persists sentinel `"0"` / `"0.0"`; event record & cursor advance occur only after turn + outbound reply succeed (`polling_empty_channel_seeds_sentinel_and_answers_first_message`, `polling_failed_turn_does_not_advance_cursor_and_retries_on_next_poll`) | **Fixed in Pass 2c** |
+| **R3-L6** | Low | `CHANNELS.md` overstated `10 s` deadline coverage and post-ACK platform retries | Updated `docs/CHANNELS.md` and `docs/CHANNELS.ko.md` with `10 s` read + `1 s` slot-released drain deadlines, per-room FIFO serialization, sanitized post-ACK failure notices, and `R3-L3` shutdown note | **Fixed in Pass 2c** |
 
 ---
 
 ## Honest Boundaries
 
 - **Rattle / AnTT Proof Execution**: The `rattle` and `antt` proof-checking compilers require x86-64 Linux, AVX2, 32 GiB RAM, and Bazel. They were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). Only static parity (`node scripts/check-rattle-parity.mjs`) and Rust mirror runtime tests (`cargo test --workspace`, `jeo-bot policy verify`) were executed.
-- **Release Drift (`M1`)**: The currently published `v0.1.0` tag (`43bf048`) predates `f7766c5`, `e972c6c`, and `652910d`. Version bump, tagging, and npm publishing remain intentionally deferred until after Round 3 passes and owner approves.
+- **Mock-Server vs. Live External Discord/Slack API Delivery**: Round 3 and Pass 2c verified signed HTTP ingress, outbound chunking/redaction/neutralization, and deferred `PATCH`/`POST`/`DELETE` flows against local loopback mock HTTP servers (and live `claude-cli` turns without external posting). No requests were sent to real external Discord or Slack servers.
+- **Abrupt Server Shutdown (`R3-L3`)**: Stopping `jeo-bot serve` abruptly while an already-acknowledged (`200`) background turn is executing drops that turn, and its `channel_events` entry remains recorded across restarts so resending the same event is treated as a duplicate.
+- **Release Drift (`M1`)**: The currently published `v0.1.0` tag and npm package (`43bf048`) predate `f7766c5`..Pass 2c. Version bump, git tagging, and `npm publish` remain intentionally deferred until explicit owner approval.
 - **Standalone Decoupling**: As of `652910d`, `jeo-bot` has zero external orchestrator backend coupling (`orch backends` reports only `tmux` and `headless`; `import --source <dir>` is a generic portable importer).
 - **Zero-`unsafe` Timeout Semantics (`L4`)**: Because all 9 crates enforce `#![forbid(unsafe_code)]`, CLI timeouts terminate and reap the direct child process without calling raw libc `killpg`, paired with a 500 ms stdout/stderr drain limit.

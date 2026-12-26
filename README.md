@@ -259,7 +259,7 @@ Full structured tables, methodology notes, and the finding-by-finding cross-revi
 | Token savings (`SKILL.toon` + Top-K + abstention) | **96%** live (`3,911 → 147`), **97%** multi-skill (`4,942 → 121`), **99%** abstention (`4,906 → 49`) |
 | Multi-process SQLite concurrency (`40p` same room) | `24/40` failed + 1 stuck `running` (`f7766c5`) → **`0/40` failed, 0 stuck `running`** (`652910d`) |
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | `64/100` failed (`f7766c5`) → **`0/100` failed, 0 locked** (`652910d`) |
-| Round 2 Claude review & Pass 2b | All Round 1 code items **Fixed** (`0C / 0H`); Round 2 live Claude **2.68 s**, **97%** token savings, `40×5` concurrency **`0/200`** failed; `R2-M1..M3` & `R2-L1..L13` fixed in Pass 2b; `M1` release deferred until Round 3 PASS |
+| Round 3 verification & Pass 2c | **PASS** (public-exposure condition resolved in Pass 2c); `0C / 0H`; live Claude `ask` **2.62 s**, **97%** savings (`3,829 → 88`), 3 concurrent Slack events ACKed **15–19 ms** / answered **6.8 s**, `84` burst `72` accepted + `12` `503`, `40×5` **`0/200`**; `R3-M1`, `R3-M2`, panic guard & `R3-L1/L2/L4/L5/L6` fixed; `R3-L3` documented; `M1` awaits owner approval |
 
 ## Honest Rattle Verification Status
 

@@ -344,6 +344,25 @@ exit 2
       const ccLive = runCli(["ask", "ccbot", "ping", "--provider", "claude-cli", "--json"], cliEnv);
       assert.equal(ccLive.status, 0, ccLive.stderr);
       assert.equal(JSON.parse(ccLive.stdout).text, "CFG_OK");
+
+      // R3-L1: When JEO_BOT_HOME is unset, shared ~/.jeo-bot/tmp is used and stale prompt files are swept.
+      const unsetHomeEnv = { ...cliEnv };
+      delete unsetHomeEnv.JEO_BOT_HOME;
+      const defaultSharedTmp = path.join(unsetHomeEnv.HOME, ".jeo-bot", "tmp");
+      fs.mkdirSync(defaultSharedTmp, { recursive: true });
+      const stalePrompt = path.join(defaultSharedTmp, "prompt-999999-stale.txt");
+      fs.writeFileSync(stalePrompt, "stale secret memory");
+      const ccCreateDefault = runCli(
+        ["create", "ccdef", "--slug", "ccdef", "--workspace", workspace, "--provider", "claude-cli", "--json"],
+        unsetHomeEnv,
+      );
+      assert.equal(ccCreateDefault.status, 0, ccCreateDefault.stderr);
+      const ccDefaultAsk = runCli(
+        ["ask", "ccdef", "ping", "--provider", "claude-cli", "--json"],
+        unsetHomeEnv,
+      );
+      assert.equal(ccDefaultAsk.status, 0, ccDefaultAsk.stderr);
+      assert.equal(fs.existsSync(stalePrompt), false, "R3-L1: stale prompt file must be swept with JEO_BOT_HOME unset");
     }
 
     // 15. Discord & Slack channels CLI lifecycle, env-var-only secrets, redaction, chunking, and rm guard
@@ -447,6 +466,8 @@ exit 2
 
     const longKo = "한글🚀".repeat(1200);
     const fakeDiscHook = "https://discord.com/api/webhooks/123456789/SECRETTOKEN_XYZ";
+    const fakePtbHook = "https://ptb.discord.com/api/webhooks/111/SECRET_PTB";
+    const fakeCanaryHook = "https://canary.discord.com/api/v10/webhooks/222/SECRET_CANARY";
     const fakeSlackHook = "https://hooks.slack.com/services/T111/B222/SECRET_SLACK_XYZ";
     const chSend = runCli(
       [
@@ -454,7 +475,7 @@ exit 2
         "send",
         "ops-slack",
         "--message",
-        `ping <!everyone> <!subteam^S12345|@eng>\napi_key: leaked-val\n${fakeDiscHook}\n${fakeSlackHook}\n${longKo}`,
+        `ping <!everyone> <!subteam^S12345|@eng>\napi_key: leaked-val\n${fakeDiscHook}\n${fakePtbHook}\n${fakeCanaryHook}\n${fakeSlackHook}\n${longKo}`,
         "--dry-run",
         "--json",
       ],
@@ -463,10 +484,12 @@ exit 2
     assert.equal(chSend.status, 0, chSend.stderr);
     const chSendJson = JSON.parse(chSend.stdout);
     assert.ok(chSendJson.payloads.length >= 2);
-    assert.ok(chSendJson.redacted_lines >= 3);
+    assert.ok(chSendJson.redacted_lines >= 5);
     const joinedSlack = chSendJson.payloads.map((p) => p.text).join("");
     assert.ok(!joinedSlack.includes("leaked-val"));
     assert.ok(!joinedSlack.includes("SECRETTOKEN_XYZ"), "R2-L2: discord webhook URL must be redacted");
+    assert.ok(!joinedSlack.includes("SECRET_PTB"), "R3-L2: ptb discord webhook URL must be redacted");
+    assert.ok(!joinedSlack.includes("SECRET_CANARY"), "R3-L2: canary versioned discord webhook URL must be redacted");
     assert.ok(!joinedSlack.includes("SECRET_SLACK_XYZ"), "R2-L2: slack webhook URL must be redacted");
     assert.ok(joinedSlack.includes("&lt;!everyone&gt;"));
     assert.ok(joinedSlack.includes("&lt;!subteam^S12345|@eng&gt;"), "R2-L3: subteam mention must be neutralized");
