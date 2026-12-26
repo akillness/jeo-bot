@@ -799,6 +799,24 @@ fn unix_now_secs() -> i64 {
         .as_secs() as i64
 }
 
+fn select_verified_channel(
+    verified: Vec<ChannelConfig>,
+    external_channel_id: &str,
+) -> ChannelConfig {
+    if !external_channel_id.is_empty() {
+        if let Some(found) = verified.iter().find(|ch| {
+            ch.channel_id.as_deref() == Some(external_channel_id)
+                || ch.allowed_channels.iter().any(|c| c == external_channel_id)
+        }) {
+            return found.clone();
+        }
+    }
+    verified
+        .into_iter()
+        .next()
+        .expect("verified list checked non-empty")
+}
+
 fn handle_slack_events(
     home: &BotHome,
     stream: &TcpStream,
@@ -850,20 +868,19 @@ fn handle_slack_events(
     };
 
     let now = unix_now_secs();
-    let mut matched_channel: Option<ChannelConfig> = None;
+    let mut verified_channels = Vec::new();
     for ch in slack_channels {
         if let Some(ref env_name) = ch.signing_secret_env {
             if let Ok(secret) = std::env::var(env_name) {
                 if !secret.trim().is_empty()
                     && verify_slack_signature(secret.trim(), ts, sig, raw_body, now).is_ok()
                 {
-                    matched_channel = Some(ch);
-                    break;
+                    verified_channels.push(ch);
                 }
             }
         }
     }
-    let Some(channel) = matched_channel else {
+    if verified_channels.is_empty() {
         return write_http_json(
             stream,
             401,
@@ -871,7 +888,7 @@ fn handle_slack_events(
             &json!({ "error": "invalid_slack_signature" }),
             None,
         );
-    };
+    }
 
     let parsed = match serde_json::from_slice::<Value>(raw_body) {
         Ok(v) if v.is_object() => v,
@@ -914,6 +931,9 @@ fn handle_slack_events(
         );
     }
 
+    let event_channel = event["channel"].as_str().unwrap_or("");
+    let channel = select_verified_channel(verified_channels, event_channel);
+
     let user_id = event["user"].as_str().unwrap_or("");
     let is_bot = event.get("bot_id").is_some_and(|v| !v.is_null())
         || event.get("bot_profile").is_some_and(|v| !v.is_null())
@@ -929,7 +949,6 @@ fn handle_slack_events(
         );
     }
 
-    let event_channel = event["channel"].as_str().unwrap_or("");
     if !channel.allowed_channels.is_empty()
         && !channel.allowed_channels.iter().any(|c| c == event_channel)
     {
@@ -972,32 +991,36 @@ fn handle_slack_events(
     let event_id = parsed["event_id"]
         .as_str()
         .or_else(|| event["ts"].as_str())
-        .unwrap_or("");
-    if !event_id.is_empty() {
-        match db.record_channel_event_if_new(
-            &channel.name,
-            event_id,
-            CHANNEL_EVENTS_MAX_PER_CHANNEL,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                return write_http_json(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({ "ok": true, "duplicate": true, "event_id": event_id }),
-                    None,
-                );
-            }
-            Err(e) => {
-                return write_http_json(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                    None,
-                );
-            }
+        .unwrap_or("")
+        .trim();
+    if event_id.is_empty() {
+        return write_http_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "missing_event_id" }),
+            None,
+        );
+    }
+    match db.record_channel_event_if_new(&channel.name, event_id, CHANNEL_EVENTS_MAX_PER_CHANNEL) {
+        Ok(true) => {}
+        Ok(false) => {
+            return write_http_json(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "duplicate": true, "event_id": event_id }),
+                None,
+            );
+        }
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
         }
     }
 
@@ -1144,20 +1167,19 @@ fn handle_discord_interactions(
     };
 
     let now = unix_now_secs();
-    let mut matched_channel: Option<ChannelConfig> = None;
+    let mut verified_channels = Vec::new();
     for ch in discord_channels {
         if let Some(ref env_name) = ch.public_key_env {
             if let Ok(pk) = std::env::var(env_name) {
                 if !pk.trim().is_empty()
                     && verify_discord_signature(pk.trim(), ts, sig, raw_body, now).is_ok()
                 {
-                    matched_channel = Some(ch);
-                    break;
+                    verified_channels.push(ch);
                 }
             }
         }
     }
-    let Some(channel) = matched_channel else {
+    if verified_channels.is_empty() {
         return write_http_json(
             stream,
             401,
@@ -1165,7 +1187,7 @@ fn handle_discord_interactions(
             &json!({ "error": "invalid_discord_signature" }),
             None,
         );
-    };
+    }
 
     let parsed = match serde_json::from_slice::<Value>(raw_body) {
         Ok(v) if v.is_object() => v,
@@ -1194,6 +1216,9 @@ fn handle_discord_interactions(
         );
     }
 
+    let channel_id = parsed["channel_id"].as_str().unwrap_or("");
+    let channel = select_verified_channel(verified_channels, channel_id);
+
     let user = parsed
         .get("member")
         .and_then(|m| m.get("user"))
@@ -1215,7 +1240,6 @@ fn handle_discord_interactions(
         .and_then(|u| u.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let channel_id = parsed["channel_id"].as_str().unwrap_or("");
     if !channel.allowed_channels.is_empty()
         && !channel.allowed_channels.iter().any(|c| c == channel_id)
     {
@@ -1237,32 +1261,39 @@ fn handle_discord_interactions(
         );
     }
 
-    let interaction_id = parsed["id"].as_str().unwrap_or("");
-    if !interaction_id.is_empty() {
-        match db.record_channel_event_if_new(
-            &channel.name,
-            interaction_id,
-            CHANNEL_EVENTS_MAX_PER_CHANNEL,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                return write_http_json(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({ "ok": true, "duplicate": true, "interaction_id": interaction_id }),
-                    None,
-                );
-            }
-            Err(e) => {
-                return write_http_json(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                    None,
-                );
-            }
+    let interaction_id = parsed["id"].as_str().unwrap_or("").trim();
+    if interaction_id.is_empty() {
+        return write_http_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "missing_interaction_id" }),
+            None,
+        );
+    }
+    match db.record_channel_event_if_new(
+        &channel.name,
+        interaction_id,
+        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            return write_http_json(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "duplicate": true, "interaction_id": interaction_id }),
+                None,
+            );
+        }
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
         }
     }
 
@@ -1636,6 +1667,122 @@ mod tests {
             "POST /v1/channels/slack/events HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         );
         assert!(r10.starts_with("HTTP/1.1 501"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slack_shared_secret_routes_to_matching_channel() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-slack-multi-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        for slug in ["alpha", "beta"] {
+            orch.create_bot(CreateBotParams {
+                name: slug.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: Some("mock".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+
+        let secret_env = "TEST_ORCH_SLACK_SHARED_SECRET";
+        let secret = "shared-slack-secret-9876543210";
+        std::env::set_var(secret_env, secret);
+
+        orch.channel_add(AddChannelParams {
+            name: "a-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "alpha".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C111111".into()),
+            allowed_channels: vec!["C111111".into()],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "b-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "beta".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C222222".into()),
+            allowed_channels: vec!["C222222".into()],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 50,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let handle = thread::spawn(move || {
+            let _ = serve_with_listener(home, listener, token, 50, Some(2));
+        });
+
+        let ts_now = unix_now_secs().to_string();
+        let body_b = r#"{"type":"event_callback","event_id":"EvMultiB","event":{"type":"app_mention","channel":"C222222","user":"U222","text":"<@UB> hi"}}"#;
+        let sig_b = compute_slack_signature(secret, &ts_now, body_b.as_bytes());
+        let rb = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &sig_b),
+            ],
+            body_b,
+        );
+        assert!(rb.starts_with("HTTP/1.1 200 OK"));
+        assert!(rb.contains(r#""channel":"b-slack""#), "got: {rb}");
+        assert!(rb.contains("dry-run:beta"), "got: {rb}");
+
+        // Missing event_id rejected 400
+        let body_noid = r#"{"type":"event_callback","event":{"type":"app_mention","channel":"C222222","user":"U222","text":"<@UB> hi"}}"#;
+        let sig_noid = compute_slack_signature(secret, &ts_now, body_noid.as_bytes());
+        let rn = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &sig_noid),
+            ],
+            body_noid,
+        );
+        assert!(rn.starts_with("HTTP/1.1 400"), "got: {rn}");
 
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&base);

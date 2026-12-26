@@ -315,7 +315,13 @@ pub fn dispatch_channel_prompt(
     ask_opts: &AskOptions,
 ) -> Result<String, BotsError> {
     if let Some(ref room_id) = channel.room_id {
-        let out = orch.room_post(room_id, sender, prompt, ask_opts)?;
+        let needle = format!("@{}", channel.bot_slug.to_ascii_lowercase());
+        let routed_prompt = if prompt.to_ascii_lowercase().contains(&needle) {
+            prompt.to_string()
+        } else {
+            format!("@{} {prompt}", channel.bot_slug)
+        };
+        let out = orch.room_post(room_id, sender, &routed_prompt, ask_opts)?;
         let reply = out
             .bot_messages
             .iter()
@@ -1004,13 +1010,19 @@ impl BotOrchestrator {
                 continue;
             }
             report.messages_seen += 1;
+            let monotonic_cursor = match cursor.as_deref() {
+                Some(cur) if cur.parse::<u128>().unwrap_or(0) > id.parse::<u128>().unwrap_or(0) => {
+                    cur.to_string()
+                }
+                _ => id.to_string(),
+            };
             let is_new = db.record_event_and_advance_cursor(
                 &cfg.name,
                 id,
-                id,
+                &monotonic_cursor,
                 CHANNEL_EVENTS_MAX_PER_CHANNEL,
             )?;
-            *cursor = Some(id.to_string());
+            *cursor = Some(monotonic_cursor);
             if !is_new {
                 report.messages_skipped += 1;
                 continue;
@@ -1120,13 +1132,17 @@ impl BotOrchestrator {
                 continue;
             }
             report.messages_seen += 1;
+            let monotonic_cursor = match cursor.as_deref() {
+                Some(cur) if parse_slack_ts_key(cur) > parse_slack_ts_key(ts) => cur.to_string(),
+                _ => ts.to_string(),
+            };
             let is_new = db.record_event_and_advance_cursor(
                 &cfg.name,
                 ts,
-                ts,
+                &monotonic_cursor,
                 CHANNEL_EVENTS_MAX_PER_CHANNEL,
             )?;
-            *cursor = Some(ts.to_string());
+            *cursor = Some(monotonic_cursor);
             if !is_new {
                 report.messages_skipped += 1;
                 continue;
@@ -1480,8 +1496,17 @@ mod tests {
         let (disc_url, disc_reqs, disc_handle) = spawn_mock_server(vec![
             (200, vec![], disc_msgs.clone()),
             (200, vec![], r#"{"id":"reply-1"}"#.into()),
-            // Second poll replays same messages to verify restart/replay dedupe
-            (200, vec![], disc_msgs),
+            // Second poll replays same messages plus an older snowflake to confirm dedupe + monotonic cursor
+            (
+                200,
+                vec![],
+                json!([
+                    { "id": "0999", "content": "@ops stale replay", "author": { "id": "user-ok", "bot": false }, "mentions": [] },
+                    { "id": "1004", "content": "@ops status please", "author": { "id": "user-ok", "bot": false }, "mentions": [] }
+                ])
+                .to_string(),
+            ),
+            (200, vec![], r#"{"id":"reply-stale"}"#.into()),
         ]);
         let transport = ChannelTransport::for_test(disc_url, "http://127.0.0.1:1".into());
         let opts = ChannelListenOptions {
@@ -1503,13 +1528,14 @@ mod tests {
         assert_eq!(r1.replies_sent, 1);
         assert_eq!(r1.cursor.as_deref(), Some("1004"));
 
-        // Simulated restart with same DB must skip all replayed messages
+        // Simulated restart with same DB must skip replayed 1004 and never regress cursor on 0999
         let r2 = orch
             .channel_listen_with_transport("disc-poll", &opts, &transport)
             .unwrap();
         disc_handle.join().unwrap();
-        assert_eq!(r2.messages_processed, 0);
-        assert_eq!(r2.replies_sent, 0);
+        assert_eq!(r2.messages_processed, 1);
+        assert_eq!(r2.messages_skipped, 1);
+        assert_eq!(r2.cursor.as_deref(), Some("1004"));
         assert!(disc_reqs.lock().unwrap()[2].target.contains("after=1004"));
 
         // Slack poll test
