@@ -11,6 +11,7 @@
 - **Round 3 독립 검증**: 커밋 `65ec8bb` — **PASS (공개 노출 조건부)** (**Critical 0 / High 0 / Medium 2 / Low 6**; `M1` 릴리스 드리프트는 별도 관리)
 - **Pass 2c 강화 대상**: 현재 `main` (`R3-M1`, `R3-M2`, 워커 패닉 가드, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6` 조치 완료; `R3-L3` 정직 문서화)
 - **릴리스 대상 (`v0.2.0`)**: `main`을 `0.2.0`으로 범프(`release/v0.2.0` + 태그 `v0.2.0`), `M1` 릴리스 드리프트 종결.
+- **릴리스 대상 (`v0.3.0`)**: `main`을 `0.3.0`으로 범프(`release/v0.3.0` + 태그 `v0.3.0`), 스마트 라우터·호환 프록시와 `R1`/`R2`/`L13` 하드닝 반영 (`58` Rattle 정적 패리티 체크, `rattleCompilerExecuted: false`).
 
 ---
 
@@ -177,11 +178,14 @@ Round 2 독립 검증 시 커밋 `b969aa2` 릴리스 바이너리(`sha256: 4622b
 | **M2** | 라우터/프록시 `30초` 고정 타임아웃 | 기본 `120초` 상향 + `router.json` `default_timeout_secs` + `JEO_BOT_ROUTER_TIMEOUT_SECS` | **Fixed (Round 2 검증 완료)** |
 | **M3** | Claude 한도·결제·API 오류 미폴백 | 재시도 가능 CLI 패턴 확장 (JSON + stderr, 곡선 아포스트로피) | **Fixed (Round 2 검증 완료)** |
 | **M4** | 도구·비텍스트 블록을 무음 폐기 후 `200` 반환 | `400 unsupported_feature` 차단 및 텍스트 전용 프록시 정직 문서화 | **Fixed (Round 2 검증 완료)** |
-| **L1–L12** | 에코 차단, 마스킹 전 분류, `402`/`404`, `OLLAMA_HOST`, `setup` 가드, 빈 봇 스킵, `router-config` 리스, 명시적 라우트 헬스, `--model` 가드, SDK 오류/역할, 버퍼형 SSE 문서, 16슬롯 제한 | 12건 모두 수정 및 Round 2 검증 완료 (`L13`은 `.github/workflows/npm-publish.yml` 범위) | **Fixed (Round 2 검증 완료)** |
+| **L1–L12** | 에코 차단, 마스킹 전 분류, `402`/`404`, `OLLAMA_HOST`, `setup` 가드, 빈 봇 스킵, `router-config` 리스, 명시적 라우트 헬스, `--model` 가드, SDK 오류/역할, 버퍼형 SSE 문서, 16슬롯 제한 | 12건 모두 수정 및 Round 2 검증 완료 (`L13`은 `v0.3.0`에서 수정 완료) | **Fixed (Round 2 검증 완료)** |
 | **N1** | 레거시 `bot.json`에 저장된 `model` 때문에 라우터 봇이 매번 실패 | `create`/`edit`/`ask`의 명시적 `--provider router --model <m>` 차단, `edit --provider router` 시 모델 자동 해제, `jeo-bot-bots`/`proxy.rs`에서 라우팅 전 저장 모델 제거(`router.rs`는 차단 제거) | **Pass 1c 수정 완료** |
 | **N2** | 추가 Claude 제한 문자열(`session limit`, `usage limit`, `monthly spend limit`, `out of usage credits`, `limit reached`) | `is_retryable_cli_error_raw`에 추가 및 단위/심 폴백 테스트 보강 | **Pass 1c 수정 완료** |
 | **N3** | 16슬롯 포화 시 `900 KB` 프록시 본문이 `503` 대신 TCP RST 수신 | `503` 경로에 슬롯 선반환 `1초` 제한 드레인(`DRAIN_REJECT_MAX_BYTES = 1 MiB`) + `shutdown(Shutdown::Write)` 적용 | **Pass 1c 수정 완료** |
 | **N4** | 읽기 전용 `GET /v1/models`, `GET /v1/router/status`가 16개 완료 슬롯에 막힘 | 슬롯 제한을 `POST /v1/chat/completions`, `POST /v1/messages`로 한정 | **Pass 1c 수정 완료** |
+| **R1** | `room post --model <m>`이 라우터 봇 핸드오프 루프에서 조기 반환되어 `running`/`queued` 고착 유발 | 명시적 `--provider router --model` 사전 차단 + 룸 내 라우터 봇은 `fail_handoff`(`DeadMail`)로 기록해 후속 멘션 봇이 계속 실행되도록 수정 (`room_post_model_with_router_bot_fails_handoff_cleanly_and_runs_subsequent_bots`) | **`v0.3.0` 수정 완료** |
+| **R2** | `claude-cli` `"Credit balance too low"` (`"is"` 누락) 오류 미폴백 | `is_retryable_cli_error_raw`에서 `"credit balance"` 대소문자 무시 매칭으로 확장 (`is_retryable_cli_error_raw_matches_credit_balance_variants`) | **`v0.3.0` 수정 완료** |
+| **L13** | `npm-publish.yml` 최상위 `id-token: write`, `npm@latest` 미고정, `npm/cli#9969` 실패 안내 부재 | `id-token: write`를 `publish` 잡으로 한정, `npm@12.2.3` 고정, 실패 메시지에 `npm/cli#9969` 및 로컬 2FA 폴백 명시 | **`v0.3.0` 수정 완료** |
 
 ---
 

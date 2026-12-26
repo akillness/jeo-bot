@@ -264,6 +264,7 @@ Full structured tables, methodology notes, and the finding-by-finding cross-revi
 | Multi-process SQLite concurrency (`40p` same room) | `24/40` failed + 1 stuck `running` (`f7766c5`) → **`0/40` failed, 0 stuck `running`** (`652910d`) |
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | `64/100` failed (`f7766c5`) → **`0/100` failed, 0 locked** (`652910d`) |
 | Round 3 verification & Pass 2c | **PASS** (public-exposure condition resolved in Pass 2c); `0C / 0H`; live Claude `ask` **2.62 s**, **97%** savings (`3,829 → 88`), 3 concurrent Slack events ACKed **15–19 ms** / answered **6.8 s**, `84` burst `72` accepted + `12` `503`, `40×5` **`0/200`**; `R3-M1`, `R3-M2`, panic guard & `R3-L1/L2/L4/L5/L6` fixed; `R3-L3` documented; `M1` **Closed in `v0.2.0`** |
+| Smart Router & Compatible Proxy (`v0.3.0`) | Live `ask --provider router` **2.3 s**, OpenAI/Anthropic two-turn proxy **2.3 s**, hung primary failover **3.0 s** (HTTP) / **5.2 s** (`claude-cli`), `58` Rattle static parity checks (`rattleCompilerExecuted: false`), `R1`/`R2`/`L13` hardened |
 
 ## Honest Rattle Verification Status
 

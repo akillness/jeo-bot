@@ -11,6 +11,7 @@ This document records verified runtime evaluations, token-optimization measureme
 - **Round 3 Independent Verification**: commit `65ec8bb` — **PASS (with public-exposure condition)** (**0 Critical / 0 High / 2 Medium / 6 Low**; `M1` release drift tracked separately)
 - **Pass 2c Hardening Target**: current `main` (resolves `R3-M1`, `R3-M2`, worker panic guard, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6`; `R3-L3` documented honestly)
 - **Release Target (`v0.2.0`)**: bumped `main` to `0.2.0` (`release/v0.2.0` + tag `v0.2.0`), closing `M1` release drift.
+- **Release Target (`v0.3.0`)**: bumped `main` to `0.3.0` (`release/v0.3.0` + tag `v0.3.0`), hardening `R1`/`R2`/`L13` alongside Smart Router & Compatible Proxy (`58` static Rattle parity checks, `rattleCompilerExecuted: false`).
 
 ---
 
@@ -177,11 +178,14 @@ Measured during Round 2 independent verification on commit `b969aa2` using the c
 | **M2** | Hard `30 s` router/proxy timeout | Raised default to `120 s` + `router.json` `default_timeout_secs` + `JEO_BOT_ROUTER_TIMEOUT_SECS` | **Fixed (verified Round 2)** |
 | **M3** | Claude limit/credit/API errors skipped failover | Expanded retryable CLI patterns (JSON + stderr, curly apostrophe) | **Fixed (verified Round 2)** |
 | **M4** | Tools & non-text blocks silently discarded (`200`) | Fail closed with `400 unsupported_feature`; docs updated to text-only proxy | **Fixed (verified Round 2)** |
-| **L1–L12** | Echo, pre-redaction classify, `402`/`404`, `OLLAMA_HOST`, `setup` guards, blank bot skip, `router-config` lease, explicit route health, `--model` guard, SDK envelopes/roles, buffered SSE docs, 16-slot proxy cap | All 12 fixed and verified in Round 2 (`L13` belongs to `.github/workflows/npm-publish.yml`) | **Fixed (verified Round 2)** |
+| **L1–L12** | Echo, pre-redaction classify, `402`/`404`, `OLLAMA_HOST`, `setup` guards, blank bot skip, `router-config` lease, explicit route health, `--model` guard, SDK envelopes/roles, buffered SSE docs, 16-slot proxy cap | All 12 fixed and verified in Round 2 (`L13` fixed in `v0.3.0`) | **Fixed (verified Round 2)** |
 | **N1** | Legacy `bot.json` saved `model` caused router bots to fail on every call | Reject explicit `--provider router --model <m>` in `create`/`edit`/`ask`; auto-clear saved model on `edit --provider router`; clear saved `bot.model` before calling router in `jeo-bot-bots` & `proxy.rs` (no error inside `router.rs`) | **Fixed in Pass 1c** |
 | **N2** | Additional Claude limit strings (`session limit`, `usage limit`, `monthly spend limit`, `out of usage credits`, `limit reached`) | Added to `is_retryable_cli_error_raw` with unit + shim failover tests | **Fixed in Pass 1c** |
 | **N3** | `900 KB` proxy body got TCP RST instead of `503` when 16 slots were full | `503` path uses slot-released `1 s` bounded drain (`DRAIN_REJECT_MAX_BYTES = 1 MiB`) + `shutdown(Shutdown::Write)` | **Fixed in Pass 1c** |
 | **N4** | Read-only `GET /v1/models` and `GET /v1/router/status` blocked by 16 completion slots | Slot cap scoped strictly to `POST /v1/chat/completions` and `POST /v1/messages` | **Fixed in Pass 1c** |
+| **R1** | `room post --model <m>` returned early inside the handoff loop on a router-provider bot, leaving handoffs stuck in `running`/`queued` | Upfront guard for explicit `--provider router --model`; per-handoff `fail_handoff` (`DeadMail`) when a room contains a router-provider bot so subsequent mentioned bots still execute (`room_post_model_with_router_bot_fails_handoff_cleanly_and_runs_subsequent_bots`) | **Fixed in `v0.3.0`** |
+| **R2** | `claude-cli` `"Credit balance too low"` (without `"is"`) missed failover classification | Broadened `is_retryable_cli_error_raw` to match `"credit balance"` case-insensitively (`is_retryable_cli_error_raw_matches_credit_balance_variants`) | **Fixed in `v0.3.0`** |
+| **L13** | Top-level `id-token: write` in `npm-publish.yml`, unpinned `npm@latest`, and missing `npm/cli#9969` failure guidance | Scoped `id-token: write` strictly to `publish` job, pinned `npm@12.2.3`, and documented `npm/cli#9969` + local 2FA fallback in failure output | **Fixed in `v0.3.0`** |
 
 ---
 

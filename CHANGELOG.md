@@ -2,6 +2,14 @@
 
 All notable changes to `jeo-bot` are documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+- Added Smart Router (`task_auto`, `priority`, `cost`, `local_first`), deterministic task classifier, 6 routing profiles (`default`, `fast`, `coding`, `reasoning`, `cheap`, `local`), `0600` `router.json` persistence protected by the `router-config` write lease, SSRF host pinning and `OLLAMA_HOST` loopback guard, `router init|show|add|remove|test|status|reset-health` CLI subcommands, and `doctor` router telemetry.
+- Added `SmartRouterProvider` auto-fallback engine and circuit breaker (`MAX_ROUTER_FALLBACK_HOPS = 5`, `ROUTER_CIRCUIT_BREAKER_THRESHOLD = 3`, `ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS = 60` with Rattle static parity — `58` checks, `rattleCompilerExecuted: false`), 50% per-hop timeout budget reservation, configurable `120 s` default timeout, SQLite v3 `router_health` & `router_audit` tables, pre-redaction failover classification for HTTP `401`/`402`/`403`/`404`/`408`/`429`/`5xx` and `claude-cli` quota/limit/credit errors, and multi-turn `claude-cli` stdin history with case-preserving closing-tag escaping.
+- Added OpenAI & Anthropic compatible loopback proxy (`POST /v1/chat/completions`, `POST /v1/messages` with JSON & buffered SSE streaming, `GET /v1/models`, `GET /v1/router/status`), `bot:<slug>` and `profile:<name>` routing, constant-time bearer/`x-api-key` auth, CSRF `Origin` blocking, fail-closed `400 unsupported_feature` on tools/non-text blocks, and a `16`-slot completion cap scoped to `POST` completions with slot-released `1 s` bounded drain.
+- Added `jeo-bot setup` interactive & `--non-interactive` (`--yes`, `--dry-run`, `--force`) wizard plus bilingual router guides (`docs/ROUTER.md`, `docs/ROUTER.ko.md`).
+- Hardened router & release paths: `R1` room-post `--model` router handoff isolation via `fail_handoff` (plus upfront guard for explicit `--provider router --model`), `R2` case-insensitive `"credit balance"` failover matching, `L13` least-privilege `.github/workflows/npm-publish.yml` permissions with pinned `npm@12.2.3` and `npm/cli#9969` diagnostics, Round 1/2/3 Claude verification, and Item 60 evaluation metrics (`docs/EVALUATION.md`, `docs/EVALUATION.ko.md`).
+
 ## [0.2.0] - 2026-12-26
 
 - Added `claude-cli` provider forwarding `CLAUDE_CONFIG_DIR` with strict allowlist child-env isolation, `0600` RAII `--system-prompt-file` temp files (shared `~/.jeo-bot/tmp` stale-file sweep), `--safe-mode` with `--setting-sources ""` fallback, and bounded timeouts.

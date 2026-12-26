@@ -460,7 +460,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jeo-bot-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jeo-bot-policy",
  "jeo-bot-store",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-bots"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "jeo-bot-agent",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jeo-bot-bots",
  "jeo-bot-orch",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jeo-bot-policy",
  "jeo-bot-store",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-orch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "jeo-bot-ai",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "jeo-bot-types"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",

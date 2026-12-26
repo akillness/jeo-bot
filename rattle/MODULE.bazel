@@ -14,7 +14,7 @@ genrules consume `build/rattle` plus sibling `../antt` and `../x86-model`.
 
 module(
     name = "jeo_bot_rattle",
-    version = "0.2.0",
+    version = "0.3.0",
 )
 
 bazel_dep(name = "rattle")

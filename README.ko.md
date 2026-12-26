@@ -263,6 +263,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 | 멀티 프로세스 SQLite 동시성 (동일 룸 `40p`) | `24/40` 실패 + `running` 1건 고착 (`f7766c5`) → **`0/40` 실패, 고착 0건** (`652910d`) |
 | 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | `64/100` 실패 (`f7766c5`) → **`0/100` 실패, locked 0건** (`652910d`) |
 | Round 3 검증 및 Pass 2c | **PASS** (공개 노출 조건 Pass 2c 해소); `0C / 0H`; Claude 실연동 `ask` **2.62초**, **97%** 절감(`3,829 → 88`), 동시 Slack 3건 ACK **15–19 ms** / 응답 **6.8초**, `84` 버스트 `72` 수락 + `12` `503`, `40×5` **`0/200`**; `R3-M1`, `R3-M2`, 패닉 가드 및 `R3-L1/L2/L4/L5/L6` 조치; `R3-L3` 문서화; `M1` **`v0.2.0`에서 종결 (Closed in `v0.2.0`)** |
+| 스마트 라우터 & 호환 프록시 (`v0.3.0`) | 라이브 `ask --provider router` **2.3초**, OpenAI/Anthropic 2턴 프록시 **2.3초**, 무응답 기본 라우트 폴백 **3.0초**(HTTP) / **5.2초**(`claude-cli`), `58` Rattle 정적 패리티 체크(`rattleCompilerExecuted: false`), `R1`/`R2`/`L13` 하드닝 완료 |
 
 ## Rattle 검증 현황 (정직한 고지)
 
