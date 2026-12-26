@@ -635,4 +635,6 @@ pub struct ChannelListenReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub dry_run: bool,
+    #[serde(default)]
+    pub poll_errors: usize,
 }

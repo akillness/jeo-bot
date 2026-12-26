@@ -2,8 +2,9 @@
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
 use jeo_bot_policy::{
-    constant_time_eq, is_quiet_reply, prepare_outbound_chunks, run_policy_verification,
-    verify_discord_signature, verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+    constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
+    validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
+    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
 };
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
@@ -13,10 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +31,10 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_RATE_BUCKETS: usize = 1024;
 pub const MAX_CONNS: usize = 32;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
+pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
+pub const MAX_CHANNEL_BG_WORKERS: usize = 8;
+pub const MAX_CHANNEL_BG_QUEUE: usize = 64;
+const DRAIN_REJECT_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Error)]
 pub enum OrchError {
@@ -216,6 +222,131 @@ impl RateLimiter {
     }
 }
 
+struct RateLimiters {
+    unauth: Mutex<RateLimiter>,
+    verified: Mutex<RateLimiter>,
+}
+
+impl RateLimiters {
+    fn new(limit_per_min: u32) -> Self {
+        Self {
+            unauth: Mutex::new(RateLimiter::new(limit_per_min)),
+            verified: Mutex::new(RateLimiter::new(limit_per_min)),
+        }
+    }
+
+    fn allow_unauth(&self, ip: &str) -> bool {
+        self.unauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(ip)
+    }
+
+    fn allow_verified(&self, ip: &str) -> bool {
+        self.verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(ip)
+    }
+}
+
+type ChannelJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct ChannelWorkerPool {
+    sender: Option<mpsc::SyncSender<ChannelJob>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl ChannelWorkerPool {
+    fn new(worker_count: usize, queue_cap: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<ChannelJob>(queue_cap.max(1));
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(worker_count.max(1));
+        for _ in 0..worker_count.max(1) {
+            let rx_c = Arc::clone(&rx);
+            workers.push(thread::spawn(move || loop {
+                let job = {
+                    let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match job {
+                    Ok(task) => task(),
+                    Err(_) => break,
+                }
+            }));
+        }
+        Self {
+            sender: Some(tx),
+            workers,
+        }
+    }
+
+    fn try_submit(&self, job: ChannelJob) -> Result<(), ()> {
+        match self.sender {
+            Some(ref tx) => tx.try_send(job).map_err(|_| ()),
+            None => Err(()),
+        }
+    }
+}
+
+impl Drop for ChannelWorkerPool {
+    fn drop(&mut self) {
+        self.sender.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeIngressConfig {
+    read_deadline: Duration,
+    #[cfg(test)]
+    discord_api_base: Option<String>,
+    #[cfg(test)]
+    slack_api_base: Option<String>,
+    #[cfg(test)]
+    has_provider_env_override: Option<bool>,
+    #[cfg(test)]
+    mock_replies: BTreeMap<String, String>,
+}
+
+impl Default for RuntimeIngressConfig {
+    fn default() -> Self {
+        Self {
+            read_deadline: Duration::from_secs(REQUEST_READ_DEADLINE_SECS),
+            #[cfg(test)]
+            discord_api_base: None,
+            #[cfg(test)]
+            slack_api_base: None,
+            #[cfg(test)]
+            has_provider_env_override: None,
+            #[cfg(test)]
+            mock_replies: BTreeMap::new(),
+        }
+    }
+}
+
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request_deadline_exceeded",
+            ));
+        }
+        let rem = self.deadline.saturating_duration_since(now);
+        let _ = self.stream.set_read_timeout(Some(rem));
+        self.stream.read(buf)
+    }
+}
+
 pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<String, OrchError> {
     if let Some(tok) = explicit {
         if !tok.trim().is_empty() {
@@ -279,10 +410,34 @@ pub fn serve_with_listener(
     rate_limit_per_min: u32,
     max_requests: Option<usize>,
 ) -> Result<(), OrchError> {
-    let limiter = Arc::new(Mutex::new(RateLimiter::new(rate_limit_per_min)));
+    serve_with_runtime(
+        home,
+        listener,
+        token,
+        rate_limit_per_min,
+        max_requests,
+        RuntimeIngressConfig::default(),
+    )
+}
+
+fn serve_with_runtime(
+    home: BotHome,
+    listener: TcpListener,
+    token: String,
+    rate_limit_per_min: u32,
+    max_requests: Option<usize>,
+    runtime: RuntimeIngressConfig,
+) -> Result<(), OrchError> {
+    let limiters = Arc::new(RateLimiters::new(rate_limit_per_min));
+    let pool = Arc::new(ChannelWorkerPool::new(
+        MAX_CHANNEL_BG_WORKERS,
+        MAX_CHANNEL_BG_QUEUE,
+    ));
+    let runtime = Arc::new(runtime);
     let token = Arc::new(token);
     let active = Arc::new(Mutex::new(0usize));
     let mut handled = 0usize;
+    let mut conn_handles = Vec::new();
 
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -293,12 +448,13 @@ pub fn serve_with_listener(
             let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
             if *count >= MAX_CONNS {
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                let _ = write_http_json(
+                let _ = write_http_json_and_close(
                     &stream,
                     503,
                     "Service Unavailable",
                     &json!({ "error": "too_many_connections" }),
                     None,
+                    false,
                 );
                 continue;
             }
@@ -306,15 +462,17 @@ pub fn serve_with_listener(
         }
         let home_c = home.clone();
         let token_c = Arc::clone(&token);
-        let limiter_c = Arc::clone(&limiter);
+        let limiters_c = Arc::clone(&limiters);
+        let pool_c = Arc::clone(&pool);
+        let runtime_c = Arc::clone(&runtime);
         let guard = ActiveConnGuard(Arc::clone(&active));
 
         let handle = thread::spawn(move || {
             let _guard = guard;
-            let _ = handle_connection(&home_c, stream, &token_c, &limiter_c);
+            let _ = handle_connection(&home_c, stream, &token_c, &limiters_c, &pool_c, &runtime_c);
         });
         if max_requests.is_some() {
-            let _ = handle.join();
+            conn_handles.push(handle);
         }
         handled += 1;
         if let Some(limit) = max_requests {
@@ -323,7 +481,16 @@ pub fn serve_with_listener(
             }
         }
     }
+    for handle in conn_handles {
+        let _ = handle.join();
+    }
+    // Dropping `pool` closes the bounded queue and joins all background channel workers.
+    drop(pool);
     Ok(())
+}
+
+fn is_timeout_error(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -348,29 +515,60 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid_utf8"))
 }
 
+fn read_exact_with_deadline<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), std::io::Error> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "request_deadline_exceeded",
+        ));
+    }
+    reader.read_exact(buf)
+}
+
 fn handle_connection(
     home: &BotHome,
     stream: TcpStream,
     token: &str,
-    limiter: &Mutex<RateLimiter>,
+    limiters: &RateLimiters,
+    pool: &ChannelWorkerPool,
+    runtime: &RuntimeIngressConfig,
 ) -> Result<(), std::io::Error> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + runtime.read_deadline;
+    let _ = stream.set_read_timeout(Some(runtime.read_deadline));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let peer_ip = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(DeadlineReader {
+        stream: stream.try_clone()?,
+        deadline,
+    });
     let Some(request_line) = (match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
         Ok(line) => line,
+        Err(e) if is_timeout_error(&e) => {
+            return write_http_json_and_close(
+                &stream,
+                408,
+                "Request Timeout",
+                &json!({ "error": "request_timeout" }),
+                None,
+                false,
+            );
+        }
         Err(_) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 431,
                 "Request Header Fields Too Large",
                 &json!({ "error": "request_line_too_large" }),
                 None,
+                false,
             );
         }
     }) else {
@@ -378,18 +576,18 @@ fn handle_connection(
     };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             400,
             "Bad Request",
             &json!({ "error": "malformed_request_line" }),
             None,
+            false,
         );
     }
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut headers = BTreeMap::new();
     let mut total_hdr = request_line.len();
     let mut duplicate_cl = false;
@@ -397,25 +595,37 @@ fn handle_connection(
     let mut has_transfer_encoding = false;
     loop {
         if Instant::now() >= deadline {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 408,
                 "Request Timeout",
                 &json!({ "error": "request_timeout" }),
                 None,
+                false,
             );
         }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
         let line = match read_bounded_line(&mut reader, remaining) {
             Ok(Some(l)) => l,
             Ok(None) => break,
+            Err(e) if is_timeout_error(&e) => {
+                return write_http_json_and_close(
+                    &stream,
+                    408,
+                    "Request Timeout",
+                    &json!({ "error": "request_timeout" }),
+                    None,
+                    false,
+                );
+            }
             Err(_) => {
-                return write_http_json(
+                return write_http_json_and_close(
                     &stream,
                     431,
                     "Request Header Fields Too Large",
                     &json!({ "error": "headers_too_large" }),
                     None,
+                    false,
                 );
             }
         };
@@ -424,21 +634,23 @@ fn handle_connection(
         }
         total_hdr += line.len();
         if total_hdr > MAX_HEADER_BYTES {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 431,
                 "Request Header Fields Too Large",
                 &json!({ "error": "headers_too_large" }),
                 None,
+                false,
             );
         }
         let Some((k, v)) = line.split_once(':') else {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "malformed_header_line" }),
                 None,
+                false,
             );
         };
         let kl = k.trim().to_ascii_lowercase();
@@ -462,98 +674,125 @@ fn handle_connection(
     }
 
     if duplicate_cl || duplicate_auth_or_host {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             400,
             "Bad Request",
             &json!({ "error": "duplicate_header" }),
             None,
+            false,
         );
     }
     if has_transfer_encoding {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             501,
             "Not Implemented",
             &json!({ "error": "transfer_encoding_not_supported" }),
             None,
+            true,
         );
     }
 
-    // Unauthenticated liveness probe (never reads request body)
+    // Unauthenticated liveness probe (never reads request body, never rate-limited)
     if method == "GET" && path == "/healthz" {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             200,
             "OK",
             &json!({ "status": "ok", "service": "jeo-bot" }),
             None,
+            false,
         );
     }
 
     // CSRF guard for authenticated endpoints (before reading body)
     if headers.contains_key("origin") {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             403,
             "Forbidden",
             &json!({ "error": "browser_origin_forbidden" }),
             None,
-        );
-    }
-
-    // Rate limit (before reading body)
-    let allowed = limiter
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allow(&peer_ip);
-    if !allowed {
-        return write_http_json(
-            &stream,
-            429,
-            "Too Many Requests",
-            &json!({ "error": "rate_limited" }),
-            Some(("Retry-After", "60")),
+            false,
         );
     }
 
     // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
-    // and enforce a stricter 256 KiB payload cap plus signature verification before JSON parsing.
+    // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
     if is_slack_ingress || is_discord_ingress {
+        let has_sig_headers = if is_slack_ingress {
+            headers.contains_key("x-slack-request-timestamp")
+                && headers.contains_key("x-slack-signature")
+        } else {
+            headers.contains_key("x-signature-timestamp")
+                && headers.contains_key("x-signature-ed25519")
+        };
+        if !has_sig_headers {
+            return respond_unauth_rate_limited(
+                &stream,
+                limiters,
+                &peer_ip,
+                if is_slack_ingress {
+                    "missing_slack_signature_headers"
+                } else {
+                    "missing_discord_signature_headers"
+                },
+            );
+        }
+
         let content_len = match parse_content_length(&headers) {
             Ok(n) => n,
             Err(()) => {
-                return write_http_json(
+                return write_http_json_and_close(
                     &stream,
                     400,
                     "Bad Request",
                     &json!({ "error": "invalid_content_length" }),
                     None,
+                    false,
                 );
             }
         };
         if content_len > MAX_CHANNEL_WEBHOOK_BODY_BYTES as usize {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 413,
                 "Payload Too Large",
                 &json!({ "error": "channel_webhook_body_too_large" }),
                 None,
+                true,
             );
         }
         let mut body = vec![0u8; content_len];
         if content_len > 0 {
-            reader.read_exact(&mut body)?;
+            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+                if is_timeout_error(&e) {
+                    return write_http_json_and_close(
+                        &stream,
+                        408,
+                        "Request Timeout",
+                        &json!({ "error": "request_timeout" }),
+                        None,
+                        false,
+                    );
+                }
+                return Err(e);
+            }
         }
         if is_slack_ingress {
-            return handle_slack_events(home, &stream, &headers, &body);
+            return handle_slack_events(
+                home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,
+            );
         }
-        return handle_discord_interactions(home, &stream, &headers, &body);
+        return handle_discord_interactions(
+            home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,
+        );
     }
 
-    // Bearer auth verified in constant time (before reading body)
+    // Bearer auth verified in constant time (before charging verified bucket or reading body)
     let auth_header = headers
         .get("authorization")
         .and_then(|v| {
@@ -562,39 +801,58 @@ fn handle_connection(
         })
         .unwrap_or("");
     if !constant_time_eq(auth_header.as_bytes(), token.as_bytes()) {
-        return write_http_json(
+        return respond_unauth_rate_limited(&stream, limiters, &peer_ip, "invalid_bearer_token");
+    }
+
+    if !limiters.allow_verified(&peer_ip) {
+        return write_http_json_and_close(
             &stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "invalid_bearer_token" }),
-            None,
+            429,
+            "Too Many Requests",
+            &json!({ "error": "rate_limited" }),
+            Some(("Retry-After", "60")),
+            false,
         );
     }
 
     let content_len = match parse_content_length(&headers) {
         Ok(n) => n,
         Err(()) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 &stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_content_length" }),
                 None,
+                false,
             );
         }
     };
     if content_len > MAX_BODY_BYTES {
-        return write_http_json(
+        return write_http_json_and_close(
             &stream,
             413,
             "Payload Too Large",
             &json!({ "error": "body_too_large" }),
             None,
+            true,
         );
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+            if is_timeout_error(&e) {
+                return write_http_json_and_close(
+                    &stream,
+                    408,
+                    "Request Timeout",
+                    &json!({ "error": "request_timeout" }),
+                    None,
+                    false,
+                );
+            }
+            return Err(e);
+        }
     }
 
     let orch = BotOrchestrator::new(home.clone());
@@ -799,70 +1057,126 @@ fn unix_now_secs() -> i64 {
         .as_secs() as i64
 }
 
+fn respond_unauth_rate_limited(
+    stream: &TcpStream,
+    limiters: &RateLimiters,
+    peer_ip: &str,
+    error_code: &str,
+) -> Result<(), std::io::Error> {
+    if !limiters.allow_unauth(peer_ip) {
+        return write_http_json_and_close(
+            stream,
+            429,
+            "Too Many Requests",
+            &json!({ "error": "rate_limited" }),
+            Some(("Retry-After", "60")),
+            false,
+        );
+    }
+    write_http_json_and_close(
+        stream,
+        401,
+        "Unauthorized",
+        &json!({ "error": error_code }),
+        None,
+        false,
+    )
+}
+
 fn select_verified_channel(
     verified: Vec<ChannelConfig>,
     external_channel_id: &str,
-) -> ChannelConfig {
+) -> Option<ChannelConfig> {
     if !external_channel_id.is_empty() {
         if let Some(found) = verified.iter().find(|ch| {
-            ch.channel_id.as_deref() == Some(external_channel_id)
-                || ch.allowed_channels.iter().any(|c| c == external_channel_id)
+            if !ch.allowed_channels.is_empty() {
+                ch.allowed_channels.iter().any(|c| c == external_channel_id)
+            } else {
+                ch.channel_id.as_deref() == Some(external_channel_id)
+            }
         }) {
-            return found.clone();
+            return Some(found.clone());
         }
     }
+    // Fail closed: never fall back to an unrelated channel configured with allowed_channels or channel_id.
     verified
         .into_iter()
-        .next()
-        .expect("verified list checked non-empty")
+        .find(|ch| ch.allowed_channels.is_empty() && ch.channel_id.is_none())
 }
 
+fn channel_allows_external_id(channel: &ChannelConfig, external_channel_id: &str) -> bool {
+    if !channel.allowed_channels.is_empty() {
+        channel
+            .allowed_channels
+            .iter()
+            .any(|c| c == external_channel_id)
+    } else if let Some(ref cid) = channel.channel_id {
+        cid == external_channel_id
+    } else {
+        true
+    }
+}
+
+fn resolve_has_provider_env(runtime: &RuntimeIngressConfig) -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = runtime.has_provider_env_override {
+        return override_val;
+    }
+    let _ = runtime;
+    jeo_bot_bots::has_any_provider_env()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_slack_events(
     home: &BotHome,
     stream: &TcpStream,
+    peer_ip: &str,
+    limiters: &RateLimiters,
+    pool: &ChannelWorkerPool,
+    runtime: &RuntimeIngressConfig,
     headers: &BTreeMap<String, String>,
     raw_body: &[u8],
 ) -> Result<(), std::io::Error> {
     let Some(ts) = headers.get("x-slack-request-timestamp") else {
-        return write_http_json(
+        return respond_unauth_rate_limited(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "missing_slack_signature_headers" }),
-            None,
+            limiters,
+            peer_ip,
+            "missing_slack_signature_headers",
         );
     };
     let Some(sig) = headers.get("x-slack-signature") else {
-        return write_http_json(
+        return respond_unauth_rate_limited(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "missing_slack_signature_headers" }),
-            None,
+            limiters,
+            peer_ip,
+            "missing_slack_signature_headers",
         );
     };
 
     let db = match home.open_db() {
         Ok(db) => db,
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     };
     let slack_channels = match db.list_channels(Some(ChannelKind::Slack)) {
         Ok(list) => list,
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     };
@@ -881,24 +1195,29 @@ fn handle_slack_events(
         }
     }
     if verified_channels.is_empty() {
-        return write_http_json(
+        return respond_unauth_rate_limited(stream, limiters, peer_ip, "invalid_slack_signature");
+    }
+    if !limiters.allow_verified(peer_ip) {
+        return write_http_json_and_close(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "invalid_slack_signature" }),
-            None,
+            429,
+            "Too Many Requests",
+            &json!({ "error": "rate_limited" }),
+            Some(("Retry-After", "60")),
+            false,
         );
     }
 
     let parsed = match serde_json::from_slice::<Value>(raw_body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_json_body" }),
                 None,
+                false,
             );
         }
     };
@@ -906,15 +1225,23 @@ fn handle_slack_events(
     let payload_type = parsed["type"].as_str().unwrap_or("");
     if payload_type == "url_verification" {
         let challenge = parsed["challenge"].as_str().unwrap_or("");
-        return write_http_json(stream, 200, "OK", &json!({ "challenge": challenge }), None);
+        return write_http_json_and_close(
+            stream,
+            200,
+            "OK",
+            &json!({ "challenge": challenge }),
+            None,
+            false,
+        );
     }
     if payload_type != "event_callback" {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "unsupported_event_type" }),
             None,
+            false,
         );
     }
 
@@ -922,17 +1249,27 @@ fn handle_slack_events(
     let event_type = event["type"].as_str().unwrap_or("");
     let channel_type = event["channel_type"].as_str().unwrap_or("");
     if event_type != "app_mention" && event_type != "message" {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "unsupported_event" }),
             None,
+            false,
         );
     }
 
     let event_channel = event["channel"].as_str().unwrap_or("");
-    let channel = select_verified_channel(verified_channels, event_channel);
+    let Some(channel) = select_verified_channel(verified_channels, event_channel) else {
+        return write_http_json_and_close(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "channel_not_allowed" }),
+            None,
+            false,
+        );
+    };
 
     let user_id = event["user"].as_str().unwrap_or("");
     let is_bot = event.get("bot_id").is_some_and(|v| !v.is_null())
@@ -940,33 +1277,34 @@ fn handle_slack_events(
         || event["subtype"].as_str() == Some("bot_message")
         || user_id.is_empty();
     if is_bot {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "bot_message" }),
             None,
+            false,
         );
     }
 
-    if !channel.allowed_channels.is_empty()
-        && !channel.allowed_channels.iter().any(|c| c == event_channel)
-    {
-        return write_http_json(
+    if !channel_allows_external_id(&channel, event_channel) {
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "channel_not_allowed" }),
             None,
+            false,
         );
     }
     if !channel.allowed_users.is_empty() && !channel.allowed_users.iter().any(|u| u == user_id) {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "user_not_allowed" }),
             None,
+            false,
         );
     }
 
@@ -979,189 +1317,270 @@ fn handle_slack_events(
             .to_ascii_lowercase()
             .contains(&format!("@{}", channel.bot_slug.to_ascii_lowercase()));
     if channel.require_mention && !mentioned {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "mention_required" }),
             None,
+            false,
         );
     }
 
+    let msg_ts = event["ts"].as_str().unwrap_or("").trim().to_string();
     let event_id = parsed["event_id"]
         .as_str()
         .or_else(|| event["ts"].as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
     if event_id.is_empty() {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "missing_event_id" }),
             None,
+            false,
         );
     }
-    match db.record_channel_event_if_new(&channel.name, event_id, CHANNEL_EVENTS_MAX_PER_CHANNEL) {
+
+    let orch = BotOrchestrator::new(home.clone());
+    let has_provider_env = resolve_has_provider_env(runtime);
+    if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
+        return write_http_json_and_close(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({
+                "error": "no_provider_configured",
+                "message": redact_secrets(&e.to_string()).text,
+            }),
+            None,
+            false,
+        );
+    }
+
+    let mut claimed_keys = vec![event_id.clone()];
+    if !event_channel.is_empty() && !msg_ts.is_empty() {
+        claimed_keys.push(format!("slack_msg:{event_channel}:{msg_ts}"));
+    }
+    match db.record_channel_events_if_all_new(
+        &channel.name,
+        &claimed_keys,
+        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+    ) {
         Ok(true) => {}
         Ok(false) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 200,
                 "OK",
                 &json!({ "ok": true, "duplicate": true, "event_id": event_id }),
                 None,
+                false,
             );
         }
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     }
 
-    let orch = BotOrchestrator::new(home.clone());
-    let raw_reply = match dispatch_channel_prompt(
-        &orch,
-        &channel,
-        &format!("slack:{user_id}"),
-        text,
-        &AskOptions::default(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return write_http_json(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": e.to_string() }),
-                None,
-            );
+    let home_bg = home.clone();
+    let ch_bg = channel.clone();
+    let event_channel_bg = event_channel.to_string();
+    let user_id_bg = user_id.to_string();
+    let text_bg = text.to_string();
+    let thread_ts_bg = event["thread_ts"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| event["ts"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_string);
+    let event_id_bg = event_id.clone();
+    let claimed_keys_bg = claimed_keys.clone();
+    #[cfg(test)]
+    let slack_api_base_bg = runtime.slack_api_base.clone();
+    #[cfg(test)]
+    let mock_replies_bg = runtime.mock_replies.clone();
+
+    let submit_res = pool.try_submit(Box::new(move || {
+        let orch = BotOrchestrator::new(home_bg.clone());
+        let ask_opts = AskOptions {
+            fail_on_unconfigured_provider: true,
+            #[cfg(test)]
+            mock_replies: mock_replies_bg,
+            ..Default::default()
+        };
+        let raw_reply = match dispatch_channel_prompt(
+            &orch,
+            &ch_bg,
+            &format!("slack:{user_id_bg}"),
+            &text_bg,
+            &ask_opts,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
+                    let _ = db.append_audit_event(
+                        "channel",
+                        "ingress_error",
+                        Some(&ch_bg.bot_slug),
+                        ch_bg.room_id.as_deref(),
+                        json!({
+                            "channel": ch_bg.name,
+                            "kind": "slack",
+                            "event_id": event_id_bg,
+                            "error": redact_secrets(&e.to_string()).text,
+                        }),
+                    );
+                }
+                return;
+            }
+        };
+        if raw_reply.trim().is_empty() || is_quiet_reply(&raw_reply) {
+            return;
         }
-    };
-    if raw_reply.trim().is_empty() || is_quiet_reply(&raw_reply) {
-        return write_http_json(
+        let has_token = ch_bg
+            .token_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_token && !event_channel_bg.is_empty() {
+            let send_res = {
+                #[cfg(test)]
+                if let Some(ref base) = slack_api_base_bg {
+                    orch.send_slack_reply_to_target_with_base(
+                        base,
+                        &ch_bg,
+                        &event_channel_bg,
+                        &raw_reply,
+                        thread_ts_bg.as_deref(),
+                        false,
+                    )
+                } else {
+                    orch.send_slack_reply_to_target(
+                        &ch_bg,
+                        &event_channel_bg,
+                        &raw_reply,
+                        thread_ts_bg.as_deref(),
+                        false,
+                    )
+                }
+                #[cfg(not(test))]
+                orch.send_slack_reply_to_target(
+                    &ch_bg,
+                    &event_channel_bg,
+                    &raw_reply,
+                    thread_ts_bg.as_deref(),
+                    false,
+                )
+            };
+            if let Err(e) = send_res {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.append_audit_event(
+                        "channel",
+                        "reply_error",
+                        Some(&ch_bg.bot_slug),
+                        ch_bg.room_id.as_deref(),
+                        json!({
+                            "channel": ch_bg.name,
+                            "kind": "slack",
+                            "event_id": event_id_bg,
+                            "error": redact_secrets(&e.to_string()).text,
+                        }),
+                    );
+                }
+            }
+        }
+    }));
+
+    if submit_res.is_err() {
+        let _ = db.delete_channel_events(&channel.name, &claimed_keys);
+        return write_http_json_and_close(
             stream,
-            200,
-            "OK",
-            &json!({ "ok": true, "channel": channel.name, "event_id": event_id, "quiet": true }),
-            None,
+            503,
+            "Service Unavailable",
+            &json!({ "error": "channel_worker_queue_full" }),
+            Some(("Retry-After", "5")),
+            false,
         );
     }
 
-    let prepared = prepare_outbound_chunks(ChannelKind::Slack, &raw_reply);
-    let preview = prepared.chunks.first().cloned().unwrap_or_default();
-    let thread_ts = event["thread_ts"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| event["ts"].as_str().filter(|s| !s.is_empty()));
-    let has_token = channel
-        .token_env
-        .as_deref()
-        .and_then(|k| std::env::var(k).ok())
-        .is_some_and(|v| !v.trim().is_empty());
-    if has_token && !event_channel.is_empty() {
-        match orch.send_slack_reply_to_target(&channel, event_channel, &raw_reply, thread_ts, false)
-        {
-            Ok(res) => {
-                return write_http_json(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({
-                        "ok": true,
-                        "channel": channel.name,
-                        "event_id": event_id,
-                        "reply_sent": true,
-                        "chunks_sent": res.chunks_sent,
-                    }),
-                    None,
-                );
-            }
-            Err(e) => {
-                return write_http_json(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({
-                        "ok": true,
-                        "channel": channel.name,
-                        "event_id": event_id,
-                        "reply_sent": false,
-                        "reply_error": e.to_string(),
-                        "preview": preview,
-                    }),
-                    None,
-                );
-            }
-        }
-    }
-
-    write_http_json(
+    // Immediate ACK within Slack's 3-second deadline; work executes on the bounded background pool.
+    write_http_json_and_close(
         stream,
         200,
         "OK",
         &json!({
             "ok": true,
+            "accepted": true,
             "channel": channel.name,
             "event_id": event_id,
-            "reply_sent": false,
-            "preview": preview,
         }),
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_discord_interactions(
     home: &BotHome,
     stream: &TcpStream,
+    peer_ip: &str,
+    limiters: &RateLimiters,
+    pool: &ChannelWorkerPool,
+    runtime: &RuntimeIngressConfig,
     headers: &BTreeMap<String, String>,
     raw_body: &[u8],
 ) -> Result<(), std::io::Error> {
     let Some(ts) = headers.get("x-signature-timestamp") else {
-        return write_http_json(
+        return respond_unauth_rate_limited(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "missing_discord_signature_headers" }),
-            None,
+            limiters,
+            peer_ip,
+            "missing_discord_signature_headers",
         );
     };
     let Some(sig) = headers.get("x-signature-ed25519") else {
-        return write_http_json(
+        return respond_unauth_rate_limited(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "missing_discord_signature_headers" }),
-            None,
+            limiters,
+            peer_ip,
+            "missing_discord_signature_headers",
         );
     };
 
     let db = match home.open_db() {
         Ok(db) => db,
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     };
     let discord_channels = match db.list_channels(Some(ChannelKind::Discord)) {
         Ok(list) => list,
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     };
@@ -1180,44 +1599,59 @@ fn handle_discord_interactions(
         }
     }
     if verified_channels.is_empty() {
-        return write_http_json(
+        return respond_unauth_rate_limited(stream, limiters, peer_ip, "invalid_discord_signature");
+    }
+    if !limiters.allow_verified(peer_ip) {
+        return write_http_json_and_close(
             stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "invalid_discord_signature" }),
-            None,
+            429,
+            "Too Many Requests",
+            &json!({ "error": "rate_limited" }),
+            Some(("Retry-After", "60")),
+            false,
         );
     }
 
     let parsed = match serde_json::from_slice::<Value>(raw_body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_json_body" }),
                 None,
+                false,
             );
         }
     };
 
     let interaction_type = parsed["type"].as_u64().unwrap_or(0);
     if interaction_type == 1 {
-        return write_http_json(stream, 200, "OK", &json!({ "type": 1 }), None);
+        return write_http_json_and_close(stream, 200, "OK", &json!({ "type": 1 }), None, false);
     }
     if interaction_type != 2 {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "unsupported_interaction_type" }),
             None,
+            false,
         );
     }
 
     let channel_id = parsed["channel_id"].as_str().unwrap_or("");
-    let channel = select_verified_channel(verified_channels, channel_id);
+    let Some(channel) = select_verified_channel(verified_channels, channel_id) else {
+        return write_http_json_and_close(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "channel_not_allowed" }),
+            None,
+            false,
+        );
+    };
 
     let user = parsed
         .get("member")
@@ -1228,111 +1662,212 @@ fn handle_discord_interactions(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if is_bot {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "bot_author" }),
             None,
+            false,
         );
     }
     let author_id = user
         .and_then(|u| u.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !channel.allowed_channels.is_empty()
-        && !channel.allowed_channels.iter().any(|c| c == channel_id)
-    {
-        return write_http_json(
+    if !channel_allows_external_id(&channel, channel_id) {
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "channel_not_allowed" }),
             None,
+            false,
         );
     }
     if !channel.allowed_users.is_empty() && !channel.allowed_users.iter().any(|u| u == author_id) {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             200,
             "OK",
             &json!({ "ok": true, "ignored": "user_not_allowed" }),
             None,
+            false,
         );
     }
 
-    let interaction_id = parsed["id"].as_str().unwrap_or("").trim();
+    let interaction_id = parsed["id"].as_str().unwrap_or("").trim().to_string();
     if interaction_id.is_empty() {
-        return write_http_json(
+        return write_http_json_and_close(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "missing_interaction_id" }),
             None,
+            false,
         );
     }
-    match db.record_channel_event_if_new(
+
+    let application_id = parsed["application_id"].as_str().unwrap_or("").trim();
+    if validate_discord_application_id(application_id).is_err() {
+        return write_http_json_and_close(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_application_id" }),
+            None,
+            false,
+        );
+    }
+    let interaction_token = parsed["token"].as_str().unwrap_or("").trim();
+    if validate_discord_interaction_token(interaction_token).is_err() {
+        return write_http_json_and_close(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_interaction_token" }),
+            None,
+            false,
+        );
+    }
+
+    let orch = BotOrchestrator::new(home.clone());
+    let has_provider_env = resolve_has_provider_env(runtime);
+    if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
+        return write_http_json_and_close(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({
+                "error": "no_provider_configured",
+                "message": redact_secrets(&e.to_string()).text,
+            }),
+            None,
+            false,
+        );
+    }
+
+    let claimed_keys = vec![interaction_id.clone()];
+    match db.record_channel_events_if_all_new(
         &channel.name,
-        interaction_id,
+        &claimed_keys,
         CHANNEL_EVENTS_MAX_PER_CHANNEL,
     ) {
         Ok(true) => {}
         Ok(false) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 200,
                 "OK",
                 &json!({ "ok": true, "duplicate": true, "interaction_id": interaction_id }),
                 None,
+                false,
             );
         }
         Err(e) => {
-            return write_http_json(
+            return write_http_json_and_close(
                 stream,
                 500,
                 "Internal Server Error",
-                &json!({ "error": e.to_string() }),
+                &json!({ "error": redact_secrets(&e.to_string()).text }),
                 None,
+                false,
             );
         }
     }
 
     let cmd_name = parsed["data"]["name"].as_str().unwrap_or("ask");
     let prompt = extract_discord_command_prompt(cmd_name, &parsed["data"]);
-    let orch = BotOrchestrator::new(home.clone());
-    let raw_reply = match dispatch_channel_prompt(
-        &orch,
-        &channel,
-        &format!("discord:{author_id}"),
-        &prompt,
-        &AskOptions::default(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return write_http_json(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": e.to_string() }),
-                None,
-            );
-        }
-    };
-    let prepared = prepare_outbound_chunks(ChannelKind::Discord, &raw_reply);
-    let content = prepared.chunks.into_iter().next().unwrap_or_default();
-    write_http_json(
-        stream,
-        200,
-        "OK",
-        &json!({
-            "type": 4,
-            "data": {
-                "content": content,
-                "allowed_mentions": { "parse": [] },
+
+    let home_bg = home.clone();
+    let ch_bg = channel.clone();
+    let author_id_bg = author_id.to_string();
+    let app_id_bg = application_id.to_string();
+    let tok_bg = interaction_token.to_string();
+    let interaction_id_bg = interaction_id.clone();
+    let claimed_keys_bg = claimed_keys.clone();
+    #[cfg(test)]
+    let discord_api_base_bg = runtime.discord_api_base.clone();
+    #[cfg(test)]
+    let mock_replies_bg = runtime.mock_replies.clone();
+
+    let submit_res = pool.try_submit(Box::new(move || {
+        let orch = BotOrchestrator::new(home_bg.clone());
+        let ask_opts = AskOptions {
+            fail_on_unconfigured_provider: true,
+            #[cfg(test)]
+            mock_replies: mock_replies_bg,
+            ..Default::default()
+        };
+        let deliver = |reply: &str| {
+            #[cfg(test)]
+            if let Some(ref base) = discord_api_base_bg {
+                return orch
+                    .deliver_discord_interaction_reply_with_base(base, &app_id_bg, &tok_bg, reply);
             }
-        }),
-        None,
-    )
+            orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
+        };
+        match dispatch_channel_prompt(
+            &orch,
+            &ch_bg,
+            &format!("discord:{author_id_bg}"),
+            &prompt,
+            &ask_opts,
+        ) {
+            Ok(raw_reply) => {
+                if let Err(e) = deliver(&raw_reply) {
+                    if let Ok(db) = home_bg.open_db() {
+                        let _ = db.append_audit_event(
+                            "channel",
+                            "reply_error",
+                            Some(&ch_bg.bot_slug),
+                            ch_bg.room_id.as_deref(),
+                            json!({
+                                "channel": ch_bg.name,
+                                "kind": "discord",
+                                "interaction_id": interaction_id_bg,
+                                "error": redact_secrets(&e.to_string()).text,
+                            }),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                // Release dedupe claim so Discord retries can recover, and delete deferred placeholder.
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.delete_channel_events(&ch_bg.name, &claimed_keys_bg);
+                    let _ = db.append_audit_event(
+                        "channel",
+                        "ingress_error",
+                        Some(&ch_bg.bot_slug),
+                        ch_bg.room_id.as_deref(),
+                        json!({
+                            "channel": ch_bg.name,
+                            "kind": "discord",
+                            "interaction_id": interaction_id_bg,
+                            "error": redact_secrets(&e.to_string()).text,
+                        }),
+                    );
+                }
+                let _ = deliver("");
+            }
+        }
+    }));
+
+    if submit_res.is_err() {
+        let _ = db.delete_channel_events(&channel.name, &claimed_keys);
+        return write_http_json_and_close(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({ "error": "channel_worker_queue_full" }),
+            Some(("Retry-After", "5")),
+            false,
+        );
+    }
+
+    // Immediate type 5 DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE satisfies Discord's 3-second deadline.
+    write_http_json_and_close(stream, 200, "OK", &json!({ "type": 5 }), None, false)
 }
 
 fn extract_discord_command_prompt(cmd_name: &str, data: &Value) -> String {
@@ -1378,6 +1913,32 @@ fn write_http_json(
     stream.flush()
 }
 
+fn write_http_json_and_close(
+    stream: &TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    extra_header: Option<(&str, &str)>,
+    drain_unread: bool,
+) -> Result<(), std::io::Error> {
+    write_http_json(stream, status, reason, payload, extra_header)?;
+    let _ = stream.shutdown(Shutdown::Write);
+    if drain_unread {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut drained = 0usize;
+        let mut buf = [0u8; 4096];
+        let mut reader = stream;
+        while drained < DRAIN_REJECT_MAX_BYTES {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => drained += n,
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1421,7 +1982,7 @@ mod tests {
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
-            let _ = serve_with_listener(home, listener, token, 2, Some(5));
+            let _ = serve_with_listener(home, listener, token, 2, Some(6));
         });
 
         let r1 = send_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1433,23 +1994,130 @@ mod tests {
         );
         assert!(r2.starts_with("HTTP/1.1 403 Forbidden"));
 
+        // Charges unauth bucket (1/2), does not consume verified bucket.
         let r3 = send_raw(addr, "GET /v1/bots HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r3.starts_with("HTTP/1.1 401 Unauthorized"));
 
+        // Charges verified bucket (1/2).
         let r4 = send_raw(
             addr,
             "GET /v1/policy HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
         );
         assert!(r4.starts_with("HTTP/1.1 200 OK"));
 
+        // Charges verified bucket (2/2).
         let r5 = send_raw(
             addr,
             "GET /v1/bots HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
         );
-        assert!(r5.starts_with("HTTP/1.1 429 Too Many Requests"));
+        assert!(r5.starts_with("HTTP/1.1 200 OK"));
+
+        // Exceeds verified bucket (3/2) -> 429.
+        let r6 = send_raw(
+            addr,
+            "GET /v1/bots HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
+        );
+        assert!(r6.starts_with("HTTP/1.1 429 Too Many Requests"));
 
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedHttp {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    struct MockHttpServer {
+        url: String,
+        hits: Arc<Mutex<Vec<CapturedHttp>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn spawn(reply_body: &'static str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hits_c = Arc::clone(&hits);
+            let stop_c = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("").to_string();
+                            let path = parts.next().unwrap_or("").to_string();
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line.trim().is_empty()
+                                {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            let mut body = vec![0u8; content_len];
+                            if content_len > 0 {
+                                let _ = reader.read_exact(&mut body);
+                            }
+                            hits_c.lock().unwrap().push(CapturedHttp {
+                                method,
+                                path,
+                                body: String::from_utf8_lossy(&body).to_string(),
+                            });
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                reply_body.len(),
+                                reply_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("http://{addr}"),
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn take_hits(&self) -> Vec<CapturedHttp> {
+            self.hits.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     #[test]
@@ -1625,8 +2293,8 @@ mod tests {
         );
         assert!(r6.contains("user_not_allowed"));
 
-        // 7. Valid app_mention processed
-        let ok_ev = r#"{"type":"event_callback","event_id":"EvOk1","event":{"type":"app_mention","channel":"C111111","user":"U111111","text":"<@UBOT> status"}}"#;
+        // 7. Valid app_mention immediately ACKed (async background execution)
+        let ok_ev = r#"{"type":"event_callback","event_id":"EvOk1","event":{"type":"app_mention","channel":"C111111","user":"U111111","ts":"1700000001.000100","text":"<@UBOT> status"}}"#;
         let ok_sig = compute_slack_signature(secret, &ts_now, ok_ev.as_bytes());
         let r7 = send_post_with_headers(
             addr,
@@ -1638,7 +2306,7 @@ mod tests {
             ok_ev,
         );
         assert!(r7.starts_with("HTTP/1.1 200 OK"));
-        assert!(r7.contains("dry-run:sbot"));
+        assert!(r7.contains(r#""accepted":true"#), "got: {r7}");
 
         // 8. Duplicate event_id deduplicated
         let r8 = send_post_with_headers(
@@ -1768,7 +2436,7 @@ mod tests {
         );
         assert!(rb.starts_with("HTTP/1.1 200 OK"));
         assert!(rb.contains(r#""channel":"b-slack""#), "got: {rb}");
-        assert!(rb.contains("dry-run:beta"), "got: {rb}");
+        assert!(rb.contains(r#""accepted":true"#), "got: {rb}");
 
         // Missing event_id rejected 400
         let body_noid = r#"{"type":"event_callback","event":{"type":"app_mention","channel":"C222222","user":"U222","text":"<@UB> hi"}}"#;
@@ -1843,6 +2511,7 @@ mod tests {
         })
         .unwrap();
 
+        let mock_discord = MockHttpServer::spawn(r#"{"id":"90001"}"#);
         let cfg = ServeConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -1851,8 +2520,12 @@ mod tests {
             allow_non_loopback: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            discord_api_base: Some(mock_discord.url.clone()),
+            ..Default::default()
+        };
         let handle = thread::spawn(move || {
-            let _ = serve_with_listener(home, listener, token, 100, Some(6));
+            let _ = serve_with_runtime(home, listener, token, 100, Some(6), runtime);
         });
 
         let sign = |ts: &str, body: &str| {
@@ -1891,9 +2564,10 @@ mod tests {
         assert!(r2.starts_with("HTTP/1.1 200 OK"));
         assert!(r2.contains(r#"{"type":1}"#));
 
-        // 3. Valid APPLICATION_COMMAND returns type 4 with allowed_mentions: { parse: [] }
-        let cmd_body = r#"{"id":"int-1","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":false}},"data":{"name":"ask","options":[{"name":"prompt","value":"hello"}]}}"#;
+        // 3. Valid APPLICATION_COMMAND immediately returns type 5 deferred ACK and delivers PATCH in background
+        let cmd_body = r#"{"id":"int-1","application_id":"111222333444","token":"tok_valid.abc-123","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":false}},"data":{"name":"ask","options":[{"name":"prompt","value":"hello"}]}}"#;
         let cmd_sig = sign(&ts_now, cmd_body);
+        let start = Instant::now();
         let r3 = send_post_with_headers(
             addr,
             "/v1/channels/discord/interactions",
@@ -1903,10 +2577,9 @@ mod tests {
             ],
             cmd_body,
         );
+        assert!(start.elapsed() < Duration::from_millis(500));
         assert!(r3.starts_with("HTTP/1.1 200 OK"));
-        assert!(r3.contains(r#""type":4"#));
-        assert!(r3.contains(r#""allowed_mentions":{"parse":[]}"#));
-        assert!(r3.contains("dry-run:dbot"));
+        assert!(r3.contains(r#"{"type":5}"#), "got: {r3}");
 
         // 4. Duplicate interaction.id deduplicated
         let r4 = send_post_with_headers(
@@ -1921,7 +2594,7 @@ mod tests {
         assert!(r4.contains("\"duplicate\":true"));
 
         // 5. Bot author ignored
-        let bot_body = r#"{"id":"int-bot","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":true}},"data":{"name":"ask"}}"#;
+        let bot_body = r#"{"id":"int-bot","application_id":"111222333444","token":"tok_valid.abc-123","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":true}},"data":{"name":"ask"}}"#;
         let bot_sig = sign(&ts_now, bot_body);
         let r5 = send_post_with_headers(
             addr,
@@ -1937,11 +2610,742 @@ mod tests {
         // 6. Oversized body (> 262144 bytes) rejected 413
         let r6 = send_raw(
             addr,
-            "POST /v1/channels/discord/interactions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 300000\r\n\r\n",
+            "POST /v1/channels/discord/interactions HTTP/1.1\r\nHost: localhost\r\nX-Signature-Timestamp: 1\r\nX-Signature-Ed25519: 00\r\nContent-Length: 300000\r\n\r\n",
         );
-        assert!(r6.starts_with("HTTP/1.1 413"));
+        assert!(r6.starts_with("HTTP/1.1 413"), "got: {r6}");
 
         handle.join().unwrap();
+        let hits = mock_discord.take_hits();
+        assert_eq!(hits.len(), 1, "expected 1 deferred PATCH, got {hits:?}");
+        assert_eq!(hits[0].method, "PATCH");
+        assert_eq!(
+            hits[0].path,
+            "/webhooks/111222333444/tok_valid.abc-123/messages/@original"
+        );
+        assert!(hits[0].body.contains(r#""allowed_mentions":{"parse":[]}"#));
+        assert!(hits[0].body.contains("dry-run:dbot"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_room_events_succeed_without_busy_lease_loss_and_release_failed_events() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::{compute_slack_signature, hex_encode};
+        use jeo_bot_types::{AccessMode, HandoffStatus};
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-conc-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "rbot".into(),
+            slug: Some("rbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let room = orch
+            .room_create("ops-room", &["rbot".into()], 2, 6)
+            .unwrap();
+
+        let slack_secret_env = "TEST_ORCH_R2M1_SLACK_SECRET";
+        let slack_token_env = "TEST_ORCH_R2M1_SLACK_TOKEN";
+        let slack_secret = "r2m1-slack-secret-0123456789";
+        std::env::set_var(slack_secret_env, slack_secret);
+        std::env::set_var(slack_token_env, "xoxb-test-token-r2m1");
+
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let pk_hex = hex_encode(sk.verifying_key().as_bytes());
+        let pk_env = "TEST_ORCH_R2M1_DISCORD_PK";
+        std::env::set_var(pk_env, &pk_hex);
+
+        orch.channel_add(AddChannelParams {
+            name: "slack-room".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "rbot".into(),
+            room_id: Some(room.id.clone()),
+            webhook_env: None,
+            token_env: Some(slack_token_env.into()),
+            signing_secret_env: Some(slack_secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C555555".into()),
+            allowed_channels: vec!["C555555".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "disc-room".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "rbot".into(),
+            room_id: Some(room.id.clone()),
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("555666777".into()),
+            allowed_channels: vec!["555666777".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let mock_slack = MockHttpServer::spawn(r#"{"ok":true,"ts":"1700000100.0001"}"#);
+        let mock_discord = MockHttpServer::spawn(r#"{"id":"99001"}"#);
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            discord_api_base: Some(mock_discord.url.clone()),
+            slack_api_base: Some(mock_slack.url.clone()),
+            ..Default::default()
+        };
+        let home_srv = home.clone();
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(home_srv, listener, token, 100, Some(6), runtime);
+        });
+
+        let ts_now = unix_now_secs().to_string();
+        let mut clients = Vec::new();
+        for i in 0..3 {
+            let body = format!(
+                r#"{{"type":"event_callback","event_id":"EvConc{i}","event":{{"type":"message","channel":"C555555","user":"U1","ts":"170000001{i}.000100","text":"slack ping {i}"}}}}"#
+            );
+            let sig = compute_slack_signature(slack_secret, &ts_now, body.as_bytes());
+            let ts_c = ts_now.clone();
+            clients.push(thread::spawn(move || {
+                send_post_with_headers(
+                    addr,
+                    "/v1/channels/slack/events",
+                    &[
+                        ("X-Slack-Request-Timestamp", &ts_c),
+                        ("X-Slack-Signature", &sig),
+                    ],
+                    &body,
+                )
+            }));
+        }
+        for i in 0..3 {
+            let body = format!(
+                r#"{{"id":"int-conc-{i}","application_id":"222333444555","token":"tok_conc_{i}","type":2,"channel_id":"555666777","member":{{"user":{{"id":"U2","bot":false}}}},"data":{{"name":"ask","options":[{{"name":"prompt","value":"discord ping {i}"}}]}}}}"#
+            );
+            let mut msg = Vec::new();
+            msg.extend_from_slice(ts_now.as_bytes());
+            msg.extend_from_slice(body.as_bytes());
+            let sig = hex_encode(&sk.sign(&msg).to_bytes());
+            let ts_c = ts_now.clone();
+            clients.push(thread::spawn(move || {
+                send_post_with_headers(
+                    addr,
+                    "/v1/channels/discord/interactions",
+                    &[
+                        ("X-Signature-Timestamp", &ts_c),
+                        ("X-Signature-Ed25519", &sig),
+                    ],
+                    &body,
+                )
+            }));
+        }
+        for c in clients {
+            let resp = c.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected: {resp}");
+        }
+        server.join().unwrap();
+
+        assert_eq!(
+            mock_slack.take_hits().len(),
+            3,
+            "all 3 concurrent Slack room events must deliver"
+        );
+        assert_eq!(
+            mock_discord.take_hits().len(),
+            3,
+            "all 3 concurrent Discord room events must deliver"
+        );
+        let db = home.open_db().unwrap();
+        let handoffs = db.room_handoffs(&room.id).unwrap();
+        assert_eq!(handoffs.len(), 6);
+        assert!(
+            handoffs.iter().all(|h| h.status != HandoffStatus::DeadMail),
+            "found dead-mail handoff: {handoffs:?}"
+        );
+
+        // Verify failed background turn releases channel_events so a retry succeeds after recovery.
+        let mut paused_bot = home.load_bot("rbot").unwrap();
+        paused_bot.paused = true;
+        home.save_bot(&paused_bot).unwrap();
+        let mock_slack2 = MockHttpServer::spawn(r#"{"ok":true,"ts":"1700000200.0001"}"#);
+        let (listener2, addr2, token2) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime2 = RuntimeIngressConfig {
+            slack_api_base: Some(mock_slack2.url.clone()),
+            ..Default::default()
+        };
+        let home_srv2 = home.clone();
+        let server2 = thread::spawn(move || {
+            let _ = serve_with_runtime(home_srv2, listener2, token2, 100, Some(1), runtime2);
+        });
+        let retry_ev = r#"{"type":"event_callback","event_id":"EvRetry1","event":{"type":"message","channel":"C555555","user":"U1","ts":"1700000099.000100","text":"retry me"}}"#;
+        let retry_sig = compute_slack_signature(slack_secret, &ts_now, retry_ev.as_bytes());
+        let first = send_post_with_headers(
+            addr2,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &retry_sig),
+            ],
+            retry_ev,
+        );
+        assert!(first.contains(r#""accepted":true"#));
+        server2.join().unwrap();
+        assert!(
+            !db.has_channel_event("slack-room", "EvRetry1").unwrap(),
+            "failed event must be released for retry"
+        );
+
+        paused_bot.paused = false;
+        home.save_bot(&paused_bot).unwrap();
+        let (listener3, addr3, token3) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime3 = RuntimeIngressConfig {
+            slack_api_base: Some(mock_slack2.url.clone()),
+            ..Default::default()
+        };
+        let home_srv3 = home.clone();
+        let server3 = thread::spawn(move || {
+            let _ = serve_with_runtime(home_srv3, listener3, token3, 100, Some(1), runtime3);
+        });
+        let second = send_post_with_headers(
+            addr3,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &retry_sig),
+            ],
+            retry_ev,
+        );
+        assert!(second.contains(r#""accepted":true"#), "got: {second}");
+        assert!(!second.contains(r#""duplicate":true"#), "got: {second}");
+        server3.join().unwrap();
+        assert_eq!(mock_slack2.take_hits().len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discord_deferred_interaction_overflows_deletes_quiet_and_validates_fields() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::hex_encode;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-def-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        for slug in ["longbot", "quietbot"] {
+            orch.create_bot(CreateBotParams {
+                name: slug.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: Some("mock".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+        let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let pk_env = "TEST_ORCH_R2M2_DISCORD_PK";
+        std::env::set_var(pk_env, hex_encode(sk.verifying_key().as_bytes()));
+        orch.channel_add(AddChannelParams {
+            name: "disc-long".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "longbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("100001".into()),
+            allowed_channels: vec!["100001".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "disc-quiet".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "quietbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("100002".into()),
+            allowed_channels: vec!["100002".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let mock_discord = MockHttpServer::spawn(r#"{"id":"99100"}"#);
+        let mut mock_replies = BTreeMap::new();
+        mock_replies.insert("longbot".to_string(), "한".repeat(2500));
+        mock_replies.insert("quietbot".to_string(), "NO_REPLY".to_string());
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            discord_api_base: Some(mock_discord.url.clone()),
+            mock_replies,
+            ..Default::default()
+        };
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(4), runtime);
+        });
+
+        let sign = |ts: &str, body: &str| {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(ts.as_bytes());
+            msg.extend_from_slice(body.as_bytes());
+            hex_encode(&sk.sign(&msg).to_bytes())
+        };
+        let ts_now = unix_now_secs().to_string();
+
+        // Bad application_id -> 400
+        let bad_app = r#"{"id":"d1","application_id":"not-digits","token":"oktok","type":2,"channel_id":"100001","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let r_bad_app = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, bad_app)),
+            ],
+            bad_app,
+        );
+        assert!(r_bad_app.starts_with("HTTP/1.1 400"), "got: {r_bad_app}");
+
+        // Bad token -> 400
+        let bad_tok = r#"{"id":"d2","application_id":"12345","token":"../evil","type":2,"channel_id":"100001","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let r_bad_tok = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, bad_tok)),
+            ],
+            bad_tok,
+        );
+        assert!(r_bad_tok.starts_with("HTTP/1.1 400"), "got: {r_bad_tok}");
+
+        // Overflow (> 2000 chars) -> PATCH @original + POST followup
+        let long_req = r#"{"id":"d3","application_id":"12345","token":"tok_long","type":2,"channel_id":"100001","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let t0 = Instant::now();
+        let r_long = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, long_req)),
+            ],
+            long_req,
+        );
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(r_long.contains(r#"{"type":5}"#));
+
+        // NO_REPLY -> DELETE @original (R2-L4)
+        let quiet_req = r#"{"id":"d4","application_id":"12345","token":"tok_quiet","type":2,"channel_id":"100002","user":{"id":"u1"},"data":{"name":"ask"}}"#;
+        let r_quiet = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &sign(&ts_now, quiet_req)),
+            ],
+            quiet_req,
+        );
+        assert!(r_quiet.contains(r#"{"type":5}"#));
+
+        server.join().unwrap();
+        let hits = mock_discord.take_hits();
+        assert!(
+            hits.iter()
+                .any(|h| h.method == "PATCH"
+                    && h.path == "/webhooks/12345/tok_long/messages/@original"),
+            "missing PATCH: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.method == "POST" && h.path == "/webhooks/12345/tok_long"),
+            "missing overflow POST: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.method == "DELETE"
+                && h.path == "/webhooks/12345/tok_quiet/messages/@original"),
+            "missing quiet DELETE: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| !h.body.contains("NO_REPLY")),
+            "must never emit literal NO_REPLY: {hits:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rate_limit_isolates_unauth_flood_and_total_deadline_cuts_slow_trickle() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-rl-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "rlbot".into(),
+            slug: Some("rlbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let secret_env = "TEST_ORCH_R2M3_SLACK_SECRET";
+        let secret = "r2m3-slack-secret-0123456789";
+        std::env::set_var(secret_env, secret);
+        orch.channel_add(AddChannelParams {
+            name: "rl-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "rlbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C777777".into()),
+            allowed_channels: vec!["C777777".into()],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 5,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            read_deadline: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 5, Some(72), runtime);
+        });
+
+        // 70 unsigned requests exhaust unauth bucket.
+        let mut saw_429 = false;
+        for _ in 0..70 {
+            let r = send_post_with_headers(addr, "/v1/channels/slack/events", &[], "{}");
+            if r.starts_with("HTTP/1.1 429") {
+                saw_429 = true;
+            }
+        }
+        assert!(saw_429, "unsigned flood must hit unauth 429");
+
+        // Valid signed Slack webhook still succeeds (isolated verified bucket).
+        let ts_now = unix_now_secs().to_string();
+        let chal = r#"{"type":"url_verification","challenge":"still-alive"}"#;
+        let sig = compute_slack_signature(secret, &ts_now, chal.as_bytes());
+        let ok = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &sig),
+            ],
+            chal,
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "got: {ok}");
+        assert!(ok.contains("still-alive"));
+
+        // Slow-trickle connection sending 1 byte every 60ms is cut off with 408 by total 300ms deadline.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let slow_hdr = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+        let _ = slow.write_all(slow_hdr);
+        let t_start = Instant::now();
+        for _ in 0..15 {
+            if slow.write_all(b"a").is_err() {
+                break;
+            }
+            let _ = slow.flush();
+            thread::sleep(Duration::from_millis(60));
+        }
+        let mut slow_resp = String::new();
+        let _ = slow.read_to_string(&mut slow_resp);
+        assert!(
+            slow_resp.starts_with("HTTP/1.1 408"),
+            "expected 408 timeout, got: {slow_resp}"
+        );
+        assert!(
+            t_start.elapsed() < Duration::from_secs(2),
+            "total deadline took too long: {:?}",
+            t_start.elapsed()
+        );
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn channel_id_restriction_dual_dedupe_live_provider_guard_and_clean_413() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-l5678-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "mbot".into(),
+            slug: Some("mbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "noprovider".into(),
+            slug: Some("noprovider".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let secret_env = "TEST_ORCH_R2L5678_SECRET";
+        let token_env = "TEST_ORCH_R2L5678_TOKEN";
+        let secret = "r2l5678-slack-secret-012345";
+        std::env::set_var(secret_env, secret);
+        std::env::set_var(token_env, "xoxb-test-token-r2l6");
+
+        // R2-L5: channel_id without allowed_channels must NOT accept unmapped channels.
+        orch.channel_add(AddChannelParams {
+            name: "ch-c1".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "mbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some(token_env.into()),
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C101010".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        // R2-L7: live bot with no provider configured fails closed with 503.
+        orch.channel_add(AddChannelParams {
+            name: "ch-np".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "noprovider".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C202020".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let mock_slack = MockHttpServer::spawn(r#"{"ok":true,"ts":"1700000300.0001"}"#);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            slack_api_base: Some(mock_slack.url.clone()),
+            has_provider_env_override: Some(false),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(14), runtime);
+        });
+
+        let ts_now = unix_now_secs().to_string();
+
+        // 1. R2-L5: unmapped channel C999999 ignored fail-closed.
+        let unmapped = r#"{"type":"event_callback","event_id":"EvUnmap","event":{"type":"message","channel":"C999999","user":"U1","ts":"1700000500.0001","text":"hi"}}"#;
+        let r_unmap = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                (
+                    "X-Slack-Signature",
+                    &compute_slack_signature(secret, &ts_now, unmapped.as_bytes()),
+                ),
+            ],
+            unmapped,
+        );
+        assert!(r_unmap.contains("channel_not_allowed"), "got: {r_unmap}");
+
+        // 2 & 3. R2-L6: app_mention + message with distinct event_ids and same (channel, ts) run once.
+        let ev_mention = r#"{"type":"event_callback","event_id":"EvDualA","event":{"type":"app_mention","channel":"C101010","user":"U1","ts":"1700000600.0001","text":"<@UB> once"}}"#;
+        let r_dual_a = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                (
+                    "X-Slack-Signature",
+                    &compute_slack_signature(secret, &ts_now, ev_mention.as_bytes()),
+                ),
+            ],
+            ev_mention,
+        );
+        assert!(r_dual_a.contains(r#""accepted":true"#), "got: {r_dual_a}");
+
+        let ev_msg = r#"{"type":"event_callback","event_id":"EvDualB","event":{"type":"message","channel":"C101010","user":"U1","ts":"1700000600.0001","text":"<@UB> once"}}"#;
+        let r_dual_b = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                (
+                    "X-Slack-Signature",
+                    &compute_slack_signature(secret, &ts_now, ev_msg.as_bytes()),
+                ),
+            ],
+            ev_msg,
+        );
+        assert!(r_dual_b.contains(r#""duplicate":true"#), "got: {r_dual_b}");
+
+        // 4. R2-L7: unconfigured provider fails closed with 503.
+        let ev_np = r#"{"type":"event_callback","event_id":"EvNoProv","event":{"type":"message","channel":"C202020","user":"U1","ts":"1700000700.0001","text":"hi"}}"#;
+        let r_np = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                (
+                    "X-Slack-Signature",
+                    &compute_slack_signature(secret, &ts_now, ev_np.as_bytes()),
+                ),
+            ],
+            ev_np,
+        );
+        assert!(r_np.starts_with("HTTP/1.1 503"), "got: {r_np}");
+        assert!(r_np.contains("no_provider_configured"), "got: {r_np}");
+
+        // 5..14. R2-L8: 10 consecutive full 300 KiB POSTs cleanly return 413 without TCP RST.
+        let big_body = "x".repeat(300_000);
+        for i in 0..10 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let hdr = format!(
+                "POST /v1/channels/discord/interactions HTTP/1.1\r\nHost: localhost\r\nX-Signature-Timestamp: 1\r\nX-Signature-Ed25519: 00\r\nContent-Length: {}\r\n\r\n",
+                big_body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(big_body.as_bytes());
+            let mut out = String::new();
+            s.read_to_string(&mut out)
+                .unwrap_or_else(|e| panic!("iter {i} read failed: {e}"));
+            assert!(out.starts_with("HTTP/1.1 413"), "iter {i} got: {out}");
+        }
+
+        server.join().unwrap();
+        assert_eq!(
+            mock_slack.take_hits().len(),
+            1,
+            "dual dedupe must only deliver 1 Slack reply"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

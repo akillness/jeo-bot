@@ -2,20 +2,23 @@
 //! and shared dispatch helpers for signed HTTP ingress and scheduled rules.
 
 use crate::{AskOptions, BotOrchestrator, BotsError};
+use jeo_bot_ai::{AiError, AiRouter};
 use jeo_bot_policy::{
     discord_message_payload, is_quiet_reply, prepare_outbound_chunks, redact_secrets,
     slack_message_payload, validate_channel_id, validate_channel_name, validate_cursor_or_ts,
-    validate_discord_api_url, validate_discord_webhook_url, validate_env_var_name,
-    validate_slack_api_url, validate_slack_webhook_url, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    validate_discord_api_url, validate_discord_application_id, validate_discord_interaction_token,
+    validate_discord_webhook_url, validate_env_var_name, validate_slack_api_url,
+    validate_slack_webhook_url, CHANNEL_POLL_MIN_INTERVAL_SECS,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-loopback"))]
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::{now_iso, CHANNEL_EVENTS_MAX_PER_CHANNEL};
 use jeo_bot_types::{
     ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport, ChannelSendResult,
-    ChannelSummary,
+    ChannelSummary, HandoffStatus,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
@@ -61,10 +64,10 @@ impl Default for ChannelListenOptions {
 }
 
 #[derive(Clone)]
-pub(crate) struct ChannelTransport {
+pub struct ChannelTransport {
     discord_api_base: String,
     slack_api_base: String,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     allow_test_loopback: bool,
     agent: ureq::Agent,
 }
@@ -78,14 +81,14 @@ impl ChannelTransport {
         Self {
             discord_api_base: DISCORD_API_BASE.to_string(),
             slack_api_base: SLACK_API_BASE.to_string(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-loopback"))]
             allow_test_loopback: false,
             agent,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .redirects(0)
@@ -99,7 +102,7 @@ impl ChannelTransport {
     }
 
     fn verify_webhook_url(&self, kind: ChannelKind, url: &str) -> Result<(), BotsError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-loopback"))]
         if self.allow_test_loopback {
             if let Some((scheme, host, _)) = parse_http_url_host(url) {
                 if scheme == "http" && is_exact_loopback_host(&host) {
@@ -118,7 +121,7 @@ impl ChannelTransport {
     }
 
     fn verify_api_url(&self, kind: ChannelKind, url: &str) -> Result<(), BotsError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-loopback"))]
         if self.allow_test_loopback {
             if let Some((scheme, host, _)) = parse_http_url_host(url) {
                 if scheme == "http" && is_exact_loopback_host(&host) {
@@ -143,13 +146,81 @@ impl ChannelTransport {
         secret_to_scrub: Option<&str>,
         payload: &Value,
     ) -> Result<String, BotsError> {
+        self.send_json_with_retry("POST", url, auth_header, secret_to_scrub, payload)
+    }
+
+    fn patch_json_with_retry(
+        &self,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+        payload: &Value,
+    ) -> Result<String, BotsError> {
+        self.send_json_with_retry("PATCH", url, auth_header, secret_to_scrub, payload)
+    }
+
+    fn send_json_with_retry(
+        &self,
+        method: &str,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+        payload: &Value,
+    ) -> Result<String, BotsError> {
         let mut attempts = 0usize;
         loop {
-            let mut req = self.agent.post(url).set("content-type", "application/json");
+            let mut req = self
+                .agent
+                .request(method, url)
+                .set("content-type", "application/json");
             if let Some(auth) = auth_header {
                 req = req.set("authorization", auth);
             }
             match req.send_json(payload.clone()) {
+                Ok(resp) => {
+                    return resp.into_string().map_err(|e| {
+                        BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
+                    });
+                }
+                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
+                    attempts += 1;
+                    let header_wait = resp.header("retry-after").map(str::to_string);
+                    let body = resp.into_string().unwrap_or_default();
+                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
+                    if wait > 0 {
+                        std::thread::sleep(Duration::from_secs(wait));
+                    }
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    return Err(BotsError::Channel(scrub_err(
+                        &format!("HTTP {code}: {body}"),
+                        secret_to_scrub,
+                    )));
+                }
+                Err(e) => {
+                    return Err(BotsError::Channel(scrub_err(
+                        &e.to_string(),
+                        secret_to_scrub,
+                    )));
+                }
+            }
+        }
+    }
+
+    fn delete_with_retry(
+        &self,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+    ) -> Result<String, BotsError> {
+        let mut attempts = 0usize;
+        loop {
+            let mut req = self.agent.delete(url);
+            if let Some(auth) = auth_header {
+                req = req.set("authorization", auth);
+            }
+            match req.call() {
                 Ok(resp) => {
                     return resp.into_string().map_err(|e| {
                         BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
@@ -322,6 +393,31 @@ pub fn dispatch_channel_prompt(
             format!("@{} {prompt}", channel.bot_slug)
         };
         let out = orch.room_post(room_id, sender, &routed_prompt, ask_opts)?;
+        // Propagate dead-mail handoff failures rather than disguising them as quiet replies.
+        let primary_dead = out
+            .handoffs
+            .iter()
+            .find(|h| h.to_bot == channel.bot_slug && h.status == HandoffStatus::DeadMail);
+        if let Some(failed) = primary_dead {
+            let reason = failed.error.as_deref().unwrap_or("room_handoff_failed");
+            return Err(BotsError::Channel(format!(
+                "room handoff to '{}' failed: {reason}",
+                failed.to_bot
+            )));
+        }
+        if out.bot_messages.is_empty() {
+            if let Some(failed) = out
+                .handoffs
+                .iter()
+                .find(|h| h.status == HandoffStatus::DeadMail)
+            {
+                let reason = failed.error.as_deref().unwrap_or("room_handoff_failed");
+                return Err(BotsError::Channel(format!(
+                    "room handoff to '{}' failed: {reason}",
+                    failed.to_bot
+                )));
+            }
+        }
         let reply = out
             .bot_messages
             .iter()
@@ -333,6 +429,10 @@ pub fn dispatch_channel_prompt(
         let resp = orch.ask(&channel.bot_slug, prompt, ask_opts)?;
         Ok(resp.text)
     }
+}
+
+pub fn has_any_provider_env() -> bool {
+    AiRouter::has_any_provider_env()
 }
 
 pub(crate) fn dispatch_pinned_webhook_url(
@@ -823,6 +923,18 @@ impl BotOrchestrator {
         Ok(res)
     }
 
+    pub fn validate_channel_live_provider(
+        &self,
+        channel: &ChannelConfig,
+        has_provider_env: bool,
+    ) -> Result<(), BotsError> {
+        let bot = self.home.load_bot(&channel.bot_slug)?;
+        if bot.provider.is_none() && !has_provider_env {
+            return Err(BotsError::Ai(AiError::NoProviderConfigured(bot.slug)));
+        }
+        Ok(())
+    }
+
     pub fn send_slack_reply_to_target(
         &self,
         channel: &ChannelConfig,
@@ -840,6 +952,137 @@ impl BotOrchestrator {
             dry_run,
             &transport,
         )
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn send_slack_reply_to_target_with_base(
+        &self,
+        slack_api_base: &str,
+        channel: &ChannelConfig,
+        target_channel_id: &str,
+        message: &str,
+        thread_ts: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let transport = ChannelTransport::for_test(
+            "http://127.0.0.1:1".to_string(),
+            slack_api_base.to_string(),
+        );
+        send_slack_with_transport(
+            channel,
+            Some(target_channel_id),
+            message,
+            thread_ts,
+            dry_run,
+            &transport,
+        )
+    }
+
+    pub fn deliver_discord_interaction_reply(
+        &self,
+        application_id: &str,
+        interaction_token: &str,
+        raw_reply: &str,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let transport = ChannelTransport::production();
+        self.deliver_discord_interaction_reply_with_transport(
+            application_id,
+            interaction_token,
+            raw_reply,
+            &transport,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn deliver_discord_interaction_reply_with_base(
+        &self,
+        discord_api_base: &str,
+        application_id: &str,
+        interaction_token: &str,
+        raw_reply: &str,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let transport = ChannelTransport::for_test(
+            discord_api_base.to_string(),
+            "http://127.0.0.1:1".to_string(),
+        );
+        self.deliver_discord_interaction_reply_with_transport(
+            application_id,
+            interaction_token,
+            raw_reply,
+            &transport,
+        )
+    }
+
+    fn deliver_discord_interaction_reply_with_transport(
+        &self,
+        application_id: &str,
+        interaction_token: &str,
+        raw_reply: &str,
+        transport: &ChannelTransport,
+    ) -> Result<ChannelSendResult, BotsError> {
+        validate_discord_application_id(application_id)?;
+        validate_discord_interaction_token(interaction_token)?;
+        let base = transport.discord_api_base.trim_end_matches('/');
+        let original_url =
+            format!("{base}/webhooks/{application_id}/{interaction_token}/messages/@original");
+        transport.verify_api_url(ChannelKind::Discord, &original_url)?;
+
+        // Quiet reply (NO_REPLY or empty) deletes the deferred "Thinking..." placeholder.
+        if raw_reply.trim().is_empty() || is_quiet_reply(raw_reply) {
+            transport.delete_with_retry(&original_url, None, Some(interaction_token))?;
+            return Ok(ChannelSendResult {
+                channel: "discord-interaction".to_string(),
+                kind: ChannelKind::Discord,
+                dry_run: false,
+                transport: "discord_interaction_delete".to_string(),
+                chunks_sent: 0,
+                redacted_lines: 0,
+                scrubbed_urls: 0,
+                payloads: Vec::new(),
+                message_ids: Vec::new(),
+            });
+        }
+
+        let prepared = prepare_outbound_chunks(ChannelKind::Discord, raw_reply);
+        let followup_url = format!("{base}/webhooks/{application_id}/{interaction_token}");
+        transport.verify_api_url(ChannelKind::Discord, &followup_url)?;
+        let mut payloads = Vec::with_capacity(prepared.chunks.len());
+        let mut message_ids = Vec::new();
+        for (idx, chunk) in prepared.chunks.iter().enumerate() {
+            let payload = discord_message_payload(chunk, None);
+            let body = if idx == 0 {
+                transport.patch_json_with_retry(
+                    &original_url,
+                    None,
+                    Some(interaction_token),
+                    &payload,
+                )?
+            } else {
+                transport.post_json_with_retry(
+                    &followup_url,
+                    None,
+                    Some(interaction_token),
+                    &payload,
+                )?
+            };
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                if let Some(id) = val.get("id").and_then(Value::as_str) {
+                    message_ids.push(id.to_string());
+                }
+            }
+            payloads.push(payload);
+        }
+        Ok(ChannelSendResult {
+            channel: "discord-interaction".to_string(),
+            kind: ChannelKind::Discord,
+            dry_run: false,
+            transport: "discord_interaction_deferred".to_string(),
+            chunks_sent: payloads.len(),
+            redacted_lines: prepared.redacted_lines,
+            scrubbed_urls: prepared.scrubbed_urls,
+            payloads,
+            message_ids,
+        })
     }
 
     pub(crate) fn deliver_scheduled_channel(
@@ -914,6 +1157,7 @@ impl BotOrchestrator {
 
         let total_polls = if opts.once { Some(1) } else { opts.max_polls };
         let mut cursor = db.get_channel_cursor(&cfg.name)?;
+        let mut dry_run_seen = BTreeSet::<String>::new();
         let mut report = ChannelListenReport {
             channel: cfg.name.clone(),
             kind: cfg.kind,
@@ -924,35 +1168,46 @@ impl BotOrchestrator {
             replies_sent: 0,
             cursor: cursor.clone(),
             dry_run: opts.dry_run,
+            poll_errors: 0,
         };
 
         loop {
             report.polls += 1;
-            match cfg.kind {
-                ChannelKind::Discord => {
-                    self.poll_discord_once(
-                        &db,
-                        &cfg,
-                        channel_id,
-                        &token,
-                        &mut cursor,
-                        opts,
-                        transport,
-                        &mut report,
-                    )?;
+            let poll_res = match cfg.kind {
+                ChannelKind::Discord => self.poll_discord_once(
+                    &db,
+                    &cfg,
+                    channel_id,
+                    &token,
+                    &mut cursor,
+                    &mut dry_run_seen,
+                    opts,
+                    transport,
+                    &mut report,
+                ),
+                ChannelKind::Slack => self.poll_slack_once(
+                    &db,
+                    &cfg,
+                    channel_id,
+                    &token,
+                    &mut cursor,
+                    &mut dry_run_seen,
+                    opts,
+                    transport,
+                    &mut report,
+                ),
+            };
+            if let Err(err) = poll_res {
+                if opts.once {
+                    return Err(err);
                 }
-                ChannelKind::Slack => {
-                    self.poll_slack_once(
-                        &db,
-                        &cfg,
-                        channel_id,
-                        &token,
-                        &mut cursor,
-                        opts,
-                        transport,
-                        &mut report,
-                    )?;
-                }
+                report.poll_errors += 1;
+                eprintln!(
+                    "warning: channel '{}' poll #{} failed (retrying): {}",
+                    cfg.name,
+                    report.polls,
+                    redact_secrets(&err.to_string()).text
+                );
             }
             report.cursor = cursor.clone();
             if let Some(limit) = total_polls {
@@ -974,10 +1229,12 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
+        dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
         report: &mut ChannelListenReport,
     ) -> Result<(), BotsError> {
+        let seeding = cursor.is_none();
         let mut url = format!(
             "{}/channels/{}/messages?limit=20",
             transport.discord_api_base.trim_end_matches('/'),
@@ -998,6 +1255,33 @@ impl BotOrchestrator {
             (id.parse::<u128>().unwrap_or(0), id.to_string())
         });
 
+        // First poll with no saved cursor seeds cursor to the latest ID without replying to history.
+        if seeding {
+            let mut latest: Option<String> = None;
+            for msg in &items {
+                let Some(id) = msg
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if validate_cursor_or_ts(ChannelKind::Discord, id).is_err() {
+                    continue;
+                }
+                report.messages_seen += 1;
+                report.messages_skipped += 1;
+                latest = Some(id.to_string());
+            }
+            if let Some(seed_id) = latest {
+                if !opts.dry_run {
+                    db.set_channel_cursor(&cfg.name, &seed_id)?;
+                }
+                *cursor = Some(seed_id);
+            }
+            return Ok(());
+        }
+
         for msg in items {
             let Some(id) = msg
                 .get("id")
@@ -1016,12 +1300,20 @@ impl BotOrchestrator {
                 }
                 _ => id.to_string(),
             };
-            let is_new = db.record_event_and_advance_cursor(
-                &cfg.name,
-                id,
-                &monotonic_cursor,
-                CHANNEL_EVENTS_MAX_PER_CHANNEL,
-            )?;
+            let is_new = if opts.dry_run {
+                let already = db.has_channel_event(&cfg.name, id)? || dry_run_seen.contains(id);
+                if !already {
+                    dry_run_seen.insert(id.to_string());
+                }
+                !already
+            } else {
+                db.record_event_and_advance_cursor(
+                    &cfg.name,
+                    id,
+                    &monotonic_cursor,
+                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                )?
+            };
             *cursor = Some(monotonic_cursor);
             if !is_new {
                 report.messages_skipped += 1;
@@ -1080,10 +1372,12 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
+        dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
         report: &mut ChannelListenReport,
     ) -> Result<(), BotsError> {
+        let seeding = cursor.is_none();
         let mut url = format!(
             "{}/conversations.history?channel={}&limit=20&inclusive=false",
             transport.slack_api_base.trim_end_matches('/'),
@@ -1120,6 +1414,33 @@ impl BotOrchestrator {
             parse_slack_ts_key(ts)
         });
 
+        // First poll with no saved cursor seeds cursor to the latest ts without replying to history.
+        if seeding {
+            let mut latest: Option<String> = None;
+            for msg in &items {
+                let Some(ts) = msg
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if validate_cursor_or_ts(ChannelKind::Slack, ts).is_err() {
+                    continue;
+                }
+                report.messages_seen += 1;
+                report.messages_skipped += 1;
+                latest = Some(ts.to_string());
+            }
+            if let Some(seed_ts) = latest {
+                if !opts.dry_run {
+                    db.set_channel_cursor(&cfg.name, &seed_ts)?;
+                }
+                *cursor = Some(seed_ts);
+            }
+            return Ok(());
+        }
+
         for msg in items {
             let Some(ts) = msg
                 .get("ts")
@@ -1136,12 +1457,20 @@ impl BotOrchestrator {
                 Some(cur) if parse_slack_ts_key(cur) > parse_slack_ts_key(ts) => cur.to_string(),
                 _ => ts.to_string(),
             };
-            let is_new = db.record_event_and_advance_cursor(
-                &cfg.name,
-                ts,
-                &monotonic_cursor,
-                CHANNEL_EVENTS_MAX_PER_CHANNEL,
-            )?;
+            let is_new = if opts.dry_run {
+                let already = db.has_channel_event(&cfg.name, ts)? || dry_run_seen.contains(ts);
+                if !already {
+                    dry_run_seen.insert(ts.to_string());
+                }
+                !already
+            } else {
+                db.record_event_and_advance_cursor(
+                    &cfg.name,
+                    ts,
+                    &monotonic_cursor,
+                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                )?
+            };
             *cursor = Some(monotonic_cursor);
             if !is_new {
                 report.messages_skipped += 1;
@@ -1493,6 +1822,13 @@ mod tests {
         ])
         .to_string();
 
+        // Pre-seed cursor to 1000 so the poll processes new messages (> 1000) rather than seeding history.
+        orch.home
+            .open_db()
+            .unwrap()
+            .set_channel_cursor("disc-poll", "1000")
+            .unwrap();
+
         let (disc_url, disc_reqs, disc_handle) = spawn_mock_server(vec![
             (200, vec![], disc_msgs.clone()),
             (200, vec![], r#"{"id":"reply-1"}"#.into()),
@@ -1538,7 +1874,102 @@ mod tests {
         assert_eq!(r2.cursor.as_deref(), Some("1004"));
         assert!(disc_reqs.lock().unwrap()[2].target.contains("after=1004"));
 
-        // Slack poll test
+        // R2-L12: first poll with no saved cursor seeds cursor without replying; --dry-run never mutates DB
+        orch.channel_add(AddChannelParams {
+            name: "disc-seed".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DISC_POLL_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345679".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let (seed_url, _seed_reqs, seed_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                json!([
+                    { "id": "2001", "content": "historical 1", "author": { "id": "u1", "bot": false }, "mentions": [] },
+                    { "id": "2002", "content": "historical 2", "author": { "id": "u1", "bot": false }, "mentions": [] }
+                ])
+                .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                json!([
+                    { "id": "2003", "content": "dry run new", "author": { "id": "u1", "bot": false }, "mentions": [] }
+                ])
+                .to_string(),
+            ),
+            (500, vec![], r#"{"error":"transient"}"#.into()),
+            // Multi-poll retries after transient 500 error and succeeds on poll #2
+            (500, vec![], r#"{"error":"transient"}"#.into()),
+            (200, vec![], json!([]).to_string()),
+        ]);
+        let seed_transport = ChannelTransport::for_test(seed_url, "http://127.0.0.1:1".into());
+        let seed_r = orch
+            .channel_listen_with_transport("disc-seed", &opts, &seed_transport)
+            .unwrap();
+        assert_eq!(seed_r.messages_seen, 2);
+        assert_eq!(seed_r.messages_processed, 0);
+        assert_eq!(seed_r.replies_sent, 0);
+        assert_eq!(seed_r.cursor.as_deref(), Some("2002"));
+
+        // --dry-run must NOT advance cursor or record channel_events
+        let dry_r = orch
+            .channel_listen_with_transport(
+                "disc-seed",
+                &ChannelListenOptions {
+                    once: true,
+                    dry_run: true,
+                    ..opts.clone()
+                },
+                &seed_transport,
+            )
+            .unwrap();
+        assert_eq!(dry_r.messages_processed, 1);
+        assert_eq!(dry_r.replies_sent, 0);
+        let db = orch.home.open_db().unwrap();
+        assert_eq!(
+            db.get_channel_cursor("disc-seed").unwrap().as_deref(),
+            Some("2002")
+        );
+        assert!(!db.has_channel_event("disc-seed", "2003").unwrap());
+
+        // --once returns error on HTTP 500
+        assert!(orch
+            .channel_listen_with_transport("disc-seed", &opts, &seed_transport)
+            .is_err());
+
+        // Multi-poll loop retries transient error and records poll_errors
+        let retry_r = orch
+            .channel_listen_with_transport(
+                "disc-seed",
+                &ChannelListenOptions {
+                    once: false,
+                    interval_secs: 5,
+                    max_polls: Some(2),
+                    dry_run: true,
+                    ask_opts: AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                },
+                &seed_transport,
+            )
+            .unwrap();
+        seed_handle.join().unwrap();
+        assert_eq!(retry_r.polls, 2);
+        assert_eq!(retry_r.poll_errors, 1);
+
+        // Slack poll test (pre-seed cursor so history messages are processed)
         orch.channel_add(AddChannelParams {
             name: "slack-poll".into(),
             kind: ChannelKind::Slack,
@@ -1554,6 +1985,8 @@ mod tests {
             require_mention: true,
         })
         .unwrap();
+        db.set_channel_cursor("slack-poll", "1700000000.000000")
+            .unwrap();
         let slack_hist = json!({
             "ok": true,
             "messages": [

@@ -10,6 +10,10 @@ description = "Multi-bot orchestrator: ask, atomic WAL room handoffs, scheduler 
 [lints]
 workspace = true
 
+[features]
+default = []
+test-loopback = []
+
 [dependencies]
 chrono.workspace = true
 jeo-bot-agent.workspace = true

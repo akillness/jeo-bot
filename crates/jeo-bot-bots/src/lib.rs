@@ -104,6 +104,7 @@ pub struct AskOptions {
     pub claude_config_dir: Option<String>,
     pub timeout_secs: Option<u64>,
     pub skills_dirs: Vec<PathBuf>,
+    pub fail_on_unconfigured_provider: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +331,7 @@ impl BotOrchestrator {
             claude_config_dir: opts.claude_config_dir.clone(),
             workspace: Some(bot.workspace.clone()),
             timeout_secs: opts.timeout_secs,
+            fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
         };
         let mut resp = self.ai.complete(&req)?;
         resp.budget = Some(assembled.stats.clone());
@@ -407,7 +409,8 @@ impl BotOrchestrator {
             }
             let lease_key = format!("room-bot:{}:{}", room_id, handoff.to_bot);
             let mut acquired = false;
-            let lease_deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let lease_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut lease_attempt = 0u64;
             loop {
                 match db.try_acquire_lease(&lease_key, ROOM_LEASE_TTL_MS) {
                     Ok(true) => {
@@ -415,14 +418,23 @@ impl BotOrchestrator {
                         break;
                     }
                     Ok(false) => {
-                        if jeo_bot_store::StateDb::is_lease_held_in_proc(&lease_key)
+                        // Only bail immediately on true same-thread re-entrancy; other threads
+                        // in the same process (e.g. `jeo-bot serve`) wait with jittered backoff.
+                        if jeo_bot_store::StateDb::is_lease_held_by_current_thread(&lease_key)
                             || std::time::Instant::now() >= lease_deadline
                         {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(
-                            20 + (u64::from(std::process::id()) % 17),
-                        ));
+                        lease_attempt = lease_attempt.wrapping_add(1);
+                        let tid_hash = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            std::thread::current().id().hash(&mut h);
+                            lease_attempt.hash(&mut h);
+                            h.finish()
+                        };
+                        let jitter_ms = 15 + (tid_hash % 31);
+                        std::thread::sleep(Duration::from_millis(jitter_ms));
                     }
                     Err(e) => {
                         let _ = db.fail_handoff(&handoff.id, &e.to_string());
@@ -502,6 +514,8 @@ impl BotOrchestrator {
                                         claude_config_dir: opts.claude_config_dir.clone(),
                                         workspace: Some(bot.workspace.clone()),
                                         timeout_secs: opts.timeout_secs,
+                                        fail_on_unconfigured_provider: opts
+                                            .fail_on_unconfigured_provider,
                                     };
                                     self.ai
                                         .complete(&req)
@@ -613,20 +627,27 @@ impl BotOrchestrator {
                 DeliveryMode::Slack => ChannelKind::Slack,
                 _ => unreachable!(),
             };
-            if let Some(target) = delivery_target {
-                match db.get_channel(target) {
-                    Ok(ch) => {
-                        if ch.kind != expected_kind {
-                            return Err(BotsError::InvalidArg(format!(
-                                "channel '{target}' is kind '{}', expected '{}'",
-                                ch.kind.as_str(),
-                                expected_kind.as_str()
-                            )));
-                        }
+            let target = delivery_target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BotsError::InvalidArg(format!(
+                        "delivery mode '{}' requires --channel <name> or --webhook-env <ENV>",
+                        delivery_mode.as_str()
+                    ))
+                })?;
+            match db.get_channel(target) {
+                Ok(ch) => {
+                    if ch.kind != expected_kind {
+                        return Err(BotsError::InvalidArg(format!(
+                            "channel '{target}' is kind '{}', expected '{}'",
+                            ch.kind.as_str(),
+                            expected_kind.as_str()
+                        )));
                     }
-                    Err(_) => {
-                        validate_env_var_name("webhook_env", target)?;
-                    }
+                }
+                Err(_) => {
+                    validate_env_var_name("webhook_env", target)?;
                 }
             }
         }

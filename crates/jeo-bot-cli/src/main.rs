@@ -1605,6 +1605,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         claude_config_dir: flag_value(args, "--claude-config-dir"),
         timeout_secs,
         skills_dirs,
+        fail_on_unconfigured_provider: false,
     })
 }
 
