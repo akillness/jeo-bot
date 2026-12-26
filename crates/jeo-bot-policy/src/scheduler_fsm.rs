@@ -222,6 +222,7 @@ pub fn should_deliver(
         DeliveryMode::Silent => (false, "suppressed_silent"),
         DeliveryMode::Always => (true, "delivered"),
         DeliveryMode::Discord => (true, "delivered_discord"),
+        DeliveryMode::Slack => (true, "delivered_slack"),
         DeliveryMode::OnError => {
             if is_error {
                 (true, "delivered_error")

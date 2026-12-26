@@ -29,6 +29,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 getrandom = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 
 jeo-bot-types = { path = "crates/jeo-bot-types" }
 jeo-bot-policy = { path = "crates/jeo-bot-policy" }

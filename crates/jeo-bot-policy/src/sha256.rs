@@ -113,6 +113,29 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(data))
 }
@@ -129,6 +152,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     std::hint::black_box(diff) == 0
+}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    constant_time_eq(a, b)
 }
 
 #[cfg(test)]
@@ -148,18 +175,45 @@ mod tests {
     }
 
     #[test]
-    fn rfc4231_hmac_sha256_vector() {
-        let key = [0x0bu8; 20];
-        let mac = hmac_sha256(&key, b"Hi There");
+    fn rfc4231_hmac_sha256_vectors() {
+        // Test Case 1
+        let key1 = [0x0bu8; 20];
         assert_eq!(
-            hex_encode(&mac),
+            hex_encode(&hmac_sha256(&key1, b"Hi There")),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+        // Test Case 2
+        assert_eq!(
+            hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        let key3 = [0xaau8; 20];
+        let data3 = [0xddu8; 50];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&key3, &data3)),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 4
+        let key4 = hex_decode("0102030405060708090a0b0c0d0e0f10111213141516171819").unwrap();
+        let data4 = [0xcdu8; 50];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&key4, &data4)),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+    }
+
+    #[test]
+    fn hex_decode_rejects_invalid_and_odd() {
+        assert_eq!(hex_decode("0aFf"), Some(vec![0x0a, 0xff]));
+        assert_eq!(hex_decode("0af"), None);
+        assert_eq!(hex_decode("zzzz"), None);
     }
 
     #[test]
     fn constant_time_eq_checks_exact_match() {
         assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(ct_eq(b"secret-token", b"secret-token"));
         assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
         assert!(!constant_time_eq(b"short", b"longer-value"));
     }

@@ -4,13 +4,19 @@
 //! It does NOT claim formal proof checking by the `rattle` or `antt` compilers,
 //! which require x86-64 Linux with Bazel.
 
+use crate::channels::{
+    neutralize_slack_mentions, validate_discord_webhook_url, validate_env_var_name,
+    validate_slack_webhook_url, verify_ed25519_raw, verify_slack_signature,
+};
 use crate::cua_risk::{is_destructive_chord, CuaRiskEvaluator, CuaSecurityContext};
 use crate::env_filter::{build_bot_child_env, has_ld_prefix, redact_secrets, LINKER_PREFIX_BYTES};
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
-    DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
-    DEFAULT_ROOM_WINDOW_MAX_CHARS, DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS,
-    DEFAULT_SKILL_TOP_K, READONLY_BOT_TOOLS, READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES,
+    CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
+    DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K, DEFAULT_ROOM_WINDOW_MAX_CHARS,
+    DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS, DEFAULT_SKILL_TOP_K,
+    DISCORD_MAX_MESSAGE_CHARS, MAX_CHANNEL_WEBHOOK_BODY_BYTES, READONLY_BOT_TOOLS,
+    READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES, SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
 };
 use crate::room_fsm::{
     compute_stop_cutoff, decide_handoff, extract_room_mentions, is_quiet_reply, HandoffDecision,
@@ -59,6 +65,11 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         && DEFAULT_SKILLS_BUDGET_CHARS == 6144
         && DEFAULT_ROOM_WINDOW_MESSAGES == 16
         && DEFAULT_ROOM_WINDOW_MAX_CHARS == 16384
+        && DISCORD_MAX_MESSAGE_CHARS == 2000
+        && SLACK_MAX_MESSAGE_CHARS == 3500
+        && WEBHOOK_REPLAY_WINDOW_SECS == 300
+        && CHANNEL_POLL_MIN_INTERVAL_SECS == 5
+        && MAX_CHANNEL_WEBHOOK_BODY_BYTES == 262144
         && ro_tools == Some(vec!["read".to_string(), "jeox".to_string()])
         && !is_mcp_allowed(AccessMode::Readonly, false, false)
         && assert_no_raw_bot_secrets(&json!({"token": "bad"})).is_err();
@@ -162,6 +173,35 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "cua_risk".to_string(),
         passed: cua_ok,
         detail: "cmd+...+q destructive chord block and com.apple.Passwords credential block"
+            .to_string(),
+    });
+
+    // 6. channels
+    let ch_ok = validate_env_var_name("token_env", "SLACK_BOT_TOKEN").is_ok()
+        && validate_env_var_name("token_env", "xoxb-raw").is_err()
+        && validate_discord_webhook_url("https://discord.com/api/webhooks/123/tok").is_ok()
+        && validate_discord_webhook_url("http://127.0.0.1/api/webhooks/123/tok").is_err()
+        && validate_slack_webhook_url("https://hooks.slack.com/services/T1/B1/X1").is_ok()
+        && validate_slack_webhook_url("https://evil.example/services/T1/B1/X1").is_err()
+        && verify_slack_signature(
+            "8f742231b10e8888abcd99yyyzzz85a5",
+            "1531420618",
+            "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503",
+            b"token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c",
+            1531420618,
+        )
+        .is_ok()
+        && verify_ed25519_raw(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            b"",
+        )
+        .is_ok()
+        && neutralize_slack_mentions("<!everyone>") == "&lt;!everyone&gt;";
+    checks.push(PolicyCheckResult {
+        crate_name: "channels".to_string(),
+        passed: ch_ok,
+        detail: "env-var-only secrets, SSRF host pinning, Slack HMAC-SHA256, Discord Ed25519, mention neutralization"
             .to_string(),
     });
 

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod channels;
 pub mod cua_risk;
 pub mod env_filter;
 pub mod policy_gate;
@@ -8,6 +9,7 @@ pub mod scheduler_fsm;
 pub mod sha256;
 pub mod verify;
 
+pub use channels::*;
 pub use cua_risk::*;
 pub use env_filter::*;
 pub use policy_gate::*;

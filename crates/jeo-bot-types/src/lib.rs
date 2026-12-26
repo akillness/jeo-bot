@@ -255,6 +255,7 @@ pub enum DeliveryMode {
     OnError,
     Silent,
     Discord,
+    Slack,
 }
 
 impl DeliveryMode {
@@ -265,6 +266,7 @@ impl DeliveryMode {
             Self::OnError => "on_error",
             Self::Silent => "silent",
             Self::Discord => "discord",
+            Self::Slack => "slack",
         }
     }
 }
@@ -279,8 +281,9 @@ impl FromStr for DeliveryMode {
             "on_error" | "on-error" => Ok(Self::OnError),
             "silent" => Ok(Self::Silent),
             "discord" => Ok(Self::Discord),
+            "slack" => Ok(Self::Slack),
             other => Err(format!(
-                "invalid delivery mode '{other}' (expected: always, on_change, on_error, silent, discord)"
+                "invalid delivery mode '{other}' (expected: always, on_change, on_error, silent, discord, slack)"
             )),
         }
     }
@@ -504,4 +507,132 @@ impl FromStr for OrchBackendKind {
             )),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Discord,
+    Slack,
+}
+
+impl ChannelKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+        }
+    }
+}
+
+impl fmt::Display for ChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChannelKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "discord" => Ok(Self::Discord),
+            "slack" => Ok(Self::Slack),
+            other => Err(format!(
+                "invalid channel kind '{other}' (expected: discord, slack)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    pub name: String,
+    pub kind: ChannelKind,
+    pub bot_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub allowed_channels: Vec<String>,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_mention: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelEnvStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_env_set: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env_set: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret_env_set: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_env_set: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSummary {
+    pub channel: ChannelConfig,
+    pub env_status: ChannelEnvStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSendResult {
+    pub channel: String,
+    pub kind: ChannelKind,
+    pub dry_run: bool,
+    pub transport: String,
+    pub chunks_sent: usize,
+    pub redacted_lines: usize,
+    pub scrubbed_urls: usize,
+    #[serde(default)]
+    pub payloads: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInboundEvent {
+    pub channel_name: String,
+    pub kind: ChannelKind,
+    pub event_id: String,
+    pub external_channel_id: String,
+    pub author_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub is_bot: bool,
+    pub mentioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelListenReport {
+    pub channel: String,
+    pub kind: ChannelKind,
+    pub polls: usize,
+    pub messages_seen: usize,
+    pub messages_processed: usize,
+    pub messages_skipped: usize,
+    pub replies_sent: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub dry_run: bool,
 }

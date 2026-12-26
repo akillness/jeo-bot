@@ -33,6 +33,21 @@ default_room_window_messages = 16
 abbrev pub default_room_window_max_chars : ℕ
 default_room_window_max_chars = 16384
 
+abbrev pub discord_max_message_chars : ℕ
+discord_max_message_chars = 2000
+
+abbrev pub slack_max_message_chars : ℕ
+slack_max_message_chars = 3500
+
+abbrev pub webhook_replay_window_secs : ℕ
+webhook_replay_window_secs = 300
+
+abbrev pub channel_poll_min_interval_secs : ℕ
+channel_poll_min_interval_secs = 5
+
+abbrev pub max_channel_webhook_body_bytes : ℕ
+max_channel_webhook_body_bytes = 262144
+
 abbrev pub is_readonly_tool_spec : ToolKind → Bool
 is_readonly_tool_spec Read = true
 is_readonly_tool_spec Find = true

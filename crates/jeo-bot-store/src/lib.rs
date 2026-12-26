@@ -4,12 +4,13 @@ use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, clamp_max_hops, clamp_max_turns, compute_stop_cutoff,
     decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced, redact_secrets,
-    validate_bot_name, validate_bot_slug, validate_workspace_path, HandoffDecision,
+    validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
+    validate_env_var_name, validate_workspace_path, ChannelPolicyError, HandoffDecision,
     PolicyGateError, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
-    AuditEvent, BotConfig, DeliveryMode, HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage,
-    RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
+    AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryEntry,
+    RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,8 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_EXTERNAL_SKILLS_SCAN: usize = 512;
 
@@ -56,6 +58,8 @@ pub struct SkillDocument {
 pub enum StoreError {
     #[error("policy error: {0}")]
     Policy(#[from] PolicyGateError),
+    #[error("channel policy error: {0}")]
+    ChannelPolicy(#[from] ChannelPolicyError),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -66,6 +70,12 @@ pub enum StoreError {
     BotNotFound(String),
     #[error("bot already exists: {0}")]
     BotExists(String),
+    #[error("cannot remove bot '{slug}': still referenced by channel(s): {}", channels.join(", "))]
+    BotReferencedByChannels { slug: String, channels: Vec<String> },
+    #[error("channel not found: {0}")]
+    ChannelNotFound(String),
+    #[error("channel already exists: {0}")]
+    ChannelExists(String),
     #[error("room not found: {0}")]
     RoomNotFound(String),
     #[error("rule not found: {0}")]
@@ -377,8 +387,15 @@ impl BotHome {
                 "refusing to remove path outside bots directory".to_string(),
             ));
         }
-        fs::remove_dir_all(&canon_target)?;
         let db = self.open_db()?;
+        let channels = db.list_channels_for_bot(slug)?;
+        if !channels.is_empty() {
+            return Err(StoreError::BotReferencedByChannels {
+                slug: slug.to_string(),
+                channels,
+            });
+        }
+        fs::remove_dir_all(&canon_target)?;
         db.purge_bot_data(slug)?;
         let _ = db.append_audit_event("bot", "remove", Some(slug), None, json!({}));
         Ok(())
@@ -1332,6 +1349,53 @@ impl StateDb {
                         expires_at INTEGER NOT NULL
                     );
                     PRAGMA user_version = 1;",
+                )?;
+                Ok(())
+            })?;
+        }
+        if version < 2 {
+            self.with_savepoint("sp_migrate_v2", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 2 {
+                    return Ok(());
+                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS channels (
+                        name TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL CHECK (kind IN ('discord', 'slack')),
+                        bot_slug TEXT NOT NULL,
+                        room_id TEXT,
+                        webhook_env TEXT,
+                        token_env TEXT,
+                        signing_secret_env TEXT,
+                        public_key_env TEXT,
+                        channel_id TEXT,
+                        allowed_channels_json TEXT NOT NULL DEFAULT '[]',
+                        allowed_users_json TEXT NOT NULL DEFAULT '[]',
+                        require_mention INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_channels_bot_slug
+                        ON channels(bot_slug);
+                    CREATE INDEX IF NOT EXISTS idx_channels_kind
+                        ON channels(kind);
+                    CREATE TABLE IF NOT EXISTS channel_events (
+                        channel_name TEXT NOT NULL,
+                        event_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (channel_name, event_id),
+                        FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_channel_events_created
+                        ON channel_events(channel_name, created_at ASC);
+                    CREATE TABLE IF NOT EXISTS channel_cursors (
+                        channel_name TEXT PRIMARY KEY,
+                        cursor TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                    );
+                    PRAGMA user_version = 2;",
                 )?;
                 Ok(())
             })?;
@@ -2583,6 +2647,206 @@ impl StateDb {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+
+    pub fn add_channel(&self, cfg: &ChannelConfig) -> Result<ChannelConfig, StoreError> {
+        validate_channel_name(&cfg.name)?;
+        validate_bot_slug(&cfg.bot_slug)?;
+        if let Some(ref v) = cfg.webhook_env {
+            validate_env_var_name("webhook_env", v)?;
+        }
+        if let Some(ref v) = cfg.token_env {
+            validate_env_var_name("token_env", v)?;
+        }
+        if let Some(ref v) = cfg.signing_secret_env {
+            validate_env_var_name("signing_secret_env", v)?;
+        }
+        if let Some(ref v) = cfg.public_key_env {
+            validate_env_var_name("public_key_env", v)?;
+        }
+        if let Some(ref id) = cfg.channel_id {
+            validate_channel_id(cfg.kind, id)?;
+        }
+        let allowed_channels_json = serde_json::to_string(&cfg.allowed_channels)?;
+        let allowed_users_json = serde_json::to_string(&cfg.allowed_users)?;
+        let ts = now_iso();
+        let created_at = if cfg.created_at.trim().is_empty() {
+            ts.clone()
+        } else {
+            cfg.created_at.clone()
+        };
+        let updated_at = ts;
+
+        self.with_savepoint("sp_add_channel", |conn| {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM channels WHERE name = ?1",
+                    params![cfg.name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StoreError::ChannelExists(cfg.name.clone()));
+            }
+            conn.execute(
+                "INSERT INTO channels(
+                    name, kind, bot_slug, room_id, webhook_env, token_env,
+                    signing_secret_env, public_key_env, channel_id,
+                    allowed_channels_json, allowed_users_json, require_mention,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    cfg.name,
+                    cfg.kind.as_str(),
+                    cfg.bot_slug,
+                    cfg.room_id,
+                    cfg.webhook_env,
+                    cfg.token_env,
+                    cfg.signing_secret_env,
+                    cfg.public_key_env,
+                    cfg.channel_id,
+                    allowed_channels_json,
+                    allowed_users_json,
+                    i32::from(cfg.require_mention),
+                    created_at,
+                    updated_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        let mut stored = cfg.clone();
+        stored.created_at = created_at;
+        stored.updated_at = updated_at;
+        Ok(stored)
+    }
+
+    pub fn get_channel(&self, name: &str) -> Result<ChannelConfig, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, kind, bot_slug, room_id, webhook_env, token_env,
+                        signing_secret_env, public_key_env, channel_id,
+                        allowed_channels_json, allowed_users_json, require_mention,
+                        created_at, updated_at
+                 FROM channels WHERE name = ?1",
+                params![name],
+                map_channel_row,
+            )
+            .optional()?;
+        row.ok_or_else(|| StoreError::ChannelNotFound(name.to_string()))
+    }
+
+    pub fn list_channels(
+        &self,
+        kind: Option<ChannelKind>,
+    ) -> Result<Vec<ChannelConfig>, StoreError> {
+        if let Some(k) = kind {
+            let mut stmt = self.conn.prepare(
+                "SELECT name, kind, bot_slug, room_id, webhook_env, token_env,
+                        signing_secret_env, public_key_env, channel_id,
+                        allowed_channels_json, allowed_users_json, require_mention,
+                        created_at, updated_at
+                 FROM channels WHERE kind = ?1 ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map(params![k.as_str()], map_channel_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT name, kind, bot_slug, room_id, webhook_env, token_env,
+                        signing_secret_env, public_key_env, channel_id,
+                        allowed_channels_json, allowed_users_json, require_mention,
+                        created_at, updated_at
+                 FROM channels ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map([], map_channel_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn list_channels_for_bot(&self, bot_slug: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM channels WHERE bot_slug = ?1 ORDER BY name ASC")?;
+        let rows = stmt.query_map(params![bot_slug], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn remove_channel(&self, name: &str) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_remove_channel", |conn| {
+            let count = conn.execute("DELETE FROM channels WHERE name = ?1", params![name])?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn record_channel_event_if_new(
+        &self,
+        channel_name: &str,
+        event_id: &str,
+        max_events: usize,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_channel_event", |conn| {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO channel_events(channel_name, event_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![channel_name, event_id, ts],
+            )?;
+            if inserted > 0 && max_events > 0 {
+                prune_channel_events_in_conn(conn, channel_name, max_events)?;
+            }
+            Ok(inserted > 0)
+        })
+    }
+
+    pub fn get_channel_cursor(&self, channel_name: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cursor FROM channel_cursors WHERE channel_name = ?1",
+                params![channel_name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_channel_cursor(&self, channel_name: &str, cursor: &str) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_channel_cursor", |conn| {
+            conn.execute(
+                "INSERT INTO channel_cursors(channel_name, cursor, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_name) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+                params![channel_name, cursor, ts],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn record_event_and_advance_cursor(
+        &self,
+        channel_name: &str,
+        event_id: &str,
+        cursor: &str,
+        max_events: usize,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_channel_evt_cur", |conn| {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO channel_events(channel_name, event_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![channel_name, event_id, ts],
+            )?;
+            if inserted > 0 && max_events > 0 {
+                prune_channel_events_in_conn(conn, channel_name, max_events)?;
+            }
+            conn.execute(
+                "INSERT INTO channel_cursors(channel_name, cursor, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_name) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+                params![channel_name, cursor, ts],
+            )?;
+            Ok(inserted > 0)
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2783,6 +3047,70 @@ fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
     })
 }
 
+fn prune_channel_events_in_conn(
+    conn: &Connection,
+    channel_name: &str,
+    max_events: usize,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM channel_events
+         WHERE channel_name = ?1
+           AND rowid NOT IN (
+               SELECT rowid FROM channel_events
+               WHERE channel_name = ?1
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?2
+           )",
+        params![channel_name, max_events as i64],
+    )?;
+    Ok(())
+}
+
+fn map_channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelConfig> {
+    let kind_s: String = r.get(1)?;
+    let kind = ChannelKind::from_str(&kind_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let allowed_channels_json: String = r.get(9)?;
+    let allowed_users_json: String = r.get(10)?;
+    let allowed_channels: Vec<String> =
+        serde_json::from_str(&allowed_channels_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            )
+        })?;
+    let allowed_users: Vec<String> = serde_json::from_str(&allowed_users_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let require_mention_i: i32 = r.get(11)?;
+    Ok(ChannelConfig {
+        name: r.get(0)?,
+        kind,
+        bot_slug: r.get(2)?,
+        room_id: r.get(3)?,
+        webhook_env: r.get(4)?,
+        token_env: r.get(5)?,
+        signing_secret_env: r.get(6)?,
+        public_key_env: r.get(7)?,
+        channel_id: r.get(8)?,
+        allowed_channels,
+        allowed_users,
+        require_mention: require_mention_i != 0,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2918,6 +3246,128 @@ mod tests {
         assert_eq!(st3, HandoffStatus::CancelledByStop);
         assert!(late_msg.is_none());
         assert!(late_res.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channels_migration_crud_dedupe_cursor_and_remove_bot_guard() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-store-ch-{}", random_hex(6).unwrap()));
+        let ws = dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+
+        let bot = BotConfig {
+            version: 1,
+            slug: "ops".into(),
+            name: "Ops".into(),
+            description: "".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: Some("secretary".into()),
+            imported_from: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        home.create_bot(&bot, "Ops bot").unwrap();
+        let db = home.open_db().unwrap();
+
+        // Raw secret rejected at store boundary
+        let bad = ChannelConfig {
+            name: "bad-ch".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("xoxb-raw-secret".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: None,
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(matches!(
+            db.add_channel(&bad),
+            Err(StoreError::ChannelPolicy(_))
+        ));
+
+        let ch = ChannelConfig {
+            name: "ops-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: Some("SLACK_WEBHOOK_URL".into()),
+            token_env: Some("SLACK_BOT_TOKEN".into()),
+            signing_secret_env: Some("SLACK_SIGNING_SECRET".into()),
+            public_key_env: None,
+            channel_id: Some("C01234567".into()),
+            allowed_channels: vec!["C01234567".into()],
+            allowed_users: vec!["U01234567".into()],
+            require_mention: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        db.add_channel(&ch).unwrap();
+        assert!(matches!(
+            db.add_channel(&ch),
+            Err(StoreError::ChannelExists(_))
+        ));
+        assert_eq!(db.get_channel("ops-slack").unwrap().bot_slug, "ops");
+        assert_eq!(db.list_channels(Some(ChannelKind::Slack)).unwrap().len(), 1);
+        assert_eq!(
+            db.list_channels(Some(ChannelKind::Discord)).unwrap().len(),
+            0
+        );
+
+        // Dedupe + bounded pruning
+        assert!(db
+            .record_channel_event_if_new("ops-slack", "ev-1", 2)
+            .unwrap());
+        assert!(!db
+            .record_channel_event_if_new("ops-slack", "ev-1", 2)
+            .unwrap());
+        assert!(db
+            .record_channel_event_if_new("ops-slack", "ev-2", 2)
+            .unwrap());
+        assert!(db
+            .record_event_and_advance_cursor("ops-slack", "ev-3", "1700000003.000100", 2)
+            .unwrap());
+        assert_eq!(
+            db.get_channel_cursor("ops-slack").unwrap().as_deref(),
+            Some("1700000003.000100")
+        );
+        // Oldest event (ev-1) was pruned so it can be inserted again; ev-3 stays deduped.
+        assert!(!db
+            .record_channel_event_if_new("ops-slack", "ev-3", 2)
+            .unwrap());
+        assert!(db
+            .record_channel_event_if_new("ops-slack", "ev-1", 2)
+            .unwrap());
+
+        // Fail-closed remove_bot while channel still references bot
+        assert!(matches!(
+            home.remove_bot("ops"),
+            Err(StoreError::BotReferencedByChannels { .. })
+        ));
+        assert!(home.load_bot("ops").is_ok());
+
+        // Cascade delete on remove_channel allows bot removal afterward
+        assert!(db.remove_channel("ops-slack").unwrap());
+        assert!(!db.remove_channel("ops-slack").unwrap());
+        assert!(db.get_channel_cursor("ops-slack").unwrap().is_none());
+        home.remove_bot("ops").unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

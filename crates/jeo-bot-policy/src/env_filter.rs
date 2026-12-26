@@ -106,7 +106,11 @@ pub fn is_forbidden_env_key(key: &str) -> bool {
         return true;
     }
     if (upper.contains("DISCORD") || upper.contains("TELEGRAM") || upper.contains("SLACK"))
-        && (upper.contains("TOKEN") || upper.contains("SECRET"))
+        && (upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("WEBHOOK")
+            || upper.contains("SIGNING")
+            || upper.contains("PUBLIC_KEY"))
     {
         return true;
     }
@@ -752,6 +756,49 @@ mod tests {
         assert!(!filtered.contains_key("GITHUB_TOKEN"));
         assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!filtered.contains_key("LD_PRELOAD"));
+    }
+
+    #[test]
+    fn build_bot_child_env_isolates_all_discord_and_slack_vars() {
+        let mut base = BTreeMap::new();
+        base.insert("PATH".into(), "/usr/bin".into());
+        base.insert("DISCORD_BOT_TOKEN".into(), "disc-tok".into());
+        base.insert(
+            "DISCORD_WEBHOOK_URL".into(),
+            "https://discord.com/api/webhooks/1/a".into(),
+        );
+        base.insert("DISCORD_PUBLIC_KEY".into(), "abcd".into());
+        base.insert("MY_DISCORD_WEBHOOK".into(), "https://example.com".into());
+        base.insert("SLACK_BOT_TOKEN".into(), "xoxb-tok".into());
+        base.insert(
+            "SLACK_WEBHOOK_URL".into(),
+            "https://hooks.slack.com/services/T/B/X".into(),
+        );
+        base.insert("SLACK_SIGNING_SECRET".into(), "sig-sec".into());
+        base.insert("TEAM_SLACK_SIGNING".into(), "sig".into());
+
+        let mut extra = BTreeMap::new();
+        extra.insert("DISCORD_PUBLIC_KEY".into(), Some("inject".into()));
+        extra.insert("SLACK_SIGNING_SECRET".into(), Some("inject".into()));
+        extra.insert("SLACK_BOT_TOKEN".into(), Some("inject".into()));
+        extra.insert("DISCORD_WEBHOOK_URL".into(), Some("inject".into()));
+
+        let filtered = build_bot_child_env(&base, &extra);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("PATH").map(String::as_str), Some("/usr/bin"));
+        for k in [
+            "DISCORD_BOT_TOKEN",
+            "DISCORD_WEBHOOK_URL",
+            "DISCORD_PUBLIC_KEY",
+            "MY_DISCORD_WEBHOOK",
+            "SLACK_BOT_TOKEN",
+            "SLACK_WEBHOOK_URL",
+            "SLACK_SIGNING_SECRET",
+            "TEAM_SLACK_SIGNING",
+        ] {
+            assert!(!filtered.contains_key(k), "expected {k} stripped");
+            assert!(is_forbidden_env_key(k), "expected {k} forbidden");
+        }
     }
 
     #[test]
