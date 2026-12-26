@@ -30,6 +30,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -48,8 +51,14 @@ jobs:
       - name: Check npm package payload
         run: node scripts/check-package.mjs
 
+      - name: Check package payload under Bun
+        run: bun scripts/check-package.mjs
+
       - name: E2E npm CLI test (isolated standalone HOME)
         run: node --test test/npm-cli.test.mjs
+
+      - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
+        run: node --test test/bun-cli.test.mjs
 
       - name: Dry-run npm publish
         run: npm publish --dry-run

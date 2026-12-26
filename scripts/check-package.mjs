@@ -1,14 +1,20 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const binPath = path.join(root, "bin/jeo-bot.mjs");
 
-// 1. Syntax-check bin/jeo-bot.mjs
-execFileSync(process.execPath, ["--check", path.join(root, "bin/jeo-bot.mjs")], {
-  stdio: "inherit",
-});
+// 1. Syntax-check bin/jeo-bot.mjs (Bun ignores --check and executes scripts)
+if (typeof process.versions?.bun === "string") {
+  new Bun.Transpiler({ loader: "js" }).transformSync(fs.readFileSync(binPath, "utf8"));
+} else {
+  execFileSync(process.execPath, ["--check", binPath], {
+    stdio: "inherit",
+  });
+}
 
 // 2. Inspect npm pack dry-run JSON (supports npm <= 11 array and npm >= 12 object)
 const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -64,6 +70,24 @@ const disallowed = [
 ];
 
 const errors = [];
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+if (pkg.bin?.["jeo-bot"] !== "bin/jeo-bot.mjs") {
+  errors.push(`package.json bin["jeo-bot"] must be "bin/jeo-bot.mjs"`);
+}
+if (pkg.bin?.jb !== "bin/jeo-bot.mjs") {
+  errors.push(`package.json bin.jb must be "bin/jeo-bot.mjs"`);
+}
+for (const hook of ["preinstall", "install", "postinstall"]) {
+  if (pkg.scripts && Object.prototype.hasOwnProperty.call(pkg.scripts, hook)) {
+    errors.push(`package.json scripts.${hook} is disallowed (keep Bun/npm installs script-free)`);
+  }
+}
+if (process.platform !== "win32") {
+  const mode = fs.statSync(binPath).mode;
+  if ((mode & 0o111) === 0) {
+    errors.push("bin/jeo-bot.mjs must remain executable (chmod +x)");
+  }
+}
 for (const req of required) {
   if (!packed.has(req)) errors.push(`missing required file in tarball: ${req}`);
 }

@@ -5,7 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rawScriptPath = fileURLToPath(import.meta.url);
+const scriptPath = (() => {
+  try {
+    return fs.realpathSync(rawScriptPath);
+  } catch {
+    return rawScriptPath;
+  }
+})();
+const __dirname = path.dirname(scriptPath);
 const pkgRoot = path.resolve(__dirname, "..");
 const ext = process.platform === "win32" ? ".exe" : "";
 const platArch = `${process.platform}-${process.arch}`;
@@ -13,7 +21,7 @@ const platArch = `${process.platform}-${process.arch}`;
 function resolveBinary() {
   const candidates = [];
   if (process.env.JEO_BOT_BIN && process.env.JEO_BOT_BIN.trim()) {
-    const explicit = process.env.JEO_BOT_BIN.trim();
+    const explicit = path.resolve(process.env.JEO_BOT_BIN.trim());
     try {
       const stat = fs.statSync(explicit);
       if (stat.isFile()) {
@@ -116,5 +124,9 @@ if (result.error) {
 }
 if (typeof result.status === "number") {
   process.exit(result.status);
+}
+if (result.signal) {
+  const sigNum = os.constants.signals?.[result.signal];
+  process.exit(typeof sigNum === "number" ? 128 + sigNum : 1);
 }
 process.exit(1);
