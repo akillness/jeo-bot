@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod channels;
+pub use channels::*;
+
 use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, estimate_tokens, AgentError, PromptAssemblyContext,
@@ -9,17 +12,17 @@ use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
-    is_exact_loopback_host, is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply,
-    parse_http_url_host, plan_tick_batch, redact_secrets, scan_risk_findings, should_deliver,
-    slugify_bot_name, transition_after_failure, CandidateJob, CronExpr, RiskFinding,
+    is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply, plan_tick_batch,
+    redact_secrets, scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
+    validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr, RiskFinding,
     CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
-    AccessMode, BotConfig, DeliveryMode, HandoffStatus, MemoryCompactResult, MemoryEntry,
-    MemoryStats, RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
-    ThinkingLevel,
+    AccessMode, BotConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryCompactResult,
+    MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule,
+    ScheduleRun, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,6 +52,10 @@ pub enum BotsError {
     Io(#[from] std::io::Error),
     #[error("webhook error: {0}")]
     Webhook(String),
+    #[error("channel error: {0}")]
+    Channel(String),
+    #[error("channel policy error: {0}")]
+    ChannelPolicy(#[from] ChannelPolicyError),
     #[error("bot '{0}' is paused")]
     BotPaused(String),
     #[error("invalid argument: {0}")]
@@ -600,6 +607,29 @@ impl BotOrchestrator {
             }
         }
         let db = self.home.open_db()?;
+        if matches!(delivery_mode, DeliveryMode::Discord | DeliveryMode::Slack) {
+            let expected_kind = match delivery_mode {
+                DeliveryMode::Discord => ChannelKind::Discord,
+                DeliveryMode::Slack => ChannelKind::Slack,
+                _ => unreachable!(),
+            };
+            if let Some(target) = delivery_target {
+                match db.get_channel(target) {
+                    Ok(ch) => {
+                        if ch.kind != expected_kind {
+                            return Err(BotsError::InvalidArg(format!(
+                                "channel '{target}' is kind '{}', expected '{}'",
+                                ch.kind.as_str(),
+                                expected_kind.as_str()
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        validate_env_var_name("webhook_env", target)?;
+                    }
+                }
+            }
+        }
         Ok(db.add_schedule_rule(
             slug,
             name,
@@ -723,22 +753,39 @@ impl BotOrchestrator {
                         rule.last_output_hash.as_deref(),
                         false,
                     );
-                    if delivered && rule.delivery_mode == DeliveryMode::Discord {
+                    if delivered
+                        && matches!(
+                            rule.delivery_mode,
+                            DeliveryMode::Discord | DeliveryMode::Slack
+                        )
+                    {
+                        let mode_kind = match rule.delivery_mode {
+                            DeliveryMode::Discord => ChannelKind::Discord,
+                            DeliveryMode::Slack => ChannelKind::Slack,
+                            _ => unreachable!(),
+                        };
                         if let Some(target) = &rule.delivery_target {
-                            if let Err(err) = dispatch_webhook(target, &resp.text) {
+                            let transport = ChannelTransport::production();
+                            if let Err(err) = self.deliver_scheduled_channel(
+                                mode_kind,
+                                target,
+                                &resp.text,
+                                opts.dry_run,
+                                &transport,
+                            ) {
                                 delivered = false;
-                                delivery_status = "webhook_error";
+                                delivery_status = "channel_error";
                                 let _ = db.append_audit_event(
                                     "schedule",
-                                    "webhook_error",
+                                    "channel_delivery_error",
                                     Some(&rule.slug),
                                     None,
-                                    json!({ "rule_id": rule.id, "error": err.to_string() }),
+                                    json!({ "rule_id": rule.id, "target": target, "error": err.to_string() }),
                                 );
                             }
                         } else {
                             delivered = false;
-                            delivery_status = "missing_webhook";
+                            delivery_status = "missing_channel_target";
                         }
                     }
                     let status = if quiet { "quiet" } else { "ok" };
@@ -1286,26 +1333,7 @@ fn match_rule_due(rule: &ScheduleRule, now: DateTime<Utc>, now_ms_u: u64) -> Opt
 }
 
 pub fn dispatch_webhook(url: &str, content: &str) -> Result<(), BotsError> {
-    let Some((scheme, host, _)) = parse_http_url_host(url) else {
-        return Err(BotsError::Webhook(
-            "webhook URL must be a valid https:// (or exact loopback http://) URL without userinfo"
-                .to_string(),
-        ));
-    };
-    if scheme != "https" && !is_exact_loopback_host(&host) {
-        return Err(BotsError::Webhook(
-            "webhook URL must use https:// (or exact loopback http://)".to_string(),
-        ));
-    }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .redirects(0)
-        .build();
-    agent
-        .post(url)
-        .set("content-type", "application/json")
-        .send_json(json!({ "content": content }))
-        .map_err(|e| BotsError::Webhook(redact_secrets(&e.to_string()).text))?;
+    let _ = dispatch_pinned_webhook_url(url, content, None)?;
     Ok(())
 }
 

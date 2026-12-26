@@ -1,0 +1,1672 @@
+//! Discord & Slack outbound delivery, local polling bridge (`channel listen`),
+//! and shared dispatch helpers for signed HTTP ingress and scheduled rules.
+
+use crate::{AskOptions, BotOrchestrator, BotsError};
+use jeo_bot_policy::{
+    discord_message_payload, is_quiet_reply, prepare_outbound_chunks, redact_secrets,
+    slack_message_payload, validate_channel_id, validate_channel_name, validate_cursor_or_ts,
+    validate_discord_api_url, validate_discord_webhook_url, validate_env_var_name,
+    validate_slack_api_url, validate_slack_webhook_url, CHANNEL_POLL_MIN_INTERVAL_SECS,
+};
+#[cfg(test)]
+use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
+use jeo_bot_store::{now_iso, CHANNEL_EVENTS_MAX_PER_CHANNEL};
+use jeo_bot_types::{
+    ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport, ChannelSendResult,
+    ChannelSummary,
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
+pub const SLACK_API_BASE: &str = "https://slack.com/api";
+const MAX_RATE_RETRIES: usize = 2;
+const MAX_RETRY_WAIT_SECS: u64 = 5;
+
+#[derive(Debug, Clone)]
+pub struct AddChannelParams {
+    pub name: String,
+    pub kind: ChannelKind,
+    pub bot_slug: String,
+    pub room_id: Option<String>,
+    pub webhook_env: Option<String>,
+    pub token_env: Option<String>,
+    pub signing_secret_env: Option<String>,
+    pub public_key_env: Option<String>,
+    pub channel_id: Option<String>,
+    pub allowed_channels: Vec<String>,
+    pub allowed_users: Vec<String>,
+    pub require_mention: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelListenOptions {
+    pub once: bool,
+    pub interval_secs: u64,
+    pub max_polls: Option<usize>,
+    pub dry_run: bool,
+    pub ask_opts: AskOptions,
+}
+
+impl Default for ChannelListenOptions {
+    fn default() -> Self {
+        Self {
+            once: false,
+            interval_secs: CHANNEL_POLL_MIN_INTERVAL_SECS,
+            max_polls: None,
+            dry_run: false,
+            ask_opts: AskOptions::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChannelTransport {
+    discord_api_base: String,
+    slack_api_base: String,
+    #[cfg(test)]
+    allow_test_loopback: bool,
+    agent: ureq::Agent,
+}
+
+impl ChannelTransport {
+    pub(crate) fn production() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .redirects(0)
+            .build();
+        Self {
+            discord_api_base: DISCORD_API_BASE.to_string(),
+            slack_api_base: SLACK_API_BASE.to_string(),
+            #[cfg(test)]
+            allow_test_loopback: false,
+            agent,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .redirects(0)
+            .build();
+        Self {
+            discord_api_base,
+            slack_api_base,
+            allow_test_loopback: true,
+            agent,
+        }
+    }
+
+    fn verify_webhook_url(&self, kind: ChannelKind, url: &str) -> Result<(), BotsError> {
+        #[cfg(test)]
+        if self.allow_test_loopback {
+            if let Some((scheme, host, _)) = parse_http_url_host(url) {
+                if scheme == "http" && is_exact_loopback_host(&host) {
+                    return Ok(());
+                }
+            }
+            return Err(BotsError::Channel(
+                "test loopback transport only permits http://127.0.0.1/localhost/::1".to_string(),
+            ));
+        }
+        match kind {
+            ChannelKind::Discord => validate_discord_webhook_url(url)?,
+            ChannelKind::Slack => validate_slack_webhook_url(url)?,
+        }
+        Ok(())
+    }
+
+    fn verify_api_url(&self, kind: ChannelKind, url: &str) -> Result<(), BotsError> {
+        #[cfg(test)]
+        if self.allow_test_loopback {
+            if let Some((scheme, host, _)) = parse_http_url_host(url) {
+                if scheme == "http" && is_exact_loopback_host(&host) {
+                    return Ok(());
+                }
+            }
+            return Err(BotsError::Channel(
+                "test loopback transport only permits http://127.0.0.1/localhost/::1".to_string(),
+            ));
+        }
+        match kind {
+            ChannelKind::Discord => validate_discord_api_url(url)?,
+            ChannelKind::Slack => validate_slack_api_url(url)?,
+        }
+        Ok(())
+    }
+
+    fn post_json_with_retry(
+        &self,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+        payload: &Value,
+    ) -> Result<String, BotsError> {
+        let mut attempts = 0usize;
+        loop {
+            let mut req = self.agent.post(url).set("content-type", "application/json");
+            if let Some(auth) = auth_header {
+                req = req.set("authorization", auth);
+            }
+            match req.send_json(payload.clone()) {
+                Ok(resp) => {
+                    return resp.into_string().map_err(|e| {
+                        BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
+                    });
+                }
+                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
+                    attempts += 1;
+                    let header_wait = resp.header("retry-after").map(str::to_string);
+                    let body = resp.into_string().unwrap_or_default();
+                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
+                    if wait > 0 {
+                        std::thread::sleep(Duration::from_secs(wait));
+                    }
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    return Err(BotsError::Channel(scrub_err(
+                        &format!("HTTP {code}: {body}"),
+                        secret_to_scrub,
+                    )));
+                }
+                Err(e) => {
+                    return Err(BotsError::Channel(scrub_err(
+                        &e.to_string(),
+                        secret_to_scrub,
+                    )));
+                }
+            }
+        }
+    }
+
+    fn get_with_retry(
+        &self,
+        url: &str,
+        auth_header: &str,
+        secret_to_scrub: &str,
+    ) -> Result<String, BotsError> {
+        let mut attempts = 0usize;
+        loop {
+            match self.agent.get(url).set("authorization", auth_header).call() {
+                Ok(resp) => {
+                    return resp.into_string().map_err(|e| {
+                        BotsError::Channel(scrub_err(&e.to_string(), Some(secret_to_scrub)))
+                    });
+                }
+                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
+                    attempts += 1;
+                    let header_wait = resp.header("retry-after").map(str::to_string);
+                    let body = resp.into_string().unwrap_or_default();
+                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
+                    if wait > 0 {
+                        std::thread::sleep(Duration::from_secs(wait));
+                    }
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    return Err(BotsError::Channel(scrub_err(
+                        &format!("HTTP {code}: {body}"),
+                        Some(secret_to_scrub),
+                    )));
+                }
+                Err(e) => {
+                    return Err(BotsError::Channel(scrub_err(
+                        &e.to_string(),
+                        Some(secret_to_scrub),
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn parse_retry_after_secs(header: Option<&str>, body: &str) -> u64 {
+    if let Some(raw) = header {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return (secs.ceil() as u64).min(MAX_RETRY_WAIT_SECS);
+            }
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(secs) = val.get("retry_after").and_then(Value::as_f64) {
+            if secs.is_finite() && secs >= 0.0 {
+                return (secs.ceil() as u64).min(MAX_RETRY_WAIT_SECS);
+            }
+        }
+    }
+    1
+}
+
+fn scrub_err(msg: &str, secret: Option<&str>) -> String {
+    let scrubbed = match secret {
+        Some(s) if !s.is_empty() => msg.replace(s, "[REDACTED]"),
+        _ => msg.to_string(),
+    };
+    let truncated: String = redact_secrets(&scrubbed).text.chars().take(400).collect();
+    truncated
+}
+
+fn env_is_set(name: &Option<String>) -> Option<bool> {
+    name.as_deref()
+        .map(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+pub fn channel_env_status(cfg: &ChannelConfig) -> ChannelEnvStatus {
+    ChannelEnvStatus {
+        webhook_env_set: env_is_set(&cfg.webhook_env),
+        token_env_set: env_is_set(&cfg.token_env),
+        signing_secret_env_set: env_is_set(&cfg.signing_secret_env),
+        public_key_env_set: env_is_set(&cfg.public_key_env),
+    }
+}
+
+fn resolve_required_env(field: &str, env_name: &str) -> Result<String, BotsError> {
+    validate_env_var_name(field, env_name)?;
+    std::env::var(env_name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            BotsError::Channel(format!(
+                "environment variable '{env_name}' (for {field}) is not set or empty"
+            ))
+        })
+}
+
+fn normalize_allowlist(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in values {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn parse_slack_ts_key(ts: &str) -> (u64, u64) {
+    if let Some((s, f)) = ts.split_once('.') {
+        (s.parse().unwrap_or(0), f.parse().unwrap_or(0))
+    } else {
+        (ts.parse().unwrap_or(0), 0)
+    }
+}
+
+fn text_has_mention(text: &str, bot_slug: &str, has_structured_mention: bool) -> bool {
+    if has_structured_mention {
+        return true;
+    }
+    if text.contains("<@") {
+        return true;
+    }
+    let needle = format!("@{}", bot_slug.to_ascii_lowercase());
+    text.to_ascii_lowercase().contains(&needle)
+}
+
+/// Dispatch an inbound channel prompt to either the configured room or bot.
+pub fn dispatch_channel_prompt(
+    orch: &BotOrchestrator,
+    channel: &ChannelConfig,
+    sender: &str,
+    prompt: &str,
+    ask_opts: &AskOptions,
+) -> Result<String, BotsError> {
+    if let Some(ref room_id) = channel.room_id {
+        let out = orch.room_post(room_id, sender, prompt, ask_opts)?;
+        let reply = out
+            .bot_messages
+            .iter()
+            .map(|m| format!("[{}] {}", m.sender, m.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(reply)
+    } else {
+        let resp = orch.ask(&channel.bot_slug, prompt, ask_opts)?;
+        Ok(resp.text)
+    }
+}
+
+pub(crate) fn dispatch_pinned_webhook_url(
+    url: &str,
+    content: &str,
+    kind_hint: Option<ChannelKind>,
+) -> Result<ChannelSendResult, BotsError> {
+    let kind = match kind_hint {
+        Some(k) => k,
+        None => {
+            if validate_discord_webhook_url(url).is_ok() {
+                ChannelKind::Discord
+            } else if validate_slack_webhook_url(url).is_ok() {
+                ChannelKind::Slack
+            } else {
+                return Err(BotsError::Webhook(
+                    "webhook URL must be pinned to https://discord.com/api/webhooks/..., https://discordapp.com/api/webhooks/..., or https://hooks.slack.com/services/..."
+                        .to_string(),
+                ));
+            }
+        }
+    };
+    let transport = ChannelTransport::production();
+    send_webhook_chunks(kind, url, content, "webhook", false, &transport)
+}
+
+fn send_webhook_chunks(
+    kind: ChannelKind,
+    webhook_url: &str,
+    message: &str,
+    channel_name: &str,
+    dry_run: bool,
+    transport: &ChannelTransport,
+) -> Result<ChannelSendResult, BotsError> {
+    if message.trim().is_empty() {
+        return Err(BotsError::InvalidArg(
+            "outbound channel message must not be empty".to_string(),
+        ));
+    }
+    let prepared = prepare_outbound_chunks(kind, message);
+    let payloads: Vec<Value> = prepared
+        .chunks
+        .iter()
+        .map(|chunk| match kind {
+            ChannelKind::Discord => discord_message_payload(chunk, None),
+            ChannelKind::Slack => slack_message_payload(chunk, None, None),
+        })
+        .collect();
+    let transport_name = match kind {
+        ChannelKind::Discord => "discord_webhook",
+        ChannelKind::Slack => "slack_webhook",
+    };
+    if dry_run {
+        return Ok(ChannelSendResult {
+            channel: channel_name.to_string(),
+            kind,
+            dry_run: true,
+            transport: transport_name.to_string(),
+            chunks_sent: 0,
+            redacted_lines: prepared.redacted_lines,
+            scrubbed_urls: prepared.scrubbed_urls,
+            payloads,
+            message_ids: Vec::new(),
+        });
+    }
+    transport.verify_webhook_url(kind, webhook_url)?;
+    let mut message_ids = Vec::new();
+    for payload in &payloads {
+        let body = transport.post_json_with_retry(webhook_url, None, Some(webhook_url), payload)?;
+        if kind == ChannelKind::Discord {
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                if let Some(id) = val.get("id").and_then(Value::as_str) {
+                    message_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(ChannelSendResult {
+        channel: channel_name.to_string(),
+        kind,
+        dry_run: false,
+        transport: transport_name.to_string(),
+        chunks_sent: payloads.len(),
+        redacted_lines: prepared.redacted_lines,
+        scrubbed_urls: prepared.scrubbed_urls,
+        payloads,
+        message_ids,
+    })
+}
+
+fn send_channel_with_transport(
+    cfg: &ChannelConfig,
+    target_channel_override: Option<&str>,
+    message: &str,
+    reply_or_thread: Option<&str>,
+    dry_run: bool,
+    transport: &ChannelTransport,
+) -> Result<ChannelSendResult, BotsError> {
+    if message.trim().is_empty() {
+        return Err(BotsError::InvalidArg(
+            "outbound channel message must not be empty".to_string(),
+        ));
+    }
+    match cfg.kind {
+        ChannelKind::Discord => {
+            send_discord_with_transport(cfg, message, reply_or_thread, dry_run, transport)
+        }
+        ChannelKind::Slack => send_slack_with_transport(
+            cfg,
+            target_channel_override,
+            message,
+            reply_or_thread,
+            dry_run,
+            transport,
+        ),
+    }
+}
+
+fn send_discord_with_transport(
+    cfg: &ChannelConfig,
+    message: &str,
+    reply_to_message_id: Option<&str>,
+    dry_run: bool,
+    transport: &ChannelTransport,
+) -> Result<ChannelSendResult, BotsError> {
+    let use_bot_api =
+        if reply_to_message_id.is_some() && cfg.token_env.is_some() && cfg.channel_id.is_some() {
+            true
+        } else if cfg.webhook_env.is_some() {
+            false
+        } else if cfg.token_env.is_some() && cfg.channel_id.is_some() {
+            true
+        } else {
+            return Err(BotsError::Channel(format!(
+                "discord channel '{}' requires either webhook_env or (token_env + channel_id)",
+                cfg.name
+            )));
+        };
+
+    if !use_bot_api {
+        let webhook_env = cfg.webhook_env.as_deref().unwrap_or("");
+        if dry_run {
+            return send_webhook_chunks(
+                ChannelKind::Discord,
+                "",
+                message,
+                &cfg.name,
+                true,
+                transport,
+            );
+        }
+        let webhook_url = resolve_required_env("webhook_env", webhook_env)?;
+        return send_webhook_chunks(
+            ChannelKind::Discord,
+            &webhook_url,
+            message,
+            &cfg.name,
+            false,
+            transport,
+        );
+    }
+
+    let channel_id = cfg
+        .channel_id
+        .as_deref()
+        .ok_or_else(|| BotsError::Channel("discord Bot API requires channel_id".to_string()))?;
+    validate_channel_id(ChannelKind::Discord, channel_id)?;
+    let prepared = prepare_outbound_chunks(ChannelKind::Discord, message);
+    let payloads: Vec<Value> = prepared
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            discord_message_payload(chunk, if idx == 0 { reply_to_message_id } else { None })
+        })
+        .collect();
+    if dry_run {
+        return Ok(ChannelSendResult {
+            channel: cfg.name.clone(),
+            kind: ChannelKind::Discord,
+            dry_run: true,
+            transport: "discord_bot_api".to_string(),
+            chunks_sent: 0,
+            redacted_lines: prepared.redacted_lines,
+            scrubbed_urls: prepared.scrubbed_urls,
+            payloads,
+            message_ids: Vec::new(),
+        });
+    }
+    let token_env = cfg
+        .token_env
+        .as_deref()
+        .ok_or_else(|| BotsError::Channel("discord Bot API requires token_env".to_string()))?;
+    let token = resolve_required_env("token_env", token_env)?;
+    let url = format!(
+        "{}/channels/{}/messages",
+        transport.discord_api_base.trim_end_matches('/'),
+        channel_id
+    );
+    transport.verify_api_url(ChannelKind::Discord, &url)?;
+    let auth = format!("Bot {token}");
+    let mut message_ids = Vec::new();
+    for payload in &payloads {
+        let body = transport.post_json_with_retry(&url, Some(&auth), Some(&token), payload)?;
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            if let Some(id) = val.get("id").and_then(Value::as_str) {
+                message_ids.push(id.to_string());
+            }
+        }
+    }
+    Ok(ChannelSendResult {
+        channel: cfg.name.clone(),
+        kind: ChannelKind::Discord,
+        dry_run: false,
+        transport: "discord_bot_api".to_string(),
+        chunks_sent: payloads.len(),
+        redacted_lines: prepared.redacted_lines,
+        scrubbed_urls: prepared.scrubbed_urls,
+        payloads,
+        message_ids,
+    })
+}
+
+fn send_slack_with_transport(
+    cfg: &ChannelConfig,
+    target_channel_override: Option<&str>,
+    message: &str,
+    thread_ts: Option<&str>,
+    dry_run: bool,
+    transport: &ChannelTransport,
+) -> Result<ChannelSendResult, BotsError> {
+    let target_channel = target_channel_override.or(cfg.channel_id.as_deref());
+    let use_web_api = if (thread_ts.is_some() || target_channel_override.is_some())
+        && cfg.token_env.is_some()
+        && target_channel.is_some()
+    {
+        true
+    } else if cfg.webhook_env.is_some() {
+        false
+    } else if cfg.token_env.is_some() && target_channel.is_some() {
+        true
+    } else {
+        return Err(BotsError::Channel(format!(
+            "slack channel '{}' requires either webhook_env or (token_env + channel_id)",
+            cfg.name
+        )));
+    };
+
+    if !use_web_api {
+        let webhook_env = cfg.webhook_env.as_deref().unwrap_or("");
+        if dry_run {
+            return send_webhook_chunks(
+                ChannelKind::Slack,
+                "",
+                message,
+                &cfg.name,
+                true,
+                transport,
+            );
+        }
+        let webhook_url = resolve_required_env("webhook_env", webhook_env)?;
+        return send_webhook_chunks(
+            ChannelKind::Slack,
+            &webhook_url,
+            message,
+            &cfg.name,
+            false,
+            transport,
+        );
+    }
+
+    let channel_id = target_channel
+        .ok_or_else(|| BotsError::Channel("slack Web API requires channel_id".to_string()))?;
+    validate_channel_id(ChannelKind::Slack, channel_id)?;
+    if let Some(ts) = thread_ts {
+        validate_cursor_or_ts(ChannelKind::Slack, ts)?;
+    }
+    let prepared = prepare_outbound_chunks(ChannelKind::Slack, message);
+    let payloads: Vec<Value> = prepared
+        .chunks
+        .iter()
+        .map(|chunk| slack_message_payload(chunk, Some(channel_id), thread_ts))
+        .collect();
+    if dry_run {
+        return Ok(ChannelSendResult {
+            channel: cfg.name.clone(),
+            kind: ChannelKind::Slack,
+            dry_run: true,
+            transport: "slack_web_api".to_string(),
+            chunks_sent: 0,
+            redacted_lines: prepared.redacted_lines,
+            scrubbed_urls: prepared.scrubbed_urls,
+            payloads,
+            message_ids: Vec::new(),
+        });
+    }
+    let token_env = cfg
+        .token_env
+        .as_deref()
+        .ok_or_else(|| BotsError::Channel("slack Web API requires token_env".to_string()))?;
+    let token = resolve_required_env("token_env", token_env)?;
+    let url = format!(
+        "{}/chat.postMessage",
+        transport.slack_api_base.trim_end_matches('/')
+    );
+    transport.verify_api_url(ChannelKind::Slack, &url)?;
+    let auth = format!("Bearer {token}");
+    let mut message_ids = Vec::new();
+    for payload in &payloads {
+        let body = transport.post_json_with_retry(&url, Some(&auth), Some(&token), payload)?;
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            BotsError::Channel(format!("slack chat.postMessage returned invalid JSON: {e}"))
+        })?;
+        if val.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err_code = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error");
+            return Err(BotsError::Channel(format!(
+                "slack chat.postMessage failed: {err_code}"
+            )));
+        }
+        if let Some(ts) = val.get("ts").and_then(Value::as_str) {
+            message_ids.push(ts.to_string());
+        }
+    }
+    Ok(ChannelSendResult {
+        channel: cfg.name.clone(),
+        kind: ChannelKind::Slack,
+        dry_run: false,
+        transport: "slack_web_api".to_string(),
+        chunks_sent: payloads.len(),
+        redacted_lines: prepared.redacted_lines,
+        scrubbed_urls: prepared.scrubbed_urls,
+        payloads,
+        message_ids,
+    })
+}
+
+impl BotOrchestrator {
+    pub fn channel_add(&self, params: AddChannelParams) -> Result<ChannelSummary, BotsError> {
+        validate_channel_name(&params.name)?;
+        let _ = self.home.load_bot(&params.bot_slug)?;
+        let db = self.home.open_db()?;
+        if let Some(ref room_id) = params.room_id {
+            let _ = db.get_room(room_id)?;
+        }
+        if params.kind == ChannelKind::Discord && params.signing_secret_env.is_some() {
+            return Err(BotsError::InvalidArg(
+                "--signing-secret-env is only valid for slack channels; use --public-key-env for discord"
+                    .to_string(),
+            ));
+        }
+        if params.kind == ChannelKind::Slack && params.public_key_env.is_some() {
+            return Err(BotsError::InvalidArg(
+                "--public-key-env is only valid for discord channels; use --signing-secret-env for slack"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref v) = params.webhook_env {
+            validate_env_var_name("webhook_env", v)?;
+        }
+        if let Some(ref v) = params.token_env {
+            validate_env_var_name("token_env", v)?;
+        }
+        if let Some(ref v) = params.signing_secret_env {
+            validate_env_var_name("signing_secret_env", v)?;
+        }
+        if let Some(ref v) = params.public_key_env {
+            validate_env_var_name("public_key_env", v)?;
+        }
+        if let Some(ref id) = params.channel_id {
+            validate_channel_id(params.kind, id)?;
+        }
+        let ts = now_iso();
+        let cfg = ChannelConfig {
+            name: params.name,
+            kind: params.kind,
+            bot_slug: params.bot_slug,
+            room_id: params.room_id,
+            webhook_env: params.webhook_env,
+            token_env: params.token_env,
+            signing_secret_env: params.signing_secret_env,
+            public_key_env: params.public_key_env,
+            channel_id: params.channel_id,
+            allowed_channels: normalize_allowlist(params.allowed_channels),
+            allowed_users: normalize_allowlist(params.allowed_users),
+            require_mention: params.require_mention,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        let stored = db.add_channel(&cfg)?;
+        let _ = db.append_audit_event(
+            "channel",
+            "add",
+            Some(&stored.bot_slug),
+            stored.room_id.as_deref(),
+            json!({ "channel": stored.name, "kind": stored.kind.as_str() }),
+        );
+        Ok(ChannelSummary {
+            env_status: channel_env_status(&stored),
+            cursor: None,
+            channel: stored,
+        })
+    }
+
+    pub fn channel_list(&self) -> Result<Vec<ChannelSummary>, BotsError> {
+        let db = self.home.open_db()?;
+        let channels = db.list_channels(None)?;
+        let mut out = Vec::with_capacity(channels.len());
+        for ch in channels {
+            let cursor = db.get_channel_cursor(&ch.name)?;
+            out.push(ChannelSummary {
+                env_status: channel_env_status(&ch),
+                cursor,
+                channel: ch,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn channel_show(&self, name: &str) -> Result<ChannelSummary, BotsError> {
+        let db = self.home.open_db()?;
+        let ch = db.get_channel(name)?;
+        let cursor = db.get_channel_cursor(&ch.name)?;
+        Ok(ChannelSummary {
+            env_status: channel_env_status(&ch),
+            cursor,
+            channel: ch,
+        })
+    }
+
+    pub fn channel_remove(&self, name: &str) -> Result<bool, BotsError> {
+        let db = self.home.open_db()?;
+        let removed = db.remove_channel(name)?;
+        if removed {
+            let _ =
+                db.append_audit_event("channel", "remove", None, None, json!({ "channel": name }));
+        }
+        Ok(removed)
+    }
+
+    pub fn channel_test(
+        &self,
+        name: &str,
+        message: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let text = message.unwrap_or("jeo-bot channel connectivity test");
+        self.channel_send(name, text, None, dry_run)
+    }
+
+    pub fn channel_send(
+        &self,
+        name: &str,
+        message: &str,
+        thread_ts: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let transport = ChannelTransport::production();
+        self.channel_send_with_transport(name, message, thread_ts, dry_run, &transport)
+    }
+
+    pub(crate) fn channel_send_with_transport(
+        &self,
+        name: &str,
+        message: &str,
+        thread_ts: Option<&str>,
+        dry_run: bool,
+        transport: &ChannelTransport,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let db = self.home.open_db()?;
+        let cfg = db.get_channel(name)?;
+        let res = send_channel_with_transport(&cfg, None, message, thread_ts, dry_run, transport)?;
+        let _ = db.append_audit_event(
+            "channel",
+            if dry_run { "send_dry_run" } else { "send" },
+            Some(&cfg.bot_slug),
+            cfg.room_id.as_deref(),
+            json!({
+                "channel": cfg.name,
+                "kind": cfg.kind.as_str(),
+                "transport": res.transport,
+                "chunks_sent": res.chunks_sent,
+                "redacted_lines": res.redacted_lines,
+            }),
+        );
+        Ok(res)
+    }
+
+    pub fn send_slack_reply_to_target(
+        &self,
+        channel: &ChannelConfig,
+        target_channel_id: &str,
+        message: &str,
+        thread_ts: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let transport = ChannelTransport::production();
+        send_slack_with_transport(
+            channel,
+            Some(target_channel_id),
+            message,
+            thread_ts,
+            dry_run,
+            &transport,
+        )
+    }
+
+    pub(crate) fn deliver_scheduled_channel(
+        &self,
+        mode_kind: ChannelKind,
+        target: &str,
+        message: &str,
+        dry_run: bool,
+        transport: &ChannelTransport,
+    ) -> Result<ChannelSendResult, BotsError> {
+        let db = self.home.open_db()?;
+        if let Ok(ch) = db.get_channel(target) {
+            if ch.kind != mode_kind {
+                return Err(BotsError::Channel(format!(
+                    "channel '{}' is kind '{}', expected '{}'",
+                    ch.name,
+                    ch.kind.as_str(),
+                    mode_kind.as_str()
+                )));
+            }
+            return send_channel_with_transport(&ch, None, message, None, dry_run, transport);
+        }
+        validate_env_var_name("webhook_env", target)?;
+        if dry_run {
+            return send_webhook_chunks(mode_kind, "", message, target, true, transport);
+        }
+        let webhook_url = resolve_required_env("webhook_env", target)?;
+        send_webhook_chunks(mode_kind, &webhook_url, message, target, false, transport)
+    }
+
+    pub fn channel_listen(
+        &self,
+        name: &str,
+        opts: &ChannelListenOptions,
+    ) -> Result<ChannelListenReport, BotsError> {
+        let transport = ChannelTransport::production();
+        self.channel_listen_with_transport(name, opts, &transport)
+    }
+
+    pub(crate) fn channel_listen_with_transport(
+        &self,
+        name: &str,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+    ) -> Result<ChannelListenReport, BotsError> {
+        if opts.interval_secs < CHANNEL_POLL_MIN_INTERVAL_SECS {
+            return Err(BotsError::InvalidArg(format!(
+                "--interval-secs must be >= {CHANNEL_POLL_MIN_INTERVAL_SECS}"
+            )));
+        }
+        if opts.max_polls == Some(0) {
+            return Err(BotsError::InvalidArg(
+                "--max-polls must be >= 1".to_string(),
+            ));
+        }
+        let db = self.home.open_db()?;
+        let cfg = db.get_channel(name)?;
+        let token_env = cfg.token_env.as_deref().ok_or_else(|| {
+            BotsError::Channel(format!(
+                "channel '{}' requires token_env for local polling",
+                cfg.name
+            ))
+        })?;
+        let channel_id = cfg.channel_id.as_deref().ok_or_else(|| {
+            BotsError::Channel(format!(
+                "channel '{}' requires channel_id for local polling",
+                cfg.name
+            ))
+        })?;
+        validate_channel_id(cfg.kind, channel_id)?;
+        let token = resolve_required_env("token_env", token_env)?;
+
+        let total_polls = if opts.once { Some(1) } else { opts.max_polls };
+        let mut cursor = db.get_channel_cursor(&cfg.name)?;
+        let mut report = ChannelListenReport {
+            channel: cfg.name.clone(),
+            kind: cfg.kind,
+            polls: 0,
+            messages_seen: 0,
+            messages_processed: 0,
+            messages_skipped: 0,
+            replies_sent: 0,
+            cursor: cursor.clone(),
+            dry_run: opts.dry_run,
+        };
+
+        loop {
+            report.polls += 1;
+            match cfg.kind {
+                ChannelKind::Discord => {
+                    self.poll_discord_once(
+                        &db,
+                        &cfg,
+                        channel_id,
+                        &token,
+                        &mut cursor,
+                        opts,
+                        transport,
+                        &mut report,
+                    )?;
+                }
+                ChannelKind::Slack => {
+                    self.poll_slack_once(
+                        &db,
+                        &cfg,
+                        channel_id,
+                        &token,
+                        &mut cursor,
+                        opts,
+                        transport,
+                        &mut report,
+                    )?;
+                }
+            }
+            report.cursor = cursor.clone();
+            if let Some(limit) = total_polls {
+                if report.polls >= limit {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(opts.interval_secs));
+        }
+
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_discord_once(
+        &self,
+        db: &jeo_bot_store::StateDb,
+        cfg: &ChannelConfig,
+        channel_id: &str,
+        token: &str,
+        cursor: &mut Option<String>,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+        report: &mut ChannelListenReport,
+    ) -> Result<(), BotsError> {
+        let mut url = format!(
+            "{}/channels/{}/messages?limit=20",
+            transport.discord_api_base.trim_end_matches('/'),
+            channel_id
+        );
+        if let Some(ref cur) = cursor {
+            validate_cursor_or_ts(ChannelKind::Discord, cur)?;
+            url.push_str(&format!("&after={cur}"));
+        }
+        transport.verify_api_url(ChannelKind::Discord, &url)?;
+        let auth = format!("Bot {token}");
+        let raw = transport.get_with_retry(&url, &auth, token)?;
+        let mut items: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
+            BotsError::Channel(format!("discord messages returned invalid JSON: {e}"))
+        })?;
+        items.sort_by_key(|m| {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            (id.parse::<u128>().unwrap_or(0), id.to_string())
+        });
+
+        for msg in items {
+            let Some(id) = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if validate_cursor_or_ts(ChannelKind::Discord, id).is_err() {
+                continue;
+            }
+            report.messages_seen += 1;
+            let is_new = db.record_event_and_advance_cursor(
+                &cfg.name,
+                id,
+                id,
+                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+            )?;
+            *cursor = Some(id.to_string());
+            if !is_new {
+                report.messages_skipped += 1;
+                continue;
+            }
+
+            let author = msg.get("author");
+            let is_bot = author
+                .and_then(|a| a.get("bot"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let author_id = author
+                .and_then(|a| a.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            let has_mentions = msg
+                .get("mentions")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+
+            if is_bot
+                || content.trim().is_empty()
+                || (!cfg.allowed_users.is_empty()
+                    && !cfg.allowed_users.iter().any(|u| u == author_id))
+                || (cfg.require_mention && !text_has_mention(content, &cfg.bot_slug, has_mentions))
+            {
+                report.messages_skipped += 1;
+                continue;
+            }
+
+            let reply = dispatch_channel_prompt(
+                self,
+                cfg,
+                &format!("discord:{author_id}"),
+                content,
+                &opts.ask_opts,
+            )?;
+            report.messages_processed += 1;
+            if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
+                let res =
+                    send_discord_with_transport(cfg, &reply, Some(id), opts.dry_run, transport)?;
+                if !opts.dry_run {
+                    report.replies_sent += res.chunks_sent;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_slack_once(
+        &self,
+        db: &jeo_bot_store::StateDb,
+        cfg: &ChannelConfig,
+        channel_id: &str,
+        token: &str,
+        cursor: &mut Option<String>,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+        report: &mut ChannelListenReport,
+    ) -> Result<(), BotsError> {
+        let mut url = format!(
+            "{}/conversations.history?channel={}&limit=20&inclusive=false",
+            transport.slack_api_base.trim_end_matches('/'),
+            channel_id
+        );
+        if let Some(ref cur) = cursor {
+            validate_cursor_or_ts(ChannelKind::Slack, cur)?;
+            url.push_str(&format!("&oldest={cur}"));
+        }
+        transport.verify_api_url(ChannelKind::Slack, &url)?;
+        let auth = format!("Bearer {token}");
+        let raw = transport.get_with_retry(&url, &auth, token)?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+            BotsError::Channel(format!(
+                "slack conversations.history returned invalid JSON: {e}"
+            ))
+        })?;
+        if val.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err_code = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error");
+            return Err(BotsError::Channel(format!(
+                "slack conversations.history failed: {err_code}"
+            )));
+        }
+        let mut items = val
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        items.sort_by_key(|m| {
+            let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
+            parse_slack_ts_key(ts)
+        });
+
+        for msg in items {
+            let Some(ts) = msg
+                .get("ts")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if validate_cursor_or_ts(ChannelKind::Slack, ts).is_err() {
+                continue;
+            }
+            report.messages_seen += 1;
+            let is_new = db.record_event_and_advance_cursor(
+                &cfg.name,
+                ts,
+                ts,
+                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+            )?;
+            *cursor = Some(ts.to_string());
+            if !is_new {
+                report.messages_skipped += 1;
+                continue;
+            }
+
+            let author_id = msg.get("user").and_then(Value::as_str).unwrap_or("");
+            let is_bot = msg.get("bot_id").is_some_and(|v| !v.is_null())
+                || msg.get("bot_profile").is_some_and(|v| !v.is_null())
+                || msg.get("subtype").and_then(Value::as_str) == Some("bot_message")
+                || author_id.is_empty();
+            let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+
+            if is_bot
+                || text.trim().is_empty()
+                || (!cfg.allowed_users.is_empty()
+                    && !cfg.allowed_users.iter().any(|u| u == author_id))
+                || (cfg.require_mention && !text_has_mention(text, &cfg.bot_slug, false))
+            {
+                report.messages_skipped += 1;
+                continue;
+            }
+
+            let reply_thread_ts = msg
+                .get("thread_ts")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ts);
+            let reply = dispatch_channel_prompt(
+                self,
+                cfg,
+                &format!("slack:{author_id}"),
+                text,
+                &opts.ask_opts,
+            )?;
+            report.messages_processed += 1;
+            if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
+                let res = send_slack_with_transport(
+                    cfg,
+                    Some(channel_id),
+                    &reply,
+                    Some(reply_thread_ts),
+                    opts.dry_run,
+                    transport,
+                )?;
+                if !opts.dry_run {
+                    report.replies_sent += res.chunks_sent;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CreateBotParams;
+    use jeo_bot_store::BotHome;
+    use jeo_bot_types::{AccessMode, DeliveryMode, ScheduleKind};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type MockResponse = (u16, Vec<(&'static str, &'static str)>, String);
+    type MockServerHandle = (
+        String,
+        Arc<Mutex<Vec<RecordedReq>>>,
+        std::thread::JoinHandle<()>,
+    );
+
+    struct RecordedReq {
+        _method: String,
+        target: String,
+        auth: Option<String>,
+        body: String,
+    }
+
+    fn spawn_mock_server(responses: Vec<MockResponse>) -> MockServerHandle {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            for (status, extra_headers, resp_body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap_or(raw.len());
+                let hdr_str = String::from_utf8_lossy(&raw[..end]).to_string();
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let target = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in hdr_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let body = String::from_utf8_lossy(&raw[end..]).to_string();
+                rec_clone.lock().unwrap().push(RecordedReq {
+                    _method: method,
+                    target,
+                    auth,
+                    body,
+                });
+
+                let mut resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp_body.len()
+                );
+                for (k, v) in extra_headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&resp_body);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    fn setup_orch() -> (std::path::PathBuf, BotOrchestrator) {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ch-test-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(base.join("home")));
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "ops".into(),
+            slug: Some("ops".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        (base, orch)
+    }
+
+    #[test]
+    fn discord_outbound_redacts_chunks_neutralizes_and_retries_429() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_DISC_BOT_TOK_OUT", "fake-discord-token");
+        orch.channel_add(AddChannelParams {
+            name: "disc-out".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DISC_BOT_TOK_OUT".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let (url, recorded, handle) = spawn_mock_server(vec![
+            (
+                429,
+                vec![("Retry-After", "0")],
+                r#"{"retry_after":0}"#.into(),
+            ),
+            (200, vec![], r#"{"id":"9001"}"#.into()),
+            (200, vec![], r#"{"id":"9002"}"#.into()),
+        ]);
+        let transport = ChannelTransport::for_test(url, "http://127.0.0.1:1".into());
+        let long_msg = format!(
+            "hello @everyone\napi_key: secret-val-123\n{}",
+            "한글🚀".repeat(1050)
+        );
+        let res = orch
+            .channel_send_with_transport("disc-out", &long_msg, Some("777"), false, &transport)
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(res.chunks_sent, 2);
+        assert!(res.redacted_lines >= 1);
+        assert_eq!(res.message_ids, vec!["9001", "9002"]);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3); // 1 retry + 2 chunks
+        assert_eq!(reqs[1].auth.as_deref(), Some("Bot fake-discord-token"));
+        let p0: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(p0["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(p0["message_reference"]["message_id"], json!("777"));
+        assert!(!reqs[1].body.contains("secret-val-123"));
+        let p1: Value = serde_json::from_str(&reqs[2].body).unwrap();
+        assert!(p1.get("message_reference").is_none());
+        assert!(p1["content"].as_str().unwrap().chars().count() <= 2000);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slack_outbound_checks_ok_neutralizes_and_retries_429() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_SLACK_BOT_TOK_OUT", "xoxb-test-token");
+        orch.channel_add(AddChannelParams {
+            name: "slack-out".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_SLACK_BOT_TOK_OUT".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C01234567".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let (url, recorded, handle) = spawn_mock_server(vec![
+            (429, vec![("Retry-After", "0")], String::new()),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000001.000100"}"#.into(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":false,"error":"channel_not_found"}"#.into(),
+            ),
+        ]);
+        let transport = ChannelTransport::for_test("http://127.0.0.1:1".into(), url);
+        let res = orch
+            .channel_send_with_transport(
+                "slack-out",
+                "hi <!everyone> <!channel> <!here>\nxoxb-1234567890abcdef",
+                Some("1700000000.000100"),
+                false,
+                &transport,
+            )
+            .unwrap();
+        assert_eq!(res.chunks_sent, 1);
+        assert!(res.redacted_lines >= 1);
+        assert_eq!(res.message_ids, vec!["1700000001.000100"]);
+
+        let err = orch
+            .channel_send_with_transport("slack-out", "fail case", None, false, &transport)
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.to_string().contains("channel_not_found"));
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[1].auth.as_deref(), Some("Bearer xoxb-test-token"));
+        let p0: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(p0["channel"], json!("C01234567"));
+        assert_eq!(p0["thread_ts"], json!("1700000000.000100"));
+        let txt = p0["text"].as_str().unwrap();
+        assert!(txt.contains("&lt;!everyone&gt;"));
+        assert!(txt.contains("&lt;!channel&gt;"));
+        assert!(txt.contains("&lt;!here&gt;"));
+        assert!(!txt.contains("xoxb-1234567890abcdef"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polling_bridge_advances_cursor_skips_bots_dedupes_and_guards_interval() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_DISC_POLL_TOK", "poll-tok");
+        std::env::set_var("TEST_SLACK_POLL_TOK", "slack-poll-tok");
+
+        orch.channel_add(AddChannelParams {
+            name: "disc-poll".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DISC_POLL_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec!["user-ok".into()],
+            require_mention: true,
+        })
+        .unwrap();
+
+        // Interval < 5s rejected
+        assert!(orch
+            .channel_listen(
+                "disc-poll",
+                &ChannelListenOptions {
+                    once: true,
+                    interval_secs: 4,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        let disc_msgs = json!([
+            { "id": "1001", "content": "@ops bot msg", "author": { "id": "bot-1", "bot": true }, "mentions": [] },
+            { "id": "1002", "content": "@ops unauthorized", "author": { "id": "stranger", "bot": false }, "mentions": [] },
+            { "id": "1003", "content": "no mention here", "author": { "id": "user-ok", "bot": false }, "mentions": [] },
+            { "id": "1004", "content": "@ops status please", "author": { "id": "user-ok", "bot": false }, "mentions": [] }
+        ])
+        .to_string();
+
+        let (disc_url, disc_reqs, disc_handle) = spawn_mock_server(vec![
+            (200, vec![], disc_msgs.clone()),
+            (200, vec![], r#"{"id":"reply-1"}"#.into()),
+            // Second poll replays same messages to verify restart/replay dedupe
+            (200, vec![], disc_msgs),
+        ]);
+        let transport = ChannelTransport::for_test(disc_url, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r1 = orch
+            .channel_listen_with_transport("disc-poll", &opts, &transport)
+            .unwrap();
+        assert_eq!(r1.messages_seen, 4);
+        assert_eq!(r1.messages_processed, 1);
+        assert_eq!(r1.messages_skipped, 3);
+        assert_eq!(r1.replies_sent, 1);
+        assert_eq!(r1.cursor.as_deref(), Some("1004"));
+
+        // Simulated restart with same DB must skip all replayed messages
+        let r2 = orch
+            .channel_listen_with_transport("disc-poll", &opts, &transport)
+            .unwrap();
+        disc_handle.join().unwrap();
+        assert_eq!(r2.messages_processed, 0);
+        assert_eq!(r2.replies_sent, 0);
+        assert!(disc_reqs.lock().unwrap()[2].target.contains("after=1004"));
+
+        // Slack poll test
+        orch.channel_add(AddChannelParams {
+            name: "slack-poll".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_SLACK_POLL_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C09876543".into()),
+            allowed_channels: vec![],
+            allowed_users: vec!["U111".into()],
+            require_mention: true,
+        })
+        .unwrap();
+        let slack_hist = json!({
+            "ok": true,
+            "messages": [
+                { "ts": "1700000010.000100", "text": "<@UBOT> bot", "bot_id": "B1", "user": "U111" },
+                { "ts": "1700000011.000100", "text": "<@UBOT> sub", "subtype": "bot_message", "user": "U111" },
+                { "ts": "1700000012.000100", "text": "<@UBOT> hello", "user": "U111", "thread_ts": "1700000009.000001" }
+            ]
+        })
+        .to_string();
+        let (slack_url, slack_reqs, slack_handle) = spawn_mock_server(vec![
+            (200, vec![], slack_hist),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000013.000100"}"#.into(),
+            ),
+        ]);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), slack_url);
+        let sr = orch
+            .channel_listen_with_transport("slack-poll", &opts, &st)
+            .unwrap();
+        slack_handle.join().unwrap();
+        assert_eq!(sr.messages_processed, 1);
+        assert_eq!(sr.messages_skipped, 2);
+        assert_eq!(sr.replies_sent, 1);
+        assert_eq!(sr.cursor.as_deref(), Some("1700000012.000100"));
+        let post_body: Value = serde_json::from_str(&slack_reqs.lock().unwrap()[1].body).unwrap();
+        assert_eq!(post_body["thread_ts"], json!("1700000009.000001"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scheduler_delivers_discord_and_slack_via_channel_and_env() {
+        let (base, orch) = setup_orch();
+        std::env::set_var(
+            "TEST_SCHED_SLACK_HOOK",
+            "https://hooks.slack.com/services/T1/B1/X1",
+        );
+        orch.channel_add(AddChannelParams {
+            name: "sched-disc".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: Some("TEST_SCHED_DISC_HOOK".into()),
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: None,
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+
+        // Raw URL rejected on schedule_add
+        assert!(orch
+            .schedule_add(
+                "ops",
+                "bad-raw",
+                ScheduleKind::Interval,
+                None,
+                Some(1000),
+                None,
+                "hi",
+                DeliveryMode::Slack,
+                Some("https://hooks.slack.com/services/T1/B1/X1"),
+            )
+            .is_err());
+
+        // Channel name & env-var name both accepted
+        orch.schedule_add(
+            "ops",
+            "disc-rule",
+            ScheduleKind::Interval,
+            None,
+            Some(1000),
+            None,
+            "ping disc",
+            DeliveryMode::Discord,
+            Some("sched-disc"),
+        )
+        .unwrap();
+        orch.schedule_add(
+            "ops",
+            "slack-rule",
+            ScheduleKind::Interval,
+            None,
+            Some(1000),
+            None,
+            "ping slack",
+            DeliveryMode::Slack,
+            Some("TEST_SCHED_SLACK_HOOK"),
+        )
+        .unwrap();
+
+        let report = orch
+            .schedule_tick(
+                &AskOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.ran, 2);
+        assert!(report.runs.iter().all(|r| r.delivered));
+
+        // Live mock delivery via channel helper
+        let (mock_url, mock_reqs, mock_handle) = spawn_mock_server(vec![
+            (200, vec![], r#"{"id":"d1"}"#.into()),
+            (200, vec![], "ok".into()),
+        ]);
+        std::env::set_var("TEST_SCHED_DISC_HOOK_LIVE", format!("{mock_url}/disc"));
+        std::env::set_var("TEST_SCHED_SLACK_HOOK_LIVE", format!("{mock_url}/slack"));
+        let transport = ChannelTransport::for_test(mock_url.clone(), mock_url);
+        let r_d = orch
+            .deliver_scheduled_channel(
+                ChannelKind::Discord,
+                "TEST_SCHED_DISC_HOOK_LIVE",
+                "scheduled discord alert",
+                false,
+                &transport,
+            )
+            .unwrap();
+        let r_s = orch
+            .deliver_scheduled_channel(
+                ChannelKind::Slack,
+                "TEST_SCHED_SLACK_HOOK_LIVE",
+                "scheduled <!here> slack alert",
+                false,
+                &transport,
+            )
+            .unwrap();
+        mock_handle.join().unwrap();
+        assert_eq!(r_d.chunks_sent, 1);
+        assert_eq!(r_s.chunks_sent, 1);
+        assert!(mock_reqs.lock().unwrap()[1].body.contains("&lt;!here&gt;"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

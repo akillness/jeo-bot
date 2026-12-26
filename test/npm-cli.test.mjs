@@ -345,6 +345,113 @@ exit 2
       assert.equal(ccLive.status, 0, ccLive.stderr);
       assert.equal(JSON.parse(ccLive.stdout).text, "CFG_OK");
     }
+
+    // 15. Discord & Slack channels CLI lifecycle, env-var-only secrets, redaction, chunking, and rm guard
+    const rawSecretAdd = runCli(
+      ["channel", "add", "bad-raw", "--kind", "slack", "--bot", "alpha", "--token-env", "xoxb-raw-secret"],
+      env,
+    );
+    assert.notEqual(rawSecretAdd.status, 0);
+    assert.match(rawSecretAdd.stderr, /raw secret|environment variable/i);
+
+    const badChFlag = runCli(["channel", "list", "--bogus"], env);
+    assert.notEqual(badChFlag.status, 0);
+    assert.match(badChFlag.stderr, /unknown option '--bogus'/);
+
+    const secretSentinel = "xoxb-SUPER-SECRET-SENTINEL-VALUE-9999";
+    const chEnv = { ...env, E2E_SLACK_BOT_TOKEN: secretSentinel };
+    const chSlackAdd = runCli(
+      [
+        "channel",
+        "add",
+        "ops-slack",
+        "--kind",
+        "slack",
+        "--bot",
+        "alpha",
+        "--token-env",
+        "E2E_SLACK_BOT_TOKEN",
+        "--signing-secret-env",
+        "E2E_SLACK_SIGNING_SECRET",
+        "--channel-id",
+        "C01234567",
+        "--json",
+      ],
+      chEnv,
+    );
+    assert.equal(chSlackAdd.status, 0, chSlackAdd.stderr);
+    const chSlackJson = JSON.parse(chSlackAdd.stdout);
+    assert.equal(chSlackJson.env_status.token_env_set, true);
+    assert.equal(chSlackJson.env_status.signing_secret_env_set, false);
+    assert.ok(!chSlackAdd.stdout.includes(secretSentinel), "channel add must never echo secret values");
+
+    const chShow = runCli(["channel", "show", "ops-slack", "--json"], chEnv);
+    assert.equal(chShow.status, 0, chShow.stderr);
+    assert.ok(!chShow.stdout.includes(secretSentinel), "channel show must never echo secret values");
+    assert.equal(JSON.parse(chShow.stdout).env_status.token_env_set, true);
+
+    const chDiscAdd = runCli(
+      [
+        "channel",
+        "add",
+        "ops-discord",
+        "--kind",
+        "discord",
+        "--bot",
+        "alpha",
+        "--webhook-env",
+        "E2E_DISCORD_WEBHOOK_URL",
+        "--public-key-env",
+        "E2E_DISCORD_PUBLIC_KEY",
+        "--json",
+      ],
+      chEnv,
+    );
+    assert.equal(chDiscAdd.status, 0, chDiscAdd.stderr);
+
+    const chTest = runCli(["channel", "test", "ops-discord", "--dry-run", "--json"], chEnv);
+    assert.equal(chTest.status, 0, chTest.stderr);
+    const chTestJson = JSON.parse(chTest.stdout);
+    assert.equal(chTestJson.dry_run, true);
+    assert.deepEqual(chTestJson.payloads[0].allowed_mentions, { parse: [] });
+
+    const longKo = "한글🚀".repeat(1200);
+    const chSend = runCli(
+      [
+        "channel",
+        "send",
+        "ops-slack",
+        "--message",
+        `ping <!everyone>\napi_key: leaked-val\n${longKo}`,
+        "--dry-run",
+        "--json",
+      ],
+      chEnv,
+    );
+    assert.equal(chSend.status, 0, chSend.stderr);
+    const chSendJson = JSON.parse(chSend.stdout);
+    assert.ok(chSendJson.payloads.length >= 2);
+    assert.ok(chSendJson.redacted_lines >= 1);
+    const joinedSlack = chSendJson.payloads.map((p) => p.text).join("");
+    assert.ok(!joinedSlack.includes("leaked-val"));
+    assert.ok(joinedSlack.includes("&lt;!everyone&gt;"));
+
+    // Interval guard < 5s
+    const badInterval = runCli(
+      ["channel", "listen", "ops-slack", "--once", "--interval-secs", "2"],
+      chEnv,
+    );
+    assert.notEqual(badInterval.status, 0);
+    assert.match(badInterval.stderr, /interval-secs must be >= 5/);
+
+    // remove_bot refused while referenced by channels
+    const blockedRm = runCli(["rm", "alpha"], chEnv);
+    assert.notEqual(blockedRm.status, 0);
+    assert.match(blockedRm.stderr, /referenced by channel/);
+
+    assert.equal(runCli(["channel", "remove", "ops-slack", "--json"], chEnv).status, 0);
+    assert.equal(runCli(["channel", "remove", "ops-discord", "--json"], chEnv).status, 0);
+    assert.equal(runCli(["rm", "alpha", "--json"], chEnv).status, 0);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

@@ -1,16 +1,20 @@
 #![forbid(unsafe_code)]
 
 use jeo_bot_bots::{
-    probe_claude_cli, AskOptions, BotOrchestrator, CreateBotParams, EditBotParams, ProviderKind,
+    probe_claude_cli, AddChannelParams, AskOptions, BotOrchestrator, ChannelListenOptions,
+    CreateBotParams, EditBotParams, ProviderKind,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_forever, ServeConfig, DEFAULT_HOST, DEFAULT_PORT,
 };
 use jeo_bot_policy::{
-    run_policy_verification, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
+    run_policy_verification, CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_ROOM_MAX_HOPS,
+    DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
 };
 use jeo_bot_store::BotHome;
-use jeo_bot_types::{AccessMode, DeliveryMode, OrchBackendKind, ScheduleKind};
+use jeo_bot_types::{
+    AccessMode, ChannelEnvStatus, ChannelKind, DeliveryMode, OrchBackendKind, ScheduleKind,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -395,6 +399,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "room" => handle_room(&orch, rest),
+        "channel" => handle_channel(&orch, rest),
         "schedule" => handle_schedule(&orch, rest),
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
@@ -485,6 +490,322 @@ fn run(args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown command '{other}'. Run `jeo-bot --help` for usage."
         )),
+    }
+}
+
+fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    match sub {
+        "add" => {
+            validate_flags(
+                rest,
+                &["--require-mention", "--no-require-mention", "--json"],
+                &[
+                    "--kind",
+                    "--bot",
+                    "--room",
+                    "--webhook-env",
+                    "--token-env",
+                    "--signing-secret-env",
+                    "--public-key-env",
+                    "--channel-id",
+                    "--allowed-channels",
+                    "--allowed-users",
+                ],
+            )?;
+            let name = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot channel add <name> --kind discord|slack --bot <slug> [options]"
+                    .to_string()
+            })?;
+            let kind_s = flag_value(rest, "--kind")
+                .ok_or_else(|| "channel add requires --kind discord|slack".to_string())?;
+            let kind = ChannelKind::from_str(&kind_s)?;
+            let bot_slug = flag_value(rest, "--bot")
+                .ok_or_else(|| "channel add requires --bot <slug>".to_string())?;
+            let req_yes = has_flag(rest, "--require-mention");
+            let req_no = has_flag(rest, "--no-require-mention");
+            if req_yes && req_no {
+                return Err(
+                    "pass only one of --require-mention or --no-require-mention".to_string()
+                );
+            }
+            let require_mention = !req_no;
+            let parse_csv = |flag: &str| -> Vec<String> {
+                flag_value(rest, flag)
+                    .map(|s| {
+                        s.split(',')
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let summary = orch
+                .channel_add(AddChannelParams {
+                    name,
+                    kind,
+                    bot_slug,
+                    room_id: flag_value(rest, "--room"),
+                    webhook_env: flag_value(rest, "--webhook-env"),
+                    token_env: flag_value(rest, "--token-env"),
+                    signing_secret_env: flag_value(rest, "--signing-secret-env"),
+                    public_key_env: flag_value(rest, "--public-key-env"),
+                    channel_id: flag_value(rest, "--channel-id"),
+                    allowed_channels: parse_csv("--allowed-channels"),
+                    allowed_users: parse_csv("--allowed-users"),
+                    require_mention,
+                })
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!(
+                    "Added {} channel '{}' -> bot '{}' (require_mention={})",
+                    summary.channel.kind,
+                    summary.channel.name,
+                    summary.channel.bot_slug,
+                    summary.channel.require_mention
+                );
+                print_channel_env_status(&summary.channel, &summary.env_status);
+            }
+            Ok(())
+        }
+        "list" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let channels = orch.channel_list().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "channels": channels })).unwrap()
+                );
+            } else if channels.is_empty() {
+                println!("No channels configured.");
+            } else {
+                for s in channels {
+                    println!(
+                        "{:<18} {:<8} bot={:<14} env=[{}]",
+                        s.channel.name,
+                        s.channel.kind.as_str(),
+                        s.channel.bot_slug,
+                        format_env_badges(&s.channel, &s.env_status)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let name = first_positional(rest)
+                .ok_or_else(|| "usage: jeo-bot channel show <name> [--json]".to_string())?;
+            let summary = orch.channel_show(&name).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!(
+                    "Channel '{}' ({}) -> bot={}",
+                    summary.channel.name, summary.channel.kind, summary.channel.bot_slug
+                );
+                if let Some(ref room) = summary.channel.room_id {
+                    println!("  Room:             {room}");
+                }
+                if let Some(ref cid) = summary.channel.channel_id {
+                    println!("  Channel ID:       {cid}");
+                }
+                println!("  Require mention:  {}", summary.channel.require_mention);
+                if let Some(ref cur) = summary.cursor {
+                    println!("  Cursor:           {cur}");
+                }
+                print_channel_env_status(&summary.channel, &summary.env_status);
+            }
+            Ok(())
+        }
+        "remove" | "rm" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let name = first_positional(rest)
+                .ok_or_else(|| "usage: jeo-bot channel remove <name> [--json]".to_string())?;
+            let removed = orch.channel_remove(&name).map_err(|e| e.to_string())?;
+            if !removed {
+                return Err(format!("channel '{name}' not found"));
+            }
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "ok": true, "removed": name })).unwrap()
+                );
+            } else {
+                println!("Removed channel '{name}'");
+            }
+            Ok(())
+        }
+        "test" => {
+            validate_flags(rest, &["--dry-run", "--json"], &["--message"])?;
+            let name = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot channel test <name> [--message '...'] [--dry-run] [--json]"
+                    .to_string()
+            })?;
+            let msg = flag_value(rest, "--message");
+            let res = orch
+                .channel_test(&name, msg.as_deref(), has_flag(rest, "--dry-run"))
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Channel test '{}' ({}, dry_run={}): transport={} chunks_sent={} payloads={} redacted={}",
+                    res.channel,
+                    res.kind,
+                    res.dry_run,
+                    res.transport,
+                    res.chunks_sent,
+                    res.payloads.len(),
+                    res.redacted_lines
+                );
+            }
+            Ok(())
+        }
+        "send" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--json"],
+                &["--message", "--thread-ts"],
+            )?;
+            let name = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]"
+                    .to_string()
+            })?;
+            let message = flag_value(rest, "--message")
+                .ok_or_else(|| "channel send requires --message '...'".to_string())?;
+            let thread_ts = flag_value(rest, "--thread-ts");
+            let res = orch
+                .channel_send(
+                    &name,
+                    &message,
+                    thread_ts.as_deref(),
+                    has_flag(rest, "--dry-run"),
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Sent to '{}' ({}, dry_run={}): transport={} chunks_sent={} payloads={} redacted={}",
+                    res.channel,
+                    res.kind,
+                    res.dry_run,
+                    res.transport,
+                    res.chunks_sent,
+                    res.payloads.len(),
+                    res.redacted_lines
+                );
+            }
+            Ok(())
+        }
+        "listen" => {
+            validate_flags(
+                rest,
+                &["--once", "--dry-run", "--json"],
+                &[
+                    "--interval-secs",
+                    "--max-polls",
+                    "--provider",
+                    "--model",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
+            let name = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot channel listen <name> [--once] [--interval-secs N] [--max-polls N] [--dry-run] [--provider ...] [--model ...] [--json]"
+                    .to_string()
+            })?;
+            let interval_secs = flag_value(rest, "--interval-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --interval-secs '{s}'"))
+                })
+                .transpose()?
+                .unwrap_or(CHANNEL_POLL_MIN_INTERVAL_SECS);
+            let max_polls = flag_value(rest, "--max-polls")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-polls '{s}'"))
+                })
+                .transpose()?;
+            let dry_run = has_flag(rest, "--dry-run");
+            let ask_opts = parse_ask_options(rest)?;
+            let report = orch
+                .channel_listen(
+                    &name,
+                    &ChannelListenOptions {
+                        once: has_flag(rest, "--once"),
+                        interval_secs,
+                        max_polls,
+                        dry_run,
+                        ask_opts,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Channel listen '{}' ({}): polls={} seen={} processed={} skipped={} replies_sent={} cursor={}",
+                    report.channel,
+                    report.kind,
+                    report.polls,
+                    report.messages_seen,
+                    report.messages_processed,
+                    report.messages_skipped,
+                    report.replies_sent,
+                    report.cursor.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown channel subcommand '{other}'")),
+    }
+}
+
+fn format_env_badges(ch: &jeo_bot_types::ChannelConfig, st: &ChannelEnvStatus) -> String {
+    let mut parts = Vec::new();
+    for (name, flag) in [
+        (&ch.webhook_env, st.webhook_env_set),
+        (&ch.token_env, st.token_env_set),
+        (&ch.signing_secret_env, st.signing_secret_env_set),
+        (&ch.public_key_env, st.public_key_env_set),
+    ] {
+        if let Some(n) = name {
+            parts.push(format!(
+                "{n}={}",
+                if flag == Some(true) { "set" } else { "missing" }
+            ));
+        }
+    }
+    parts.join(", ")
+}
+
+fn print_channel_env_status(ch: &jeo_bot_types::ChannelConfig, st: &ChannelEnvStatus) {
+    let entries = [
+        ("webhook_env", &ch.webhook_env, st.webhook_env_set),
+        ("token_env", &ch.token_env, st.token_env_set),
+        (
+            "signing_secret_env",
+            &ch.signing_secret_env,
+            st.signing_secret_env_set,
+        ),
+        ("public_key_env", &ch.public_key_env, st.public_key_env_set),
+    ];
+    for (label, name, flag) in entries {
+        if let Some(env_name) = name {
+            println!(
+                "  {:<18} {} ({})",
+                format!("{label}:"),
+                env_name,
+                if flag == Some(true) { "set" } else { "missing" }
+            );
+        }
     }
 }
 
@@ -677,6 +998,8 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     "--every-ms",
                     "--once-at",
                     "--delivery",
+                    "--channel",
+                    "--webhook-env",
                     "--webhook",
                 ],
             )?;
@@ -706,7 +1029,9 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 .map(|s| DeliveryMode::from_str(&s))
                 .transpose()?
                 .unwrap_or(DeliveryMode::OnChange);
-            let delivery_target = flag_value(rest, "--webhook");
+            let delivery_target = flag_value(rest, "--channel")
+                .or_else(|| flag_value(rest, "--webhook-env"))
+                .or_else(|| flag_value(rest, "--webhook"));
             let rule = orch
                 .schedule_add(
                     &slug,
@@ -1311,7 +1636,21 @@ fn is_value_flag(arg: &str) -> bool {
             | "--every-ms"
             | "--once-at"
             | "--delivery"
+            | "--channel"
+            | "--webhook-env"
             | "--webhook"
+            | "--kind"
+            | "--room"
+            | "--token-env"
+            | "--signing-secret-env"
+            | "--public-key-env"
+            | "--channel-id"
+            | "--allowed-channels"
+            | "--allowed-users"
+            | "--message"
+            | "--thread-ts"
+            | "--interval-secs"
+            | "--max-polls"
             | "--source"
             | "--tags"
             | "--backend"
@@ -1410,45 +1749,7 @@ fn positionals(args: &[String]) -> Vec<String> {
             continue;
         }
         if !after_double_dash && a.starts_with("--") {
-            if !a.contains('=')
-                && matches!(
-                    a.as_str(),
-                    "--slug"
-                        | "--description"
-                        | "--workspace"
-                        | "--access"
-                        | "--template"
-                        | "--model"
-                        | "--provider"
-                        | "--claude-config-dir"
-                        | "--timeout-secs"
-                        | "--tools"
-                        | "--skills"
-                        | "--skills-dir"
-                        | "--keep"
-                        | "--name"
-                        | "--members"
-                        | "--max-hops"
-                        | "--max-turns"
-                        | "--sender"
-                        | "--limit"
-                        | "--bot"
-                        | "--prompt"
-                        | "--cron"
-                        | "--every-ms"
-                        | "--once-at"
-                        | "--delivery"
-                        | "--webhook"
-                        | "--source"
-                        | "--tags"
-                        | "--backend"
-                        | "--host"
-                        | "--port"
-                        | "--token"
-                        | "--rate-limit"
-                        | "--mock-reply"
-                )
-            {
+            if !a.contains('=') && is_value_flag(a) {
                 i += 2;
                 continue;
             }
@@ -1484,13 +1785,43 @@ COMMANDS:
   ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|ollama)
                                              [--model <m>] [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
+  channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
   orch status|backends [--json]              Standalone native orchestration backend status
-  serve [--host 127.0.0.1] [--port 7878]     Local loopback HTTP/JSON-RPC daemon
+  serve [--host 127.0.0.1] [--port 7878]     Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_subcommands_reject_unknown_flags() {
+        let cases: &[&[&str]] = &[
+            &[
+                "channel", "add", "c1", "--kind", "slack", "--bot", "a", "--bogus",
+            ],
+            &["channel", "list", "--unknown"],
+            &["channel", "show", "c1", "--unknown"],
+            &["channel", "remove", "c1", "--unknown"],
+            &["channel", "test", "c1", "--dryrun"],
+            &["channel", "send", "c1", "--message", "hi", "--unknown"],
+            &["channel", "listen", "c1", "--once", "--unknown"],
+            &["channel", "unknown-sub"],
+        ];
+        for case in cases {
+            let args: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            let err = run(&args).unwrap_err();
+            assert!(
+                err.contains("unknown option") || err.contains("unknown channel subcommand"),
+                "unexpected error for {case:?}: {err}"
+            );
+        }
+    }
 }

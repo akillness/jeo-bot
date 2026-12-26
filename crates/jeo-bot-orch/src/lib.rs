@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
-use jeo_bot_bots::{AskOptions, BotOrchestrator};
-use jeo_bot_policy::{constant_time_eq, run_policy_verification};
-use jeo_bot_store::{random_hex, write_private_file, BotHome, StoreError};
-use jeo_bot_types::OrchBackendKind;
+use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
+use jeo_bot_policy::{
+    constant_time_eq, is_quiet_reply, prepare_outbound_chunks, run_policy_verification,
+    verify_discord_signature, verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+};
+use jeo_bot_store::{
+    random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
+};
+use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -441,7 +446,16 @@ fn handle_connection(
             has_transfer_encoding = true;
         } else if kl == "content-length" && headers.contains_key(&kl) {
             duplicate_cl = true;
-        } else if matches!(kl.as_str(), "authorization" | "host") && headers.contains_key(&kl) {
+        } else if matches!(
+            kl.as_str(),
+            "authorization"
+                | "host"
+                | "x-slack-signature"
+                | "x-slack-request-timestamp"
+                | "x-signature-ed25519"
+                | "x-signature-timestamp"
+        ) && headers.contains_key(&kl)
+        {
             duplicate_auth_or_host = true;
         }
         headers.insert(kl, v.trim().to_string());
@@ -503,6 +517,42 @@ fn handle_connection(
         );
     }
 
+    // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
+    // and enforce a stricter 256 KiB payload cap plus signature verification before JSON parsing.
+    let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
+    let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
+    if is_slack_ingress || is_discord_ingress {
+        let content_len = match parse_content_length(&headers) {
+            Ok(n) => n,
+            Err(()) => {
+                return write_http_json(
+                    &stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_content_length" }),
+                    None,
+                );
+            }
+        };
+        if content_len > MAX_CHANNEL_WEBHOOK_BODY_BYTES as usize {
+            return write_http_json(
+                &stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "channel_webhook_body_too_large" }),
+                None,
+            );
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        if is_slack_ingress {
+            return handle_slack_events(home, &stream, &headers, &body);
+        }
+        return handle_discord_interactions(home, &stream, &headers, &body);
+    }
+
     // Bearer auth verified in constant time (before reading body)
     let auth_header = headers
         .get("authorization")
@@ -521,30 +571,16 @@ fn handle_connection(
         );
     }
 
-    let content_len: usize = match headers.get("content-length") {
-        None => 0,
-        Some(raw) => {
-            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return write_http_json(
-                    &stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": "invalid_content_length" }),
-                    None,
-                );
-            }
-            match raw.parse::<usize>() {
-                Ok(n) => n,
-                Err(_) => {
-                    return write_http_json(
-                        &stream,
-                        400,
-                        "Bad Request",
-                        &json!({ "error": "invalid_content_length" }),
-                        None,
-                    );
-                }
-            }
+    let content_len = match parse_content_length(&headers) {
+        Ok(n) => n,
+        Err(()) => {
+            return write_http_json(
+                &stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_content_length" }),
+                None,
+            );
         }
     };
     if content_len > MAX_BODY_BYTES {
@@ -744,6 +780,552 @@ fn handle_connection(
     }
 }
 
+fn parse_content_length(headers: &BTreeMap<String, String>) -> Result<usize, ()> {
+    match headers.get("content-length") {
+        None => Ok(0),
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            raw.parse::<usize>().map_err(|_| ())
+        }
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn handle_slack_events(
+    home: &BotHome,
+    stream: &TcpStream,
+    headers: &BTreeMap<String, String>,
+    raw_body: &[u8],
+) -> Result<(), std::io::Error> {
+    let Some(ts) = headers.get("x-slack-request-timestamp") else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "missing_slack_signature_headers" }),
+            None,
+        );
+    };
+    let Some(sig) = headers.get("x-slack-signature") else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "missing_slack_signature_headers" }),
+            None,
+        );
+    };
+
+    let db = match home.open_db() {
+        Ok(db) => db,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+    let slack_channels = match db.list_channels(Some(ChannelKind::Slack)) {
+        Ok(list) => list,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+
+    let now = unix_now_secs();
+    let mut matched_channel: Option<ChannelConfig> = None;
+    for ch in slack_channels {
+        if let Some(ref env_name) = ch.signing_secret_env {
+            if let Ok(secret) = std::env::var(env_name) {
+                if !secret.trim().is_empty()
+                    && verify_slack_signature(secret.trim(), ts, sig, raw_body, now).is_ok()
+                {
+                    matched_channel = Some(ch);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(channel) = matched_channel else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "invalid_slack_signature" }),
+            None,
+        );
+    };
+
+    let parsed = match serde_json::from_slice::<Value>(raw_body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_http_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                None,
+            );
+        }
+    };
+
+    let payload_type = parsed["type"].as_str().unwrap_or("");
+    if payload_type == "url_verification" {
+        let challenge = parsed["challenge"].as_str().unwrap_or("");
+        return write_http_json(stream, 200, "OK", &json!({ "challenge": challenge }), None);
+    }
+    if payload_type != "event_callback" {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "unsupported_event_type" }),
+            None,
+        );
+    }
+
+    let event = &parsed["event"];
+    let event_type = event["type"].as_str().unwrap_or("");
+    let channel_type = event["channel_type"].as_str().unwrap_or("");
+    if event_type != "app_mention" && event_type != "message" {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "unsupported_event" }),
+            None,
+        );
+    }
+
+    let user_id = event["user"].as_str().unwrap_or("");
+    let is_bot = event.get("bot_id").is_some_and(|v| !v.is_null())
+        || event.get("bot_profile").is_some_and(|v| !v.is_null())
+        || event["subtype"].as_str() == Some("bot_message")
+        || user_id.is_empty();
+    if is_bot {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "bot_message" }),
+            None,
+        );
+    }
+
+    let event_channel = event["channel"].as_str().unwrap_or("");
+    if !channel.allowed_channels.is_empty()
+        && !channel.allowed_channels.iter().any(|c| c == event_channel)
+    {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "channel_not_allowed" }),
+            None,
+        );
+    }
+    if !channel.allowed_users.is_empty() && !channel.allowed_users.iter().any(|u| u == user_id) {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "user_not_allowed" }),
+            None,
+        );
+    }
+
+    let text = event["text"].as_str().unwrap_or("");
+    let is_im = channel_type == "im";
+    let mentioned = event_type == "app_mention"
+        || is_im
+        || text.contains("<@")
+        || text
+            .to_ascii_lowercase()
+            .contains(&format!("@{}", channel.bot_slug.to_ascii_lowercase()));
+    if channel.require_mention && !mentioned {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "mention_required" }),
+            None,
+        );
+    }
+
+    let event_id = parsed["event_id"]
+        .as_str()
+        .or_else(|| event["ts"].as_str())
+        .unwrap_or("");
+    if !event_id.is_empty() {
+        match db.record_channel_event_if_new(
+            &channel.name,
+            event_id,
+            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return write_http_json(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({ "ok": true, "duplicate": true, "event_id": event_id }),
+                    None,
+                );
+            }
+            Err(e) => {
+                return write_http_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                    None,
+                );
+            }
+        }
+    }
+
+    let orch = BotOrchestrator::new(home.clone());
+    let raw_reply = match dispatch_channel_prompt(
+        &orch,
+        &channel,
+        &format!("slack:{user_id}"),
+        text,
+        &AskOptions::default(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+    if raw_reply.trim().is_empty() || is_quiet_reply(&raw_reply) {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "channel": channel.name, "event_id": event_id, "quiet": true }),
+            None,
+        );
+    }
+
+    let prepared = prepare_outbound_chunks(ChannelKind::Slack, &raw_reply);
+    let preview = prepared.chunks.first().cloned().unwrap_or_default();
+    let thread_ts = event["thread_ts"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| event["ts"].as_str().filter(|s| !s.is_empty()));
+    let has_token = channel
+        .token_env
+        .as_deref()
+        .and_then(|k| std::env::var(k).ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if has_token && !event_channel.is_empty() {
+        match orch.send_slack_reply_to_target(&channel, event_channel, &raw_reply, thread_ts, false)
+        {
+            Ok(res) => {
+                return write_http_json(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "channel": channel.name,
+                        "event_id": event_id,
+                        "reply_sent": true,
+                        "chunks_sent": res.chunks_sent,
+                    }),
+                    None,
+                );
+            }
+            Err(e) => {
+                return write_http_json(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "channel": channel.name,
+                        "event_id": event_id,
+                        "reply_sent": false,
+                        "reply_error": e.to_string(),
+                        "preview": preview,
+                    }),
+                    None,
+                );
+            }
+        }
+    }
+
+    write_http_json(
+        stream,
+        200,
+        "OK",
+        &json!({
+            "ok": true,
+            "channel": channel.name,
+            "event_id": event_id,
+            "reply_sent": false,
+            "preview": preview,
+        }),
+        None,
+    )
+}
+
+fn handle_discord_interactions(
+    home: &BotHome,
+    stream: &TcpStream,
+    headers: &BTreeMap<String, String>,
+    raw_body: &[u8],
+) -> Result<(), std::io::Error> {
+    let Some(ts) = headers.get("x-signature-timestamp") else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "missing_discord_signature_headers" }),
+            None,
+        );
+    };
+    let Some(sig) = headers.get("x-signature-ed25519") else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "missing_discord_signature_headers" }),
+            None,
+        );
+    };
+
+    let db = match home.open_db() {
+        Ok(db) => db,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+    let discord_channels = match db.list_channels(Some(ChannelKind::Discord)) {
+        Ok(list) => list,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+
+    let now = unix_now_secs();
+    let mut matched_channel: Option<ChannelConfig> = None;
+    for ch in discord_channels {
+        if let Some(ref env_name) = ch.public_key_env {
+            if let Ok(pk) = std::env::var(env_name) {
+                if !pk.trim().is_empty()
+                    && verify_discord_signature(pk.trim(), ts, sig, raw_body, now).is_ok()
+                {
+                    matched_channel = Some(ch);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(channel) = matched_channel else {
+        return write_http_json(
+            stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "invalid_discord_signature" }),
+            None,
+        );
+    };
+
+    let parsed = match serde_json::from_slice::<Value>(raw_body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_http_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                None,
+            );
+        }
+    };
+
+    let interaction_type = parsed["type"].as_u64().unwrap_or(0);
+    if interaction_type == 1 {
+        return write_http_json(stream, 200, "OK", &json!({ "type": 1 }), None);
+    }
+    if interaction_type != 2 {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "unsupported_interaction_type" }),
+            None,
+        );
+    }
+
+    let user = parsed
+        .get("member")
+        .and_then(|m| m.get("user"))
+        .or_else(|| parsed.get("user"));
+    let is_bot = user
+        .and_then(|u| u.get("bot"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_bot {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "bot_author" }),
+            None,
+        );
+    }
+    let author_id = user
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let channel_id = parsed["channel_id"].as_str().unwrap_or("");
+    if !channel.allowed_channels.is_empty()
+        && !channel.allowed_channels.iter().any(|c| c == channel_id)
+    {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "channel_not_allowed" }),
+            None,
+        );
+    }
+    if !channel.allowed_users.is_empty() && !channel.allowed_users.iter().any(|u| u == author_id) {
+        return write_http_json(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "ignored": "user_not_allowed" }),
+            None,
+        );
+    }
+
+    let interaction_id = parsed["id"].as_str().unwrap_or("");
+    if !interaction_id.is_empty() {
+        match db.record_channel_event_if_new(
+            &channel.name,
+            interaction_id,
+            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return write_http_json(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({ "ok": true, "duplicate": true, "interaction_id": interaction_id }),
+                    None,
+                );
+            }
+            Err(e) => {
+                return write_http_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                    None,
+                );
+            }
+        }
+    }
+
+    let cmd_name = parsed["data"]["name"].as_str().unwrap_or("ask");
+    let prompt = extract_discord_command_prompt(cmd_name, &parsed["data"]);
+    let orch = BotOrchestrator::new(home.clone());
+    let raw_reply = match dispatch_channel_prompt(
+        &orch,
+        &channel,
+        &format!("discord:{author_id}"),
+        &prompt,
+        &AskOptions::default(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return write_http_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+            );
+        }
+    };
+    let prepared = prepare_outbound_chunks(ChannelKind::Discord, &raw_reply);
+    let content = prepared.chunks.into_iter().next().unwrap_or_default();
+    write_http_json(
+        stream,
+        200,
+        "OK",
+        &json!({
+            "type": 4,
+            "data": {
+                "content": content,
+                "allowed_mentions": { "parse": [] },
+            }
+        }),
+        None,
+    )
+}
+
+fn extract_discord_command_prompt(cmd_name: &str, data: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(opts) = data.get("options").and_then(Value::as_array) {
+        for opt in opts {
+            if let Some(v) = opt.get("value") {
+                if let Some(s) = v.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.trim().to_string());
+                    }
+                } else if v.is_number() || v.is_boolean() {
+                    parts.push(v.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        cmd_name.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn write_http_json(
     mut stream: &TcpStream,
     status: u16,
@@ -848,5 +1430,371 @@ mod tests {
         // New IP evicts oldest rather than crashing or letting lexicographic attacker win
         assert!(rl.allow("192.168.1.1"));
         assert_eq!(rl.buckets.len(), MAX_RATE_BUCKETS);
+    }
+
+    fn send_post_with_headers(
+        addr: SocketAddr,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> String {
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        send_raw(addr, &req)
+    }
+
+    #[test]
+    fn slack_signed_ingress_enforces_sig_challenge_dedupe_bot_loop_and_allowlists() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-slack-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "sbot".into(),
+            slug: Some("sbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let secret_env = "TEST_ORCH_SLACK_SIGNING_SECRET";
+        let secret = "slack-test-secret-0123456789";
+        std::env::set_var(secret_env, secret);
+
+        // First test unconfigured rejection on a fresh server? Here we verify missing/bad/origin/oversize/TE.
+        orch.channel_add(AddChannelParams {
+            name: "slack-in".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "sbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C111111".into()),
+            allowed_channels: vec!["C111111".into()],
+            allowed_users: vec!["U111111".into()],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let handle = thread::spawn(move || {
+            let _ = serve_with_listener(home, listener, token, 100, Some(10));
+        });
+
+        let ts_now = unix_now_secs().to_string();
+        let challenge_body = r#"{"type":"url_verification","challenge":"abc-123"}"#;
+
+        // 1. Missing sig -> 401
+        let r1 = send_post_with_headers(addr, "/v1/channels/slack/events", &[], challenge_body);
+        assert!(r1.starts_with("HTTP/1.1 401"));
+
+        // 2. Bad sig -> 401 (url_verification never bypassed)
+        let r2 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                (
+                    "X-Slack-Signature",
+                    "v0=0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+            ],
+            challenge_body,
+        );
+        assert!(r2.starts_with("HTTP/1.1 401"));
+
+        // 3. Valid sig -> url_verification challenge echoed
+        let valid_chal_sig = compute_slack_signature(secret, &ts_now, challenge_body.as_bytes());
+        let r3 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &valid_chal_sig),
+            ],
+            challenge_body,
+        );
+        assert!(r3.starts_with("HTTP/1.1 200 OK"));
+        assert!(r3.contains("abc-123"));
+
+        // 4. Bot loop suppressed
+        let bot_ev = r#"{"type":"event_callback","event_id":"EvBot1","event":{"type":"message","channel":"C111111","channel_type":"im","user":"U111111","bot_id":"B9","text":"loop"}}"#;
+        let bot_sig = compute_slack_signature(secret, &ts_now, bot_ev.as_bytes());
+        let r4 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &bot_sig),
+            ],
+            bot_ev,
+        );
+        assert!(r4.contains("bot_message"));
+
+        // 5. Wrong channel rejected by allowed_channels
+        let bad_ch_ev = r#"{"type":"event_callback","event_id":"EvCh","event":{"type":"app_mention","channel":"C999999","user":"U111111","text":"<@UBOT> hi"}}"#;
+        let bad_ch_sig = compute_slack_signature(secret, &ts_now, bad_ch_ev.as_bytes());
+        let r5 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &bad_ch_sig),
+            ],
+            bad_ch_ev,
+        );
+        assert!(r5.contains("channel_not_allowed"));
+
+        // 6. Wrong user rejected by allowed_users
+        let bad_user_ev = r#"{"type":"event_callback","event_id":"EvUsr","event":{"type":"app_mention","channel":"C111111","user":"U999999","text":"<@UBOT> hi"}}"#;
+        let bad_user_sig = compute_slack_signature(secret, &ts_now, bad_user_ev.as_bytes());
+        let r6 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &bad_user_sig),
+            ],
+            bad_user_ev,
+        );
+        assert!(r6.contains("user_not_allowed"));
+
+        // 7. Valid app_mention processed
+        let ok_ev = r#"{"type":"event_callback","event_id":"EvOk1","event":{"type":"app_mention","channel":"C111111","user":"U111111","text":"<@UBOT> status"}}"#;
+        let ok_sig = compute_slack_signature(secret, &ts_now, ok_ev.as_bytes());
+        let r7 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &ok_sig),
+            ],
+            ok_ev,
+        );
+        assert!(r7.starts_with("HTTP/1.1 200 OK"));
+        assert!(r7.contains("dry-run:sbot"));
+
+        // 8. Duplicate event_id deduplicated
+        let r8 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts_now),
+                ("X-Slack-Signature", &ok_sig),
+            ],
+            ok_ev,
+        );
+        assert!(r8.contains("\"duplicate\":true"));
+
+        // 9. Browser Origin blocked (403)
+        let r9 = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[("Origin", "https://evil.example")],
+            challenge_body,
+        );
+        assert!(r9.starts_with("HTTP/1.1 403"));
+
+        // 10. Transfer-Encoding rejected (501)
+        let r10 = send_raw(
+            addr,
+            "POST /v1/channels/slack/events HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert!(r10.starts_with("HTTP/1.1 501"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discord_signed_ingress_enforces_ed25519_ping_dedupe_and_oversize() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::hex_encode;
+        use jeo_bot_types::AccessMode;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-disc-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(CreateBotParams {
+            name: "dbot".into(),
+            slug: Some("dbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let pk_hex = hex_encode(sk.verifying_key().as_bytes());
+        let pk_env = "TEST_ORCH_DISCORD_PUBLIC_KEY";
+        std::env::set_var(pk_env, &pk_hex);
+
+        orch.channel_add(AddChannelParams {
+            name: "disc-in".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "dbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: Some(pk_env.into()),
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec!["1234567890".into()],
+            allowed_users: vec!["424242".into()],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let handle = thread::spawn(move || {
+            let _ = serve_with_listener(home, listener, token, 100, Some(6));
+        });
+
+        let sign = |ts: &str, body: &str| {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(ts.as_bytes());
+            msg.extend_from_slice(body.as_bytes());
+            hex_encode(&sk.sign(&msg).to_bytes())
+        };
+
+        let ts_now = unix_now_secs().to_string();
+        let ping_body = r#"{"type":1}"#;
+
+        // 1. Bad sig rejected before JSON parsing
+        let r1 = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &"0".repeat(128)),
+            ],
+            "not-even-json",
+        );
+        assert!(r1.starts_with("HTTP/1.1 401"));
+
+        // 2. Valid PING returns {"type":1}
+        let ping_sig = sign(&ts_now, ping_body);
+        let r2 = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &ping_sig),
+            ],
+            ping_body,
+        );
+        assert!(r2.starts_with("HTTP/1.1 200 OK"));
+        assert!(r2.contains(r#"{"type":1}"#));
+
+        // 3. Valid APPLICATION_COMMAND returns type 4 with allowed_mentions: { parse: [] }
+        let cmd_body = r#"{"id":"int-1","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":false}},"data":{"name":"ask","options":[{"name":"prompt","value":"hello"}]}}"#;
+        let cmd_sig = sign(&ts_now, cmd_body);
+        let r3 = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &cmd_sig),
+            ],
+            cmd_body,
+        );
+        assert!(r3.starts_with("HTTP/1.1 200 OK"));
+        assert!(r3.contains(r#""type":4"#));
+        assert!(r3.contains(r#""allowed_mentions":{"parse":[]}"#));
+        assert!(r3.contains("dry-run:dbot"));
+
+        // 4. Duplicate interaction.id deduplicated
+        let r4 = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &cmd_sig),
+            ],
+            cmd_body,
+        );
+        assert!(r4.contains("\"duplicate\":true"));
+
+        // 5. Bot author ignored
+        let bot_body = r#"{"id":"int-bot","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":true}},"data":{"name":"ask"}}"#;
+        let bot_sig = sign(&ts_now, bot_body);
+        let r5 = send_post_with_headers(
+            addr,
+            "/v1/channels/discord/interactions",
+            &[
+                ("X-Signature-Timestamp", &ts_now),
+                ("X-Signature-Ed25519", &bot_sig),
+            ],
+            bot_body,
+        );
+        assert!(r5.contains("bot_author"));
+
+        // 6. Oversized body (> 262144 bytes) rejected 413
+        let r6 = send_raw(
+            addr,
+            "POST /v1/channels/discord/interactions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 300000\r\n\r\n",
+        );
+        assert!(r6.starts_with("HTTP/1.1 413"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
