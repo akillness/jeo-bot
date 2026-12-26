@@ -514,3 +514,232 @@ exit 2
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-router-e2e-"));
+  try {
+    const { env, botHome, workspace } = makeIsolatedEnv(tmpBase);
+
+    // 1. doctor --json exposes router_configured=false, router_available_routes=0 initially
+    const docBefore = runCli(["doctor", "--json"], env);
+    assert.equal(docBefore.status, 0, docBefore.stderr);
+    const docBeforeJson = JSON.parse(docBefore.stdout);
+    assert.equal(docBeforeJson.router_configured, false);
+    assert.equal(docBeforeJson.router_available_routes, 0);
+
+    // 2. setup --non-interactive --dry-run is strictly read-only
+    const setupDry = runCli(
+      [
+        "setup",
+        "--non-interactive",
+        "--dry-run",
+        "--skip-ollama-probe",
+        "--strategy",
+        "task_auto",
+        "--providers",
+        "openai,gemini",
+        "--default-bot",
+        "router-sec",
+        "--workspace",
+        workspace,
+        "--json",
+      ],
+      env,
+    );
+    assert.equal(setupDry.status, 0, setupDry.stderr);
+    const dryJson = JSON.parse(setupDry.stdout);
+    assert.equal(dryJson.dry_run, true);
+    assert.equal(dryJson.router_config.strategy, "task_auto");
+    assert.equal(fs.existsSync(path.join(botHome, "router.json")), false);
+
+    // 3. setup --non-interactive --yes writes 0600 router.json and creates router-backed default bot
+    const rEnv = {
+      ...env,
+      OPENAI_API_KEY: "test-openai-sentinel-never-echoed",
+      GEMINI_API_KEY: "test-gemini-sentinel-never-echoed",
+    };
+    const setupLive = runCli(
+      [
+        "setup",
+        "--non-interactive",
+        "--yes",
+        "--skip-ollama-probe",
+        "--strategy",
+        "task_auto",
+        "--providers",
+        "openai,gemini",
+        "--default-bot",
+        "router-sec",
+        "--workspace",
+        workspace,
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(setupLive.status, 0, setupLive.stderr);
+    assert.ok(!setupLive.stdout.includes("test-openai-sentinel-never-echoed"));
+    assert.ok(!setupLive.stdout.includes("test-gemini-sentinel-never-echoed"));
+    const routerJsonPath = path.join(botHome, "router.json");
+    assert.equal(fs.existsSync(routerJsonPath), true);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(routerJsonPath).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+
+    // 4. doctor --json now reports router_configured=true and >= 2 available routes
+    const docAfter = runCli(["doctor", "--json"], rEnv);
+    assert.equal(docAfter.status, 0, docAfter.stderr);
+    const docAfterJson = JSON.parse(docAfter.stdout);
+    assert.equal(docAfterJson.router_configured, true);
+    assert.ok(docAfterJson.router_available_routes >= 2);
+
+    // 5. router show / add (reject raw secret without echo, reject SSRF, accept valid route)
+    const show = runCli(["router", "show", "--json"], rEnv);
+    assert.equal(show.status, 0, show.stderr);
+    assert.equal(JSON.parse(show.stdout).routes.length, 2);
+
+    const rawSecret = "sk-proj-RAWSECRETVALUE9876543210";
+    const badEnv = runCli(
+      [
+        "router",
+        "add",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o",
+        "--api-key-env",
+        rawSecret,
+      ],
+      rEnv,
+    );
+    assert.notEqual(badEnv.status, 0);
+    assert.ok(!badEnv.stderr.includes(rawSecret), "router add must never echo rejected secret");
+
+    for (const badArgs of [
+      [
+        "router",
+        "add",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o",
+        "--base-url",
+        "http://api.openai.com/v1",
+      ],
+      [
+        "router",
+        "add",
+        "--provider",
+        "ollama",
+        "--model",
+        "llama3.2",
+        "--base-url",
+        "http://169.254.169.254/latest/meta-data/",
+      ],
+    ]) {
+      const ssrf = runCli(badArgs, rEnv);
+      assert.notEqual(ssrf.status, 0, `expected SSRF reject for ${badArgs.join(" ")}`);
+      assert.match(ssrf.stderr, /SSRF/i);
+    }
+
+    const addOk = runCli(
+      [
+        "router",
+        "add",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-sonnet-4-20250514",
+        "--profile",
+        "coding",
+        "--priority",
+        "5",
+        "--cost",
+        "high",
+        "--api-key-env",
+        "ANTHROPIC_API_KEY",
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(addOk.status, 0, addOk.stderr);
+    assert.equal(JSON.parse(addOk.stdout).routes.length, 3);
+
+    // 6. router test --dry-run / status / reset-health / remove
+    const testRes = runCli(
+      [
+        "router",
+        "test",
+        "--prompt",
+        "Refactor this rust fn and fix compile error",
+        "--profile",
+        "coding",
+        "--dry-run",
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(testRes.status, 0, testRes.stderr);
+    const testJson = JSON.parse(testRes.stdout);
+    assert.equal(testJson.dry_run, true);
+    assert.equal(testJson.decision.task_kind, "coding");
+    assert.equal(testJson.decision.profile, "coding");
+    assert.ok(testJson.decision.candidates.length >= 2);
+
+    const statusRes = runCli(["router", "status", "--json"], rEnv);
+    assert.equal(statusRes.status, 0, statusRes.stderr);
+    const statusJson = JSON.parse(statusRes.stdout);
+    assert.equal(statusJson.configured, true);
+    assert.ok(!statusRes.stdout.includes("test-openai-sentinel-never-echoed"));
+
+    const resetRes = runCli(["router", "reset-health", "--json"], rEnv);
+    assert.equal(resetRes.status, 0, resetRes.stderr);
+    assert.equal(JSON.parse(resetRes.stdout).ok, true);
+
+    // 7. ask --provider router --profile coding --dry-run --json includes router_trace
+    const askRouter = runCli(
+      [
+        "ask",
+        "router-sec",
+        "refactor this rust fn",
+        "--provider",
+        "router",
+        "--profile",
+        "coding",
+        "--dry-run",
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(askRouter.status, 0, askRouter.stderr);
+    const askJson = JSON.parse(askRouter.stdout);
+    assert.equal(askJson.dry_run, true);
+    assert.ok(askJson.router_trace, "ask --provider router must emit router_trace");
+    assert.equal(askJson.router_trace.profile, "coding");
+    assert.equal(askJson.router_trace.fallback_attempts, 0);
+    assert.equal(askJson.router_trace.fallback_used, false);
+    assert.ok(askJson.router_trace.selected_provider);
+    assert.ok(askJson.router_trace.selected_model);
+
+    const rmRes = runCli(
+      [
+        "router",
+        "remove",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-sonnet-4-20250514",
+        "--json",
+      ],
+      rEnv,
+    );
+    assert.equal(rmRes.status, 0, rmRes.stderr);
+    assert.equal(JSON.parse(rmRes.stdout).routes.length, 2);
+
+    // 8. strict unknown flag rejection on setup & router
+    assert.notEqual(runCli(["setup", "--bogus"], rEnv).status, 0);
+    assert.notEqual(runCli(["router", "status", "--bogus"], rEnv).status, 0);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});

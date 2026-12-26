@@ -44,6 +44,8 @@ const required = [
   "docs/EVALUATION.ko.md",
   "docs/NPM_RELEASE.md",
   "docs/RATTLE_VERIFICATION.md",
+  "docs/ROUTER.md",
+  "docs/ROUTER.ko.md",
 ];
 
 const disallowed = [
@@ -57,7 +59,7 @@ const disallowed = [
   /(^|\/)\.env(\.|$)/,
   /\.(db|db-wal|db-shm|sqlite3?(-wal|-shm)?|pem|key|p12|pfx|tgz)$/,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)/,
-  /(^|\/)(bot|tools)\.json$/,
+  /(^|\/)(bot|tools|router)\.json$/,
   /daemon\.token$/,
 ];
 

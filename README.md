@@ -128,7 +128,11 @@ jeo-bot init
 - `anthropic` (`ANTHROPIC_API_KEY`)
 - `openai` (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
 - `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`)
+- `openrouter` (`OPENROUTER_API_KEY`)
 - `ollama` (`OLLAMA_HOST`, default `http://127.0.0.1:11434`)
+- `router` (smart auto-routing & circuit-breaker fallback configured via `jeo-bot setup` or `jeo-bot router`)
+
+See **[`docs/ROUTER.md`](./docs/ROUTER.md)** (Korean: **[`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)**) for `jeo-bot setup`, `jeo-bot router`, auto-fallback, and OpenAI/Anthropic compatible proxy usage (`POST /v1/chat/completions`, `POST /v1/messages`, `GET /v1/models`, `GET /v1/router/status`).
 
 ```bash
 # Create readonly secretary bots
@@ -280,6 +284,7 @@ Full structured tables, methodology notes, and the finding-by-finding cross-revi
 
 ## Documentation
 
+- [`docs/ROUTER.md`](./docs/ROUTER.md) · [`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)
 - [`docs/CHANNELS.md`](./docs/CHANNELS.md) · [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)
 - [`docs/EVALUATION.md`](./docs/EVALUATION.md) · [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)

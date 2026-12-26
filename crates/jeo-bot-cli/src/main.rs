@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use jeo_bot_bots::{
-    probe_claude_cli, AddChannelParams, AskOptions, BotOrchestrator, ChannelListenOptions,
-    CreateBotParams, EditBotParams, ProviderKind,
+    probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions, BotOrchestrator,
+    ChannelListenOptions, CreateBotParams, EditBotParams, ProviderKind,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_forever, ServeConfig, DEFAULT_HOST, DEFAULT_PORT,
@@ -13,11 +13,12 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    AccessMode, ChannelEnvStatus, ChannelKind, DeliveryMode, OrchBackendKind, ScheduleKind,
+    AccessMode, ChannelEnvStatus, ChannelKind, CostTier, DeliveryMode, OrchBackendKind,
+    RouterProfile, RoutingStrategy, ScheduleKind,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -63,6 +64,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[
                     "--bot",
                     "--provider",
+                    "--profile",
                     "--model",
                     "--claude-config-dir",
                     "--timeout-secs",
@@ -84,6 +86,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let claude_cli = probe_claude_cli(flag_value(rest, "--claude-config-dir").as_deref());
             let bots = orch.list_bots().unwrap_or_default();
             let status = orch_status(&home, None);
+            let router_st = orch
+                .router_status(false, 0, flag_value(rest, "--claude-config-dir").as_deref())
+                .ok();
+            let router_configured = router_st.as_ref().is_some_and(|s| s.configured);
+            let router_available_routes = router_st.as_ref().map_or(0, |s| s.available_routes);
             if json_out {
                 println!(
                     "{}",
@@ -97,6 +104,8 @@ fn run(args: &[String]) -> Result<(), String> {
                         "claude_cli_version": claude_cli.version,
                         "claude_cli_logged_in": claude_cli.logged_in,
                         "claude_cli_auth_method": claude_cli.auth_method,
+                        "router_configured": router_configured,
+                        "router_available_routes": router_available_routes,
                         "orch_backend": status.resolved.as_str(),
                         "standalone": true,
                         "policy_all_passed": policy.all_passed,
@@ -110,6 +119,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!("  Home:           {}", home.root.display());
                 println!("  SQLite WAL DB:  {}", home.db_path().display());
                 println!("  Bots:           {}", bots.len());
+                println!(
+                    "  Router:         {} ({} available route(s))",
+                    if router_configured {
+                        "configured"
+                    } else {
+                        "not configured"
+                    },
+                    router_available_routes
+                );
                 println!(
                     "  tmux:           {}",
                     if tmux {
@@ -376,6 +394,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &["--dry-run", "--json"],
                 &[
                     "--provider",
+                    "--profile",
                     "--model",
                     "--claude-config-dir",
                     "--timeout-secs",
@@ -398,6 +417,8 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "setup" => handle_setup(&orch, rest),
+        "router" => handle_router(&orch, rest),
         "room" => handle_room(&orch, rest),
         "channel" => handle_channel(&orch, rest),
         "schedule" => handle_schedule(&orch, rest),
@@ -709,6 +730,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                     "--interval-secs",
                     "--max-polls",
                     "--provider",
+                    "--profile",
                     "--model",
                     "--claude-config-dir",
                     "--timeout-secs",
@@ -888,6 +910,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 &[
                     "--sender",
                     "--provider",
+                    "--profile",
                     "--model",
                     "--claude-config-dir",
                     "--timeout-secs",
@@ -1085,6 +1108,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 &["--dry-run", "--json"],
                 &[
                     "--provider",
+                    "--profile",
                     "--model",
                     "--claude-config-dir",
                     "--timeout-secs",
@@ -1587,6 +1611,9 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     let provider = flag_value(args, "--provider")
         .map(|s| ProviderKind::from_str(&s))
         .transpose()?;
+    let router_profile = flag_value(args, "--profile")
+        .map(|s| RouterProfile::from_str(&s))
+        .transpose()?;
     let timeout_secs = flag_value(args, "--timeout-secs")
         .map(|s| {
             s.parse::<u64>()
@@ -1606,6 +1633,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         timeout_secs,
         skills_dirs,
         fail_on_unconfigured_provider: false,
+        router_profile,
     })
 }
 
@@ -1619,6 +1647,16 @@ fn is_value_flag(arg: &str) -> bool {
             | "--template"
             | "--model"
             | "--provider"
+            | "--profile"
+            | "--strategy"
+            | "--providers"
+            | "--default-bot"
+            | "--priority"
+            | "--cost"
+            | "--api-key-env"
+            | "--base-url"
+            | "--max-context"
+            | "--cooldown-secs"
             | "--claude-config-dir"
             | "--timeout-secs"
             | "--tools"
@@ -1778,13 +1816,15 @@ COMMANDS:
   chat [--bot <slug>] [--live] [options]     Interactive Secretary REPL
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
+  setup [--non-interactive|--yes] [options]  Guided setup wizard for smart router, default bot, and proxy
+  router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   create <slug|name> [--name <display>] [options] Create a bot persona (default: readonly)
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
   edit <slug> [options]                      Update bot config or pause/resume
   rm <slug>                                  Remove a bot
-  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|ollama)
-                                             [--model <m>] [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
+  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|router)
+                                             [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler
@@ -1796,6 +1836,529 @@ COMMANDS:
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"
     );
+}
+
+fn prompt_line(label: &str, default_val: &str) -> Result<String, String> {
+    if default_val.is_empty() {
+        print!("{label}: ");
+    } else {
+        print!("{label} [{default_val}]: ");
+    }
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf).map_err(|e| e.to_string())?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        Ok(default_val.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    validate_flags(
+        args,
+        &[
+            "--non-interactive",
+            "--yes",
+            "-y",
+            "--dry-run",
+            "--json",
+            "--skip-ollama-probe",
+        ],
+        &[
+            "--strategy",
+            "--providers",
+            "--default-bot",
+            "--workspace",
+            "--claude-config-dir",
+        ],
+    )?;
+    let dry_run = has_flag(args, "--dry-run");
+    let json_out = has_flag(args, "--json");
+    let non_interactive = has_flag(args, "--non-interactive")
+        || has_flag(args, "--yes")
+        || has_flag(args, "-y")
+        || !io::stdin().is_terminal();
+    let skip_ollama = has_flag(args, "--skip-ollama-probe");
+    let claude_cfg = flag_value(args, "--claude-config-dir");
+
+    let detection = orch.detect_local_environment(!skip_ollama, claude_cfg.as_deref());
+
+    let mut strategy = flag_value(args, "--strategy")
+        .map(|s| RoutingStrategy::from_str(&s))
+        .transpose()?
+        .unwrap_or(RoutingStrategy::TaskAuto);
+    let mut providers: Vec<String> = flag_value(args, "--providers")
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut default_bot = flag_value(args, "--default-bot");
+    let workspace = flag_value(args, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    if providers.is_empty() {
+        if !detection.suggested_providers.is_empty() {
+            providers = detection.suggested_providers.clone();
+        } else {
+            providers = vec!["claude-cli".to_string(), "openai".to_string()];
+        }
+    }
+
+    let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
+    if !non_interactive && !dry_run {
+        println!("jeo-bot v{VERSION} guided setup (env-var-only secrets; values never printed)");
+        println!(
+            "  Claude CLI: available={} logged_in={}",
+            detection.claude_cli.available, detection.claude_cli.logged_in
+        );
+        for (k, v) in &detection.env_keys_present {
+            println!("  Env {k}: {}", if *v { "set" } else { "missing" });
+        }
+        println!(
+            "  Ollama: host_env={} reachable={}",
+            detection.ollama_host_env_set, detection.ollama_reachable
+        );
+        let strat_in = prompt_line(
+            "Routing strategy (task_auto|priority|cost|local_first)",
+            strategy.as_str(),
+        )?;
+        strategy = RoutingStrategy::from_str(&strat_in)?;
+
+        let prov_default = providers.join(",");
+        let prov_in = prompt_line(
+            "Primary/fallback providers (comma-separated)",
+            &prov_default,
+        )?;
+        providers = prov_in
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        let bot_default = default_bot
+            .clone()
+            .unwrap_or_else(|| "secretary".to_string());
+        let bot_in = prompt_line(
+            "Create default router-backed bot slug (leave blank to skip)",
+            &bot_default,
+        )?;
+        default_bot = if bot_in.trim().is_empty() {
+            None
+        } else {
+            Some(bot_in.trim().to_string())
+        };
+
+        let ch_kind_in = prompt_line(
+            "Optional channel binding (discord|slack, leave blank to skip)",
+            "",
+        )?;
+        if !ch_kind_in.trim().is_empty() {
+            let kind = ChannelKind::from_str(&ch_kind_in)?;
+            let ch_name = prompt_line(
+                "Channel name",
+                match kind {
+                    ChannelKind::Discord => "ops-discord",
+                    ChannelKind::Slack => "ops-slack",
+                },
+            )?;
+            let webhook_env = prompt_line(
+                "Webhook env var name (NOT the secret URL)",
+                match kind {
+                    ChannelKind::Discord => "DISCORD_WEBHOOK_URL",
+                    ChannelKind::Slack => "SLACK_WEBHOOK_URL",
+                },
+            )?;
+            channel_to_bind = Some((ch_name, kind, webhook_env, bot_default));
+        }
+    }
+
+    let planned_cfg = orch
+        .build_router_config_from_providers(strategy, &providers)
+        .map_err(|e| e.to_string())?;
+
+    if dry_run {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "detection": detection,
+                    "router_config": planned_cfg,
+                    "default_bot": default_bot,
+                    "router_path": orch.home.router_config_path().to_string_lossy(),
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("Setup dry-run (no files created):");
+            println!("  Home:      {}", orch.home.root.display());
+            println!("  Strategy:  {}", planned_cfg.strategy.as_str());
+            println!(
+                "  Routes:    {}",
+                planned_cfg
+                    .routes
+                    .iter()
+                    .map(|r| format!("{}/{}", r.provider, r.model))
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            );
+            if let Some(ref b) = default_bot {
+                println!("  Bot:       {b} (provider=router)");
+            }
+        }
+        return Ok(());
+    }
+
+    orch.init().map_err(|e| e.to_string())?;
+    let saved_cfg = orch
+        .home
+        .save_router_config(&planned_cfg)
+        .map_err(|e| e.to_string())?;
+
+    let mut created_bot: Option<String> = None;
+    if let Some(ref slug) = default_bot {
+        if orch.show_bot(slug).is_err() {
+            let bot = orch
+                .create_bot(CreateBotParams {
+                    name: slug.clone(),
+                    slug: Some(slug.clone()),
+                    description: Some("Default smart-router secretary bot".to_string()),
+                    access_mode: AccessMode::Readonly,
+                    workspace,
+                    model: None,
+                    provider: Some("router".to_string()),
+                    thinking: None,
+                    template_id: Some("secretary".to_string()),
+                    soul: None,
+                    tools_allow: None,
+                    skills_allow: None,
+                    skills_dirs: None,
+                    allow_mcp_in_readonly: false,
+                })
+                .map_err(|e| e.to_string())?;
+            created_bot = Some(bot.slug);
+        } else {
+            created_bot = Some(slug.clone());
+        }
+    }
+
+    let mut bound_channel: Option<String> = None;
+    if let Some((ch_name, kind, webhook_env, fallback_bot)) = channel_to_bind {
+        let target_bot = created_bot.clone().unwrap_or(fallback_bot);
+        if orch.show_bot(&target_bot).is_ok() {
+            let summary = orch
+                .channel_add(AddChannelParams {
+                    name: ch_name,
+                    kind,
+                    bot_slug: target_bot,
+                    room_id: None,
+                    webhook_env: Some(webhook_env),
+                    token_env: None,
+                    signing_secret_env: None,
+                    public_key_env: None,
+                    channel_id: None,
+                    allowed_channels: Vec::new(),
+                    allowed_users: Vec::new(),
+                    require_mention: true,
+                })
+                .map_err(|e| e.to_string())?;
+            bound_channel = Some(summary.channel.name);
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "dry_run": false,
+                "home": orch.home.root.to_string_lossy(),
+                "router_path": orch.home.router_config_path().to_string_lossy(),
+                "router_config": saved_cfg,
+                "default_bot": created_bot,
+                "bound_channel": bound_channel,
+                "detection": detection,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("Setup complete!");
+        println!(
+            "  Saved router config (0600): {}",
+            orch.home.router_config_path().display()
+        );
+        if let Some(ref b) = created_bot {
+            println!("  Default bot ready: {b} (provider=router)");
+        }
+        if let Some(ref c) = bound_channel {
+            println!("  Channel bound: {c}");
+        }
+        println!("\nNext steps:");
+        let ask_target = created_bot.as_deref().unwrap_or("secretary");
+        println!(
+            "  jeo-bot ask {ask_target} \"Summarize today's tasks\" --provider router --profile coding --dry-run"
+        );
+        println!("  jeo-bot serve --host 127.0.0.1 --port 7878");
+        println!("  export OPENAI_BASE_URL=http://127.0.0.1:7878/v1");
+        println!("  export OPENAI_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\"");
+        println!("  export ANTHROPIC_BASE_URL=http://127.0.0.1:7878");
+        println!("  export ANTHROPIC_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\"");
+    }
+    Ok(())
+}
+
+fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    match sub {
+        "init" => {
+            validate_flags(rest, &["--force", "--json"], &["--strategy", "--providers"])?;
+            let strategy = flag_value(rest, "--strategy")
+                .map(|s| RoutingStrategy::from_str(&s))
+                .transpose()?
+                .unwrap_or(RoutingStrategy::TaskAuto);
+            let providers: Vec<String> = flag_value(rest, "--providers")
+                .map(|s| {
+                    s.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["claude-cli".to_string(), "openai".to_string()]);
+            let cfg = orch
+                .router_init(strategy, &providers, has_flag(rest, "--force"))
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            } else {
+                println!(
+                    "Initialized router config (strategy={}, routes={})",
+                    cfg.strategy.as_str(),
+                    cfg.routes.len()
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let cfg = orch.router_show().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            } else {
+                println!(
+                    "Router strategy={} default_profile={} max_fallback_hops={}",
+                    cfg.strategy.as_str(),
+                    cfg.default_profile.as_str(),
+                    cfg.max_fallback_hops
+                );
+                for r in &cfg.routes {
+                    println!(
+                        "  [{}] {:<12} {:<28} prio={:<3} cost={:<6} ctx={}",
+                        if r.enabled { "on " } else { "off" },
+                        r.provider,
+                        r.model,
+                        r.priority,
+                        r.cost_tier.as_str(),
+                        r.max_context_tokens
+                    );
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            validate_flags(
+                rest,
+                &["--json"],
+                &[
+                    "--provider",
+                    "--model",
+                    "--profile",
+                    "--priority",
+                    "--cost",
+                    "--api-key-env",
+                    "--base-url",
+                    "--max-context",
+                    "--cooldown-secs",
+                ],
+            )?;
+            let provider = flag_value(rest, "--provider")
+                .ok_or_else(|| "router add requires --provider <p>".to_string())?;
+            let model = flag_value(rest, "--model")
+                .ok_or_else(|| "router add requires --model <m>".to_string())?;
+            let profiles: Vec<RouterProfile> = flag_values(rest, "--profile")
+                .into_iter()
+                .map(|s| RouterProfile::from_str(&s))
+                .collect::<Result<Vec<_>, _>>()?;
+            let priority = flag_value(rest, "--priority")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|_| format!("invalid --priority '{s}'"))
+                })
+                .transpose()?;
+            let cost_tier = flag_value(rest, "--cost")
+                .map(|s| CostTier::from_str(&s))
+                .transpose()?;
+            let max_context_tokens = flag_value(rest, "--max-context")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-context '{s}'"))
+                })
+                .transpose()?;
+            let cooldown_secs = flag_value(rest, "--cooldown-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --cooldown-secs '{s}'"))
+                })
+                .transpose()?;
+            let cfg = orch
+                .router_add(AddRouteParams {
+                    provider,
+                    model,
+                    profiles,
+                    priority,
+                    cost_tier,
+                    api_key_env: flag_value(rest, "--api-key-env"),
+                    base_url: flag_value(rest, "--base-url"),
+                    max_context_tokens,
+                    cooldown_secs,
+                })
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            } else {
+                println!(
+                    "Saved route to router.json ({} total routes)",
+                    cfg.routes.len()
+                );
+            }
+            Ok(())
+        }
+        "remove" => {
+            validate_flags(rest, &["--json"], &["--provider", "--model"])?;
+            let provider = flag_value(rest, "--provider")
+                .ok_or_else(|| "router remove requires --provider <p>".to_string())?;
+            let model = flag_value(rest, "--model")
+                .ok_or_else(|| "router remove requires --model <m>".to_string())?;
+            let cfg = orch
+                .router_remove(&provider, &model)
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            } else {
+                println!(
+                    "Removed route '{provider}/{model}' ({} remaining)",
+                    cfg.routes.len()
+                );
+            }
+            Ok(())
+        }
+        "test" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--json"],
+                &[
+                    "--prompt",
+                    "--profile",
+                    "--timeout-secs",
+                    "--claude-config-dir",
+                ],
+            )?;
+            let prompt = flag_value(rest, "--prompt")
+                .ok_or_else(|| "router test requires --prompt '...'".to_string())?;
+            let profile = flag_value(rest, "--profile")
+                .map(|s| RouterProfile::from_str(&s))
+                .transpose()?;
+            let timeout_secs = flag_value(rest, "--timeout-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --timeout-secs '{s}'"))
+                })
+                .transpose()?;
+            let res = orch
+                .router_test(
+                    &prompt,
+                    profile,
+                    has_flag(rest, "--dry-run"),
+                    timeout_secs,
+                    flag_value(rest, "--claude-config-dir").as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Router test (dry_run={}): task={} profile={} selected={}/{}",
+                    res.dry_run,
+                    res.decision.task_kind.as_str(),
+                    res.decision.profile.as_str(),
+                    res.decision.selected_provider.as_deref().unwrap_or("none"),
+                    res.decision.selected_model.as_deref().unwrap_or("none")
+                );
+                if let Some(ref resp) = res.response {
+                    println!("{}", resp.text);
+                }
+            }
+            Ok(())
+        }
+        "status" => {
+            validate_flags(rest, &["--json"], &["--claude-config-dir"])?;
+            let status = orch
+                .router_status(true, 20, flag_value(rest, "--claude-config-dir").as_deref())
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            } else if !status.configured {
+                println!("Router not configured. Run `jeo-bot setup` or `jeo-bot router init`.");
+            } else {
+                println!(
+                    "Router status: strategy={} routes={}/{} available max_hops={}",
+                    status.strategy.map(|s| s.as_str()).unwrap_or("unknown"),
+                    status.available_routes,
+                    status.total_routes,
+                    status.max_fallback_hops
+                );
+                for r in &status.routes {
+                    println!(
+                        "  {:<12} {:<26} avail={:<5} cooldown={:<5} fails={} reqs={} fb={} ({})",
+                        r.provider,
+                        r.model,
+                        r.available,
+                        r.in_cooldown,
+                        r.consecutive_failures,
+                        r.total_requests,
+                        r.total_fallbacks,
+                        r.availability_reason
+                    );
+                }
+            }
+            Ok(())
+        }
+        "reset-health" => {
+            validate_flags(rest, &["--json"], &["--provider"])?;
+            let provider = flag_value(rest, "--provider");
+            let cleared = orch
+                .router_reset_health(provider.as_deref())
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "ok": true, "cleared": cleared }))
+                        .unwrap()
+                );
+            } else {
+                println!("Cleared {cleared} router health row(s)");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown router subcommand '{other}'")),
+    }
 }
 
 #[cfg(test)]
@@ -1821,6 +2384,45 @@ mod tests {
             let err = run(&args).unwrap_err();
             assert!(
                 err.contains("unknown option") || err.contains("unknown channel subcommand"),
+                "unexpected error for {case:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_router_subcommands_reject_unknown_flags() {
+        let cases: &[&[&str]] = &[
+            &["setup", "--bogus"],
+            &["router", "init", "--unknown"],
+            &["router", "show", "--unknown"],
+            &[
+                "router",
+                "add",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o-mini",
+                "--bogus",
+            ],
+            &[
+                "router",
+                "remove",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o-mini",
+                "--bogus",
+            ],
+            &["router", "test", "--prompt", "hi", "--dryrun"],
+            &["router", "status", "--bogus"],
+            &["router", "reset-health", "--bogus"],
+            &["router", "unknown-sub"],
+        ];
+        for case in cases {
+            let args: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            let err = run(&args).unwrap_err();
+            assert!(
+                err.contains("unknown option") || err.contains("unknown router subcommand"),
                 "unexpected error for {case:?}: {err}"
             );
         }

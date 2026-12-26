@@ -127,7 +127,11 @@ jeo-bot init
 - `anthropic` (`ANTHROPIC_API_KEY`)
 - `openai` (`OPENAI_API_KEY`, 선택 `OPENAI_BASE_URL`)
 - `gemini` (`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`)
+- `openrouter` (`OPENROUTER_API_KEY`)
 - `ollama` (`OLLAMA_HOST`, 기본 `http://127.0.0.1:11434`)
+- `router` (`jeo-bot setup` 또는 `jeo-bot router`로 설정하는 스마트 자동 라우팅 및 서킷 브레이커 폴백)
+
+`jeo-bot setup`, `jeo-bot router`, 자동 폴백, OpenAI/Anthropic 호환 프록시(`POST /v1/chat/completions`, `POST /v1/messages`, `GET /v1/models`, `GET /v1/router/status`) 가이드는 **[`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)**(영문: **[`docs/ROUTER.md`](./docs/ROUTER.md)**)를 참고하세요.
 
 ```bash
 # 읽기 전용 비서 봇 생성
@@ -279,6 +283,7 @@ jeo-bot chat --bot secretary --live --provider claude-cli
 
 ## 문서
 
+- [`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md) · [`docs/ROUTER.md`](./docs/ROUTER.md)
 - [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md) · [`docs/CHANNELS.md`](./docs/CHANNELS.md)
 - [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md) · [`docs/EVALUATION.md`](./docs/EVALUATION.md)
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
