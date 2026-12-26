@@ -227,7 +227,14 @@ pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<St
         }
     }
     let path = home.token_path();
-    if path.is_file() {
+    if path.exists() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(OrchError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "daemon.token must be a regular file",
+            )));
+        }
         let existing = fs::read_to_string(&path)?.trim().to_string();
         if existing.len() >= MIN_NON_LOOPBACK_TOKEN_LEN {
             return Ok(existing);
@@ -386,10 +393,22 @@ fn handle_connection(
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut headers = BTreeMap::new();
     let mut total_hdr = request_line.len();
     let mut duplicate_cl = false;
+    let mut duplicate_auth_or_host = false;
+    let mut has_transfer_encoding = false;
     loop {
+        if Instant::now() >= deadline {
+            return write_http_json(
+                &stream,
+                408,
+                "Request Timeout",
+                &json!({ "error": "request_timeout" }),
+                None,
+            );
+        }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
         let line = match read_bounded_line(&mut reader, remaining) {
             Ok(Some(l)) => l,
@@ -417,33 +436,41 @@ fn handle_connection(
                 None,
             );
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "content-length" && headers.contains_key(&kl) {
-                duplicate_cl = true;
-            }
-            headers.insert(kl, v.trim().to_string());
+        let Some((k, v)) = line.split_once(':') else {
+            return write_http_json(
+                &stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "malformed_header_line" }),
+                None,
+            );
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        if kl == "transfer-encoding" {
+            has_transfer_encoding = true;
+        } else if kl == "content-length" && headers.contains_key(&kl) {
+            duplicate_cl = true;
+        } else if matches!(kl.as_str(), "authorization" | "host") && headers.contains_key(&kl) {
+            duplicate_auth_or_host = true;
         }
+        headers.insert(kl, v.trim().to_string());
     }
 
-    if duplicate_cl {
+    if duplicate_cl || duplicate_auth_or_host {
         return write_http_json(
             &stream,
             400,
             "Bad Request",
-            &json!({ "error": "duplicate_content_length" }),
+            &json!({ "error": "duplicate_header" }),
             None,
         );
     }
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    {
+    if has_transfer_encoding {
         return write_http_json(
             &stream,
             501,
             "Not Implemented",
-            &json!({ "error": "chunked_encoding_not_supported" }),
+            &json!({ "error": "transfer_encoding_not_supported" }),
             None,
         );
     }
@@ -566,7 +593,18 @@ fn handle_connection(
             ),
         },
         ("POST", "/v1/rooms") => {
-            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let parsed = match serde_json::from_slice::<Value>(&body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return write_http_json(
+                        &stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "invalid_json_body" }),
+                        None,
+                    );
+                }
+            };
             let name = parsed["name"].as_str().unwrap_or("room");
             let members: Vec<String> = parsed["members"]
                 .as_array()
@@ -622,7 +660,18 @@ fn handle_connection(
             write_http_json(&stream, 200, "OK", &json!(report), None)
         }
         ("POST", "/v1/bots") => {
-            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let parsed = match serde_json::from_slice::<Value>(&body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return write_http_json(
+                        &stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "invalid_json_body" }),
+                        None,
+                    );
+                }
+            };
             let bot = parsed["bot"].as_str().unwrap_or("");
             let prompt = parsed["prompt"].as_str().unwrap_or("");
             let dry_run = parsed["dry_run"].as_bool().unwrap_or(true);
@@ -645,7 +694,22 @@ fn handle_connection(
             }
         }
         ("POST", "/rpc") => {
-            let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let parsed = match serde_json::from_slice::<Value>(&body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return write_http_json(
+                        &stream,
+                        400,
+                        "Bad Request",
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": "Parse error" }
+                        }),
+                        None,
+                    );
+                }
+            };
             let id = parsed.get("id").cloned().unwrap_or(Value::Null);
             let rpc_method = parsed["method"].as_str().unwrap_or("");
             let result = match rpc_method {

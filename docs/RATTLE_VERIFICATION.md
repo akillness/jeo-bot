@@ -12,7 +12,7 @@
 
 | Rattle Crate | `.rt` Function / Constant | `.antt` Spec | Rust Mirror | Unit / Runtime Check |
 |---|---|---|---|---|
-| `rattle/crates/policy_gate` | `READONLY_TOOL_COUNT = 5` | `PolicyGate.readonly_tool_count` | `crates/jeo-bot-policy/src/policy_gate.rs` | `policy_gate::tests::readonly_tool_gate_intersects_strictly` |
+| `rattle/crates/policy_gate` | `READONLY_TOOL_COUNT = 5`, `SKILL_TOON_MAX_BYTES = 1536`, `DEFAULT_SKILL_TOP_K = 3`, `DEFAULT_RECALL_TOP_K = 6`, `DEFAULT_CORE_MEMORY_BUDGET_CHARS = 4096`, `DEFAULT_RECALL_MEMORY_BUDGET_CHARS = 3072`, `DEFAULT_SKILLS_BUDGET_CHARS = 6144`, `DEFAULT_ROOM_WINDOW_MESSAGES = 16` | `PolicyGate.*` | `crates/jeo-bot-policy/src/policy_gate.rs` | `policy_gate::tests::readonly_tool_gate_intersects_strictly` |
 | `rattle/crates/policy_gate` | `is_readonly_tool`, `is_tool_allowed`, `is_mcp_allowed` | `PolicyGate.*_spec` | `crates/jeo-bot-policy/src/policy_gate.rs` | `policy_gate::tests::mcp_gate_blocks_paused_and_default_readonly` |
 | `rattle/crates/room_fsm` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12` | `RoomFsm.default_room_max_*` | `crates/jeo-bot-policy/src/room_fsm.rs` | `room_fsm::tests::handoff_decision_enforces_fence_hops_and_turns` |
 | `rattle/crates/room_fsm` | `compute_stop_cutoff`, `is_seq_fenced`, `decide_handoff` | `RoomFsm.max_cutoff`, `seq_fenced_spec`, `decide_handoff_spec` | `crates/jeo-bot-policy/src/room_fsm.rs` | `room_fsm::tests::stop_cutoff_monotonic_and_fence_escape` |

@@ -1,12 +1,16 @@
 # jeo-bot
 
+![jeo-bot Hero](./docs/assets/jeo-bot-hero.png)
+
 **Rust SuperAgent 비서 봇 프레임워크 + Rattle 검증 정책 코어 + 얇은 크로스플랫폼 npm CLI**
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 그대로 미러링하면서, 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재아키텍처링한 비서 봇 프레임워크입니다. 경량 SQLite WAL 저장소, `ureq` + `rustls` 기반 멀티 프로바이더 LLM 라우터, 스코프 제한 MCP stdio 전송, Orca 없이 동작하는 오케스트레이션 백엔드(`tmux` → `headless`), 그리고 얇은 npm 런처(`jeo-bot` / `jb`)를 제공합니다.
+`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 그대로 미러링하면서, 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재아키텍처링한 비서 봇 프레임워크입니다. 경량 SQLite WAL 저장소, `ureq` + `rustls` 기반 멀티 프로바이더 LLM 라우터(로컬 `claude-cli` 어댑터 포함), 스코프 제한 MCP stdio 전송, Orca 없이 동작하는 오케스트레이션 백엔드(`tmux` → `headless`), 그리고 얇은 npm 런처(`jeo-bot` / `jb`)를 제공합니다.
 
 ## 아키텍처
+
+![jeo-bot Architecture](./docs/assets/jeo-bot-architecture.png)
 
 ```mermaid
 flowchart TD
@@ -15,7 +19,7 @@ flowchart TD
     Bin --> Bots["봇 오케스트레이터 (crates/jeo-bot-bots)"]
     Bin --> Orch["오케스트레이션 및 데몬 (crates/jeo-bot-orch)"]
     Bots --> Agent["비서 프롬프트 및 가드 (crates/jeo-bot-agent)"]
-    Bots --> Ai["LLM 라우터 ureq/rustls (crates/jeo-bot-ai)"]
+    Bots --> Ai["LLM 라우터 및 claude-cli (crates/jeo-bot-ai)"]
     Bots --> Mcp["스코프 제한 MCP stdio (crates/jeo-bot-mcp)"]
     Bots --> Store["SQLite WAL + FTS5 (crates/jeo-bot-store)"]
     Agent --> Policy["정책 미러 (crates/jeo-bot-policy)"]
@@ -37,7 +41,7 @@ sequenceDiagram
     participant A as alpha 봇
     participant B as beta 봇
 
-    H->>CLI: room post ops check @alpha
+    H->>CLI: room post <room_id> check @alpha
     CLI->>DB: SAVEPOINT 메시지 1 저장 및 @alpha 예약 (hop 1/4)
     DB-->>CLI: 핸드오프 ho-1 큐잉 (source_seq=1)
     CLI->>A: group-room 컨텍스트로 턴 실행
@@ -46,9 +50,176 @@ sequenceDiagram
     CLI->>B: group-room 컨텍스트로 턴 실행
     B-->>CLI: NO_REPLY 응답 (무음 억제)
     CLI->>DB: 핸드오프를 quiet 상태로 기록 (메시지 미추가)
-    H->>CLI: room stop ops
+    H->>CLI: room stop <room_id>
     CLI->>DB: SAVEPOINT stopped_through_seq = MAX(seq) 갱신 및 대기/실행 취소
 ```
+
+## 설치방법
+
+### 1. npm CLI (`jeo-bot` / `jb`)
+
+Node.js `>= 20` 환경이 필요합니다. npm 패키지는 `bin/jeo-bot.mjs` 얇은 런처이며 `JEO_BOT_BIN`, `$JEO_BOT_HOME/bin`, `dist/`, `~/.jeo-bot/bin`, `target/release/`, `target/debug/` 경로에서 네이티브 바이너리를 실행합니다.
+
+```bash
+# 전역 설치
+npm install -g jeo-bot
+jeo-bot --version
+
+# 전역 설치 없이 실행
+npx jeo-bot --version
+```
+
+### 2. GitHub Releases 사전 빌드 바이너리
+
+[GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest)에서 OS/아키텍처에 맞는 파일(`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`)을 내려받아 SHA-256 해시를 릴리스 메타데이터와 대조한 뒤 실행하세요.
+
+```bash
+# macOS (Apple Silicon)
+mkdir -p ~/.jeo-bot/bin
+curl -fL "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-darwin-arm64" \
+  -o ~/.jeo-bot/bin/jeo-bot
+shasum -a 256 ~/.jeo-bot/bin/jeo-bot
+chmod +x ~/.jeo-bot/bin/jeo-bot
+
+# Linux (x64)
+mkdir -p ~/.jeo-bot/bin
+curl -fL "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-linux-x64" \
+  -o ~/.jeo-bot/bin/jeo-bot
+sha256sum ~/.jeo-bot/bin/jeo-bot
+chmod +x ~/.jeo-bot/bin/jeo-bot
+```
+
+```powershell
+# Windows (x64 PowerShell)
+New-Item -ItemType Directory -Force "$HOME\.jeo-bot\bin" | Out-Null
+Invoke-WebRequest "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-win32-x64.exe" `
+  -OutFile "$HOME\.jeo-bot\bin\jeo-bot.exe"
+Get-FileHash "$HOME\.jeo-bot\bin\jeo-bot.exe" -Algorithm SHA256
+```
+
+별도 경로의 바이너리를 지정하려면 `JEO_BOT_BIN=/path/to/jeo-bot` 환경 변수를 사용하세요.
+
+### 3. 소스 빌드 (Rust `>= 1.87`)
+
+```bash
+git clone https://github.com/akillness/jeo-bot.git
+cd jeo-bot
+cargo build --release --bin jeo-bot
+node bin/jeo-bot.mjs --version
+```
+
+## 실행방법 및 빠른 시작
+
+### 진단 및 초기화
+
+```bash
+jeo-bot doctor
+jeo-bot doctor --json
+jeo-bot policy verify
+jeo-bot init
+```
+
+### 봇 생성 및 질의 (`dry-run` / `claude-cli` / API 키 프로바이더)
+
+지원 프로바이더:
+- `mock` (오프라인 `--dry-run`)
+- `claude-cli` (로컬에 `claude auth login`으로 로그인된 Claude Code CLI를 직접 호출; 토큰 복사 없이 격리된 환경 변수로 실행)
+- `anthropic` (`ANTHROPIC_API_KEY`)
+- `openai` (`OPENAI_API_KEY`, 선택 `OPENAI_BASE_URL`)
+- `gemini` (`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`)
+- `ollama` (`OLLAMA_HOST`, 기본 `http://127.0.0.1:11434`)
+
+```bash
+# 읽기 전용 비서 봇 생성
+jeo-bot create Secretary --slug secretary --workspace "$PWD" --access readonly --provider claude-cli
+jeo-bot create Reviewer  --slug reviewer  --workspace "$PWD" --access readonly --provider claude-cli
+
+# 오프라인 드라이런
+jeo-bot ask secretary "오늘 우선순위를 요약해줘" --dry-run
+
+# 로컬 Claude Code 로그인 계정으로 실실행 (선택: --claude-config-dir / CLAUDE_CONFIG_DIR)
+claude auth status
+jeo-bot ask secretary "한 줄로 자기소개하고 2+3=?" --provider claude-cli
+jeo-bot ask secretary "간단 점검" --provider claude-cli --model sonnet --timeout-secs 60 --json
+
+# API 키 또는 로컬 Ollama 프로바이더 실행
+jeo-bot ask secretary "안녕하세요" --provider anthropic
+jeo-bot ask secretary "안녕하세요" --provider openai --model gpt-4o-mini
+jeo-bot ask secretary "안녕하세요" --provider gemini --model gemini-2.5-flash
+OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "안녕하세요" --provider ollama
+```
+
+### 멀티 봇 룸 (`@mention` 핸드오프 및 중단 펜스)
+
+```bash
+ROOM_ID=$(jeo-bot room create ops --members secretary,reviewer --max-hops 4 --max-turns 12 --json \
+  | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).id")
+
+# NO_REPLY 무음 억제 포함 드라이런 핸드오프
+jeo-bot room post "$ROOM_ID" "체크리스트 초안 @secretary" \
+  --dry-run --mock-reply "secretary=검토 @reviewer" --mock-reply "reviewer=NO_REPLY"
+
+# claude-cli 실연동 핸드오프
+jeo-bot room post "$ROOM_ID" "@secretary 한 줄로 점검하고 @reviewer 에게 확인 요청해줘." --provider claude-cli
+
+# 기록 조회 및 시퀀스 펜스 중단
+jeo-bot room history "$ROOM_ID"
+jeo-bot room stop "$ROOM_ID"
+```
+
+### 스케줄, 메모리, MCP, 오케스트레이션, 가져오기 및 데몬
+
+```bash
+# 3계층 비서 메모리 (Core / Recall FTS5 / Archival + 14일 삭제 가드)
+jeo-bot memory add secretary "간결한 아침 브리핑 선호" --tags schedule
+jeo-bot memory list --bot secretary
+jeo-bot memory search 브리핑 --bot secretary
+jeo-bot memory stats secretary
+jeo-bot memory compact secretary --keep 20
+jeo-bot memory forget <memory-id>
+
+# 크론 / 주기 / 1회성 스케줄러
+jeo-bot schedule add --bot secretary --name morning --cron "0 9 * * 1-5" --prompt "일일 브리핑"
+jeo-bot schedule list
+jeo-bot schedule tick --dry-run
+jeo-bot schedule remove <rule-id>
+
+# 봇별 MCP 설정 및 허용 목록 검증
+jeo-bot mcp list secretary
+jeo-bot mcp check secretary
+
+# Orca 없이 동작하는 오케스트레이션 백엔드 확인 (tmux -> headless, orca 옵트인 전용)
+jeo-bot orch backends
+jeo-bot orch status
+
+# ~/.jeo/bots 또는 ~/.orca/bots에서 시크릿 마스킹 가져오기(옵트인)
+jeo-bot import --dry-run --json
+
+# 루프백 HTTP/JSON-RPC 데몬 (/healthz + CSPRNG bearer 토큰)
+jeo-bot serve --host 127.0.0.1 --port 7878
+curl -fsS http://127.0.0.1:7878/healthz
+
+# 대화형 비서 REPL (/bots /room /schedule /memory /policy /doctor /help /exit)
+jeo-bot
+jeo-bot chat --bot secretary --live --provider claude-cli
+```
+
+## 토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)
+
+`jeo-bot`은 `jeo-skills`나 Orca에 대한 런타임 의존성 없이, 순수 zero-`unsafe` Rust로 토큰 절감 및 3계층 메모리를 구현합니다.
+
+1. **Tier-1 `SKILL.toon` 우선 + Top-K 라우팅 및 기권(Abstention)**:
+   - `skills/<name>/SKILL.toon`(`SKILL_TOON_MAX_BYTES = 1536` 상한)을 `SKILL.md`보다 우선 로드하며, 플랫 `.toon`/`.md` 파일도 지원합니다.
+   - 사용자 프롬프트와 어휘 점수를 매겨 상위 `DEFAULT_SKILL_TOP_K = 3`개(`DEFAULT_SKILLS_BUDGET_CHARS = 6144` 이내)만 주입하며, 일상 대화에는 `0`개만 주입(기권)합니다.
+   - `--skills-dir <dir>`(또는 `bot.skills_dirs`)로 외부 스킬 카탈로그를 읽기 전용 옵트인 연결할 수 있으며 심볼릭 링크 거부, 보호 경로 차단, 시크릿 마스킹을 강제합니다.
+2. **프롬프트 캐시 친화적 정적→동적 조립 및 텔레메트리**:
+   - `<bot-persona>` → `<bot-skills>` → `<bot-memory tier="core">`(`4096`자) → `<bot-memory tier="recall">`(FTS5 상위 `6`건, `3072`자, Core 중복 제거·삭제 가드 적용) → `<group-room>`(최근 `16`개 메시지, 이전 메시지 생략 마커) 순서를 유지합니다.
+   - `jeo-bot ask --json` 응답의 `budget`(`PromptBudgetStats`)에서 절감 토큰, 절감률, `SKILL.toon` 사용 수, recall 히트 수 등을 확인할 수 있습니다.
+3. **3계층 메모리 (`Core` / `Recall FTS5` / `Archival` + 14일 삭제 가드)**:
+   - **Core**: `MEMORY.md` (`BOT_MEMORY_LINE_CAP = 200` 및 예산 상한)
+   - **Recall**: SQLite FTS5 BM25 검색 기반 필요 시 주입 (14일 `.forgotten.json` 가드 준수)
+   - **Archival**: `memory/*.md` / `memory/archive.md` (전체 자동 주입 금지)
+   - `jeo-bot memory stats <bot> [--json]`으로 계층별 통계를 확인하고, `jeo-bot memory compact <bot> [--keep <n>] [--json]`으로 오래된 Core 라인을 Recall FTS5와 `memory/archive.md`로 원자적 이관할 수 있습니다.
 
 ## `jeo-code` → `jeo-bot` 구조 매핑
 
@@ -57,9 +228,9 @@ sequenceDiagram
 | `src/types/` | `crates/jeo-bot-types` | 공용 도메인 타입 (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
 | `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` 파서/상한, `ORCA_` 제거 환경 필터, 시크릿 마스킹, 크론 FSM, CUA 위험 정책, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL(`busy_timeout` 선적용), `SAVEPOINT` 트랜잭션, 봇 레지스트리(`0700`/`0600`), FTS5 메모리 및 14일 삭제 가드, 감사 로그 |
-| `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | `ureq` + `rustls` 기반 멀티 프로바이더 라우터(Anthropic, OpenAI, Gemini, Ollama) + 오프라인 `--dry-run` 목 모드 |
+| `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | `ureq` + `rustls` 기반 멀티 프로바이더 라우터(Anthropic, OpenAI, Gemini, Ollama), 격리 실행 로컬 `claude-cli` 어댑터, 오프라인 `--dry-run` 목 모드 |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, URL/시크릿 검사, JSON-RPC 2.0 stdio 전송(NDJSON + `Content-Length`), 허용 목록 필터 |
-| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + `MEMORY.md`(200줄 제한) + `skills/*.md` 프롬프트 조립, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
+| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md`(200줄 제한) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` 라우팅, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, 웹훅 훅, 시크릿 마스킹 `import` |
 | `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Orca-free 백엔드 리졸버(`tmux` → `headless`, `orca`는 명시적 옵트인 전용) + 루프백 HTTP/JSON-RPC 데몬 |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 및 대화형 비서 REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
@@ -70,30 +241,21 @@ sequenceDiagram
 >
 > 업스트림 Rattle 컴파일러는 **x86-64 Linux, AVX2, 32 GiB RAM, Bazel**이 필요하므로, Apple Silicon(`arm64`) macOS 환경에서는 **`rattle`/`antt` 컴파일러로 증명을 기계 검증하지 않았습니다**. 대신 `node scripts/check-rattle-parity.mjs` 정적 패리티 검사와 `cargo test --workspace`, `jeo-bot policy verify` 런타임 검사를 통과합니다. x86-64 Linux 검증 절차는 [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)를 참고하세요.
 
-## 빠른 시작
-
-```bash
-# 네이티브 릴리스 바이너리 빌드 (Rust >= 1.87)
-cargo build --release --bin jeo-bot
-
-# 환경 및 정책 미러 점검
-node bin/jeo-bot.mjs doctor
-node bin/jeo-bot.mjs policy verify
-
-# 읽기 전용 비서 봇 생성 및 오프라인 질의
-node bin/jeo-bot.mjs create Alpha --slug alpha --workspace "$PWD" --access readonly
-node bin/jeo-bot.mjs ask alpha "오늘 우선순위를 요약해줘" --dry-run
-
-# Orca 없는 백엔드 확인 및 기존 봇 가져오기(dry-run)
-node bin/jeo-bot.mjs orch backends
-node bin/jeo-bot.mjs import --dry-run --json
-```
-
 ## 보안 특징
 
 - 9개 전체 Rust 크레이트에 `#![forbid(unsafe_code)]` 강제.
 - `readonly` 모드에서 `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합 적용.
-- `build_bot_child_env`가 `ORCA_*`, 메신저 토큰(`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), 미등록 호스트 시크릿을 모두 제거.
+- `build_bot_child_env`가 `ORCA_*`, 메신저 토큰(`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), 링커 인젝션 변수, 미등록 호스트 시크릿(`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE` 등)을 모두 제거.
+- `claude-cli`는 셸 보간 없이 명시적 argv로 실행하며 프롬프트를 stdin으로 전달(`--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, 타임아웃/출력 상한, 오류 시크릿 마스킹).
 - `bot.json` / `tools.json` 내 평문 시크릿 키 저장 금지 및 Unix `0600`/`0700` 권한 적용.
 - 기본 루프백 바인드, 상수 시간 bearer 토큰 검증, `Origin` CSRF 차단, IP별 레이트 리미트 적용.
 - CUA 위험 정책으로 `com.apple.Passwords` 및 `cmd+...+q` 변형 단축키, 분할 위험 명령 차단.
+- SQLite WAL(`busy_timeout = 5000` 선적용)과 원자적 `SAVEPOINT` 트랜잭션, 시퀀스 펜스 기반 `stop_room` 적용.
+
+## 문서
+
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
+- [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)
+- [`docs/NPM_RELEASE.md`](./docs/NPM_RELEASE.md)
+- [`CHANGELOG.md`](./CHANGELOG.md)
+- [`NOTICE`](./NOTICE) · [`LICENSE`](./LICENSE)

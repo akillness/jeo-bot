@@ -9,6 +9,27 @@ from Rattle.policy_gate.types use Bash, Find, Jeox, Ls, Other, Read, Search, Too
 abbrev pub readonly_tool_count : ℕ
 readonly_tool_count = 5
 
+abbrev pub skill_toon_max_bytes : ℕ
+skill_toon_max_bytes = 1536
+
+abbrev pub default_skill_top_k : ℕ
+default_skill_top_k = 3
+
+abbrev pub default_recall_top_k : ℕ
+default_recall_top_k = 6
+
+abbrev pub default_core_memory_budget_chars : ℕ
+default_core_memory_budget_chars = 4096
+
+abbrev pub default_recall_memory_budget_chars : ℕ
+default_recall_memory_budget_chars = 3072
+
+abbrev pub default_skills_budget_chars : ℕ
+default_skills_budget_chars = 6144
+
+abbrev pub default_room_window_messages : ℕ
+default_room_window_messages = 16
+
 abbrev pub is_readonly_tool_spec : ToolKind → Bool
 is_readonly_tool_spec Read = true
 is_readonly_tool_spec Find = true

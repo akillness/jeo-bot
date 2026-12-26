@@ -11,9 +11,11 @@ execFileSync(process.execPath, ["--check", path.join(root, "bin/jeo-bot.mjs")], 
 });
 
 // 2. Inspect npm pack dry-run JSON (supports npm <= 11 array and npm >= 12 object)
-const raw = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+const raw = execFileSync(npmBin, ["pack", "--dry-run", "--json"], {
   cwd: root,
   encoding: "utf8",
+  shell: process.platform === "win32",
 });
 const parsed = JSON.parse(raw);
 const manifests = Array.isArray(parsed) ? parsed : Object.values(parsed);
@@ -35,18 +37,21 @@ const required = [
   "rattle/MODULE.bazel",
   "rattle/BUILD.bazel",
   "scripts/check-rattle-parity.mjs",
+  "docs/ARCHITECTURE.md",
+  "docs/NPM_RELEASE.md",
   "docs/RATTLE_VERIFICATION.md",
 ];
 
 const disallowed = [
   /^target\//,
   /^dist\//,
+  /^docs\/assets\//,
   /^\.git\//,
   /^\.github\//,
   /^node_modules\//,
   /^test\//,
   /(^|\/)\.env(\.|$)/,
-  /\.(db|db-wal|db-shm|sqlite3?|pem|key|p12|pfx|tgz)$/,
+  /\.(db|db-wal|db-shm|sqlite3?(-wal|-shm)?|pem|key|p12|pfx|tgz)$/,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)/,
   /(^|\/)(bot|tools)\.json$/,
   /daemon\.token$/,

@@ -346,6 +346,8 @@ dependencies = [
 name = "jeo-bot-ai"
 version = "0.1.0"
 dependencies = [
+ "jeo-bot-policy",
+ "jeo-bot-types",
  "serde",
  "serde_json",
  "thiserror",

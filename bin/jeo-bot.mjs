@@ -12,8 +12,28 @@ const platArch = `${process.platform}-${process.arch}`;
 
 function resolveBinary() {
   const candidates = [];
-  if (process.env.JEO_BOT_BIN) {
-    candidates.push(process.env.JEO_BOT_BIN);
+  if (process.env.JEO_BOT_BIN && process.env.JEO_BOT_BIN.trim()) {
+    const explicit = process.env.JEO_BOT_BIN.trim();
+    try {
+      const stat = fs.statSync(explicit);
+      if (stat.isFile()) {
+        if (process.platform !== "win32") {
+          fs.accessSync(explicit, fs.constants.X_OK);
+        }
+        return explicit;
+      }
+    } catch {
+      // Fall through only after reporting explicitly set invalid path
+    }
+    console.error(`JEO_BOT_BIN is set to '${explicit}', which is not an executable file.`);
+    process.exit(1);
+  }
+  if (process.env.JEO_BOT_HOME && process.env.JEO_BOT_HOME.trim()) {
+    const botHome = process.env.JEO_BOT_HOME.trim();
+    candidates.push(
+      path.join(botHome, "bin", `jeo-bot-${platArch}${ext}`),
+      path.join(botHome, "bin", `jeo-bot${ext}`),
+    );
   }
   candidates.push(
     path.join(pkgRoot, "dist", `jeo-bot-${platArch}${ext}`),
@@ -27,6 +47,9 @@ function resolveBinary() {
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile()) {
+        if (process.platform !== "win32") {
+          fs.accessSync(candidate, fs.constants.X_OK);
+        }
         return candidate;
       }
     } catch {
@@ -38,14 +61,47 @@ function resolveBinary() {
 
 const binary = resolveBinary();
 if (!binary) {
-  console.error("jeo-bot native binary not found.");
+  const SUPPORTED_TARGETS = new Set([
+    "darwin-arm64",
+    "darwin-x64",
+    "linux-x64",
+    "win32-x64",
+  ]);
+  const assetName = `jeo-bot-${platArch}${ext}`;
+  const targetDir = process.env.JEO_BOT_HOME?.trim()
+    ? path.join(process.env.JEO_BOT_HOME.trim(), "bin")
+    : path.join(os.homedir(), ".jeo-bot", "bin");
+  const targetBin = path.join(targetDir, `jeo-bot${ext}`);
+  console.error(`jeo-bot native binary not found for ${platArch}.`);
   console.error("");
-  console.error("Build from source with Rust >= 1.87:");
+  if (SUPPORTED_TARGETS.has(platArch)) {
+    console.error("Option 1 — Download prebuilt release binary and verify SHA-256:");
+    console.error("  Release page: https://github.com/akillness/jeo-bot/releases/latest");
+    console.error(`  Asset:        ${assetName}`);
+    if (process.platform === "win32") {
+      const psDir = targetDir.replace(/'/g, "''");
+      const psBin = targetBin.replace(/'/g, "''");
+      console.error("  PowerShell:");
+      console.error(`    New-Item -ItemType Directory -Force '${psDir}' | Out-Null`);
+      console.error(`    Invoke-WebRequest 'https://github.com/akillness/jeo-bot/releases/latest/download/${assetName}' -OutFile '${psBin}'`);
+      console.error(`    Get-FileHash '${psBin}' -Algorithm SHA256  # compare with the GitHub Release asset digest`);
+    } else {
+      const shaCmd = process.platform === "darwin" ? "shasum -a 256" : "sha256sum";
+      console.error(`    mkdir -p "${targetDir}"`);
+      console.error(`    curl -fL "https://github.com/akillness/jeo-bot/releases/latest/download/${assetName}" -o "${targetBin}"`);
+      console.error(`    ${shaCmd} "${targetBin}"  # compare with the GitHub Release asset digest`);
+      console.error(`    chmod +x "${targetBin}"`);
+    }
+    console.error("");
+  }
+  console.error("Build from source (Rust >= 1.87):");
   console.error("  cargo build --release --bin jeo-bot");
   console.error("");
-  console.error("Or download a prebuilt release binary for " + platArch + " from:");
-  console.error("  https://github.com/akillness/jeo-bot/releases");
-  console.error("and set JEO_BOT_BIN=/path/to/jeo-bot or place it in ~/.jeo-bot/bin/jeo-bot" + ext);
+  if (process.platform === "win32") {
+    console.error('Or point directly to an existing binary with $env:JEO_BOT_BIN = "C:\\path\\to\\jeo-bot.exe"');
+  } else {
+    console.error("Or point directly to an existing binary with JEO_BOT_BIN=/path/to/jeo-bot");
+  }
   process.exit(1);
 }
 

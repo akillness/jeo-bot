@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
 use chrono::{DateTime, TimeZone, Utc};
-use jeo_bot_agent::{assemble_secretary_prompt, AgentError};
-use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind};
+use jeo_bot_agent::{
+    assemble_secretary_prompt_with_budget, estimate_tokens, AgentError, PromptAssemblyContext,
+};
+pub use jeo_bot_ai::{probe_claude_cli, ClaudeCliStatus, ProviderKind};
+use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
     is_exact_loopback_host, is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply,
     parse_http_url_host, plan_tick_batch, redact_secrets, scan_risk_findings, should_deliver,
     slugify_bot_name, transition_after_failure, CandidateJob, CronExpr, RiskFinding,
-    CATCHUP_WINDOW_SECS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_SCHEDULER_MAX_CONCURRENT,
-    MIN_INTERVAL_MS,
+    CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
 };
-use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError};
+use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
-    AccessMode, BotConfig, DeliveryMode, HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage,
-    RoomState, ScheduleKind, ScheduleRule, ScheduleRun, ThinkingLevel,
+    AccessMode, BotConfig, DeliveryMode, HandoffStatus, MemoryCompactResult, MemoryEntry,
+    MemoryStats, RoomHandoff, RoomMessage, RoomState, ScheduleKind, ScheduleRule, ScheduleRun,
+    ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -65,6 +69,7 @@ pub struct CreateBotParams {
     pub soul: Option<String>,
     pub tools_allow: Option<Vec<String>>,
     pub skills_allow: Option<Vec<String>>,
+    pub skills_dirs: Option<Vec<String>>,
     pub allow_mcp_in_readonly: bool,
 }
 
@@ -80,6 +85,7 @@ pub struct EditBotParams {
     pub allow_mcp_in_readonly: Option<bool>,
     pub tools_allow: Option<Vec<String>>,
     pub skills_allow: Option<Vec<String>>,
+    pub skills_dirs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,6 +94,9 @@ pub struct AskOptions {
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
     pub mock_replies: BTreeMap<String, String>,
+    pub claude_config_dir: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub skills_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +181,14 @@ impl BotOrchestrator {
         let soul = params
             .soul
             .unwrap_or_else(|| starter_soul(&template_id, &params.name));
+        let provider = params
+            .provider
+            .map(|p| {
+                ProviderKind::from_str(&p)
+                    .map(|k| k.as_str().to_string())
+                    .map_err(BotsError::InvalidArg)
+            })
+            .transpose()?;
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
@@ -181,10 +198,11 @@ impl BotOrchestrator {
             access_mode: params.access_mode,
             workspace: params.workspace.to_string_lossy().to_string(),
             model: params.model,
-            provider: params.provider,
+            provider,
             thinking: params.thinking,
             tools_allow: params.tools_allow,
             skills_allow: params.skills_allow,
+            skills_dirs: params.skills_dirs,
             allow_mcp_in_readonly: params.allow_mcp_in_readonly,
             paused: false,
             template_id: Some(template_id),
@@ -221,7 +239,8 @@ impl BotOrchestrator {
             bot.model = Some(v);
         }
         if let Some(v) = params.provider {
-            bot.provider = Some(v);
+            let kind = ProviderKind::from_str(&v).map_err(BotsError::InvalidArg)?;
+            bot.provider = Some(kind.as_str().to_string());
         }
         if let Some(v) = params.paused {
             bot.paused = v;
@@ -234,6 +253,9 @@ impl BotOrchestrator {
         }
         if let Some(v) = params.skills_allow {
             bot.skills_allow = Some(v);
+        }
+        if let Some(v) = params.skills_dirs {
+            bot.skills_dirs = Some(v);
         }
         Ok(self.home.save_bot(&bot)?)
     }
@@ -267,29 +289,52 @@ impl BotOrchestrator {
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
-        let system_prompt = assemble_secretary_prompt(&self.home, &bot, None)?;
-        let provider = opts.provider.or_else(|| {
-            bot.provider
+        let db = self.home.open_db()?;
+        let recall_hits = db
+            .search_memories_recall(prompt, &bot.slug, DEFAULT_RECALL_TOP_K as usize)
+            .unwrap_or_default();
+        let assembled = assemble_secretary_prompt_with_budget(
+            &self.home,
+            &bot,
+            PromptAssemblyContext {
+                user_prompt: prompt,
+                extra_skills_dirs: &opts.skills_dirs,
+                recall_hits: &recall_hits,
+                room_context: None,
+            },
+        )?;
+        let provider = match opts.provider {
+            Some(p) => Some(p),
+            None => bot
+                .provider
                 .as_deref()
-                .and_then(|p| ProviderKind::from_str(p).ok())
-        });
+                .map(|p| ProviderKind::from_str(p).map_err(BotsError::InvalidArg))
+                .transpose()?,
+        };
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
-            system_prompt,
+            system_prompt: assembled.system_prompt,
             user_prompt: prompt.to_string(),
             model: opts.model.clone().or_else(|| bot.model.clone()),
             provider,
             dry_run: opts.dry_run,
             mock_replies: opts.mock_replies.clone(),
+            claude_config_dir: opts.claude_config_dir.clone(),
+            workspace: Some(bot.workspace.clone()),
+            timeout_secs: opts.timeout_secs,
         };
-        let resp = self.ai.complete(&req)?;
-        let db = self.home.open_db()?;
+        let mut resp = self.ai.complete(&req)?;
+        resp.budget = Some(assembled.stats.clone());
         let _ = db.append_audit_event(
             "bot",
             "ask",
             Some(&bot.slug),
             None,
-            json!({ "provider": resp.provider.as_str(), "dry_run": resp.dry_run }),
+            json!({
+                "provider": resp.provider.as_str(),
+                "dry_run": resp.dry_run,
+                "budget": assembled.stats,
+            }),
         );
         Ok(resp)
     }
@@ -361,6 +406,7 @@ impl BotOrchestrator {
                 update_handoff_list(&mut all_handoffs, failed);
                 continue;
             }
+            let _lease = LeaseGuard::new(&db, lease_key);
 
             let bot_res = self.home.load_bot(&handoff.to_bot);
             let outcome = match bot_res {
@@ -373,36 +419,67 @@ impl BotOrchestrator {
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| text.to_string());
-                    let sys = assemble_secretary_prompt(
+                    let recall_hits = db
+                        .search_memories_recall(
+                            &trigger_text,
+                            &bot.slug,
+                            DEFAULT_RECALL_TOP_K as usize,
+                        )
+                        .unwrap_or_default();
+                    let sys = assemble_secretary_prompt_with_budget(
                         &self.home,
                         &bot,
-                        Some((&room.id, &room.name, handoff.hop, room.max_hops, &history)),
+                        PromptAssemblyContext {
+                            user_prompt: &trigger_text,
+                            extra_skills_dirs: &opts.skills_dirs,
+                            recall_hits: &recall_hits,
+                            room_context: Some((
+                                &room.id,
+                                &room.name,
+                                handoff.hop,
+                                room.max_hops,
+                                &history,
+                            )),
+                        },
                     );
                     match sys {
                         Err(e) => Err(e.to_string()),
-                        Ok(system_prompt) => {
-                            let req = ChatRequest {
-                                bot_slug: bot.slug.clone(),
-                                system_prompt,
-                                user_prompt: trigger_text,
-                                model: opts.model.clone().or_else(|| bot.model.clone()),
-                                provider: opts.provider.or_else(|| {
-                                    bot.provider
-                                        .as_deref()
-                                        .and_then(|p| ProviderKind::from_str(p).ok())
-                                }),
-                                dry_run: opts.dry_run,
-                                mock_replies: opts.mock_replies.clone(),
+                        Ok(assembled) => {
+                            let system_prompt = assembled.system_prompt;
+                            let resolved_provider = match opts.provider {
+                                Some(p) => Ok(Some(p)),
+                                None => bot
+                                    .provider
+                                    .as_deref()
+                                    .map(ProviderKind::from_str)
+                                    .transpose(),
                             };
-                            self.ai
-                                .complete(&req)
-                                .map(|r| r.text)
-                                .map_err(|e| e.to_string())
+                            match resolved_provider {
+                                Err(e) => Err(e),
+                                Ok(provider) => {
+                                    let req = ChatRequest {
+                                        bot_slug: bot.slug.clone(),
+                                        system_prompt,
+                                        user_prompt: trigger_text,
+                                        model: opts.model.clone().or_else(|| bot.model.clone()),
+                                        provider,
+                                        dry_run: opts.dry_run,
+                                        mock_replies: opts.mock_replies.clone(),
+                                        claude_config_dir: opts.claude_config_dir.clone(),
+                                        workspace: Some(bot.workspace.clone()),
+                                        timeout_secs: opts.timeout_secs,
+                                    };
+                                    self.ai
+                                        .complete(&req)
+                                        .map(|r| r.text)
+                                        .map_err(|e| e.to_string())
+                                }
+                            }
                         }
                     }
                 }
             };
-            let _ = db.release_lease(&lease_key);
+            drop(_lease);
 
             match outcome {
                 Err(err_msg) => {
@@ -546,6 +623,7 @@ impl BotOrchestrator {
                 skipped_leased += 1;
                 continue;
             }
+            let _ = db.release_lease(&lease_key);
             let last_run_ms = rule
                 .last_run_at
                 .as_deref()
@@ -566,7 +644,6 @@ impl BotOrchestrator {
                 .single()
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             let _ = db.set_pending_due_at(&deferred.id, due_iso.as_deref());
-            let _ = db.release_lease(&format!("auto:{}", deferred.id));
         }
 
         let mut runs = Vec::new();
@@ -575,6 +652,12 @@ impl BotOrchestrator {
                 Some(r) => r,
                 None => continue,
             };
+            let lease_key = format!("auto:{}", rule.id);
+            if !db.try_acquire_lease(&lease_key, 10 * 60 * 1_000)? {
+                skipped_leased += 1;
+                continue;
+            }
+            let _lease = LeaseGuard::new(&db, lease_key);
             let matched_due_at = Utc
                 .timestamp_millis_opt(job.due_ms as i64)
                 .single()
@@ -582,7 +665,7 @@ impl BotOrchestrator {
                 .unwrap_or_else(now_iso);
 
             let res = self.ask(&rule.slug, &rule.prompt, opts);
-            let _ = db.release_lease(&format!("auto:{}", rule.id));
+            drop(_lease);
             match res {
                 Ok(resp) => {
                     let quiet = is_quiet_reply(&resp.text);
@@ -611,6 +694,9 @@ impl BotOrchestrator {
                                     json!({ "rule_id": rule.id, "error": err.to_string() }),
                                 );
                             }
+                        } else {
+                            delivered = false;
+                            delivery_status = "missing_webhook";
                         }
                     }
                     let status = if quiet { "quiet" } else { "ok" };
@@ -670,11 +756,18 @@ impl BotOrchestrator {
         force: bool,
     ) -> Result<MemoryEntry, BotsError> {
         let _ = self.home.load_bot(slug)?;
+        let db = self.home.open_db()?;
+        let mem_lease = format!("memory:{slug}");
+        if !db.try_acquire_lease(&mem_lease, 30_000)? {
+            return Err(BotsError::InvalidArg(format!(
+                "memory operation already in progress for bot '{slug}'"
+            )));
+        }
+        let _lease = LeaseGuard::new(&db, mem_lease);
         let key = jeo_bot_store::normalize_memory_fact(content);
         if !force && self.home.is_recently_forgotten(slug, &key) {
             return Err(StoreError::MemoryForgotten(key).into());
         }
-        let db = self.home.open_db()?;
         let entry = db.add_memory(slug, source, content, tags)?;
         self.home.append_memory_md_line(slug, source, content)?;
         Ok(entry)
@@ -702,11 +795,137 @@ impl BotOrchestrator {
     pub fn memory_forget(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
         if let Some((slug, norm_key)) = db.forget_memory(id)? {
-            let _ = self.home.record_forgotten_tombstone(&slug, &norm_key);
+            let mem_lease = format!("memory:{slug}");
+            let _acquired = db.try_acquire_lease(&mem_lease, 30_000)?;
+            let _guard = if _acquired {
+                Some(LeaseGuard::new(&db, mem_lease))
+            } else {
+                None
+            };
+            self.home.record_forgotten_tombstone(&slug, &norm_key)?;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {
+        let _ = self.home.load_bot(slug)?;
+        let core_lines_vec = self.home.read_memory_md_lines(slug)?;
+        let core_text = core_lines_vec.join("\n");
+        let core_lines = core_lines_vec.len();
+        let core_chars = core_text.chars().count();
+        let core_estimated_tokens = estimate_tokens(&core_text);
+        let db = self.home.open_db()?;
+        let (recall_entries, recall_estimated_tokens) = db.count_memories(slug)?;
+        let (archival_files, archival_lines, archival_bytes) =
+            self.home.list_archival_files(slug)?;
+        let tombstone_count = self.home.count_active_tombstones(slug)?;
+        Ok(MemoryStats {
+            bot_slug: slug.to_string(),
+            core_lines,
+            core_chars,
+            core_estimated_tokens,
+            recall_entries,
+            recall_estimated_tokens,
+            archival_files,
+            archival_lines,
+            archival_bytes,
+            tombstone_count,
+            core_line_cap: BOT_MEMORY_LINE_CAP,
+            core_budget_chars: DEFAULT_CORE_MEMORY_BUDGET_CHARS as usize,
+        })
+    }
+
+    /// Atomically move oldest Core `MEMORY.md` lines beyond `keep` into Recall FTS5 + `memory/archive.md`,
+    /// preserving the newest `keep` Core lines and skipping recently forgotten tombstones.
+    pub fn memory_compact(
+        &self,
+        slug: &str,
+        keep: usize,
+    ) -> Result<MemoryCompactResult, BotsError> {
+        let _ = self.home.load_bot(slug)?;
+        let db = self.home.open_db()?;
+        let mem_lease = format!("memory:{slug}");
+        if !db.try_acquire_lease(&mem_lease, 30_000)? {
+            return Err(BotsError::InvalidArg(format!(
+                "memory operation already in progress for bot '{slug}'"
+            )));
+        }
+        let _lease = LeaseGuard::new(&db, mem_lease);
+        let all_lines = self.home.read_memory_md_lines(slug)?;
+        let tombstone_count = self.home.count_active_tombstones(slug)?;
+        let archive_path = self.home.bot_dir(slug).join("memory").join("archive.md");
+        if all_lines.len() <= keep {
+            return Ok(MemoryCompactResult {
+                bot_slug: slug.to_string(),
+                kept_core_lines: all_lines.len(),
+                archived_lines: 0,
+                indexed_recall_entries: 0,
+                skipped_forgotten: 0,
+                archive_path: archive_path.to_string_lossy().to_string(),
+                tombstone_count,
+            });
+        }
+        let split_at = all_lines.len() - keep;
+        let overflow = &all_lines[..split_at];
+        let kept = &all_lines[split_at..];
+
+        let mut to_archive = Vec::new();
+        let mut to_index = Vec::new();
+        let mut skipped_forgotten = 0usize;
+        for line in overflow {
+            let norm = jeo_bot_store::normalize_memory_fact(line);
+            if norm.is_empty() {
+                continue;
+            }
+            if self.home.is_recently_forgotten(slug, &norm) {
+                skipped_forgotten += 1;
+                continue;
+            }
+            to_archive.push(line.clone());
+            let clean_body = strip_memory_prefix(line);
+            to_index.push((
+                "archive".to_string(),
+                clean_body,
+                vec!["compacted".to_string()],
+            ));
+        }
+
+        // Order for durability: (1) FTS5 SAVEPOINT insert, (2) atomic archive.md append, (3) atomic Core rewrite.
+        let indexed_recall_entries = if to_index.is_empty() {
+            0
+        } else {
+            db.add_memories_batch(slug, &to_index)?
+        };
+        let actual_archive_path = if to_archive.is_empty() {
+            archive_path
+        } else {
+            self.home.append_archive_lines(slug, &to_archive)?
+        };
+        self.home.write_memory_md_lines(slug, kept)?;
+        let _ = db.append_audit_event(
+            "memory",
+            "compact",
+            Some(slug),
+            None,
+            json!({
+                "kept": kept.len(),
+                "archived": to_archive.len(),
+                "indexed": indexed_recall_entries,
+                "skipped_forgotten": skipped_forgotten,
+            }),
+        );
+
+        Ok(MemoryCompactResult {
+            bot_slug: slug.to_string(),
+            kept_core_lines: kept.len(),
+            archived_lines: to_archive.len(),
+            indexed_recall_entries,
+            skipped_forgotten,
+            archive_path: actual_archive_path.to_string_lossy().to_string(),
+            tombstone_count,
+        })
     }
 
     pub fn mcp_list(&self, slug: &str) -> Result<Vec<McpServerSummary>, BotsError> {
@@ -734,7 +953,20 @@ impl BotOrchestrator {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(true)
             {
-                candidates.push(("custom".to_string(), src.to_path_buf()));
+                let canon = fs::canonicalize(src)?;
+                let forbidden = self.home.forbidden_roots();
+                if is_never_read_import_path(&canon)
+                    || forbidden.iter().any(|r| {
+                        let tr = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                        tr.is_absolute() && (canon.starts_with(&tr) || tr.starts_with(&canon))
+                    })
+                {
+                    return Err(BotsError::InvalidArg(format!(
+                        "refusing to import from protected path '{}'",
+                        canon.display()
+                    )));
+                }
+                candidates.push(("custom".to_string(), canon));
             }
         } else if let Ok(user_home) =
             std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
@@ -870,6 +1102,7 @@ impl BotOrchestrator {
                     thinking: None,
                     tools_allow: None,
                     skills_allow: None,
+                    skills_dirs: None,
                     allow_mcp_in_readonly: false,
                     paused: false,
                     template_id: Some("secretary".to_string()),
@@ -904,6 +1137,36 @@ impl BotOrchestrator {
             imported,
         })
     }
+}
+
+struct LeaseGuard<'a> {
+    db: &'a jeo_bot_store::StateDb,
+    key: String,
+}
+
+impl<'a> LeaseGuard<'a> {
+    fn new(db: &'a jeo_bot_store::StateDb, key: String) -> Self {
+        Self { db, key }
+    }
+}
+
+impl Drop for LeaseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.db.release_lease(&self.key);
+    }
+}
+
+fn strip_memory_prefix(line: &str) -> String {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix("- ") {
+        s = rest.trim();
+    }
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            s = s[end + 1..].trim();
+        }
+    }
+    s.to_string()
 }
 
 fn update_handoff_list(list: &mut Vec<RoomHandoff>, updated: RoomHandoff) {
@@ -1016,6 +1279,7 @@ mod tests {
                 soul: None,
                 tools_allow: None,
                 skills_allow: None,
+                skills_dirs: None,
                 allow_mcp_in_readonly: false,
             })
             .unwrap();
@@ -1082,6 +1346,94 @@ mod tests {
         assert!(report.dry_run);
         assert!(report.sources.is_empty());
         assert!(report.imported.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ask_budget_telemetry_and_three_tier_memory_compaction() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let skills_root = orch.home.bot_dir("sec").join("skills");
+        for (name, desc) in [
+            ("release-ops", "Release checklist and CI verification"),
+            ("sqlite-tune", "SQLite WAL tuning and compaction"),
+        ] {
+            let dir = skills_root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.toon"), format!("N:{name}\nD:{desc}\n")).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "# {name}\n{desc}\n{}",
+                    "Extra documentation line.\n".repeat(80)
+                ),
+            )
+            .unwrap();
+        }
+
+        // Add 5 facts to Core + Recall, forget #2, then compact keeping newest 2
+        orch.memory_add("sec", "user", "Fact alpha release checklist", &[], false)
+            .unwrap();
+        let mem_forget = orch
+            .memory_add("sec", "user", "Fact beta forgotten secret", &[], false)
+            .unwrap();
+        orch.memory_add("sec", "user", "Fact gamma archival deployment", &[], false)
+            .unwrap();
+        orch.memory_add("sec", "user", "Fact delta kept core one", &[], false)
+            .unwrap();
+        orch.memory_add("sec", "user", "Fact epsilon kept core two", &[], false)
+            .unwrap();
+        assert!(orch.memory_forget(&mem_forget.id).unwrap());
+
+        let compact = orch.memory_compact("sec", 2).unwrap();
+        assert_eq!(compact.kept_core_lines, 2);
+        assert_eq!(compact.skipped_forgotten, 1);
+        assert_eq!(compact.archived_lines, 2);
+        assert!(Path::new(&compact.archive_path).is_file());
+
+        let stats = orch.memory_stats("sec").unwrap();
+        assert_eq!(stats.core_lines, 2);
+        assert_eq!(stats.tombstone_count, 1);
+        assert_eq!(stats.archival_files, vec!["archive.md".to_string()]);
+        assert_eq!(stats.archival_lines, 2);
+        assert!(stats.recall_entries >= 4);
+
+        // ask with matching skill + archived recall fact
+        let resp = orch
+            .ask(
+                "sec",
+                "Check release-ops checklist and gamma archival deployment",
+                &AskOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let budget = resp.budget.expect("budget telemetry present");
+        assert_eq!(budget.skills_total, 2);
+        assert_eq!(budget.skills_selected, 1);
+        assert_eq!(budget.toon_skills_used, 1);
+        assert!(budget.estimated_tokens_saved > 0);
+        assert_eq!(budget.core_memory_lines, 2);
+        assert!(budget.recall_hits >= 1);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

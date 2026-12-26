@@ -61,6 +61,10 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
     assert.equal(docJson.orca_required, false);
     assert.equal(docJson.policy_all_passed, true);
     assert.equal(docJson.rattle_compiler_executed, false);
+    assert.equal(typeof docJson.claude_cli_available, "boolean");
+    assert.equal(typeof docJson.claude_cli_logged_in, "boolean");
+    assert.ok(!doc.stdout.includes("@"), "doctor --json must not emit emails");
+    assert.ok(!/sk-ant-|ghp_|xoxb-/i.test(doc.stdout), "doctor --json must not emit tokens");
 
     // 3. create / list / show / edit
     for (const slug of ["alpha", "beta"]) {
@@ -209,6 +213,131 @@ test("jeo-bot npm CLI E2E in zero-Orca temp HOME", () => {
     const impJson = JSON.parse(imp.stdout);
     assert.deepEqual(impJson.sources, []);
     assert.deepEqual(impJson.imported, []);
+
+    // 12. claude-cli provider validation on create and ask
+    const ccCreate = runCli(
+      [
+        "create",
+        "ccbot",
+        "--slug",
+        "ccbot",
+        "--workspace",
+        workspace,
+        "--access",
+        "readonly",
+        "--provider",
+        "claude-cli",
+        "--json",
+      ],
+      env,
+    );
+    assert.equal(ccCreate.status, 0, ccCreate.stderr);
+    assert.equal(JSON.parse(ccCreate.stdout).provider, "claude-cli");
+
+    const badCreate = runCli(
+      ["create", "badbot", "--slug", "badbot", "--workspace", workspace, "--provider", "bogus"],
+      env,
+    );
+    assert.notEqual(badCreate.status, 0);
+
+    const badAsk = runCli(["ask", "alpha", "hi", "--provider", "bogus", "--dry-run"], env);
+    assert.notEqual(badAsk.status, 0);
+
+    // 13. jeo-skills token optimization (SKILL.toon preference, abstention, budget telemetry) & 3-tier memory
+    const extSkills = path.join(tmpBase, "ext-skills");
+    for (const [name, desc] of [
+      ["rattle-audit", "Verify formal Rattle specs and static parity"],
+      ["sqlite-wal", "Manage SQLite WAL storage and FTS5 recall"],
+      ["docker-ops", "Inspect container builds and compose stacks"],
+    ]) {
+      const sdir = path.join(extSkills, name);
+      fs.mkdirSync(sdir, { recursive: true });
+      fs.writeFileSync(path.join(sdir, "SKILL.toon"), `N:${name}\nD:${desc}\n`);
+      fs.writeFileSync(
+        path.join(sdir, "SKILL.md"),
+        `# ${name}\n${desc}\n${"Detailed skill documentation line.\n".repeat(90)}`,
+      );
+    }
+    const routedAsk = runCli(
+      ["ask", "alpha", "Check rattle-audit parity", "--skills-dir", extSkills, "--dry-run", "--json"],
+      env,
+    );
+    assert.equal(routedAsk.status, 0, routedAsk.stderr);
+    const routedBudget = JSON.parse(routedAsk.stdout).budget;
+    assert.equal(routedBudget.skills_total, 3);
+    assert.equal(routedBudget.skills_selected, 1);
+    assert.equal(routedBudget.toon_skills_used, 1);
+    assert.ok(routedBudget.estimated_tokens_saved > 0);
+    assert.ok(routedBudget.savings_percent > 50);
+
+    const abstainAsk = runCli(
+      ["ask", "alpha", "hello thanks ok", "--skills-dir", extSkills, "--dry-run", "--json"],
+      env,
+    );
+    assert.equal(abstainAsk.status, 0, abstainAsk.stderr);
+    const abstainBudget = JSON.parse(abstainAsk.stdout).budget;
+    assert.equal(abstainBudget.skills_selected, 0);
+    assert.ok(abstainBudget.estimated_tokens_saved > 0);
+
+    for (const fact of [
+      "Old quarterly budget note archived",
+      "Old onboarding checklist archived",
+      "Recent standup preference kept",
+    ]) {
+      const addRes = runCli(["memory", "add", "alpha", fact, "--json"], env);
+      assert.equal(addRes.status, 0, addRes.stderr);
+    }
+    const compactRes = runCli(["memory", "compact", "alpha", "--keep", "1", "--json"], env);
+    assert.equal(compactRes.status, 0, compactRes.stderr);
+    const compactJson = JSON.parse(compactRes.stdout);
+    assert.equal(compactJson.kept_core_lines, 1);
+    assert.equal(compactJson.archived_lines, 2);
+
+    const statsRes = runCli(["memory", "stats", "alpha", "--json"], env);
+    assert.equal(statsRes.status, 0, statsRes.stderr);
+    const statsJson = JSON.parse(statsRes.stdout);
+    assert.equal(statsJson.core_lines, 1);
+    assert.ok(statsJson.archival_files.includes("archive.md"));
+    assert.equal(statsJson.archival_lines, 2);
+
+    const recallAsk = runCli(
+      ["ask", "alpha", "What about quarterly budget note?", "--dry-run", "--json"],
+      env,
+    );
+    assert.equal(recallAsk.status, 0, recallAsk.stderr);
+    const recallBudget = JSON.parse(recallAsk.stdout).budget;
+    assert.equal(recallBudget.core_memory_lines, 1);
+    assert.ok(recallBudget.recall_hits >= 1);
+
+    // 14. CLAUDE_CONFIG_DIR parent-env pass-through with ORCA_* stripped on claude-cli spawn
+    if (process.platform !== "win32") {
+      const stubBinDir = path.join(tmpBase, "stub-bin");
+      fs.mkdirSync(stubBinDir, { recursive: true });
+      const stubPath = path.join(stubBinDir, "claude");
+      fs.writeFileSync(
+        stubPath,
+        `#!/bin/sh
+cat >/dev/null
+if [ "\${CLAUDE_CONFIG_DIR:-MISSING}" = "/tmp/expected-cfg-dir" ] && [ -z "\${ORCA_SESSION_ID:-}" ] && [ -z "\${GITHUB_TOKEN:-}" ]; then
+  printf '{"is_error":false,"result":"CFG_OK"}\\n'
+  exit 0
+fi
+printf '{"is_error":true,"result":"BAD_ENV"}\\n'
+exit 2
+`,
+        { mode: 0o755 },
+      );
+      const cliEnv = {
+        ...env,
+        PATH: `${stubBinDir}${path.delimiter}${env.PATH}`,
+        CLAUDE_CONFIG_DIR: "/tmp/expected-cfg-dir",
+        ORCA_SESSION_ID: "must-be-stripped",
+        GITHUB_TOKEN: "ghp_must_be_stripped",
+      };
+      const ccLive = runCli(["ask", "ccbot", "ping", "--provider", "claude-cli", "--json"], cliEnv);
+      assert.equal(ccLive.status, 0, ccLive.stderr);
+      assert.equal(JSON.parse(ccLive.stdout).text, "CFG_OK");
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

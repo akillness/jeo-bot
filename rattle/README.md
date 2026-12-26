@@ -19,7 +19,7 @@
 
 | Rattle Crate | Rust Mirror | Core Invariants |
 |---|---|---|
-| `crates/policy_gate` | `crates/jeo-bot-policy/src/policy_gate.rs` | `READONLY_TOOL_COUNT = 5`, `readonly` tool gate, paused/readonly MCP gate |
+| `crates/policy_gate` | `crates/jeo-bot-policy/src/policy_gate.rs` | `READONLY_TOOL_COUNT = 5`, `SKILL_TOON_MAX_BYTES = 1536`, `DEFAULT_SKILL_TOP_K = 3`, `DEFAULT_RECALL_TOP_K = 6`, `DEFAULT_*_BUDGET_CHARS`, `DEFAULT_ROOM_WINDOW_MESSAGES = 16`, `readonly` tool gate, paused/readonly MCP gate |
 | `crates/room_fsm` | `crates/jeo-bot-policy/src/room_fsm.rs` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`, monotonic `stop_room` cutoff, sequence fencing |
 | `crates/env_filter` | `crates/jeo-bot-policy/src/env_filter.rs` | `ORCA_` ASCII byte prefix `[79, 82, 67, 65, 95]` strip, allowlist-only env class policy |
 | `crates/scheduler_fsm` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | Minute-bucket dedupe, `pending_due` preservation, concurrency slot clamp, `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5` |

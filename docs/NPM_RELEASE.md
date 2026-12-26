@@ -25,4 +25,4 @@ Because npm Trusted Publishers can only be bound to an existing package, complet
    - **Repository**: `jeo-bot`
    - **Workflow filename**: `npm-publish.yml`
    - **Environment**: *(leave blank)*
-5. Subsequent releases: create a GitHub Release (e.g. `v0.1.1`) or manually dispatch `npm-publish.yml` with `ref` and `dry_run`. The workflow builds cross-platform binaries (`darwin-arm64`, `darwin-x64`, `linux-x64`, `win32-x64`), attaches them to the GitHub Release, and publishes the npm package with `--provenance`.
+5. Subsequent releases: create a GitHub Release (e.g. `v0.1.1`) or manually dispatch `npm-publish.yml` with `ref` and `dry_run`. On `release` events, the workflow builds cross-platform binaries (`darwin-arm64`, `darwin-x64`, `linux-x64`, `win32-x64`), attaches them to the GitHub Release, and publishes the npm package with `--provenance`. (Manual `workflow_dispatch` builds artifacts and runs dry-run or publish without attaching to a GitHub Release.)

@@ -110,6 +110,8 @@ pub struct BotConfig {
     pub tools_allow: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_allow: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_dirs: Option<Vec<String>>,
     #[serde(default)]
     pub allow_mcp_in_readonly: bool,
     #[serde(default)]
@@ -347,6 +349,47 @@ pub struct AuditEvent {
     pub room_id: Option<String>,
     pub detail: serde_json::Value,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptBudgetStats {
+    pub estimated_full_tokens: usize,
+    pub estimated_injected_tokens: usize,
+    pub estimated_tokens_saved: usize,
+    pub savings_percent: u8,
+    pub skills_total: usize,
+    pub skills_selected: usize,
+    pub toon_skills_used: usize,
+    pub core_memory_lines: usize,
+    pub recall_hits: usize,
+    pub room_messages_omitted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub bot_slug: String,
+    pub core_lines: usize,
+    pub core_chars: usize,
+    pub core_estimated_tokens: usize,
+    pub recall_entries: usize,
+    pub recall_estimated_tokens: usize,
+    pub archival_files: Vec<String>,
+    pub archival_lines: usize,
+    pub archival_bytes: u64,
+    pub tombstone_count: usize,
+    pub core_line_cap: usize,
+    pub core_budget_chars: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCompactResult {
+    pub bot_slug: String,
+    pub kept_core_lines: usize,
+    pub archived_lines: usize,
+    pub indexed_recall_entries: usize,
+    pub skipped_forgotten: usize,
+    pub archive_path: String,
+    pub tombstone_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

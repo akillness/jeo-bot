@@ -27,9 +27,29 @@ pub const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "access_token",
     "auth",
     "authorization",
+    "cookie",
+    "bearer",
 ];
 
-const RESERVED_DEST_ENV_KEYS: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "TERM", "SHELL"];
+const RESERVED_DEST_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "TERM",
+    "SHELL",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "BASH_ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "NODE_PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "SSL_CERT_FILE",
+    "CLAUDE_CONFIG_DIR",
+];
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -164,7 +184,10 @@ pub fn validate_tools_file(file: &McpToolsFile) -> Result<(), McpError> {
                 }
                 for (dest, src) in env_refs {
                     let dest_upper = dest.to_ascii_uppercase();
-                    if is_forbidden_env_key(dest)
+                    if dest.is_empty()
+                        || dest.contains('=')
+                        || dest.contains('\0')
+                        || is_forbidden_env_key(dest)
                         || RESERVED_DEST_ENV_KEYS.contains(&dest_upper.as_str())
                         || !is_env_key_allowed(src)
                     {
@@ -194,7 +217,13 @@ pub fn validate_tools_file(file: &McpToolsFile) -> Result<(), McpError> {
 
 pub fn load_bot_tools(home: &BotHome, slug: &str) -> Result<McpToolsFile, McpError> {
     validate_bot_slug(slug).map_err(|e| McpError::Policy(e.to_string()))?;
-    let path = home.bot_dir(slug).join("tools.json");
+    let bot_dir = home.bot_dir(slug);
+    if bot_dir.exists() && fs::symlink_metadata(&bot_dir)?.file_type().is_symlink() {
+        return Err(McpError::Policy(
+            "bot directory must not be a symlink".to_string(),
+        ));
+    }
+    let path = bot_dir.join("tools.json");
     if !path.exists() {
         return Ok(McpToolsFile::default());
     }
@@ -343,9 +372,13 @@ pub fn read_jsonrpc_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, M
             continue;
         }
         if let Some(len_str) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+            .get(..15)
+            .filter(|p| p.eq_ignore_ascii_case("content-length:"))
+            .and_then(|_| trimmed.get(15..))
         {
+            if line.len() > MAX_MCP_HEADER_BYTES {
+                return Err(McpError::Protocol("headers exceed 16 KiB cap".to_string()));
+            }
             let content_len: usize = len_str
                 .trim()
                 .parse()

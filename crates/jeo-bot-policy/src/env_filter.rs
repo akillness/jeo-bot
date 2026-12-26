@@ -11,6 +11,11 @@ pub const REDACTED_LINE_MARKER: &str = "[line left out: it looked like it held a
 pub const ALLOWED_STATIC_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "COMSPEC",
     "USER",
     "LOGNAME",
     "SHELL",
@@ -59,6 +64,7 @@ pub const ALLOWED_STATIC_ENV_KEYS: &[&str] = &[
     "OLLAMA_HOST",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "JEO_GEMINI_CREDS_PATH",
 ];
 
@@ -431,12 +437,10 @@ fn scrub_urls(line: &str) -> (String, usize) {
         let mut body = &line[scheme_end..url_end];
         let mut modified = false;
 
-        if let Some(at_pos) = body.find('@') {
-            let slash_pos = body.find('/').unwrap_or(body.len());
-            if at_pos < slash_pos {
-                body = &body[at_pos + 1..];
-                modified = true;
-            }
+        let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+        if let Some(at_pos) = body[..authority_end].rfind('@') {
+            body = &body[at_pos + 1..];
+            modified = true;
         }
         let mut body_out = if let Some(q_pos) = body.find('?') {
             modified = true;
@@ -664,6 +668,7 @@ x-api-key: my-super-secret-value
 the bearer token is bearer abcdefghijklmnopqrstuvwx
 sk-ant-api03-1234567890abcdef
 postgres://admin:pw@db.example.com/app
+https://user:p@ss@db.example.com/app
 HTTPS://user:pass@example.com/hook?key=secret#fragsecret
 https://example.com/cb#access_token=xyz
 ";
@@ -675,12 +680,13 @@ https://example.com/cb#access_token=xyz
         assert!(!report.text.contains("abcdefghijklmnopqrstuvwx"));
         assert!(!report.text.contains("sk-ant-api03-1234567890abcdef"));
         assert!(!report.text.contains("admin:pw@"));
+        assert!(!report.text.contains("p@ss@"));
         assert!(!report.text.contains("user:pass@"));
         assert!(!report.text.contains("fragsecret"));
         assert!(!report.text.contains("access_token=xyz"));
         assert!(report.text.contains("HTTPS://example.com/hook?…"));
         assert_eq!(report.dropped_key_blocks, 1);
-        assert_eq!(report.scrubbed_urls, 2);
+        assert_eq!(report.scrubbed_urls, 3);
     }
 
     #[test]
@@ -693,5 +699,57 @@ https://example.com/cb#access_token=xyz
         assert!(is_never_read_import_path(Path::new("state.db")));
         assert!(!is_never_read_import_path(Path::new("SOUL.md")));
         assert!(!is_never_read_import_path(Path::new("MEMORY.md")));
+    }
+
+    #[test]
+    fn build_bot_child_env_allows_claude_config_dir_and_strips_host_injections() {
+        let mut base = BTreeMap::new();
+        base.insert("PATH".into(), "/usr/bin".into());
+        base.insert("HOME".into(), "/tmp/home".into());
+        base.insert("USERPROFILE".into(), "/tmp/home".into());
+        base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/claude-alt".into());
+        base.insert(
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+            "1".into(),
+        );
+        base.insert("ORCA_SESSION_ID".into(), "strip".into());
+        base.insert("CLAUDECODE".into(), "1".into());
+        base.insert("ANTIGRAVITY_CSRF_TOKEN".into(), "strip".into());
+        base.insert("DISCORD_BOT_TOKEN".into(), "strip".into());
+        base.insert("GITHUB_TOKEN".into(), "strip".into());
+        base.insert("AWS_SECRET_ACCESS_KEY".into(), "strip".into());
+        base.insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+        base.insert("NODE_OPTIONS".into(), "--require=/tmp/evil.js".into());
+
+        let filtered = build_bot_child_env(&base, &BTreeMap::new());
+        assert_eq!(
+            filtered.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/claude-alt")
+        );
+        assert_eq!(
+            filtered.get("USERPROFILE").map(String::as_str),
+            Some("/tmp/home")
+        );
+        assert_eq!(
+            filtered
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .map(String::as_str),
+            Some("1")
+        );
+        for blocked in [
+            "ORCA_SESSION_ID",
+            "CLAUDECODE",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "DISCORD_BOT_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !filtered.contains_key(blocked),
+                "expected {blocked} to be stripped"
+            );
+        }
     }
 }

@@ -10,6 +10,13 @@ use thiserror::Error;
 
 pub const READONLY_TOOL_COUNT: u32 = 5;
 pub const READONLY_BOT_TOOLS: [&str; 5] = ["read", "find", "search", "ls", "jeox"];
+pub const SKILL_TOON_MAX_BYTES: u32 = 1536;
+pub const DEFAULT_SKILL_TOP_K: u32 = 3;
+pub const DEFAULT_RECALL_TOP_K: u32 = 6;
+pub const DEFAULT_CORE_MEMORY_BUDGET_CHARS: u32 = 4096;
+pub const DEFAULT_RECALL_MEMORY_BUDGET_CHARS: u32 = 3072;
+pub const DEFAULT_SKILLS_BUDGET_CHARS: u32 = 6144;
+pub const DEFAULT_ROOM_WINDOW_MESSAGES: u32 = 16;
 pub const MAX_BOT_SLUG_LEN: usize = 48;
 pub const MAX_BOT_NAME_LEN: usize = 64;
 

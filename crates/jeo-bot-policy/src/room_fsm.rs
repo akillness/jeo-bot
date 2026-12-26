@@ -251,7 +251,13 @@ fn strip_inline_code_spans(text: &str) -> String {
 /// break prompt framing.
 pub fn escape_prompt_fence(text: &str) -> String {
     let mut out = text.to_string();
-    for tag in ["bot-persona", "bot-memory", "group-room", "bot-skills"] {
+    for tag in [
+        "bot-persona",
+        "bot-memory",
+        "group-room",
+        "bot-skills",
+        "skill",
+    ] {
         out = replace_tag_ci(&out, tag, true);
         out = replace_tag_ci(&out, tag, false);
     }
@@ -379,8 +385,10 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
         assert!(is_quiet_reply("  NO_REPLY \n"));
         assert!(!is_quiet_reply("NO_REPLY please"));
         assert_eq!(
-            escape_prompt_fence("hi <group-room> and </GROUP-ROOM> bye"),
-            "hi &lt;group-room> and &lt;/GROUP-ROOM> bye"
+            escape_prompt_fence(
+                "hi <group-room> and </GROUP-ROOM> <skill name=\"x\"> </SKILL> bye"
+            ),
+            "hi &lt;group-room> and &lt;/GROUP-ROOM> &lt;skill name=\"x\"> &lt;/SKILL> bye"
         );
         assert_eq!(
             escape_xml_attr("a\"b<c>&'d"),

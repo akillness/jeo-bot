@@ -7,8 +7,10 @@
 use crate::cua_risk::{is_destructive_chord, CuaRiskEvaluator, CuaSecurityContext};
 use crate::env_filter::{build_bot_child_env, has_orca_prefix, redact_secrets, ORCA_PREFIX_BYTES};
 use crate::policy_gate::{
-    assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools, READONLY_BOT_TOOLS,
-    READONLY_TOOL_COUNT,
+    assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
+    DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
+    DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS, DEFAULT_SKILL_TOP_K,
+    READONLY_BOT_TOOLS, READONLY_TOOL_COUNT, SKILL_TOON_MAX_BYTES,
 };
 use crate::room_fsm::{
     compute_stop_cutoff, decide_handoff, extract_room_mentions, is_quiet_reply, HandoffDecision,
@@ -49,13 +51,20 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         Some(&["read".into(), "bash".into(), "jeox".into()]),
     );
     let gate_ok = READONLY_BOT_TOOLS.len() == READONLY_TOOL_COUNT as usize
+        && SKILL_TOON_MAX_BYTES == 1536
+        && DEFAULT_SKILL_TOP_K == 3
+        && DEFAULT_RECALL_TOP_K == 6
+        && DEFAULT_CORE_MEMORY_BUDGET_CHARS == 4096
+        && DEFAULT_RECALL_MEMORY_BUDGET_CHARS == 3072
+        && DEFAULT_SKILLS_BUDGET_CHARS == 6144
+        && DEFAULT_ROOM_WINDOW_MESSAGES == 16
         && ro_tools == Some(vec!["read".to_string(), "jeox".to_string()])
         && !is_mcp_allowed(AccessMode::Readonly, false, false)
         && assert_no_raw_bot_secrets(&json!({"token": "bad"})).is_err();
     checks.push(PolicyCheckResult {
         crate_name: "policy_gate".to_string(),
         passed: gate_ok,
-        detail: "READONLY_BOT_TOOLS=5 intersection, paused/readonly MCP gate, raw secret rejection"
+        detail: "READONLY_BOT_TOOLS=5 intersection, context-budget constants, paused/readonly MCP gate, raw secret rejection"
             .to_string(),
     });
 
@@ -96,22 +105,26 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
     // 3. env_filter
     let mut base = BTreeMap::new();
     base.insert("PATH".into(), "/usr/bin".into());
+    base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/claude-cfg".into());
     base.insert("ORCA_SESSION_ID".into(), "strip-me".into());
     base.insert("DISCORD_BOT_TOKEN".into(), "strip-me".into());
     base.insert("GITHUB_TOKEN".into(), "strip-me".into());
+    base.insert("CLAUDECODE".into(), "1".into());
     let filtered = build_bot_child_env(&base, &BTreeMap::new());
     let red = redact_secrets("api_key: secret12345");
     let env_ok = ORCA_PREFIX_BYTES == *b"ORCA_"
         && has_orca_prefix("ORCA_FOO")
+        && filtered.get("CLAUDE_CONFIG_DIR").map(String::as_str) == Some("/tmp/claude-cfg")
         && !filtered.contains_key("ORCA_SESSION_ID")
         && !filtered.contains_key("DISCORD_BOT_TOKEN")
         && !filtered.contains_key("GITHUB_TOKEN")
+        && !filtered.contains_key("CLAUDECODE")
         && filtered.contains_key("PATH")
         && red.redacted_lines == 1;
     checks.push(PolicyCheckResult {
         crate_name: "env_filter".to_string(),
         passed: env_ok,
-        detail: "ORCA_* prefix strip, minimal allowlist, secret line redaction".to_string(),
+        detail: "ORCA_* prefix strip, CLAUDE_CONFIG_DIR pass-through, minimal allowlist, secret line redaction".to_string(),
     });
 
     // 4. scheduler_fsm

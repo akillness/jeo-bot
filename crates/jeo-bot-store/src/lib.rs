@@ -3,8 +3,9 @@
 use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, clamp_max_hops, clamp_max_turns, compute_stop_cutoff,
-    decide_handoff, hex_encode, is_seq_fenced, validate_bot_name, validate_bot_slug,
-    validate_workspace_path, HandoffDecision, PolicyGateError,
+    decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced, redact_secrets,
+    validate_bot_name, validate_bot_slug, validate_workspace_path, HandoffDecision,
+    PolicyGateError, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     AuditEvent, BotConfig, DeliveryMode, HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage,
@@ -22,6 +23,34 @@ use thiserror::Error;
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 pub const SCHEMA_VERSION: i64 = 1;
+pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_EXTERNAL_SKILLS_SCAN: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillFormat {
+    Toon,
+    Markdown,
+}
+
+impl SkillFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Toon => "toon",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDocument {
+    pub name: String,
+    pub format: SkillFormat,
+    pub content: String,
+    pub full_chars: usize,
+    pub full_token_weight: usize,
+    pub external: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -79,11 +108,8 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    let tmp = path.with_extension(format!(
-        "tmp.{}",
-        random_hex(6).unwrap_or_else(|_| "0".into())
-    ));
-    {
+    let tmp = path.with_extension(format!("tmp.{}", random_hex(6)?));
+    let write_res: Result<(), std::io::Error> = (|| {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -95,8 +121,16 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
         let mut file = opts.open(&tmp)?;
         file.write_all(content)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -174,9 +208,16 @@ impl BotHome {
                 roots.push(PathBuf::from(cfg));
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(cc_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+            if !cc_dir.trim().is_empty() {
+                roots.push(PathBuf::from(cc_dir));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let h = PathBuf::from(home);
-            for rel in [".jeo", ".ssh", ".aws", ".gnupg", ".kube", ".docker"] {
+            for rel in [
+                ".jeo", ".claude", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+            ] {
                 roots.push(h.join(rel));
             }
         }
@@ -192,6 +233,14 @@ impl BotHome {
 
         let mut normalized = config.clone();
         normalized.workspace = canonical_ws.to_string_lossy().to_string();
+        if let Some(dirs) = &normalized.skills_dirs {
+            let mut validated = Vec::with_capacity(dirs.len());
+            for d in dirs {
+                let canon = validate_external_skills_dir(Path::new(d), &forbidden_refs)?;
+                validated.push(canon.to_string_lossy().to_string());
+            }
+            normalized.skills_dirs = Some(validated);
+        }
         let json_val = serde_json::to_value(&normalized)?;
         assert_no_raw_bot_secrets(&json_val)?;
 
@@ -256,14 +305,29 @@ impl BotHome {
         validate_bot_slug(&config.slug)?;
         validate_bot_name(&config.name)?;
         let dir = self.bot_dir(&config.slug);
-        if !dir.is_dir() {
+        if !dir.exists() {
             return Err(StoreError::BotNotFound(config.slug.clone()));
+        }
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "bot directory '{}' must not be a symlink",
+                config.slug
+            )));
         }
         let forbidden = self.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let canonical_ws = validate_workspace_path(Path::new(&config.workspace), &forbidden_refs)?;
         let mut updated = config.clone();
         updated.workspace = canonical_ws.to_string_lossy().to_string();
+        if let Some(dirs) = &updated.skills_dirs {
+            let mut validated = Vec::with_capacity(dirs.len());
+            for d in dirs {
+                let canon = validate_external_skills_dir(Path::new(d), &forbidden_refs)?;
+                validated.push(canon.to_string_lossy().to_string());
+            }
+            updated.skills_dirs = Some(validated);
+        }
         updated.updated_at = now_iso();
         let value = serde_json::to_value(&updated)?;
         assert_no_raw_bot_secrets(&value)?;
@@ -334,11 +398,11 @@ impl BotHome {
         Ok(fs::read_to_string(path)?)
     }
 
-    pub fn read_memory_md(&self, slug: &str) -> Result<String, StoreError> {
+    pub fn read_memory_md_lines(&self, slug: &str) -> Result<Vec<String>, StoreError> {
         validate_bot_slug(slug)?;
         let path = self.bot_dir(slug).join("MEMORY.md");
         if !path.exists() {
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -347,7 +411,44 @@ impl BotHome {
             ));
         }
         let raw = fs::read_to_string(path)?;
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        Ok(raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub fn write_memory_md_lines(&self, slug: &str, lines: &[String]) -> Result<(), StoreError> {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if !dir.exists() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "bot directory '{slug}' must not be a symlink"
+            )));
+        }
+        let mem_path = dir.join("MEMORY.md");
+        if mem_path.exists() {
+            let meta = fs::symlink_metadata(&mem_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    "MEMORY.md must be a regular file".to_string(),
+                ));
+            }
+        }
+        let body = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
+        write_private_file(&mem_path, body.as_bytes())
+    }
+
+    pub fn read_memory_md(&self, slug: &str) -> Result<String, StoreError> {
+        let lines = self.read_memory_md_lines(slug)?;
         let start = lines.len().saturating_sub(BOT_MEMORY_LINE_CAP);
         Ok(lines[start..].join("\n"))
     }
@@ -360,11 +461,23 @@ impl BotHome {
     ) -> Result<(), StoreError> {
         validate_bot_slug(slug)?;
         let dir = self.bot_dir(slug);
-        if !dir.is_dir() {
+        if !dir.exists() {
             return Err(StoreError::BotNotFound(slug.to_string()));
         }
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "bot directory '{slug}' must not be a symlink"
+            )));
+        }
         let mem_path = dir.join("MEMORY.md");
-        let existing = if mem_path.is_file() {
+        let existing = if mem_path.exists() {
+            let meta = fs::symlink_metadata(&mem_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    "MEMORY.md must be a regular file".to_string(),
+                ));
+            }
             fs::read_to_string(&mem_path)?
         } else {
             String::new()
@@ -393,8 +506,14 @@ impl BotHome {
     pub fn record_forgotten_tombstone(&self, slug: &str, key: &str) -> Result<(), StoreError> {
         validate_bot_slug(slug)?;
         let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
-        let mut map: BTreeMap<String, i64> = if path.is_file() {
-            serde_json::from_str(&fs::read_to_string(&path)?).unwrap_or_default()
+        let mut map: BTreeMap<String, i64> = if path.exists() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    ".forgotten.json must be a regular file".to_string(),
+                ));
+            }
+            serde_json::from_str(&fs::read_to_string(&path)?)?
         } else {
             BTreeMap::new()
         };
@@ -409,6 +528,12 @@ impl BotHome {
             return false;
         }
         let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return false;
+        }
         let Ok(raw) = fs::read_to_string(path) else {
             return false;
         };
@@ -419,14 +544,37 @@ impl BotHome {
             .is_some_and(|ts| now_ms() - *ts < BOT_READD_GUARD_MS)
     }
 
-    pub fn list_skill_files(&self, slug: &str) -> Result<Vec<(String, String)>, StoreError> {
+    pub fn count_active_tombstones(&self, slug: &str) -> Result<usize, StoreError> {
         validate_bot_slug(slug)?;
-        let skills_dir = self.bot_dir(slug).join("skills");
-        if !skills_dir.is_dir() {
-            return Ok(Vec::new());
+        let path = self.bot_dir(slug).join("memory").join(".forgotten.json");
+        if !path.exists() {
+            return Ok(0);
         }
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&skills_dir)? {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(
+                ".forgotten.json must be a regular file".to_string(),
+            ));
+        }
+        let raw = fs::read_to_string(&path)?;
+        let map: BTreeMap<String, i64> = serde_json::from_str(&raw)?;
+        let now = now_ms();
+        Ok(map
+            .values()
+            .filter(|ts| now - **ts < BOT_READD_GUARD_MS)
+            .count())
+    }
+
+    pub fn list_archival_files(&self, slug: &str) -> Result<(Vec<String>, usize, u64), StoreError> {
+        validate_bot_slug(slug)?;
+        let mem_dir = self.bot_dir(slug).join("memory");
+        if !mem_dir.is_dir() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let mut files = Vec::new();
+        let mut total_lines = 0usize;
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(&mem_dir)? {
             let entry = entry?;
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -436,14 +584,335 @@ impl BotHome {
                 continue;
             }
             if path.extension().is_some_and(|e| e == "md") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    out.push((stem.to_string(), fs::read_to_string(&path)?));
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    files.push(name.to_string());
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        total_lines += raw.lines().filter(|l| !l.trim().is_empty()).count();
+                    }
                 }
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
+        files.sort();
+        Ok((files, total_lines, total_bytes))
     }
+
+    pub fn append_archive_lines(
+        &self,
+        slug: &str,
+        lines: &[String],
+    ) -> Result<PathBuf, StoreError> {
+        validate_bot_slug(slug)?;
+        let mem_dir = self.bot_dir(slug).join("memory");
+        ensure_private_dir(&mem_dir)?;
+        let archive_path = mem_dir.join("archive.md");
+        let mut existing: Vec<String> = if archive_path.exists() {
+            let meta = fs::symlink_metadata(&archive_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    "memory/archive.md must be a regular file".to_string(),
+                ));
+            }
+            fs::read_to_string(&archive_path)?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut seen: std::collections::BTreeSet<String> = existing.iter().cloned().collect();
+        for line in lines {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                existing.push(trimmed.to_string());
+            }
+        }
+        let body = if existing.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", existing.join("\n"))
+        };
+        write_private_file(&archive_path, body.as_bytes())?;
+        Ok(archive_path)
+    }
+
+    pub fn list_skill_documents(
+        &self,
+        slug: &str,
+        extra_dirs: &[PathBuf],
+    ) -> Result<Vec<SkillDocument>, StoreError> {
+        validate_bot_slug(slug)?;
+        let mut by_name: BTreeMap<String, SkillDocument> = BTreeMap::new();
+        let forbidden = self.forbidden_roots();
+        let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+
+        // 1. Scan optional external directories first (read-only, lower precedence than local bot skills)
+        for dir in extra_dirs {
+            let Ok(canonical) = validate_external_skills_dir(dir, &forbidden_refs) else {
+                continue;
+            };
+            let docs = scan_skills_dir(&canonical, true, MAX_EXTERNAL_SKILLS_SCAN);
+            for doc in docs {
+                by_name.entry(doc.name.clone()).or_insert(doc);
+            }
+        }
+
+        // 2. Scan bot-local skills directory (highest precedence)
+        let local_dir = self.bot_dir(slug).join("skills");
+        if local_dir.is_dir() {
+            let local_is_symlink = fs::symlink_metadata(&local_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if !local_is_symlink {
+                for doc in scan_skills_dir(&local_dir, false, MAX_EXTERNAL_SKILLS_SCAN) {
+                    by_name.insert(doc.name.clone(), doc);
+                }
+            }
+        }
+
+        Ok(by_name.into_values().collect())
+    }
+
+    pub fn list_skill_files(&self, slug: &str) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(self
+            .list_skill_documents(slug, &[])?
+            .into_iter()
+            .map(|d| (d.name, d.content))
+            .collect())
+    }
+}
+
+pub fn validate_external_skills_dir(
+    dir: &Path,
+    forbidden_roots: &[&Path],
+) -> Result<PathBuf, StoreError> {
+    let raw = dir.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return Err(StoreError::InvalidArg(
+            "skills directory path is empty or contains control characters".to_string(),
+        ));
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        StoreError::InvalidArg(format!("cannot inspect skills directory '{}': {e}", raw))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(StoreError::InvalidArg(format!(
+            "skills directory '{}' must be a regular directory (symlinks forbidden)",
+            raw
+        )));
+    }
+    let canonical = fs::canonicalize(dir).map_err(|e| {
+        StoreError::InvalidArg(format!(
+            "cannot canonicalize skills directory '{}': {e}",
+            raw
+        ))
+    })?;
+    if is_never_read_import_path(&canonical) {
+        return Err(StoreError::InvalidArg(format!(
+            "skills directory '{}' overlaps protected path component",
+            canonical.display()
+        )));
+    }
+    for root in forbidden_roots {
+        let target_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if target_root.is_absolute()
+            && (canonical.starts_with(&target_root) || target_root.starts_with(&canonical))
+        {
+            return Err(StoreError::InvalidArg(format!(
+                "skills directory '{}' overlaps protected root '{}'",
+                canonical.display(),
+                target_root.display()
+            )));
+        }
+    }
+    Ok(canonical)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn text_token_weight(s: &str) -> usize {
+    s.chars()
+        .map(|c| if c.is_ascii() { 1usize } else { 2usize })
+        .sum()
+}
+
+fn read_regular_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn file_regular_size(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    Some(meta.len())
+}
+
+fn scan_skills_dir(dir: &Path, external: bool, max_skills: usize) -> Vec<SkillDocument> {
+    let mut out: BTreeMap<String, SkillDocument> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    names.sort();
+
+    for path in names {
+        if out.len() >= max_skills {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if jeo_bot_policy::NEVER_READ_FOLDERS.contains(&name.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let toon_path = path.join("SKILL.toon");
+            let md_path = path.join("SKILL.md");
+            let md_raw = read_regular_bounded_string(&md_path, MAX_SKILL_FILE_BYTES);
+            let md_fallback_bytes = file_regular_size(&md_path)
+                .map(|b| b.min(256 * 1024) as usize)
+                .unwrap_or(0);
+            if let Some(toon_raw) = read_regular_bounded_string(&toon_path, MAX_SKILL_FILE_BYTES) {
+                let scrubbed = if external {
+                    redact_secrets(&toon_raw).text
+                } else {
+                    toon_raw
+                };
+                let content = truncate_utf8_bytes(&scrubbed, SKILL_TOON_MAX_BYTES as usize);
+                let toon_weight = text_token_weight(&content);
+                let (full_chars, full_token_weight) = if let Some(m) = md_raw.as_deref() {
+                    (
+                        m.chars().count().max(content.chars().count()),
+                        text_token_weight(m).max(toon_weight),
+                    )
+                } else {
+                    (
+                        md_fallback_bytes.max(content.chars().count()),
+                        md_fallback_bytes.max(toon_weight),
+                    )
+                };
+                out.insert(
+                    name.to_string(),
+                    SkillDocument {
+                        name: name.to_string(),
+                        format: SkillFormat::Toon,
+                        content,
+                        full_chars,
+                        full_token_weight,
+                        external,
+                    },
+                );
+            } else if let Some(raw) = md_raw {
+                let content = if external {
+                    redact_secrets(&raw).text
+                } else {
+                    raw
+                };
+                let full_chars = content.chars().count();
+                let full_token_weight = text_token_weight(&content);
+                out.insert(
+                    name.to_string(),
+                    SkillDocument {
+                        name: name.to_string(),
+                        format: SkillFormat::Markdown,
+                        content,
+                        full_chars,
+                        full_token_weight,
+                        external,
+                    },
+                );
+            }
+        } else if meta.file_type().is_file() {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "toon" && ext != "md" {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.starts_with('.') {
+                continue;
+            }
+            let Some(raw) = read_regular_bounded_string(&path, MAX_SKILL_FILE_BYTES) else {
+                continue;
+            };
+            let scrubbed = if external {
+                redact_secrets(&raw).text
+            } else {
+                raw
+            };
+            if ext == "toon" {
+                let content = truncate_utf8_bytes(&scrubbed, SKILL_TOON_MAX_BYTES as usize);
+                let prev = out.get(stem).filter(|d| d.format == SkillFormat::Markdown);
+                let full_chars = prev
+                    .map(|d| d.full_chars)
+                    .unwrap_or(0)
+                    .max(content.chars().count());
+                let full_token_weight = prev
+                    .map(|d| d.full_token_weight)
+                    .unwrap_or(0)
+                    .max(text_token_weight(&content));
+                out.insert(
+                    stem.to_string(),
+                    SkillDocument {
+                        name: stem.to_string(),
+                        format: SkillFormat::Toon,
+                        content,
+                        full_chars,
+                        full_token_weight,
+                        external,
+                    },
+                );
+            } else if let Some(existing) = out.get_mut(stem) {
+                if existing.format == SkillFormat::Toon {
+                    existing.full_chars = existing.full_chars.max(scrubbed.chars().count());
+                    existing.full_token_weight =
+                        existing.full_token_weight.max(text_token_weight(&scrubbed));
+                }
+            } else {
+                let full_chars = scrubbed.chars().count();
+                let full_token_weight = text_token_weight(&scrubbed);
+                out.insert(
+                    stem.to_string(),
+                    SkillDocument {
+                        name: stem.to_string(),
+                        format: SkillFormat::Markdown,
+                        content: scrubbed,
+                        full_chars,
+                        full_token_weight,
+                        external,
+                    },
+                );
+            }
+        }
+    }
+    out.into_values().collect()
 }
 
 pub fn normalize_memory_fact(content: &str) -> String {
@@ -474,6 +943,101 @@ pub fn sanitize_fts_query(query: &str) -> String {
         .map(|t| format!("\"{t}\"*"))
         .collect();
     terms.join(" ")
+}
+
+const RECALL_STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "from",
+    "have",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "how",
+    "why",
+    "are",
+    "was",
+    "were",
+    "can",
+    "could",
+    "would",
+    "should",
+    "will",
+    "just",
+    "please",
+    "about",
+    "into",
+    "over",
+    "after",
+    "your",
+    "our",
+    "you",
+    "hello",
+    "hey",
+    "thanks",
+    "thank",
+    "hi",
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "안녕",
+    "하세요",
+    "감사",
+    "고마워",
+    "오늘",
+    "지금",
+    "해주세요",
+    "해줘",
+    "알려줘",
+    "뭐야",
+    "in",
+    "to",
+    "on",
+    "at",
+    "is",
+    "it",
+    "of",
+    "an",
+    "as",
+    "or",
+    "by",
+    "up",
+    "so",
+    "we",
+    "me",
+    "my",
+    "do",
+    "be",
+    "if",
+    "go",
+];
+
+pub fn sanitize_fts_recall_query(query: &str) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut terms = Vec::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let lower = raw.to_ascii_lowercase();
+        if lower.chars().count() < 2 {
+            continue;
+        }
+        if RECALL_STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            terms.push(format!("\"{lower}\"*"));
+        }
+        if terms.len() >= 12 {
+            break;
+        }
+    }
+    terms.join(" OR ")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,7 +1253,7 @@ impl StateDb {
     pub fn try_acquire_lease(&self, lease_key: &str, ttl_ms: i64) -> Result<bool, StoreError> {
         let now = now_ms();
         let pid = std::process::id() as i64;
-        self.with_savepoint("sp_lease", |conn| {
+        let acquired_db = self.with_savepoint("sp_lease", |conn| {
             let existing: Option<(i64, i64)> = conn
                 .query_row(
                     "SELECT owner_pid, expires_at FROM bot_leases WHERE lease_key = ?1",
@@ -702,6 +1266,23 @@ impl StateDb {
                     return Ok(false);
                 }
             }
+            // Reject same-PID concurrent double acquisition via in-process mutex set.
+            if let Ok(mut held) = in_proc_leases().lock() {
+                if held.contains(lease_key) {
+                    if existing.is_some_and(|(_, exp)| exp > now) {
+                        return Ok(false);
+                    }
+                    held.remove(lease_key);
+                }
+                conn.execute(
+                    "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
+                    params![lease_key, pid, now + ttl_ms],
+                )?;
+                held.insert(lease_key.to_string());
+                return Ok(true);
+            }
             conn.execute(
                 "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
                  VALUES (?1, ?2, ?3)
@@ -709,7 +1290,8 @@ impl StateDb {
                 params![lease_key, pid, now + ttl_ms],
             )?;
             Ok(true)
-        })
+        })?;
+        Ok(acquired_db)
     }
 
     pub fn release_lease(&self, lease_key: &str) -> Result<(), StoreError> {
@@ -718,6 +1300,9 @@ impl StateDb {
             "DELETE FROM bot_leases WHERE lease_key = ?1 AND owner_pid = ?2",
             params![lease_key, pid],
         )?;
+        if let Ok(mut held) = in_proc_leases().lock() {
+            held.remove(lease_key);
+        }
         Ok(())
     }
 
@@ -928,18 +1513,29 @@ impl StateDb {
         root_human_seq: u64,
     ) -> Result<Option<RoomHandoff>, StoreError> {
         let ts = now_iso();
+        let stale_cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let stale_cutoff_iso = stale_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.with_savepoint("sp_claim_handoff", |conn| {
-            let stopped: u64 = conn.query_row(
-                "SELECT stopped_through_seq FROM bot_rooms WHERE id = ?1",
-                params![room_id],
-                |r| r.get(0),
+            let stopped: u64 = conn
+                .query_row(
+                    "SELECT stopped_through_seq FROM bot_rooms WHERE id = ?1",
+                    params![room_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::RoomNotFound(room_id.to_string()))?;
+            conn.execute(
+                "UPDATE bot_room_handoffs
+                 SET status = 'dead_mail', error = 'stale_running_handoff_reaped', updated_at = ?2
+                 WHERE room_id = ?1 AND status = 'running' AND updated_at < ?3",
+                params![room_id, ts, stale_cutoff_iso],
             )?;
             let row: Option<(String, u64, String, u64, u32, String)> = conn
                 .query_row(
                     "SELECT id, source_seq, to_bot, root_human_seq, hop, created_at
                      FROM bot_room_handoffs
                      WHERE room_id = ?1 AND root_human_seq = ?2 AND status = 'queued'
-                     ORDER BY source_seq ASC, created_at ASC
+                     ORDER BY source_seq ASC, created_at ASC, rowid ASC
                      LIMIT 1",
                     params![room_id, root_human_seq],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
@@ -1016,16 +1612,32 @@ impl StateDb {
     > {
         let ts = now_iso();
         self.with_savepoint("sp_complete_handoff", |conn| {
-            let (stopped, max_hops, max_turns): (u64, u32, u32) = conn.query_row(
-                "SELECT stopped_through_seq, max_hops, max_turns FROM bot_rooms WHERE id = ?1",
-                params![handoff.room_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let (stopped, max_hops, max_turns): (u64, u32, u32) = conn
+                .query_row(
+                    "SELECT stopped_through_seq, max_hops, max_turns FROM bot_rooms WHERE id = ?1",
+                    params![handoff.room_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::RoomNotFound(handoff.room_id.clone()))?;
+            let current_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM bot_room_handoffs WHERE id = ?1",
+                    params![handoff.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if current_status.as_deref() != Some("running") {
+                return Err(StoreError::InvalidArg(format!(
+                    "handoff '{}' is not running (status={:?})",
+                    handoff.id, current_status
+                )));
+            }
             if is_seq_fenced(handoff.source_seq, stopped) {
                 conn.execute(
                     "UPDATE bot_room_handoffs
                      SET status = 'cancelled_by_stop', error = 'fenced by stop_room', updated_at = ?2
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND status = 'running'",
                     params![handoff.id, ts],
                 )?;
                 return Ok((HandoffStatus::CancelledByStop, None, Vec::new()));
@@ -1034,7 +1646,7 @@ impl StateDb {
                 conn.execute(
                     "UPDATE bot_room_handoffs
                      SET status = 'quiet', updated_at = ?2
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND status = 'running'",
                     params![handoff.id, ts],
                 )?;
                 return Ok((HandoffStatus::Quiet, None, Vec::new()));
@@ -1052,12 +1664,18 @@ impl StateDb {
                 ],
             )?;
             let reply_seq = conn.last_insert_rowid() as u64;
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE bot_room_handoffs
                  SET status = 'done', reply_seq = ?2, updated_at = ?3
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND status = 'running'",
                 params![handoff.id, reply_seq, ts],
             )?;
+            if updated != 1 {
+                return Err(StoreError::InvalidArg(format!(
+                    "handoff '{}' changed state concurrently",
+                    handoff.id
+                )));
+            }
             let reserved = if followups.is_empty() {
                 Vec::new()
             } else {
@@ -1228,7 +1846,13 @@ impl StateDb {
         )?;
         let rows = stmt.query_map(params![room_id], |r| {
             let status_s: String = r.get(6)?;
-            let status = HandoffStatus::from_str(&status_s).unwrap_or(HandoffStatus::DeadMail);
+            let status = HandoffStatus::from_str(&status_s).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                )
+            })?;
             Ok(RoomHandoff {
                 id: r.get(0)?,
                 room_id: r.get(1)?,
@@ -1381,7 +2005,10 @@ impl StateDb {
             conn.execute(
                 "UPDATE bot_automations
                  SET consecutive_failures = 0, last_run_at = ?2, last_output_hash = ?3,
-                     pending_due_at = NULL, enabled = ?4, pause_reason = ?5, updated_at = ?2
+                     pending_due_at = NULL,
+                     enabled = CASE WHEN pause_reason = 'manual' THEN 0 ELSE ?4 END,
+                     pause_reason = CASE WHEN pause_reason = 'manual' THEN 'manual' ELSE ?5 END,
+                     updated_at = ?2
                  WHERE id = ?1",
                 params![rule_id, ts, output_hash, enabled, pause_reason],
             )?;
@@ -1545,6 +2172,86 @@ impl StateDb {
         }
     }
 
+    pub fn count_memories(&self, bot_slug: &str) -> Result<(usize, usize), StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content FROM bot_memories WHERE bot_slug = ?1")?;
+        let mut count = 0usize;
+        let mut weight = 0usize;
+        let mut rows = stmt.query(params![bot_slug])?;
+        while let Some(row) = rows.next()? {
+            let content: String = row.get(0)?;
+            count += 1;
+            weight = weight.saturating_add(text_token_weight(&content));
+        }
+        Ok((count, weight.div_ceil(4)))
+    }
+
+    pub fn add_memories_batch(
+        &self,
+        bot_slug: &str,
+        entries: &[(String, String, Vec<String>)],
+    ) -> Result<usize, StoreError> {
+        self.with_savepoint("sp_compact_mem", |conn| {
+            let mut inserted = 0usize;
+            for (source, content, tags) in entries {
+                let clean = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if clean.is_empty() {
+                    continue;
+                }
+                let normalized_key = normalize_memory_fact(&clean);
+                let exists: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM bot_memories WHERE bot_slug = ?1 AND normalized_key = ?2 LIMIT 1",
+                        params![bot_slug, normalized_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_some() {
+                    continue;
+                }
+                let id = format!("mem-{}", random_hex(5)?);
+                let ts = now_iso();
+                let tags_json = serde_json::to_string(tags)?;
+                let tags_joined = tags.join(" ");
+                conn.execute(
+                    "INSERT INTO bot_memories(id, bot_slug, source, content, tags_json, normalized_key, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, bot_slug, source, clean, tags_json, normalized_key, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO bot_memories_fts(id, bot_slug, content, tags)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, bot_slug, clean, tags_joined],
+                )?;
+                inserted += 1;
+            }
+            Ok(inserted)
+        })
+    }
+
+    pub fn search_memories_recall(
+        &self,
+        query: &str,
+        bot_slug: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let fts_q = sanitize_fts_recall_query(query);
+        if fts_q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.bot_slug, m.source, m.content, m.tags_json, m.normalized_key, m.created_at
+             FROM bot_memories_fts f
+             JOIN bot_memories m ON m.id = f.id
+             WHERE bot_memories_fts MATCH ?1 AND m.bot_slug = ?2
+             ORDER BY rank
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![fts_q, bot_slug, limit as i64], map_memory_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
         self.with_savepoint("sp_forget_mem", |conn| {
             let found: Option<(String, String)> = conn
@@ -1597,7 +2304,13 @@ impl StateDb {
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
             let detail_s: String = r.get(5)?;
-            let detail = serde_json::from_str(&detail_s).unwrap_or_else(|_| json!({}));
+            let detail = serde_json::from_str(&detail_s).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                )
+            })?;
             Ok(AuditEvent {
                 id: r.get(0)?,
                 category: r.get(1)?,
@@ -1717,21 +2430,55 @@ fn reserve_handoffs_in_conn(
     Ok(out)
 }
 
+fn in_proc_leases() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    HELD.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
 fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRule> {
     let kind_s: String = r.get(3)?;
     let delivery_s: String = r.get(8)?;
     let every_raw: Option<i64> = r.get(5)?;
     let enabled_i: i32 = r.get(10)?;
+    let schedule_kind = ScheduleKind::from_str(&kind_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let delivery_mode = DeliveryMode::from_str(&delivery_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            8,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let every_ms = match every_raw {
+        None => None,
+        Some(v) if v >= 0 => Some(v as u64),
+        Some(v) => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Integer,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("negative every_ms {v}"),
+                )),
+            ));
+        }
+    };
     Ok(ScheduleRule {
         id: r.get(0)?,
         slug: r.get(1)?,
         name: r.get(2)?,
-        schedule_kind: ScheduleKind::from_str(&kind_s).unwrap_or(ScheduleKind::Interval),
+        schedule_kind,
         cron_expr: r.get(4)?,
-        every_ms: every_raw.map(|v| v.max(0) as u64),
+        every_ms,
         once_at: r.get(6)?,
         prompt: r.get(7)?,
-        delivery_mode: DeliveryMode::from_str(&delivery_s).unwrap_or(DeliveryMode::OnChange),
+        delivery_mode,
         delivery_target: r.get(9)?,
         enabled: enabled_i != 0,
         pause_reason: r.get(11)?,
@@ -1747,7 +2494,13 @@ fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRule> {
 
 fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let tags_json: String = r.get(4)?;
-    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let tags: Vec<String> = serde_json::from_str(&tags_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
     Ok(MemoryEntry {
         id: r.get(0)?,
         bot_slug: r.get(1)?,
@@ -1801,6 +2554,7 @@ mod tests {
             thinking: None,
             tools_allow: None,
             skills_allow: None,
+            skills_dirs: None,
             allow_mcp_in_readonly: false,
             paused: false,
             template_id: Some("secretary".into()),
@@ -1833,6 +2587,36 @@ mod tests {
         let hits = db.search_memories("standup", Some("sec"), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, mem.id);
+
+        // Same-PID double lease denied; release allows re-acquire
+        assert!(db.try_acquire_lease("test-lease", 30_000).unwrap());
+        assert!(!db.try_acquire_lease("test-lease", 30_000).unwrap());
+        db.release_lease("test-lease").unwrap();
+        assert!(db.try_acquire_lease("test-lease", 30_000).unwrap());
+        db.release_lease("test-lease").unwrap();
+
+        // Duplicate handoff completion rejected
+        let room2 = db.create_room("dup", &["sec".into()], 4, 12).unwrap();
+        let (msg2, _) = db
+            .post_human_message_and_reserve(&room2.id, "human", "hi @sec", &["sec".into()])
+            .unwrap();
+        let claimed = db
+            .claim_next_handoff(&room2.id, msg2.sequence)
+            .unwrap()
+            .unwrap();
+        let (st, _, _) = db
+            .append_bot_reply_and_reserve_followups(&claimed, "done", false, &[])
+            .unwrap();
+        assert_eq!(st, HandoffStatus::Done);
+        assert!(db
+            .append_bot_reply_and_reserve_followups(&claimed, "dup", false, &[])
+            .is_err());
+
+        // Corrupt .forgotten.json is propagated instead of silently wiped
+        let fg_path = home.bot_dir("sec").join("memory").join(".forgotten.json");
+        fs::write(&fg_path, "{not-valid-json").unwrap();
+        assert!(home.record_forgotten_tombstone("sec", "k").is_err());
+        assert!(home.count_active_tombstones("sec").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

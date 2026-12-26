@@ -1,12 +1,16 @@
 # jeo-bot
 
+![jeo-bot Hero](./docs/assets/jeo-bot-hero.png)
+
 **Rust SuperAgent Secretary Bot Framework + Rattle Verified Policy Core + Thin Cross-Platform npm CLI**
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`), paired with a lean SQLite WAL store, multi-provider LLM router (`ureq` + `rustls`), scoped MCP stdio transport, Orca-free orchestration backend resolver (`tmux` → `headless`), and a thin cross-platform npm launcher (`jeo-bot` / `jb`).
+`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`), paired with a lean SQLite WAL store, multi-provider LLM router (`ureq` + `rustls` plus local `claude-cli`), scoped MCP stdio transport, Orca-free orchestration backend resolver (`tmux` → `headless`), and a thin cross-platform npm launcher (`jeo-bot` / `jb`).
 
 ## Architecture
+
+![jeo-bot Architecture](./docs/assets/jeo-bot-architecture.png)
 
 ```mermaid
 flowchart TD
@@ -15,7 +19,7 @@ flowchart TD
     Bin --> Bots["Bot Orchestrator (crates/jeo-bot-bots)"]
     Bin --> Orch["Orch & Daemon (crates/jeo-bot-orch)"]
     Bots --> Agent["Secretary Prompt & Guards (crates/jeo-bot-agent)"]
-    Bots --> Ai["LLM Router ureq/rustls (crates/jeo-bot-ai)"]
+    Bots --> Ai["LLM Router & claude-cli (crates/jeo-bot-ai)"]
     Bots --> Mcp["Scoped MCP stdio (crates/jeo-bot-mcp)"]
     Bots --> Store["SQLite WAL + FTS5 (crates/jeo-bot-store)"]
     Agent --> Policy["Policy Mirror (crates/jeo-bot-policy)"]
@@ -37,7 +41,7 @@ sequenceDiagram
     participant A as Bot alpha
     participant B as Bot beta
 
-    H->>CLI: room post ops check @alpha
+    H->>CLI: room post <room_id> check @alpha
     CLI->>DB: SAVEPOINT insert msg 1 and reserve @alpha (hop 1/4)
     DB-->>CLI: queued handoff ho-1 (source_seq=1)
     CLI->>A: turn with group-room context
@@ -46,9 +50,176 @@ sequenceDiagram
     CLI->>B: turn with group-room context
     B-->>CLI: reply NO_REPLY (quiet suppression)
     CLI->>DB: mark handoff quiet (no message appended)
-    H->>CLI: room stop ops
+    H->>CLI: room stop <room_id>
     CLI->>DB: SAVEPOINT set stopped_through_seq = MAX(seq) and cancel queued/running
 ```
+
+## Installation
+
+### 1. npm CLI (`jeo-bot` / `jb`)
+
+Requires Node.js `>= 20`. The npm package is a thin launcher (`bin/jeo-bot.mjs`) that invokes the native `jeo-bot` binary from `JEO_BOT_BIN`, `$JEO_BOT_HOME/bin`, `dist/`, `~/.jeo-bot/bin`, `target/release/`, or `target/debug/`.
+
+```bash
+# Install globally
+npm install -g jeo-bot
+jeo-bot --version
+
+# Or run without global installation
+npx jeo-bot --version
+```
+
+### 2. Prebuilt Binaries (GitHub Releases)
+
+Download the matching asset from [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest) (`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`) and verify its SHA-256 digest against the release metadata before running:
+
+```bash
+# macOS (Apple Silicon) example
+mkdir -p ~/.jeo-bot/bin
+curl -fL "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-darwin-arm64" \
+  -o ~/.jeo-bot/bin/jeo-bot
+shasum -a 256 ~/.jeo-bot/bin/jeo-bot
+chmod +x ~/.jeo-bot/bin/jeo-bot
+
+# Linux (x64) example
+mkdir -p ~/.jeo-bot/bin
+curl -fL "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-linux-x64" \
+  -o ~/.jeo-bot/bin/jeo-bot
+sha256sum ~/.jeo-bot/bin/jeo-bot
+chmod +x ~/.jeo-bot/bin/jeo-bot
+```
+
+```powershell
+# Windows (x64 PowerShell) example
+New-Item -ItemType Directory -Force "$HOME\.jeo-bot\bin" | Out-Null
+Invoke-WebRequest "https://github.com/akillness/jeo-bot/releases/latest/download/jeo-bot-win32-x64.exe" `
+  -OutFile "$HOME\.jeo-bot\bin\jeo-bot.exe"
+Get-FileHash "$HOME\.jeo-bot\bin\jeo-bot.exe" -Algorithm SHA256
+```
+
+You can also point directly to any downloaded or custom binary via `JEO_BOT_BIN=/path/to/jeo-bot`.
+
+### 3. Build from Source (Rust `>= 1.87`)
+
+```bash
+git clone https://github.com/akillness/jeo-bot.git
+cd jeo-bot
+cargo build --release --bin jeo-bot
+node bin/jeo-bot.mjs --version
+```
+
+## Usage & Quickstart
+
+### Diagnostics & Initialization
+
+```bash
+jeo-bot doctor
+jeo-bot doctor --json
+jeo-bot policy verify
+jeo-bot init
+```
+
+### Create Bots & Ask (Dry-Run, `claude-cli`, or API-Key Providers)
+
+`jeo-bot` supports:
+- `mock` (offline `--dry-run`)
+- `claude-cli` (uses your locally authenticated Claude Code CLI via `claude auth login`; zero copied tokens, isolated child env stripping `ORCA_*` and unrelated secrets)
+- `anthropic` (`ANTHROPIC_API_KEY`)
+- `openai` (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
+- `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`)
+- `ollama` (`OLLAMA_HOST`, default `http://127.0.0.1:11434`)
+
+```bash
+# Create readonly secretary bots
+jeo-bot create Secretary --slug secretary --workspace "$PWD" --access readonly --provider claude-cli
+jeo-bot create Reviewer  --slug reviewer  --workspace "$PWD" --access readonly --provider claude-cli
+
+# Offline dry-run
+jeo-bot ask secretary "Summarize today's priorities" --dry-run
+
+# Live run using your local Claude Code login (optional --claude-config-dir / CLAUDE_CONFIG_DIR)
+claude auth status
+jeo-bot ask secretary "Introduce yourself in one line and compute 2+3=?" --provider claude-cli
+jeo-bot ask secretary "Quick check" --provider claude-cli --model sonnet --timeout-secs 60 --json
+
+# Live run using API-key or local providers
+jeo-bot ask secretary "Hello" --provider anthropic
+jeo-bot ask secretary "Hello" --provider openai --model gpt-4o-mini
+jeo-bot ask secretary "Hello" --provider gemini --model gemini-2.5-flash
+OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "Hello" --provider ollama
+```
+
+### Multi-Bot Rooms (`@mention` Handoffs & Stop Fence)
+
+```bash
+ROOM_ID=$(jeo-bot room create ops --members secretary,reviewer --max-hops 4 --max-turns 12 --json \
+  | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).id")
+
+# Dry-run handoff with NO_REPLY quiet suppression
+jeo-bot room post "$ROOM_ID" "Draft checklist @secretary" \
+  --dry-run --mock-reply "secretary=Review @reviewer" --mock-reply "reviewer=NO_REPLY"
+
+# Live handoff via claude-cli
+jeo-bot room post "$ROOM_ID" "@secretary Draft a 1-line check and ask @reviewer to confirm." --provider claude-cli
+
+# Inspect history and sequence-fenced stop
+jeo-bot room history "$ROOM_ID"
+jeo-bot room stop "$ROOM_ID"
+```
+
+### Schedules, Memory, MCP, Orchestration, Import & Daemon
+
+```bash
+# FTS5 persistent secretary memory (3-tier: Core / Recall FTS5 / Archival + 14-day tombstone)
+jeo-bot memory add secretary "Prefer concise morning briefs" --tags schedule
+jeo-bot memory list --bot secretary
+jeo-bot memory search morning --bot secretary
+jeo-bot memory stats secretary
+jeo-bot memory compact secretary --keep 20
+jeo-bot memory forget <memory-id>
+
+# Cron / interval / once scheduler
+jeo-bot schedule add --bot secretary --name morning --cron "0 9 * * 1-5" --prompt "Daily brief"
+jeo-bot schedule list
+jeo-bot schedule tick --dry-run
+jeo-bot schedule remove <rule-id>
+
+# Per-bot MCP config & allowlist validation
+jeo-bot mcp list secretary
+jeo-bot mcp check secretary
+
+# Orca-free orchestration backends (tmux -> headless; orca opt-in only)
+jeo-bot orch backends
+jeo-bot orch status
+
+# Opt-in secret-redacted import from ~/.jeo/bots or ~/.orca/bots
+jeo-bot import --dry-run --json
+
+# Loopback HTTP/JSON-RPC daemon (/healthz + CSPRNG bearer token)
+jeo-bot serve --host 127.0.0.1 --port 7878
+curl -fsS http://127.0.0.1:7878/healthz
+
+# Interactive Secretary REPL (/bots /room /schedule /memory /policy /doctor /help /exit)
+jeo-bot
+jeo-bot chat --bot secretary --live --provider claude-cli
+```
+
+## Token Optimization & 3-Tier Memory (`jeo-skills`-Inspired)
+
+`jeo-bot` implements native, zero-`unsafe` token-budgeting and tiered memory inspired by `jeo-skills` with zero runtime dependency on `jeo-skills` or Orca:
+
+1. **Tier-1 `SKILL.toon` First + Top-K Routing with Abstention**:
+   - Supports `skills/<name>/SKILL.toon` (capped at `SKILL_TOON_MAX_BYTES = 1536`) preferred over `SKILL.md`, plus flat `.toon`/`.md` files.
+   - Scores skills lexically against the user prompt and injects only the top `DEFAULT_SKILL_TOP_K = 3` skills within `DEFAULT_SKILLS_BUDGET_CHARS = 6144`. Purely conversational turns abstain (`0` skills injected).
+   - Opt-in read-only external catalogs can be attached via `--skills-dir <dir>` (or `bot.skills_dirs`); paths are canonicalized, symlink-rejected, secret-redacted, and checked against protected roots.
+2. **Prompt-Cache-Friendly Static-to-Dynamic Assembly & Telemetry**:
+   - Sections are emitted strictly from static to dynamic: `<bot-persona>` → `<bot-skills>` → `<bot-memory tier="core">` (`4096` chars) → `<bot-memory tier="recall">` (top `6` FTS5 hits, `3072` chars, deduped against Core, tombstone-checked) → `<group-room>` (last `16` messages with deterministic omission marker).
+   - `jeo-bot ask --json` includes `budget` (`PromptBudgetStats`: `estimated_full_tokens`, `estimated_injected_tokens`, `estimated_tokens_saved`, `savings_percent`, `skills_total`, `skills_selected`, `toon_skills_used`, `core_memory_lines`, `recall_hits`, `room_messages_omitted`).
+3. **3-Tier Memory (`Core` / `Recall FTS5` / `Archival` + 14-day Tombstone)**:
+   - **Core** (`MEMORY.md`, bounded by `BOT_MEMORY_LINE_CAP = 200` and budget chars)
+   - **Recall** (SQLite FTS5 BM25 query-matched on each turn, respecting 14-day `.forgotten.json` tombstones)
+   - **Archival** (`memory/*.md` / `memory/archive.md`, never auto-dumped wholesale)
+   - Use `jeo-bot memory stats <bot> [--json]` to inspect tiers and `jeo-bot memory compact <bot> [--keep <n>] [--json]` to move oldest overflow Core lines into Recall FTS5 + `memory/archive.md` atomically while preserving tombstones.
 
 ## `jeo-code` → `jeo-bot` Structural Mapping
 
@@ -57,9 +228,9 @@ sequenceDiagram
 | `src/types/` | `crates/jeo-bot-types` | Shared domain types (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
 | `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` parser & caps, `ORCA_`-stripping env filter, secret redactor, cron FSM, CUA risk policy, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL (`busy_timeout` before `WAL`), `SAVEPOINT` transactions, bot registry (`0700`/`0600`), FTS5 memory + 14-day tombstone, audit ledger |
-| `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | Lean `ureq` + `rustls` router (Anthropic, OpenAI/Codex-compat, Gemini, Ollama) + deterministic offline `--dry-run` mock mode |
+| `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | Lean `ureq` + `rustls` router (Anthropic, OpenAI/Codex-compat, Gemini, Ollama), env-isolated local `claude-cli` subprocess adapter, and deterministic offline `--dry-run` mock mode |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | Per-bot `tools.json` validation, clean URL/secret checks, JSON-RPC 2.0 stdio transport (NDJSON + `Content-Length`), allowlist filtering |
-| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + `MEMORY.md` (200-line cap) + `skills/*.md` prompt assembler, fence escaping, repeat/step loop guard, tool/CUA gate |
+| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` (200-line cap) + FTS5 Recall + Tier-1 `SKILL.toon`/`SKILL.md` routing, fence escaping, repeat/step loop guard, tool/CUA gate |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, atomic WAL room handoffs, isolated child env, scheduler tick loop, webhook hook, opt-in secret-redacted `import` |
 | `src/orch/`, `src/server/`, `native/jeo-botd` | `crates/jeo-bot-orch` | Orca-free backend resolver (`tmux` → `headless`; `orca` opt-in only) + loopback HTTP/JSON-RPC daemon (`/healthz`, bearer auth, CSRF `Origin` block, rate limiter) |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL (`/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
@@ -70,47 +241,12 @@ sequenceDiagram
 >
 > Because upstream Rattle requires **x86-64 Linux, AVX2, 32 GiB RAM, and Bazel**, the `rattle` / `antt` proof-checking compilers were **NOT executed** on Apple Silicon (`arm64`) macOS. This repository runs **static parity checks** (`node scripts/check-rattle-parity.mjs`) and **Rust mirror tests** (`cargo test --workspace`, `jeo-bot policy verify`). Full x86-64 Linux proof-checking instructions live in [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
 
-## Quickstart
-
-```bash
-# Build native release binary (Rust >= 1.87)
-cargo build --release --bin jeo-bot
-
-# Verify environment & policy mirror
-node bin/jeo-bot.mjs doctor
-node bin/jeo-bot.mjs policy verify
-
-# Create two readonly secretary bots
-node bin/jeo-bot.mjs create Alpha --slug alpha --workspace "$PWD" --access readonly
-node bin/jeo-bot.mjs create Beta  --slug beta  --workspace "$PWD" --access readonly
-
-# Ask a bot in offline dry-run mode
-node bin/jeo-bot.mjs ask alpha "Summarize today's priorities" --dry-run
-
-# Create a room and run a bounded multi-bot @mention handoff
-ROOM_ID=$(node bin/jeo-bot.mjs room create ops --members alpha,beta --max-hops 4 --max-turns 12 --json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).id")
-node bin/jeo-bot.mjs room post "$ROOM_ID" "Draft checklist @alpha" --dry-run --mock-reply "alpha=Review @beta" --mock-reply "beta=NO_REPLY"
-node bin/jeo-bot.mjs room stop "$ROOM_ID"
-
-# Manage FTS5 memory & schedules
-node bin/jeo-bot.mjs memory add alpha "Prefer concise morning briefs" --tags schedule
-node bin/jeo-bot.mjs memory search morning --bot alpha
-node bin/jeo-bot.mjs schedule add --bot alpha --name morning --cron "0 9 * * 1-5" --prompt "Daily brief"
-node bin/jeo-bot.mjs schedule tick --dry-run
-
-# Check Orca-free orchestration backends & optional import
-node bin/jeo-bot.mjs orch backends
-node bin/jeo-bot.mjs import --dry-run --json
-
-# Launch local loopback HTTP/JSON-RPC daemon
-node bin/jeo-bot.mjs serve --host 127.0.0.1 --port 7878
-```
-
 ## Security Highlights
 
 - `#![forbid(unsafe_code)]` enforced across all 9 Rust crates.
 - Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` intersection in `readonly` mode.
-- `build_bot_child_env` allowlist strips `ORCA_*`, messaging tokens (`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), and unlisted host secrets (`GITHUB_TOKEN`, `AWS_*`, etc.).
+- `build_bot_child_env` allowlist strips `ORCA_*`, messaging tokens (`DISCORD_*`, `TELEGRAM_*`, `SLACK_*`), linker-injection vars, and unlisted host secrets (`GITHUB_TOKEN`, `AWS_*`, `CLAUDECODE`, etc.).
+- Local `claude-cli` invokes `claude` directly via explicit argv (no shell interpolation, prompt on stdin, `--tools ""`, `--permission-mode dontAsk`, `--no-session-persistence`, bounded timeout & output, secret-redacted errors).
 - Zero raw secret keys allowed in `bot.json` or `tools.json`; private file/dir modes (`0600`/`0700`) on Unix.
 - Loopback-only daemon bind by default, CSPRNG bearer token verified in constant time, browser `Origin` CSRF guard, and bounded per-IP rate limiting.
 - CUA risk guard blocks `com.apple.Passwords` / credential managers, `cmd+...+q` variants, and split dangerous terminal payloads.

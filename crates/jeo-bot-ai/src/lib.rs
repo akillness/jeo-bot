@@ -1,13 +1,26 @@
 #![forbid(unsafe_code)]
 
+use jeo_bot_policy::{build_bot_child_env, redact_secrets};
+use jeo_bot_types::PromptBudgetStats;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 120;
+pub const MAX_CLI_TIMEOUT_SECS: u64 = 600;
+pub const PROBE_CLI_TIMEOUT_SECS: u64 = 5;
+pub const MAX_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_CLAUDE_BIN: &str = "claude";
+const CLI_POLL_INTERVAL_MS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +28,8 @@ pub enum ProviderKind {
     #[default]
     Mock,
     Anthropic,
+    #[serde(rename = "claude-cli")]
+    ClaudeCli,
     OpenAi,
     Gemini,
     Ollama,
@@ -25,6 +40,7 @@ impl ProviderKind {
         match self {
             Self::Mock => "mock",
             Self::Anthropic => "anthropic",
+            Self::ClaudeCli => "claude-cli",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
@@ -39,6 +55,7 @@ impl FromStr for ProviderKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "mock" | "dry-run" | "offline" => Ok(Self::Mock),
             "anthropic" | "claude" => Ok(Self::Anthropic),
+            "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => Ok(Self::ClaudeCli),
             "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
             "gemini" | "google" => Ok(Self::Gemini),
             "ollama" | "local" => Ok(Self::Ollama),
@@ -56,6 +73,16 @@ pub enum AiError {
         provider: &'static str,
         message: String,
     },
+    #[error("cli error from provider '{provider}': {message}")]
+    Cli {
+        provider: &'static str,
+        message: String,
+    },
+    #[error("timeout from provider '{provider}' after {timeout_secs}s")]
+    Timeout {
+        provider: &'static str,
+        timeout_secs: u64,
+    },
     #[error("unexpected response from provider '{provider}': {message}")]
     BadResponse {
         provider: &'static str,
@@ -63,7 +90,17 @@ pub enum AiError {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeCliStatus {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub logged_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub bot_slug: String,
     pub system_prompt: String,
@@ -76,6 +113,12 @@ pub struct ChatRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub mock_replies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,11 +127,14 @@ pub struct ChatResponse {
     pub model: String,
     pub text: String,
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<PromptBudgetStats>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AiRouter {
     agent: ureq::Agent,
+    claude_bin: String,
 }
 
 impl Default for AiRouter {
@@ -99,11 +145,18 @@ impl Default for AiRouter {
 
 impl AiRouter {
     pub fn new() -> Self {
+        Self::with_claude_bin(DEFAULT_CLAUDE_BIN)
+    }
+
+    pub fn with_claude_bin(claude_bin: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
             .redirects(0)
             .build();
-        Self { agent }
+        Self {
+            agent,
+            claude_bin: claude_bin.into(),
+        }
     }
 
     pub fn resolve_provider(req: &ChatRequest) -> ProviderKind {
@@ -133,6 +186,7 @@ impl AiRouter {
         match provider {
             ProviderKind::Mock => Ok(self.complete_mock(req)),
             ProviderKind::Anthropic => self.complete_anthropic(req),
+            ProviderKind::ClaudeCli => self.complete_claude_cli(req),
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::Ollama => self.complete_ollama(req),
@@ -154,6 +208,7 @@ impl AiRouter {
                 .unwrap_or_else(|| "mock-offline-v1".to_string()),
             text,
             dry_run: true,
+            budget: None,
         }
     }
 
@@ -184,11 +239,11 @@ impl AiRouter {
             .send_json(body)
             .map_err(|e| AiError::Http {
                 provider: "anthropic",
-                message: scrub_key(&e.to_string(), &key),
+                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
             })?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "anthropic",
-            message: e.to_string(),
+            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
         })?;
         let text = parsed["content"][0]["text"]
             .as_str()
@@ -202,6 +257,179 @@ impl AiRouter {
             model,
             text,
             dry_run: false,
+            budget: None,
+        })
+    }
+
+    fn complete_claude_cli(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let requested_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        if let Some(model) = requested_model {
+            if model.starts_with('-') || model.contains('\0') {
+                return Err(AiError::Cli {
+                    provider: "claude-cli",
+                    message: "invalid model identifier".to_string(),
+                });
+            }
+        }
+        let clean_env =
+            build_claude_cli_env(req.claude_config_dir.as_deref()).map_err(|msg| AiError::Cli {
+                provider: "claude-cli",
+                message: msg,
+            })?;
+        let cwd = req
+            .workspace
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir());
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+
+        let build_args = |use_safe_mode: bool| -> Vec<String> {
+            let mut args = vec!["-p".to_string()];
+            if use_safe_mode {
+                args.push("--safe-mode".to_string());
+            } else {
+                args.push("--disable-slash-commands".to_string());
+                args.push("--strict-mcp-config".to_string());
+            }
+            args.extend(
+                [
+                    "--no-session-persistence",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--tools",
+                    "",
+                    "--output-format",
+                    "json",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            if let Some(model) = requested_model {
+                args.push(format!("--model={model}"));
+            }
+            if !req.system_prompt.trim().is_empty() {
+                args.push(format!("--system-prompt={}", req.system_prompt));
+            }
+            args
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let first_args = build_args(true);
+        let mut output = run_cli_bounded(
+            "claude-cli",
+            &self.claude_bin,
+            &first_args,
+            &clean_env,
+            cwd,
+            Some(req.user_prompt.as_bytes()),
+            timeout_secs,
+        )?;
+
+        if !output.status.success() {
+            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if stderr_lower.contains("unknown option") && stderr_lower.contains("--safe-mode") {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
+                let fallback_args = build_args(false);
+                output = run_cli_bounded(
+                    "claude-cli",
+                    &self.claude_bin,
+                    &fallback_args,
+                    &clean_env,
+                    cwd,
+                    Some(req.user_prompt.as_bytes()),
+                    remaining,
+                )?;
+            }
+        }
+
+        if output.stdout_truncated || output.stderr_truncated {
+            return Err(AiError::BadResponse {
+                provider: "claude-cli",
+                message: format!("CLI output exceeded {MAX_CLI_OUTPUT_BYTES} byte limit"),
+            });
+        }
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
+        let trimmed_out = stdout_str.trim();
+
+        if let Some(val) = parse_first_json_object(trimmed_out) {
+            let is_err = val["is_error"].as_bool().unwrap_or(false);
+            if is_err || !output.status.success() {
+                let raw_err = val["result"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let s = stderr_str.trim();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s)
+                        }
+                    })
+                    .unwrap_or("claude CLI exited with error");
+                return Err(AiError::Cli {
+                    provider: "claude-cli",
+                    message: redact_secrets(raw_err).text,
+                });
+            }
+            let text = val["result"]
+                .as_str()
+                .ok_or_else(|| AiError::BadResponse {
+                    provider: "claude-cli",
+                    message: "missing result field in JSON output".to_string(),
+                })?
+                .to_string();
+            let model = val["modelUsage"]
+                .as_object()
+                .and_then(|map| map.keys().next().cloned())
+                .or_else(|| requested_model.map(str::to_string))
+                .unwrap_or_else(|| "claude-cli-default".to_string());
+            return Ok(ChatResponse {
+                provider: ProviderKind::ClaudeCli,
+                model,
+                text,
+                dry_run: false,
+                budget: None,
+            });
+        }
+
+        if output.status.success()
+            && !trimmed_out.is_empty()
+            && !trimmed_out.starts_with('{')
+            && !trimmed_out.contains("{\"is_error\"")
+        {
+            return Ok(ChatResponse {
+                provider: ProviderKind::ClaudeCli,
+                model: requested_model
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "claude-cli-default".to_string()),
+                text: trimmed_out.to_string(),
+                dry_run: false,
+                budget: None,
+            });
+        }
+
+        let err_detail = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
+        } else if !trimmed_out.is_empty() {
+            trimmed_out.to_string()
+        } else {
+            format!("claude CLI exited with status {}", output.status)
+        };
+        Err(AiError::Cli {
+            provider: "claude-cli",
+            message: redact_secrets(&err_detail).text,
         })
     }
 
@@ -232,11 +460,11 @@ impl AiRouter {
             .send_json(body)
             .map_err(|e| AiError::Http {
                 provider: "openai",
-                message: scrub_key(&e.to_string(), &key),
+                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
             })?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "openai",
-            message: e.to_string(),
+            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
         })?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
@@ -250,6 +478,7 @@ impl AiRouter {
             model,
             text,
             dry_run: false,
+            budget: None,
         })
     }
 
@@ -263,6 +492,16 @@ impl AiRouter {
             .model
             .clone()
             .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        if model.is_empty()
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(AiError::BadResponse {
+                provider: "gemini",
+                message: "invalid gemini model identifier".to_string(),
+            });
+        }
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
@@ -278,11 +517,11 @@ impl AiRouter {
             .send_json(body)
             .map_err(|e| AiError::Http {
                 provider: "gemini",
-                message: scrub_key(&e.to_string(), &key),
+                message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
             })?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "gemini",
-            message: e.to_string(),
+            message: redact_secrets(&scrub_key(&e.to_string(), &key)).text,
         })?;
         let text = parsed["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
@@ -296,6 +535,7 @@ impl AiRouter {
             model,
             text,
             dry_run: false,
+            budget: None,
         })
     }
 
@@ -318,11 +558,11 @@ impl AiRouter {
             .send_json(body)
             .map_err(|e| AiError::Http {
                 provider: "ollama",
-                message: e.to_string(),
+                message: redact_secrets(&e.to_string()).text,
             })?;
         let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
             provider: "ollama",
-            message: e.to_string(),
+            message: redact_secrets(&e.to_string()).text,
         })?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
@@ -336,8 +576,307 @@ impl AiRouter {
             model,
             text,
             dry_run: false,
+            budget: None,
         })
     }
+}
+
+pub fn probe_claude_cli(claude_config_dir: Option<&str>) -> ClaudeCliStatus {
+    probe_claude_cli_with_bin(DEFAULT_CLAUDE_BIN, claude_config_dir)
+}
+
+pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> ClaudeCliStatus {
+    let unavailable = ClaudeCliStatus {
+        available: false,
+        version: None,
+        logged_in: false,
+        auth_method: None,
+    };
+    let Ok(clean_env) = build_claude_cli_env(claude_config_dir) else {
+        return unavailable;
+    };
+    let version_args = vec!["--version".to_string()];
+    let Ok(ver_out) = run_cli_bounded(
+        "claude-cli",
+        bin,
+        &version_args,
+        &clean_env,
+        None,
+        None,
+        PROBE_CLI_TIMEOUT_SECS,
+    ) else {
+        return unavailable;
+    };
+    if !ver_out.status.success() {
+        return unavailable;
+    }
+    let version = String::from_utf8_lossy(&ver_out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            let scrubbed = redact_secrets(line).text;
+            scrubbed.chars().take(120).collect::<String>()
+        });
+
+    let auth_args = vec!["auth".to_string(), "status".to_string()];
+    let (logged_in, auth_method) = match run_cli_bounded(
+        "claude-cli",
+        bin,
+        &auth_args,
+        &clean_env,
+        None,
+        None,
+        PROBE_CLI_TIMEOUT_SECS,
+    ) {
+        Ok(auth_out) if !auth_out.stdout_truncated => {
+            let raw = String::from_utf8_lossy(&auth_out.stdout);
+            if let Some(val) = parse_first_json_object(raw.trim()) {
+                let is_logged = val["loggedIn"].as_bool().unwrap_or(false);
+                let method = val["authMethod"]
+                    .as_str()
+                    .map(|s| redact_secrets(s).text)
+                    .filter(|s| !s.is_empty());
+                (is_logged, method)
+            } else {
+                (false, None)
+            }
+        }
+        _ => (false, None),
+    };
+
+    ClaudeCliStatus {
+        available: true,
+        version,
+        logged_in,
+        auth_method,
+    }
+}
+
+struct CliOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn mark_reaped(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn build_claude_cli_env(
+    claude_config_dir: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
+    let base: BTreeMap<String, String> = std::env::vars().collect();
+    build_claude_cli_env_from_base(&base, claude_config_dir)
+}
+
+const CLAUDE_CLI_STRIPPED_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "KIMI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "OLLAMA_HOST",
+    "CODEX_HOME",
+    "JEO_GEMINI_CREDS_PATH",
+];
+
+fn build_claude_cli_env_from_base(
+    base: &BTreeMap<String, String>,
+    claude_config_dir: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut extra = BTreeMap::new();
+    if let Some(dir) = claude_config_dir {
+        if dir.contains('\0') {
+            return Err("claude_config_dir contains NUL byte".to_string());
+        }
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            extra.insert("CLAUDE_CONFIG_DIR".to_string(), None);
+        } else {
+            extra.insert("CLAUDE_CONFIG_DIR".to_string(), Some(trimmed.to_string()));
+        }
+    } else if let Some(inherited) = base.get("CLAUDE_CONFIG_DIR") {
+        if inherited.contains('\0') {
+            return Err("inherited CLAUDE_CONFIG_DIR contains NUL byte".to_string());
+        }
+        if inherited.trim().is_empty() {
+            extra.insert("CLAUDE_CONFIG_DIR".to_string(), None);
+        }
+    }
+    let mut filtered = build_bot_child_env(base, &extra);
+    // Strip unrelated provider API keys & credential paths so claude-cli relies on its own login/config dir.
+    filtered.retain(|k, _| {
+        !CLAUDE_CLI_STRIPPED_KEYS.contains(&k.as_str()) && !k.starts_with("JEO_PROVIDER_")
+    });
+    Ok(filtered)
+}
+
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let _ = reader.by_ref().take(limit).read_to_end(&mut buf);
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+fn run_cli_bounded(
+    provider: &'static str,
+    bin: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+) -> Result<CliOutput, AiError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .envs(clean_env)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let spawned = cmd.spawn().map_err(|e| AiError::Cli {
+        provider,
+        message: format!("failed to spawn '{bin}': {e}"),
+    })?;
+    let mut guard = ChildGuard::new(spawned);
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = guard.as_mut().and_then(|c| c.stdin.take()) {
+            let data = bytes.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+                let _ = stdin.flush();
+                drop(stdin);
+            });
+        }
+    }
+
+    let stdout_pipe = guard.as_mut().and_then(|c| c.stdout.take());
+    let stderr_pipe = guard.as_mut().and_then(|c| c.stderr.take());
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let res = stdout_pipe
+            .map(|p| read_bounded(p, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default();
+        let _ = stdout_tx.send(res);
+    });
+    thread::spawn(move || {
+        let res = stderr_pipe
+            .map(|p| read_bounded(p, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default();
+        let _ = stderr_tx.send(res);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        let child = guard.as_mut().ok_or_else(|| AiError::Cli {
+            provider,
+            message: "child handle unexpectedly missing".to_string(),
+        })?;
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                guard.mark_reaped();
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Kill & reap direct child immediately without blocking on grandchild-held pipes.
+                    guard.kill_and_wait();
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs,
+                    });
+                }
+                thread::sleep(Duration::from_millis(CLI_POLL_INTERVAL_MS));
+            }
+            Err(e) => {
+                guard.kill_and_wait();
+                return Err(AiError::Cli {
+                    provider,
+                    message: format!("failed waiting on '{bin}': {e}"),
+                });
+            }
+        }
+    };
+
+    // Wait briefly for pipe EOF after direct child exits so orphaned grandchildren cannot hang forever.
+    let pipe_wait = Duration::from_millis(500);
+    let (stdout, stdout_truncated) = stdout_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_rx.recv_timeout(pipe_wait).unwrap_or_default();
+
+    Ok(CliOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(Result::ok)
+        .filter(serde_json::Value::is_object)
 }
 
 fn has_env(name: &str) -> bool {
@@ -370,6 +909,7 @@ mod tests {
                 provider: Some(ProviderKind::Mock),
                 dry_run: true,
                 mock_replies: overrides,
+                ..Default::default()
             })
             .unwrap();
         assert!(resp.dry_run);
@@ -379,5 +919,287 @@ mod tests {
             scrub_key("bad sk-secret-1234", "sk-secret-1234"),
             "bad [REDACTED]"
         );
+    }
+
+    #[test]
+    fn provider_kind_parses_claude_cli_and_preserves_openai_serde() {
+        assert_eq!(
+            ProviderKind::from_str("claude-cli").unwrap(),
+            ProviderKind::ClaudeCli
+        );
+        assert_eq!(
+            ProviderKind::from_str("claude-code").unwrap(),
+            ProviderKind::ClaudeCli
+        );
+        assert_eq!(
+            ProviderKind::from_str("claude_cli").unwrap(),
+            ProviderKind::ClaudeCli
+        );
+        assert_eq!(
+            ProviderKind::from_str("claude_code").unwrap(),
+            ProviderKind::ClaudeCli
+        );
+        assert_eq!(ProviderKind::ClaudeCli.as_str(), "claude-cli");
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::ClaudeCli).unwrap(),
+            "\"claude-cli\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderKind>("\"claude-cli\"").unwrap(),
+            ProviderKind::ClaudeCli
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::OpenAi).unwrap(),
+            "\"openai\""
+        );
+    }
+
+    #[test]
+    fn build_claude_cli_env_forwards_parent_config_dir_and_strips_secrets() {
+        let mut base = BTreeMap::new();
+        base.insert("PATH".into(), "/usr/bin".into());
+        base.insert("HOME".into(), "/tmp/home".into());
+        base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/parent-claude-cfg".into());
+        base.insert("ORCA_SESSION_ID".into(), "orca-secret".into());
+        base.insert("ORCA_TOKEN".into(), "orca-tok".into());
+        base.insert("DISCORD_BOT_TOKEN".into(), "disc-tok".into());
+        base.insert("GITHUB_TOKEN".into(), "ghp_secret".into());
+        base.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into());
+        base.insert("CLAUDECODE".into(), "1".into());
+        base.insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+        base.insert("NODE_OPTIONS".into(), "--require=/tmp/evil.js".into());
+        base.insert("ANTHROPIC_API_KEY".into(), "sk-ant-should-strip".into());
+        base.insert("OPENAI_API_KEY".into(), "sk-openai-should-strip".into());
+        base.insert("CODEX_HOME".into(), "/tmp/codex-home".into());
+        base.insert("JEO_PROVIDER_FOO".into(), "bar".into());
+
+        // Inherits non-empty parent CLAUDE_CONFIG_DIR while stripping ORCA_* & unrelated keys
+        let inherited = build_claude_cli_env_from_base(&base, None).unwrap();
+        assert_eq!(
+            inherited.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/parent-claude-cfg")
+        );
+        for blocked in [
+            "ORCA_SESSION_ID",
+            "ORCA_TOKEN",
+            "DISCORD_BOT_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "CLAUDECODE",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CODEX_HOME",
+            "JEO_PROVIDER_FOO",
+        ] {
+            assert!(
+                !inherited.contains_key(blocked),
+                "{blocked} must be stripped"
+            );
+        }
+
+        // Explicit blank claude_config_dir clears CLAUDE_CONFIG_DIR instead of inheriting parent
+        let cleared = build_claude_cli_env_from_base(&base, Some("   ")).unwrap();
+        assert!(!cleared.contains_key("CLAUDE_CONFIG_DIR"));
+
+        // Explicit claude_config_dir overrides inherited value
+        let overridden = build_claude_cli_env_from_base(&base, Some("/tmp/override-cfg")).unwrap();
+        assert_eq!(
+            overridden.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/override-cfg")
+        );
+
+        // Blank inherited CLAUDE_CONFIG_DIR is omitted cleanly
+        let mut blank_base = base.clone();
+        blank_base.insert("CLAUDE_CONFIG_DIR".into(), "   ".into());
+        let blank_env = build_claude_cli_env_from_base(&blank_base, None).unwrap();
+        assert!(!blank_env.contains_key("CLAUDE_CONFIG_DIR"));
+
+        // NUL byte rejected
+        assert!(build_claude_cli_env_from_base(&base, Some("/tmp/bad\0dir")).is_err());
+        let mut nul_base = base;
+        nul_base.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/bad\0inherited".into());
+        assert!(build_claude_cli_env_from_base(&nul_base, None).is_err());
+    }
+
+    #[cfg(unix)]
+    mod unix_stub_tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        fn make_stub_script(name: &str, body: &str) -> std::path::PathBuf {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "jeo-bot-ai-stub-{}-{}-{id}",
+                std::process::id(),
+                name
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("claude-stub");
+            let full = format!("#!/bin/sh\n{body}\n");
+            fs::write(&path, full).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        fn cleanup(script: &Path) {
+            if let Some(dir) = script.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+
+        #[test]
+        fn claude_cli_happy_path_env_isolation_and_stdin_prompt() {
+            let script = make_stub_script(
+                "happy",
+                r#"set -eu
+PROMPT=$(cat)
+ARGS="$*"
+OUT_CFG="${CLAUDE_CONFIG_DIR:-MISSING}"
+OUT_ORCA="${ORCA_SESSION_ID:-ABSENT}"
+OUT_DISC="${DISCORD_BOT_TOKEN:-ABSENT}"
+OUT_GH="${GITHUB_TOKEN:-ABSENT}"
+OUT_CC="${CLAUDECODE:-ABSENT}"
+if [ -n "$OUT_CFG" ] && [ "$OUT_ORCA" = "ABSENT" ] && [ "$OUT_DISC" = "ABSENT" ] && [ "$OUT_GH" = "ABSENT" ] && [ "$OUT_CC" = "ABSENT" ]; then
+  case "$ARGS" in
+    *"--safe-mode"*--tools\ *)
+      printf '{"is_error":false,"result":"OK:%s|cfg=%s","modelUsage":{"claude-sonnet-test":{}}}\n' "$PROMPT" "$OUT_CFG"
+      exit 0
+      ;;
+  esac
+fi
+printf 'bad env/args: orca=%s disc=%s gh=%s cc=%s args=%s\n' "$OUT_ORCA" "$OUT_DISC" "$OUT_GH" "$OUT_CC" "$ARGS" >&2
+exit 2"#,
+            );
+            // Set blocked vars only for assertions if absent; avoid mutating process env unsafely.
+            let router = AiRouter::with_claude_bin(script.to_string_lossy());
+            let resp = router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "You are a secretary.".into(),
+                    user_prompt: "hello-stdin".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    claude_config_dir: Some("/tmp/custom-claude".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(resp.provider, ProviderKind::ClaudeCli);
+            assert_eq!(resp.model, "claude-sonnet-test");
+            assert_eq!(resp.text, "OK:hello-stdin|cfg=/tmp/custom-claude");
+            assert!(!resp.dry_run);
+            cleanup(&script);
+        }
+
+        #[test]
+        fn claude_cli_redacts_secrets_in_error_response() {
+            let script = make_stub_script(
+                "err",
+                r#"cat >/dev/null
+printf '{"is_error":true,"result":"auth failed api_key: super-secret-value-12345"}\n'
+exit 0"#,
+            );
+            let router = AiRouter::with_claude_bin(script.to_string_lossy());
+            let err = router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "sys".into(),
+                    user_prompt: "ping".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, AiError::Cli { .. }), "{msg}");
+            assert!(!msg.contains("super-secret-value-12345"), "{msg}");
+            cleanup(&script);
+        }
+
+        #[test]
+        fn claude_cli_times_out_and_reaps_child() {
+            let script = make_stub_script("timeout", "sleep 2 &\nexec sleep 2");
+            let router = AiRouter::with_claude_bin(script.to_string_lossy());
+            let start = Instant::now();
+            let err = router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "sys".into(),
+                    user_prompt: "slow".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    timeout_secs: Some(1),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AiError::Timeout {
+                        provider: "claude-cli",
+                        timeout_secs: 1
+                    }
+                ),
+                "{err}"
+            );
+            assert!(start.elapsed() < Duration::from_millis(1900));
+            cleanup(&script);
+        }
+
+        #[test]
+        fn probe_claude_cli_parses_trailing_garbage_json() {
+            let script = make_stub_script(
+                "probe",
+                r#"if [ "${1:-}" = "--version" ]; then
+  printf '2.1.354 (Claude Code)\n'
+  exit 0
+fi
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '{"loggedIn":true,"authMethod":"oauth"}\nB \n'
+  exit 0
+fi
+exit 1"#,
+            );
+            let status = probe_claude_cli_with_bin(&script.to_string_lossy(), None);
+            assert!(status.available);
+            assert_eq!(status.version.as_deref(), Some("2.1.354 (Claude Code)"));
+            assert!(status.logged_in);
+            assert_eq!(status.auth_method.as_deref(), Some("oauth"));
+            cleanup(&script);
+        }
+
+        #[test]
+        fn claude_cli_falls_back_when_safe_mode_unknown() {
+            let script = make_stub_script(
+                "fallback",
+                r#"cat >/dev/null
+case "$*" in
+  *"--safe-mode"*)
+    printf "error: unknown option '--safe-mode'\n" >&2
+    exit 1
+    ;;
+  *"--disable-slash-commands"*"--strict-mcp-config"*)
+    printf '{"is_error":false,"result":"FALLBACK_OK"}\n'
+    exit 0
+    ;;
+esac
+exit 2"#,
+            );
+            let router = AiRouter::with_claude_bin(script.to_string_lossy());
+            let resp = router
+                .complete(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    system_prompt: "sys".into(),
+                    user_prompt: "hi".into(),
+                    provider: Some(ProviderKind::ClaudeCli),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(resp.text, "FALLBACK_OK");
+            assert_eq!(resp.provider, ProviderKind::ClaudeCli);
+            cleanup(&script);
+        }
     }
 }
