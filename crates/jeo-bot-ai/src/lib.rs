@@ -522,6 +522,8 @@ impl AiRouter {
             .ok_or(AiError::MissingApiKey("ANTHROPIC_API_KEY", "anthropic"))?;
         let base = std::env::var("ANTHROPIC_BASE_URL")
             .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+        validate_provider_base_url("anthropic", &base)
+            .map_err(|e| AiError::Router(e.to_string()))?;
         self.complete_anthropic_with_target(&self.agent, req, &base, &key)
     }
 
@@ -788,6 +790,7 @@ impl AiRouter {
             .ok_or(AiError::MissingApiKey("OPENAI_API_KEY", "openai"))?;
         let base = std::env::var("OPENAI_BASE_URL")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+        validate_provider_base_url("openai", &base).map_err(|e| AiError::Router(e.to_string()))?;
         self.complete_openai_with_target(&self.agent, req, &base, &key)
     }
 

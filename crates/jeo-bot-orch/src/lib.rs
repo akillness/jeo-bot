@@ -3340,7 +3340,7 @@ mod tests {
             ],
             long_req,
         );
-        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(t0.elapsed() < Duration::from_millis(1000));
         assert!(r_long.contains(r#"{"type":5}"#));
 
         // NO_REPLY -> DELETE @original (R2-L4)

@@ -11,7 +11,9 @@ use crate::RuntimeIngressConfig;
 use jeo_bot_ai::{
     default_route_for_provider, ChatMessage, ChatRequest, ChatResponse, SmartRouterProvider,
 };
-use jeo_bot_bots::{assemble_secretary_prompt_with_budget, BotOrchestrator, PromptAssemblyContext};
+use jeo_bot_bots::{
+    assemble_secretary_prompt_with_budget, estimate_tokens, BotOrchestrator, PromptAssemblyContext,
+};
 use jeo_bot_policy::{
     redact_secrets, validate_bot_slug, validate_router_model_name, validate_router_provider_name,
     MAX_PROXY_MESSAGES,
@@ -184,6 +186,46 @@ fn parse_messages_array(raw: Option<&Value>) -> Result<(Vec<String>, Vec<ChatMes
         return Err("'messages' must contain at least one user or assistant message".to_string());
     }
     Ok((system_parts, chat_msgs))
+}
+
+fn parse_optional_max_tokens(raw: Option<&Value>) -> Result<Option<u32>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let n = val
+        .as_u64()
+        .ok_or_else(|| "'max_tokens' must be a positive integer".to_string())?;
+    if n == 0 || n > 65_536 {
+        return Err("'max_tokens' must be in range 1..=65536".to_string());
+    }
+    Ok(Some(n as u32))
+}
+
+fn parse_optional_temperature(raw: Option<&Value>) -> Result<Option<f64>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let t = val
+        .as_f64()
+        .ok_or_else(|| "'temperature' must be a finite number in 0.0..=2.0".to_string())?;
+    if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+        return Err("'temperature' must be a finite number in 0.0..=2.0".to_string());
+    }
+    Ok(Some(t))
+}
+
+fn estimate_prompt_tokens(system_prompt: &str, messages: &[ChatMessage]) -> usize {
+    let mut total = estimate_tokens(system_prompt);
+    for m in messages {
+        total = total.saturating_add(estimate_tokens(&m.content));
+    }
+    total
 }
 
 struct ProxyExecutionInput<'a> {
@@ -433,18 +475,36 @@ fn handle_openai_chat(
             );
         }
     };
-    let max_tokens = parsed
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-    let temperature = parsed
-        .get("temperature")
-        .and_then(Value::as_f64)
-        .filter(|t| t.is_finite());
+    let max_tokens = match parse_optional_max_tokens(parsed.get("max_tokens")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &[],
+            );
+        }
+    };
+    let temperature = match parse_optional_temperature(parsed.get("temperature")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": { "message": redact_secrets(&msg).text, "type": "invalid_request_error" } }),
+                &[],
+            );
+        }
+    };
     let want_stream = parsed
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let system_prompt = system_parts.join("\n\n");
+    let prompt_tokens = estimate_prompt_tokens(&system_prompt, &messages);
 
     let ProxyExecutionOutput {
         resp,
@@ -457,7 +517,7 @@ fn handle_openai_chat(
         ProxyExecutionInput {
             target: &target,
             router_cfg: router_cfg.as_ref(),
-            system_prompt: system_parts.join("\n\n"),
+            system_prompt,
             messages,
             max_tokens,
             temperature,
@@ -521,6 +581,7 @@ fn handle_openai_chat(
         return Ok(());
     }
 
+    let completion_tokens = estimate_tokens(&resp.text);
     let payload = json!({
         "id": id,
         "object": "chat.completion",
@@ -535,9 +596,9 @@ fn handle_openai_chat(
             "finish_reason": "stop",
         }],
         "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens),
         },
     });
     write_proxy_json(stream, 200, "OK", &payload, &jeo_headers)
@@ -594,18 +655,36 @@ fn handle_anthropic_messages(
             }
         }
     }
-    let max_tokens = parsed
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-    let temperature = parsed
-        .get("temperature")
-        .and_then(Value::as_f64)
-        .filter(|t| t.is_finite());
+    let max_tokens = match parse_optional_max_tokens(parsed.get("max_tokens")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &[],
+            );
+        }
+    };
+    let temperature = match parse_optional_temperature(parsed.get("temperature")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "type": "error", "error": { "type": "invalid_request_error", "message": redact_secrets(&msg).text } }),
+                &[],
+            );
+        }
+    };
     let want_stream = parsed
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let system_prompt = system_parts.join("\n\n");
+    let input_tokens = estimate_prompt_tokens(&system_prompt, &messages);
 
     let ProxyExecutionOutput {
         resp,
@@ -618,7 +697,7 @@ fn handle_anthropic_messages(
         ProxyExecutionInput {
             target: &target,
             router_cfg: router_cfg.as_ref(),
-            system_prompt: system_parts.join("\n\n"),
+            system_prompt,
             messages,
             max_tokens,
             temperature,
@@ -648,6 +727,7 @@ fn handle_anthropic_messages(
     );
     let model_out = format!("{hdr_provider}/{hdr_model}");
 
+    let output_tokens = estimate_tokens(&resp.text);
     if want_stream {
         let mut s = stream;
         write_sse_head(s, &jeo_headers)?;
@@ -664,7 +744,7 @@ fn handle_anthropic_messages(
                     "content": [],
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 },
+                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
                 }
             }),
         )?;
@@ -697,7 +777,7 @@ fn handle_anthropic_messages(
             &json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": "end_turn", "stop_sequence": Value::Null },
-                "usage": { "output_tokens": 0 },
+                "usage": { "output_tokens": output_tokens },
             }),
         )?;
         write_sse_event(s, "message_stop", &json!({ "type": "message_stop" }))?;
@@ -715,8 +795,8 @@ fn handle_anthropic_messages(
         "stop_reason": "end_turn",
         "stop_sequence": Value::Null,
         "usage": {
-            "input_tokens": 0,
-            "output_tokens": 0,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
         },
     });
     write_proxy_json(stream, 200, "OK", &payload, &jeo_headers)
@@ -785,6 +865,16 @@ fn handle_router_status(
     if runtime.router_test_loopback {
         if let Some(cfg) = load_router_config_for_runtime(home, runtime) {
             let router = build_router(home, runtime);
+            let health_map: BTreeMap<(String, String), _> = if home.db_path().exists() {
+                home.open_db()
+                    .and_then(|db| db.list_router_health())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| ((h.provider.clone(), h.model.clone()), h))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
             let mut claude_cache = None;
             let mut ollama_cache = BTreeMap::new();
             let mut routes_out = Vec::new();
@@ -795,6 +885,9 @@ fn handle_router_status(
                 if available {
                     avail_count += 1;
                 }
+                let h = health_map.get(&(r.provider.clone(), r.model.clone()));
+                let cooldown_until = h.and_then(|row| row.cooldown_until.clone());
+                let in_cooldown = cooldown_until.is_some();
                 routes_out.push(json!({
                     "provider": r.provider,
                     "model": r.model,
@@ -803,6 +896,11 @@ fn handle_router_status(
                     "availability_reason": reason,
                     "priority": r.priority,
                     "cost_tier": r.cost_tier,
+                    "consecutive_failures": h.map_or(0, |row| row.consecutive_failures),
+                    "in_cooldown": in_cooldown,
+                    "cooldown_until": cooldown_until,
+                    "total_requests": h.map_or(0, |row| row.total_requests),
+                    "total_fallbacks": h.map_or(0, |row| row.total_fallbacks),
                 }));
             }
             return write_proxy_json(
@@ -1244,12 +1342,14 @@ mod tests {
         assert!(r_bot.starts_with("HTTP/1.1 200 OK"), "{r_bot}");
         assert!(r_bot.contains("bot-route-ok"));
 
-        // 9. GET /v1/router/status (no secret values leaked)
+        // 9. GET /v1/router/status (no secret values leaked; exposes health & fallback stats)
         let r_status = send_http(
             addr,
             &format!("GET /v1/router/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\n\r\n"),
         );
         assert!(r_status.starts_with("HTTP/1.1 200 OK"));
+        assert!(r_status.contains("\"total_requests\""));
+        assert!(r_status.contains("\"consecutive_failures\""));
         assert!(!r_status.contains("upstream-openai-only-key"));
         assert!(!r_status.contains(PROXY_TOKEN));
 
