@@ -5,10 +5,11 @@
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_agent::{CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline};
 use jeo_bot_jev::{
-    run_idle_only_p2_eval, CompressedCommandOutput, HttpJevClient, HttpJevConfig,
-    IdleP2EvalOutcome, IdleP2EvalSnapshot, InteractiveTurnGuard, JevBreakerSnapshot,
-    JevDecisionOutcome, JevDecisionTraceEntry, JevRouter, JevRouterStatusSnapshot,
-    OfflineFallbackClient, OutputCompressor, PriorityBulkhead, RawCommandOutput,
+    run_idle_only_p2_eval_with_external_busy, CompressedCommandOutput, HttpJevClient,
+    HttpJevConfig, IdleP2EvalOutcome, IdleP2EvalSnapshot, InteractiveTurnGuard, JevBreakerSnapshot,
+    JevDecisionOutcome, JevDecisionTraceEntry, JevRouteModelAdvice, JevRouter,
+    JevRouterStatusSnapshot, OfflineFallbackClient, OutputCompressor, PendingP2EvalJob,
+    PriorityBulkhead, RawCommandOutput, P2_EVAL_QUEUE_CAP,
 };
 use jeo_bot_kg::{
     compute_quarantine_grace_days_elapsed, JevShadowEntry, JevShadowReport, KgError,
@@ -17,13 +18,15 @@ use jeo_bot_kg::{
     ONTOLOGY_DRIFT_HALT_THRESHOLD,
 };
 use jeo_bot_policy::{
-    can_activate_from_confirm, can_permanently_retire, redact_secrets_and_pii, ConfirmIntent,
-    SkillOrigin, SkillState, JEV_BULKHEAD_WAIT_MS, MIN_QUARANTINE_GRACE_DAYS,
+    can_activate_from_confirm, can_permanently_retire, redact_secrets_and_pii,
+    sanitize_for_storage_and_display, strip_url_credentials_and_query, ConfirmIntent, SkillOrigin,
+    SkillState, JEV_BULKHEAD_WAIT_MS, MIN_QUARANTINE_GRACE_DAYS,
 };
+use jeo_bot_store::CrossProcessTurnGuard;
 use jeo_bot_types::{CuaConfigFile, JevConfigFile, JevRuntimeMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -71,13 +74,24 @@ impl std::str::FromStr for SkillHitlAction {
     }
 }
 
+const MAX_CUA_PIPELINES: usize = 256;
+
+pub struct BotInteractiveTurnGuard {
+    _in_proc: InteractiveTurnGuard,
+    _cross_proc: Option<CrossProcessTurnGuard>,
+}
+
+type CuaPipelineMap = BTreeMap<(String, String), (u32, u32, CuaExecutionPipeline)>;
+
 pub(crate) struct JevRuntimeHub {
     pub(crate) bulkhead: PriorityBulkhead,
     pub(crate) active_interactive_turns: Arc<AtomicUsize>,
     pub(crate) p2_completed: AtomicU64,
     pub(crate) p2_yielded: AtomicU64,
+    pub(crate) p2_deferred: Mutex<VecDeque<PendingP2EvalJob>>,
+    pub(crate) shared_router: Mutex<Option<(String, Arc<JevRouter>)>>,
     pub(crate) last_router_snapshot: Mutex<Option<JevRouterStatusSnapshot>>,
-    pub(crate) cua_pipelines: Mutex<BTreeMap<String, CuaExecutionPipeline>>,
+    pub(crate) cua_pipelines: Mutex<CuaPipelineMap>,
 }
 
 impl JevRuntimeHub {
@@ -87,6 +101,8 @@ impl JevRuntimeHub {
             active_interactive_turns: Arc::new(AtomicUsize::new(0)),
             p2_completed: AtomicU64::new(0),
             p2_yielded: AtomicU64::new(0),
+            p2_deferred: Mutex::new(VecDeque::new()),
+            shared_router: Mutex::new(None),
             last_router_snapshot: Mutex::new(None),
             cua_pipelines: Mutex::new(BTreeMap::new()),
         }
@@ -182,7 +198,7 @@ pub struct CuaStatusView {
     pub config_error: Option<String>,
     pub evaluated_count: u64,
     pub receipt_count: u64,
-    pub receipt_coverage_pct: u8,
+    pub receipt_coverage_pct: Option<u8>,
     pub allowed_count: u64,
     pub denied_count: u64,
     pub needs_confirm_count: u64,
@@ -272,16 +288,38 @@ impl BotOrchestrator {
         )
     }
 
-    pub fn enter_interactive_turn_guard(&self) -> InteractiveTurnGuard {
+    pub fn enter_interactive_turn_guard(&self) -> BotInteractiveTurnGuard {
         let hub = self.runtime_hub();
-        InteractiveTurnGuard::enter(Arc::clone(&hub.active_interactive_turns))
+        BotInteractiveTurnGuard {
+            _in_proc: InteractiveTurnGuard::enter(Arc::clone(&hub.active_interactive_turns)),
+            _cross_proc: self.home.enter_cross_process_turn(),
+        }
     }
 
-    pub fn build_jev_router_with_shared_bulkhead(&self, cfg: &JevConfigFile) -> Option<JevRouter> {
+    pub fn shared_jev_router(&self, cfg: &JevConfigFile) -> Option<Arc<JevRouter>> {
         if cfg.mode == JevRuntimeMode::Off && cfg.op_modes.is_empty() {
             return None;
         }
+        let fp = format!(
+            "{}|{}|{:?}|{:?}",
+            cfg.qev_gateway_url,
+            cfg.attested_model.as_deref().unwrap_or(""),
+            cfg.calibrated_tpr_bps,
+            cfg.calibrated_tnr_bps
+        );
         let hub = self.runtime_hub();
+        let mut guard = hub.shared_router.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref existing_fp, ref router)) = *guard {
+            if existing_fp == &fp {
+                return Some(Arc::clone(router));
+            }
+        }
+        let router = Arc::new(self.build_fresh_jev_router(cfg, &hub));
+        *guard = Some((fp, Arc::clone(&router)));
+        Some(router)
+    }
+
+    fn build_fresh_jev_router(&self, cfg: &JevConfigFile, hub: &JevRuntimeHub) -> JevRouter {
         let mut http_cfg = HttpJevConfig::local_qev_gateway();
         http_cfg.endpoint = cfg.qev_gateway_url.clone();
         http_cfg.attested_model = cfg.attested_model.clone();
@@ -292,13 +330,47 @@ impl BotOrchestrator {
             clients.push(Arc::new(c));
         }
         clients.push(Arc::new(OfflineFallbackClient::new()));
-        Some(JevRouter::with_options(
+        JevRouter::with_options(
             clients,
             Arc::new(OfflineFallbackClient::new()),
             hub.bulkhead.clone(),
             jeo_bot_jev::BoundedLruCache::default(),
             Duration::from_millis(jeo_bot_policy::JEV_PRE_LLM_BUDGET_MS),
-        ))
+        )
+    }
+
+    pub fn build_jev_router_with_shared_bulkhead(&self, cfg: &JevConfigFile) -> Option<JevRouter> {
+        if cfg.mode == JevRuntimeMode::Off && cfg.op_modes.is_empty() {
+            return None;
+        }
+        let hub = self.runtime_hub();
+        Some(self.build_fresh_jev_router(cfg, &hub))
+    }
+
+    pub fn record_jev_route_advice_audit(
+        &self,
+        bot_slug: Option<&str>,
+        advice: &JevRouteModelAdvice,
+    ) {
+        if let Ok(db) = self.home.open_db() {
+            let detail = json!({
+                "op": "route-model",
+                "lane": "P1",
+                "verdict": advice.profile.as_str(),
+                "thinking": advice.thinking.as_str(),
+                "task_kind": advice.task_kind.as_str(),
+                "receipt_sha256": advice.receipt_sha256,
+                "backend": if advice.backend.is_empty() { "offline_fallback" } else { advice.backend.as_str() },
+                "model": if advice.model.is_empty() { "route-model" } else { advice.model.as_str() },
+                "tier": advice.tier.as_str(),
+                "shed": advice.shed,
+                "fallback_used": advice.fallback_used,
+                "latency_ms": advice.latency_ms,
+                "reason": sanitize_for_storage_and_display(&advice.reason),
+            });
+            let _ =
+                db.append_audit_event(AUDIT_CAT_JEV_RECEIPT, "route-model", bot_slug, None, detail);
+        }
     }
 
     pub fn record_router_snapshot(&self, router: &JevRouter) {
@@ -394,18 +466,40 @@ impl BotOrchestrator {
         let bot = self.home.load_bot(slug)?;
         let jev_cfg = self.load_jev_config()?;
         let built_router = if router_override.is_none() && jev_cfg.cua.enabled {
-            self.build_jev_router_with_shared_bulkhead(&jev_cfg)
+            self.shared_jev_router(&jev_cfg)
         } else {
             None
         };
-        let router_ref = router_override.or(built_router.as_ref());
+        let router_ref = router_override.or(built_router.as_deref());
         let hub = self.runtime_hub();
+        let session_key = (
+            slug.to_string(),
+            if req.session_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                req.session_id.trim().to_string()
+            },
+        );
         let verdict = {
             let mut map = hub.cua_pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            let pipeline = map.entry(slug.to_string()).or_insert_with(|| {
-                CuaExecutionPipeline::new(jev_cfg.cua.max_steps, jev_cfg.cua.max_repeats)
+            if !map.contains_key(&session_key) && map.len() >= MAX_CUA_PIPELINES {
+                map.pop_first();
+            }
+            let entry = map.entry(session_key).or_insert_with(|| {
+                (
+                    jev_cfg.cua.max_steps,
+                    jev_cfg.cua.max_repeats,
+                    CuaExecutionPipeline::new(jev_cfg.cua.max_steps, jev_cfg.cua.max_repeats),
+                )
             });
-            pipeline.evaluate_action(
+            if entry.0 != jev_cfg.cua.max_steps || entry.1 != jev_cfg.cua.max_repeats {
+                entry.0 = jev_cfg.cua.max_steps;
+                entry.1 = jev_cfg.cua.max_repeats;
+                entry
+                    .2
+                    .reconfigure_loop_guard(jev_cfg.cua.max_steps, jev_cfg.cua.max_repeats);
+            }
+            entry.2.evaluate_action(
                 &bot,
                 &jev_cfg.cua,
                 req,
@@ -416,90 +510,60 @@ impl BotOrchestrator {
         if let Some(r) = router_ref {
             self.record_router_snapshot(r);
         }
-        if let Ok(db) = self.home.open_db() {
-            let scrubbed_reason = verdict
-                .reason
-                .as_deref()
-                .map(|s| redact_secrets_and_pii(s).text);
-            let detail = json!({
-                "action": verdict.action,
-                "allowed": verdict.allowed,
-                "needs_confirm": verdict.needs_confirm,
-                "tier": format!("{:?}", verdict.tier).to_ascii_lowercase(),
-                "stage": verdict.stage.as_str(),
-                "reason": scrubbed_reason,
-                "jev_verdict": verdict.jev_verdict.as_str(),
+        // M6: Fail closed if persisting CUA gate or Receipt v2 audit row fails (e.g. locked state.db).
+        let db = self.home.open_db()?;
+        let scrubbed_reason = verdict
+            .reason
+            .as_deref()
+            .map(sanitize_for_storage_and_display);
+        let detail = json!({
+            "action": verdict.action,
+            "allowed": verdict.allowed,
+            "needs_confirm": verdict.needs_confirm,
+            "tier": format!("{:?}", verdict.tier).to_ascii_lowercase(),
+            "stage": verdict.stage.as_str(),
+            "reason": scrubbed_reason,
+            "jev_verdict": verdict.jev_verdict.as_str(),
+            "receipt_sha256": verdict.receipt_sha256,
+            "backend": verdict.backend,
+            "model": verdict.model,
+            "attestation_tier": verdict.attestation_tier,
+            "shed": verdict.shed,
+            "fallback_used": verdict.fallback_used,
+            "latency_ms": verdict.latency_ms,
+            "summary": sanitize_for_storage_and_display(&verdict.redacted_summary),
+        });
+        db.append_audit_event(
+            AUDIT_CAT_CUA_GATE,
+            verdict.stage.as_str(),
+            Some(slug),
+            None,
+            detail,
+        )?;
+        db.append_audit_event(
+            AUDIT_CAT_JEV_RECEIPT,
+            "decide-action",
+            Some(slug),
+            None,
+            json!({
+                "op": "decide-action",
+                "lane": "P0",
+                "verdict": verdict.jev_verdict.as_str(),
                 "receipt_sha256": verdict.receipt_sha256,
                 "backend": verdict.backend,
                 "model": verdict.model,
-                "attestation_tier": verdict.attestation_tier,
+                "tier": verdict.attestation_tier,
                 "shed": verdict.shed,
                 "fallback_used": verdict.fallback_used,
                 "latency_ms": verdict.latency_ms,
-                "summary": verdict.redacted_summary,
-            });
-            let _ = db.append_audit_event(
-                AUDIT_CAT_CUA_GATE,
-                verdict.stage.as_str(),
-                Some(slug),
-                None,
-                detail.clone(),
-            );
-            let _ = db.append_audit_event(
-                AUDIT_CAT_JEV_RECEIPT,
-                "decide-action",
-                Some(slug),
-                None,
-                json!({
-                    "op": "decide-action",
-                    "lane": "P0",
-                    "verdict": verdict.jev_verdict.as_str(),
-                    "receipt_sha256": verdict.receipt_sha256,
-                    "backend": verdict.backend,
-                    "model": verdict.model,
-                    "tier": verdict.attestation_tier,
-                    "shed": verdict.shed,
-                    "fallback_used": verdict.fallback_used,
-                    "latency_ms": verdict.latency_ms,
-                }),
-            );
-        }
+            }),
+        )?;
         Ok(verdict)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_idle_only_p2_eval_for_bot(
-        &self,
-        bot_slug: &str,
-        session_id: &str,
-        prompt: &str,
-        output: &str,
-        exit_ok: bool,
-        loop_ok: bool,
-        router_override: Option<&JevRouter>,
-    ) -> Result<IdleP2EvalOutcome, BotsError> {
-        let jev_cfg = self.load_jev_config()?;
-        let built = if router_override.is_none() {
-            self.build_jev_router_with_shared_bulkhead(&jev_cfg)
-        } else {
-            None
-        };
-        let router = router_override
-            .or(built.as_ref())
-            .ok_or_else(|| BotsError::InvalidArg("JEV router is disabled".to_string()))?;
+    fn record_p2_eval_outcome(&self, bot_slug: &str, outcome: &IdleP2EvalOutcome) {
         let hub = self.runtime_hub();
-        let outcome = run_idle_only_p2_eval(
-            router,
-            &hub.active_interactive_turns,
-            prompt,
-            output,
-            exit_ok,
-            loop_ok,
-            session_id,
-            Instant::now() + Duration::from_secs(3),
-        );
-        self.record_router_snapshot(router);
-        match &outcome {
+        match outcome {
             IdleP2EvalOutcome::YieldedBusy {
                 reason,
                 active_interactive_turns,
@@ -558,7 +622,116 @@ impl BotOrchestrator {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_idle_only_p2_eval_for_bot(
+        &self,
+        bot_slug: &str,
+        session_id: &str,
+        prompt: &str,
+        output: &str,
+        exit_ok: bool,
+        loop_ok: bool,
+        router_override: Option<&JevRouter>,
+    ) -> Result<IdleP2EvalOutcome, BotsError> {
+        let jev_cfg = self.load_jev_config()?;
+        let built = if router_override.is_none() {
+            self.shared_jev_router(&jev_cfg)
+        } else {
+            None
+        };
+        let router = router_override
+            .or(built.as_deref())
+            .ok_or_else(|| BotsError::InvalidArg("JEV router is disabled".to_string()))?;
+        let hub = self.runtime_hub();
+        let ext_active = self.home.count_active_cross_process_turns();
+        let outcome = run_idle_only_p2_eval_with_external_busy(
+            router,
+            &hub.active_interactive_turns,
+            ext_active,
+            prompt,
+            output,
+            exit_ok,
+            loop_ok,
+            session_id,
+            Instant::now() + Duration::from_secs(3),
+        );
+        self.record_router_snapshot(router);
+        if matches!(outcome, IdleP2EvalOutcome::YieldedBusy { .. }) {
+            let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
+            while q.len() >= P2_EVAL_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(PendingP2EvalJob {
+                bot_slug: bot_slug.to_string(),
+                session_id: session_id.to_string(),
+                prompt: prompt.to_string(),
+                output: output.to_string(),
+                exit_ok,
+                loop_ok,
+            });
+        }
+        self.record_p2_eval_outcome(bot_slug, &outcome);
         Ok(outcome)
+    }
+
+    pub fn drain_deferred_p2_eval_if_idle(
+        &self,
+        router_override: Option<&JevRouter>,
+    ) -> Result<Option<IdleP2EvalOutcome>, BotsError> {
+        let hub = self.runtime_hub();
+        let ext_active = self.home.count_active_cross_process_turns();
+        if hub.active_interactive_turns.load(Ordering::SeqCst) > 0 || ext_active > 0 {
+            return Ok(None);
+        }
+        let (in_flight, high_waiters) = hub.bulkhead.active_and_queued();
+        if in_flight || high_waiters > 0 {
+            return Ok(None);
+        }
+        let Some(job) = hub
+            .p2_deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        else {
+            return Ok(None);
+        };
+        let jev_cfg = self.load_jev_config()?;
+        let built = if router_override.is_none() {
+            self.shared_jev_router(&jev_cfg)
+        } else {
+            None
+        };
+        let Some(router) = router_override.or(built.as_deref()) else {
+            let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < P2_EVAL_QUEUE_CAP {
+                q.push_front(job);
+            }
+            return Ok(None);
+        };
+        let ext_now = self.home.count_active_cross_process_turns();
+        let outcome = run_idle_only_p2_eval_with_external_busy(
+            router,
+            &hub.active_interactive_turns,
+            ext_now,
+            &job.prompt,
+            &job.output,
+            job.exit_ok,
+            job.loop_ok,
+            &job.session_id,
+            Instant::now() + Duration::from_secs(3),
+        );
+        self.record_router_snapshot(router);
+        let bot_slug = job.bot_slug.clone();
+        if matches!(outcome, IdleP2EvalOutcome::YieldedBusy { .. }) {
+            let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < P2_EVAL_QUEUE_CAP {
+                q.push_front(job);
+            }
+        }
+        self.record_p2_eval_outcome(&bot_slug, &outcome);
+        Ok(Some(outcome))
     }
 
     pub fn evolve_poll_watermark(&self) -> (u64, i64, i64, i64, i64) {
@@ -818,9 +991,9 @@ impl BotOrchestrator {
         }
         let evaluated_count = events.len() as u64;
         let receipt_coverage_pct = if evaluated_count == 0 {
-            100
+            None
         } else {
-            ((receipt_count * 100) / evaluated_count).min(100) as u8
+            Some(((receipt_count * 100) / evaluated_count).min(100) as u8)
         };
         Ok(CuaStatusView {
             enabled: cua_cfg.enabled,
@@ -863,11 +1036,24 @@ impl BotOrchestrator {
         };
         let hub = self.runtime_hub();
         let router_snap = hub
-            .last_router_snapshot
+            .shared_router
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .as_ref()
+            .map(|(_, r)| r.status_snapshot())
+            .or_else(|| {
+                hub.last_router_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
         let (bulkhead_in_flight, bulkhead_high_waiters) = hub.bulkhead.active_and_queued();
+        let ext_active = self.home.count_active_cross_process_turns();
+        let deferred_len = hub
+            .p2_deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
 
         // Short WAL read block for `state.db` audit tables (dropped before opening `kg.db`).
         let (receipt_entries, rtk_runs, rtk_orig, rtk_comp, rtk_omit) = {
@@ -1076,9 +1262,9 @@ impl BotOrchestrator {
             jev: JevOverviewView {
                 mode: jev_cfg.mode.as_str().to_string(),
                 op_modes: jev_cfg.op_modes,
-                qev_gateway_url: jev_cfg.qev_gateway_url,
-                bge_embed_url: jev_cfg.bge_embed_url,
-                bge_reranker_url: jev_cfg.bge_reranker_url,
+                qev_gateway_url: strip_url_credentials_and_query(&jev_cfg.qev_gateway_url),
+                bge_embed_url: strip_url_credentials_and_query(&jev_cfg.bge_embed_url),
+                bge_reranker_url: strip_url_credentials_and_query(&jev_cfg.bge_reranker_url),
                 config_error: jev_config_error,
                 bulkhead_in_flight,
                 bulkhead_high_waiters,
@@ -1099,12 +1285,15 @@ impl BotOrchestrator {
                     recent_recalls,
                 },
                 p2_eval: IdleP2EvalSnapshot {
-                    active_interactive_turns: hub.active_interactive_turns.load(Ordering::SeqCst),
+                    active_interactive_turns: hub
+                        .active_interactive_turns
+                        .load(Ordering::SeqCst)
+                        .max(ext_active),
                     bulkhead_in_flight,
                     bulkhead_high_waiters,
                     completed: hub.p2_completed.load(Ordering::SeqCst),
                     yielded_busy: hub.p2_yielded.load(Ordering::SeqCst),
-                    deferred: 0,
+                    deferred: deferred_len,
                 },
             },
             ontology: OntologyOverviewView {
@@ -1694,12 +1883,289 @@ mod tests {
         // 5. Status view shows 100% Receipt v2 coverage and denial entries.
         let st = orch.evolve_cua_status(Some("cua-bot"), 20).unwrap();
         assert!(st.enabled);
-        assert_eq!(st.receipt_coverage_pct, 100);
+        assert_eq!(st.receipt_coverage_pct, Some(100));
         assert_eq!(st.receipt_count, st.evaluated_count);
         assert!(st.denied_count >= 3);
         assert!(st.allowed_count >= 1);
         assert!(st.needs_confirm_count >= 1);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase_c_pass2_m1_m6_m9_l1_l2_l3_regressions() {
+        use jeo_bot_agent::CuaGateStage;
+        let base = std::env::temp_dir().join(format!("jeo-bot-pass2-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Cua2".into(),
+            slug: Some("cua2".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // M1: 0 evaluations reports honest `None` coverage, never fake 100%.
+        let empty_st = orch.evolve_cua_status(Some("cua2"), 10).unwrap();
+        assert_eq!(empty_st.evaluated_count, 0);
+        assert_eq!(empty_st.receipt_coverage_pct, None);
+
+        // L3: shared_jev_router reuses the same Arc<JevRouter> across turns for identical endpoint config.
+        let mut cfg = JevConfigFile {
+            mode: JevRuntimeMode::Advisory,
+            ..Default::default()
+        };
+        cfg.cua.enabled = true;
+        cfg.cua.max_steps = 1;
+        cfg.cua.max_repeats = 1;
+        cfg.cua.require_jev_p0_enforce = false;
+        cfg.qev_gateway_url =
+            "http://admin:secretpw@127.0.0.1:18999/v1?api_key=sk-1234567890abcdef1234567890".into();
+        orch.save_jev_config(&cfg).unwrap();
+        // M8: evolve_overview strips URL credentials and query params.
+        let ov_dirty = orch.evolve_overview(Some("cua2")).unwrap();
+        assert_eq!(ov_dirty.jev.qev_gateway_url, "http://127.0.0.1:18999/v1");
+        assert!(!ov_dirty.jev.qev_gateway_url.contains("secretpw"));
+
+        // L3: Use a valid closed loopback endpoint (no userinfo/query rejected by SSRF validator)
+        // so `HttpJevClient` attaches and accumulates breaker failures across turns.
+        let closed_port = {
+            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            sock.local_addr().unwrap().port()
+        };
+        cfg.qev_gateway_url = format!("http://127.0.0.1:{closed_port}/v1/systemone");
+        orch.save_jev_config(&cfg).unwrap();
+        let r1 = orch.shared_jev_router(&cfg).unwrap();
+        let r2 = orch.shared_jev_router(&cfg).unwrap();
+        assert!(Arc::ptr_eq(&r1, &r2));
+
+        let _ = jeo_bot_jev::jev_route_model(
+            &r1,
+            "first failure check",
+            "cua2",
+            Instant::now() + Duration::from_millis(500),
+        );
+        let _ = jeo_bot_jev::jev_route_model(
+            &r2,
+            "second failure check",
+            "cua2",
+            Instant::now() + Duration::from_millis(500),
+        );
+        let ov = orch.evolve_overview(Some("cua2")).unwrap();
+        assert!(
+            ov.jev
+                .breakers
+                .iter()
+                .any(|b| b.backend == "local_qev_gateway"
+                    && (b.consecutive_failures >= 2 || b.state != "closed")),
+            "expected accumulated breaker failures >= 2 across shared router calls, got {:?}",
+            ov.jev.breakers
+        );
+
+        // L1: LoopGuard is scoped per (bot, session_id) and honors live max_steps config updates.
+        let v_s1_a = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("b1".into()),
+                    session_id: "sess-a".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(v_s1_a.allowed);
+        let v_s1_b = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("b2".into()),
+                    session_id: "sess-a".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v_s1_b.stage, CuaGateStage::LoopGuard);
+        // Fresh session is independent.
+        let v_s2 = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("b1".into()),
+                    session_id: "sess-b".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(v_s2.allowed);
+        // Raising max_steps live reconfigures existing session pipeline.
+        cfg.cua.max_steps = 5;
+        cfg.cua.max_repeats = 3;
+        orch.save_jev_config(&cfg).unwrap();
+        let v_s1_after = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("b3".into()),
+                    session_id: "sess-a".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(v_s1_after.allowed);
+
+        // M9 + L2: Cross-process turn lockfile causes P2 eval to yield AND enqueue in deferred;
+        // once cleared, drain_deferred_p2_eval_if_idle drains and completes it.
+        let _xproc = home.enter_cross_process_turn().unwrap();
+        let yielded = orch
+            .run_idle_only_p2_eval_for_bot("cua2", "p2-s1", "hello", "world", true, true, Some(&r1))
+            .unwrap();
+        assert!(matches!(yielded, IdleP2EvalOutcome::YieldedBusy { .. }));
+        let ov_busy = orch.evolve_overview(Some("cua2")).unwrap();
+        assert!(ov_busy.jev.p2_eval.active_interactive_turns >= 1);
+        assert_eq!(ov_busy.jev.p2_eval.deferred, 1);
+        drop(_xproc);
+
+        let drained = orch.drain_deferred_p2_eval_if_idle(Some(&r1)).unwrap();
+        assert!(matches!(drained, Some(IdleP2EvalOutcome::Evaluated(_))));
+        let ov_idle = orch.evolve_overview(Some("cua2")).unwrap();
+        assert_eq!(ov_idle.jev.p2_eval.deferred, 0);
+        assert!(ov_idle.jev.p2_eval.completed >= 1);
+
+        // M6: Unwritable/unavailable state.db causes CUA evaluation to fail closed (Err), never discarding receipt errors.
+        let db_path = home.db_path();
+        let db_bak = base.join("state.db.bak");
+        fs::rename(&db_path, &db_bak).unwrap();
+        fs::create_dir(&db_path).unwrap();
+        let locked_res = orch.authorize_cua_action(
+            "cua2",
+            &CuaActionRequest {
+                action: "click".into(),
+                target_fingerprint: Some("b-lock".into()),
+                session_id: "sess-lock".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            locked_res.is_err(),
+            "CUA evaluation must fail closed when state.db cannot persist receipt"
+        );
+        fs::remove_dir(&db_path).unwrap();
+        fs::rename(&db_bak, &db_path).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m2_live_gate_tool_and_route_model_record_receipts_and_snapshot() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-m2-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "G2".into(),
+            slug: Some("g2".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let cfg = JevConfigFile {
+            mode: JevRuntimeMode::Advisory,
+            ..Default::default()
+        };
+        orch.save_jev_config(&cfg).unwrap();
+        let router_cfg = jeo_bot_types::RouterConfig {
+            version: 1,
+            strategy: jeo_bot_types::RoutingStrategy::Priority,
+            default_profile: jeo_bot_types::RouterProfile::Default,
+            default_thinking: jeo_bot_types::ThinkingLevel::Auto,
+            max_fallback_hops: 1,
+            default_timeout_secs: Some(5),
+            updated_at: String::new(),
+            routes: vec![jeo_bot_types::ProviderRouteEntry {
+                provider: "mock".into(),
+                model: "mock-offline-v1".into(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: jeo_bot_types::CostTier::Free,
+                max_context_tokens: 128_000,
+                priority: 1,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: jeo_bot_types::RouterProfile::ALL.to_vec(),
+            }],
+        };
+        jeo_bot_store::write_private_file(
+            &home.router_config_path(),
+            serde_json::to_string_pretty(&router_cfg)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let _ = orch
+            .authorize_tool_guarded("g2", "shell", "echo hi")
+            .unwrap();
+        // Exercise the LIVE `complete_chat` route-model path (not a direct helper call).
+        let _ = orch
+            .ask(
+                "g2",
+                "summarize status",
+                &crate::AskOptions {
+                    provider: Some(jeo_bot_ai::ProviderKind::Router),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ov = orch.evolve_overview(Some("g2")).unwrap();
+        assert!(
+            ov.jev.receipt_entries.len() >= 2,
+            "expected gate-tool + route-model receipt entries, got {}",
+            ov.jev.receipt_entries.len()
+        );
+        assert!(
+            ov.jev
+                .receipt_entries
+                .iter()
+                .any(|e| e.get("action").and_then(Value::as_str) == Some("gate-tool")),
+            "missing gate-tool receipt"
+        );
+        assert!(
+            ov.jev
+                .receipt_entries
+                .iter()
+                .any(|e| e.get("action").and_then(Value::as_str) == Some("route-model")),
+            "missing route-model receipt"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

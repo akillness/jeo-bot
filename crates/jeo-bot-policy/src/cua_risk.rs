@@ -4,6 +4,7 @@ use jeo_bot_types::{CuaRiskDecision, CuaRiskTier};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_LINE_BUFFER_CHARS: usize = 512;
+pub const MAX_TYPE_BUFFER_CHARS: usize = 4096;
 
 pub const SECURITY_CREDENTIAL_APPS: &[&str] = &[
     "securityagent",
@@ -36,6 +37,20 @@ pub const TERMINAL_APPS: &[&str] = &[
     "alacritty",
     "kitty",
     "hyper",
+    "gnome-terminal",
+    "konsole",
+    "xterm",
+    "urxvt",
+    "rxvt",
+    "tilix",
+    "terminator",
+    "foot",
+    "st",
+    "rio",
+    "zellij",
+    "tmux",
+    "tabby",
+    "wave",
 ];
 
 pub const TERMINAL_BUNDLE_IDS: &[&str] = &[
@@ -75,6 +90,15 @@ pub struct CuaSecurityContext {
     pub browser: Option<BrowserActionContext>,
 }
 
+fn normalize_app_name(app: &str) -> String {
+    let trimmed = app.trim().to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".app")
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_string()
+}
+
 impl CuaSecurityContext {
     fn window_key(&self) -> String {
         if let Some(bundle) = &self.bundle_id {
@@ -85,7 +109,7 @@ impl CuaSecurityContext {
             return b;
         }
         if let Some(app) = &self.app {
-            return app.trim().to_ascii_lowercase();
+            return normalize_app_name(app);
         }
         "__default__".to_string()
     }
@@ -98,7 +122,7 @@ impl CuaSecurityContext {
             }
         }
         if let Some(app) = &self.app {
-            if SECURITY_CREDENTIAL_APPS.contains(&app.trim().to_ascii_lowercase().as_str()) {
+            if SECURITY_CREDENTIAL_APPS.contains(&normalize_app_name(app).as_str()) {
                 return true;
             }
         }
@@ -112,7 +136,7 @@ impl CuaSecurityContext {
             }
         }
         if let Some(app) = &self.app {
-            if TERMINAL_APPS.contains(&app.trim().to_ascii_lowercase().as_str()) {
+            if TERMINAL_APPS.contains(&normalize_app_name(app).as_str()) {
                 return true;
             }
         }
@@ -127,7 +151,7 @@ impl CuaSecurityContext {
             }
         }
         if let Some(app) = &self.app {
-            let lower = app.trim().to_ascii_lowercase();
+            let lower = normalize_app_name(app);
             if lower == "system settings" || lower == "system preferences" {
                 return true;
             }
@@ -227,12 +251,221 @@ pub fn is_paste_chord(chord: &str, is_darwin: bool) -> bool {
     )
 }
 
-/// Strip simple POSIX shell evasion tricks (`r\m` -> `rm`, `r\\\nm` -> `rm`,
-/// `r""m` / `r'm'` -> `rm`, `${IFS}` / `$IFS` -> space), normalize whitespace around `|`,
-/// and collapse runs of whitespace for dangerous-command matching.
-pub fn normalize_shell_evasion(text: &str) -> String {
+fn decode_ansi_c_escape_seq(chars: &[char], idx: usize) -> Option<(char, usize)> {
+    let next = *chars.get(idx + 1)?;
+    match next {
+        '\\' => Some(('\\', 2)),
+        '\'' => Some(('\'', 2)),
+        '"' => Some(('"', 2)),
+        'n' => Some(('\n', 2)),
+        't' => Some(('\t', 2)),
+        'r' => Some(('\r', 2)),
+        'a' => Some(('\x07', 2)),
+        'b' => Some(('\x08', 2)),
+        'e' | 'E' => Some(('\x1b', 2)),
+        'f' => Some(('\x0c', 2)),
+        'v' => Some(('\x0b', 2)),
+        'x' => {
+            let mut val = 0u32;
+            let mut consumed = 0usize;
+            for k in 0..2 {
+                if let Some(d) = chars.get(idx + 2 + k).and_then(|c| c.to_digit(16)) {
+                    val = (val << 4) | d;
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            if consumed > 0 {
+                char::from_u32(val).map(|ch| (ch, 2 + consumed))
+            } else {
+                None
+            }
+        }
+        'u' | 'U' => {
+            let max_digits = if next == 'u' { 4 } else { 8 };
+            let mut val = 0u32;
+            let mut consumed = 0usize;
+            for k in 0..max_digits {
+                if let Some(d) = chars.get(idx + 2 + k).and_then(|c| c.to_digit(16)) {
+                    val = (val << 4) | d;
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            if consumed > 0 {
+                char::from_u32(val).map(|ch| (ch, 2 + consumed))
+            } else {
+                None
+            }
+        }
+        '0'..='7' => {
+            let mut val = 0u32;
+            let mut consumed = 0usize;
+            for k in 0..3 {
+                if let Some(d) = chars.get(idx + 1 + k).and_then(|c| c.to_digit(8)) {
+                    val = (val << 3) | d;
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            char::from_u32(val).map(|ch| (ch, 1 + consumed))
+        }
+        _ => None,
+    }
+}
+
+fn decode_ansi_c_quotes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let mut step1 = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'\'') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\'' {
+                if chars[i] == '\\' {
+                    if let Some((decoded, step)) = decode_ansi_c_escape_seq(&chars, i) {
+                        out.push(decoded);
+                        i += step;
+                        continue;
+                    }
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '\'' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn strip_inline_param_expansions(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            match chars.get(i + 1).copied() {
+                Some('@' | '*' | '_') => {
+                    i += 2;
+                    continue;
+                }
+                Some('{') => {
+                    let mut j = i + 2;
+                    while j < chars.len() && chars[j] != '}' {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == '}' {
+                        let inner: String = chars[i + 2..j].iter().collect();
+                        let inner_trimmed = inner.trim();
+                        if inner_trimmed.is_empty()
+                            || matches!(inner_trimmed, "@" | "*" | "_")
+                            || inner_trimmed.ends_with(":-")
+                            || (inner_trimmed.ends_with('-')
+                                && inner_trimmed[..inner_trimmed.len() - 1]
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        {
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn expand_simple_shell_vars(text: &str) -> String {
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    for segment in text.split([';', '\n', '\r', '&', '|']) {
+        let mut rest = segment.trim();
+        if let Some(stripped) = rest.strip_prefix("export ") {
+            rest = stripped.trim();
+        }
+        for tok in rest.split_ascii_whitespace() {
+            if let Some((lhs, rhs)) = tok.split_once('=') {
+                let name = lhs.trim();
+                if !name.is_empty()
+                    && !name.eq_ignore_ascii_case("ifs")
+                    && name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let val = rhs.trim().trim_matches(['\'', '"']);
+                    if !val.contains('$') {
+                        vars.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if vars.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            if chars.get(i + 1) == Some(&'{') {
+                let mut j = i + 2;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '}' {
+                    let name: String = chars[i + 2..j].iter().collect();
+                    if let Some(val) = vars.get(&name) {
+                        out.push_str(val);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            } else {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    let name: String = chars[i + 1..j].iter().collect();
+                    if let Some(val) = vars.get(&name) {
+                        out.push_str(val);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Strip simple POSIX shell evasion tricks (`r\m` -> `rm`, `r\\\nm` -> `rm`,
+/// `r""m` / `r'm'` -> `rm`, `$'\x72\x6d'` -> `rm`, `r$@m` / `r${x:-}m` -> `rm`,
+/// simple `a=r;b=m;$a$b` variable concat, `${IFS}` / `$IFS` -> space),
+/// normalize whitespace around `|`, and collapse runs of whitespace for
+/// dangerous-command matching.
+pub fn normalize_shell_evasion(text: &str) -> String {
+    let decoded = decode_ansi_c_quotes(text);
+    let expanded = expand_simple_shell_vars(&decoded);
+    let stripped_params = strip_inline_param_expansions(&expanded);
+    let chars: Vec<char> = stripped_params.chars().collect();
+    let mut step1 = String::with_capacity(stripped_params.len());
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '\\' {
@@ -354,6 +587,126 @@ fn has_base64_decode(lower: &str) -> bool {
     false
 }
 
+fn is_rm_or_globbed_rm(cmd: &str) -> bool {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    matches!(
+        base,
+        "rm" | "r?" | "?m" | "r[m]" | "[r]m" | "[r][m]" | "r*" | "[r]?" | "?[m]"
+    )
+}
+
+fn has_xxd_revert(lower: &str) -> bool {
+    for segment in lower.split([';', '|', '\n', '\r', '&', '(', ')']) {
+        let tokens: Vec<&str> = segment.split_ascii_whitespace().collect();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if *tok == "xxd" || tok.ends_with("/xxd") {
+                for arg in &tokens[idx + 1..] {
+                    if *arg == "--" {
+                        break;
+                    }
+                    if *arg == "--revert" {
+                        return true;
+                    }
+                    if let Some(flags) = arg.strip_prefix('-') {
+                        if !flags.starts_with('-')
+                            && !flags.is_empty()
+                            && flags.bytes().all(|b| b.is_ascii_alphabetic())
+                            && flags.contains('r')
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_printf_pipe_shell(lower: &str) -> bool {
+    if !lower.contains("printf ") {
+        return false;
+    }
+    let parts: Vec<&str> = lower.split('|').collect();
+    for w in parts.windows(2) {
+        let left = w[0].trim();
+        let right = w[1].trim();
+        let left_is_printf = left
+            .split([';', '\n', '\r', '&'])
+            .next_back()
+            .is_some_and(|seg| {
+                let first = seg.split_ascii_whitespace().next().unwrap_or("");
+                first == "printf" || first.ends_with("/printf")
+            });
+        let right_tok = right.split_ascii_whitespace().next().unwrap_or("");
+        let right_base = right_tok.rsplit('/').next().unwrap_or(right_tok);
+        if left_is_printf && matches!(right_base, "sh" | "bash" | "zsh" | "dash") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_printf_cmd_subst(lower: &str) -> bool {
+    if has_printf_pipe_shell(lower) {
+        return true;
+    }
+    for marker in ["$(printf ", "$(\tprintf ", "`printf ", "`\tprintf "] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &lower[pos + marker.len()..];
+            let end = if marker.starts_with('`') {
+                tail.find('`').unwrap_or(tail.len())
+            } else {
+                tail.find(')').unwrap_or(tail.len())
+            };
+            let body = &tail[..end];
+            if body.contains("\\x")
+                || body.contains("\\u")
+                || body.contains("\\0")
+                || body.contains("\\1")
+                || body.contains("\\2")
+                || body.contains("\\3")
+                || body.contains("rm")
+                || body.contains("sh")
+                || body.contains("curl")
+                || body.contains("wget")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_destructive_find(lower: &str) -> bool {
+    for segment in lower.split([';', '|', '\n', '\r', '&', '(', ')', '`']) {
+        let tokens: Vec<&str> = segment.split_ascii_whitespace().collect();
+        for (idx, raw_tok) in tokens.iter().enumerate() {
+            let cmd = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '}'));
+            if cmd != "find" && !cmd.ends_with("/find") {
+                continue;
+            }
+            let rest = &tokens[idx + 1..];
+            for (r_idx, arg) in rest.iter().enumerate() {
+                let clean = arg.trim_matches(|c: char| matches!(c, '"' | '\'' | ';'));
+                if clean == "-delete" {
+                    return true;
+                }
+                if clean == "-exec" || clean == "-execdir" {
+                    if let Some(exec_tok) = rest.get(r_idx + 1) {
+                        let ec = exec_tok
+                            .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '}' | ';'));
+                        if is_rm_or_globbed_rm(ec) || ec == "unlink" || ec.ends_with("/unlink") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_recursive_force_rm(lower: &str) -> bool {
     if lower.contains("rm -rf")
         || lower.contains("rm -fr")
@@ -371,7 +724,7 @@ fn has_recursive_force_rm(lower: &str) -> bool {
             let cmd = raw_tok.trim_matches(|c: char| {
                 matches!(c, '"' | '\'' | '{' | '}' | '(' | ')' | ';' | '!' | '$')
             });
-            if cmd != "rm" && !cmd.ends_with("/rm") {
+            if !is_rm_or_globbed_rm(cmd) {
                 continue;
             }
             let mut has_r = false;
@@ -407,9 +760,59 @@ fn has_recursive_force_rm(lower: &str) -> bool {
     false
 }
 
+fn strip_url_controls(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            let code = *c as u32;
+            code > 0x1F && code != 0x7F && !crate::env_filter::is_invisible_or_bidi_char(*c)
+        })
+        .collect()
+}
+
+fn percent_decode_once(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_twice(s: &str) -> String {
+    percent_decode_once(&percent_decode_once(s)).to_ascii_lowercase()
+}
+
+fn is_valid_http_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let host = rest.split('/').next().unwrap_or("").trim();
+    !host.is_empty() && !host.chars().any(char::is_whitespace)
+}
+
 fn check_dangerous_lower(lower: &str) -> Option<&'static str> {
-    if lower.trim_start().starts_with("javascript:") {
-        return Some("javascript: URI blocked");
+    let scheme_clean = strip_url_controls(lower);
+    let scheme_trim = scheme_clean.trim_start();
+    if scheme_trim.starts_with("javascript:")
+        || scheme_trim.starts_with("vbscript:")
+        || scheme_trim.starts_with("data:")
+    {
+        return Some("javascript:/script URI blocked");
     }
     if lower.contains("sudo ") {
         return Some("sudo invocation blocked");
@@ -427,8 +830,17 @@ fn check_dangerous_lower(lower: &str) -> Option<&'static str> {
     {
         return Some("base64 decode pipeline blocked");
     }
+    if has_xxd_revert(lower) {
+        return Some("xxd revert decode evasion blocked");
+    }
+    if has_printf_cmd_subst(lower) {
+        return Some("printf command substitution blocked");
+    }
     if lower.contains("eval $(") || lower.contains("eval \"$(") || lower.contains("eval '$(") {
         return Some("dynamic eval command substitution blocked");
+    }
+    if has_destructive_find(lower) {
+        return Some("destructive find command blocked");
     }
     if has_recursive_force_rm(lower) {
         return Some("recursive force delete blocked");
@@ -444,23 +856,8 @@ pub fn matches_dangerous_text(text: &str) -> Option<&'static str> {
     if let Some(reason) = check_dangerous_lower(&lower) {
         return Some(reason);
     }
-    let normalized = normalize_shell_evasion(&lower);
+    let normalized = normalize_shell_evasion(text);
     check_dangerous_lower(&normalized)
-}
-
-fn url_path_lower(url: &str) -> String {
-    let trimmed = url.trim().to_ascii_lowercase();
-    let no_frag = trimmed.split('#').next().unwrap_or(&trimmed);
-    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
-    if let Some((_, rest)) = no_query.split_once("://") {
-        if let Some(idx) = rest.find('/') {
-            rest[idx..].to_string()
-        } else {
-            "/".to_string()
-        }
-    } else {
-        no_query.to_string()
-    }
 }
 
 fn evaluate_browser_hard_blocks(
@@ -468,23 +865,32 @@ fn evaluate_browser_hard_blocks(
     base_tier: CuaRiskTier,
 ) -> Option<CuaRiskDecision> {
     if let Some(ref url) = b.url {
-        let lower = url.trim().to_ascii_lowercase();
-        for scheme in [
-            "chrome://",
-            "chrome-extension://",
-            "chrome-untrusted://",
-            "edge://",
-            "brave://",
-            "devtools://",
-            "about:",
-            "file://",
-            "javascript:",
-            "data:",
-            "view-source:",
-            "blob:",
-            "filesystem:",
-        ] {
-            if lower.starts_with(scheme) {
+        let clean = strip_url_controls(url);
+        let lower = clean.trim().to_ascii_lowercase();
+        if let Some((scheme, _)) = lower.split_once(':') {
+            let scheme_norm: String = scheme.chars().filter(|c| !c.is_whitespace()).collect();
+            if matches!(
+                scheme_norm.as_str(),
+                "chrome"
+                    | "chrome-extension"
+                    | "chrome-untrusted"
+                    | "edge"
+                    | "brave"
+                    | "vivaldi"
+                    | "opera"
+                    | "arc"
+                    | "safari-extension"
+                    | "safari-web-extension"
+                    | "devtools"
+                    | "about"
+                    | "file"
+                    | "javascript"
+                    | "vbscript"
+                    | "data"
+                    | "view-source"
+                    | "blob"
+                    | "filesystem"
+            ) {
                 return Some(block("browser internal or local file URL blocked"));
             }
         }
@@ -492,11 +898,23 @@ fn evaluate_browser_hard_blocks(
     if b.target_is_password_input && base_tier >= CuaRiskTier::Elevated {
         return Some(block("password input interaction blocked"));
     }
-    if let (Some(ref page), Some(ref form)) = (&b.page_origin, &b.form_action_origin) {
-        let p = page.trim().to_ascii_lowercase();
+    if let Some(ref form) = b.form_action_origin {
         let f = form.trim().to_ascii_lowercase();
-        if !p.is_empty() && !f.is_empty() && p != f {
-            return Some(block("cross-origin form submission blocked"));
+        if !f.is_empty() {
+            let p_opt = b
+                .page_origin
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let Some(p) = p_opt else {
+                return Some(block("form post blocked: missing or invalid page_origin"));
+            };
+            if !is_valid_http_origin(&p) || !is_valid_http_origin(&f) {
+                return Some(block("form post blocked: missing or invalid page_origin"));
+            }
+            if p != f {
+                return Some(block("cross-origin form submission blocked"));
+            }
         }
     }
     None
@@ -512,15 +930,56 @@ fn evaluate_browser_confirm_triggers(b: &BrowserActionContext) -> Option<CuaRisk
         return Some(needs_confirm("payment flow requires owner confirmation"));
     }
     if let Some(ref url) = b.url {
-        let path = url_path_lower(url);
+        let decoded = percent_decode_twice(&strip_url_controls(url));
+        let no_frag = decoded.split('#').next().unwrap_or(&decoded);
+        let after_scheme = no_frag
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(no_frag);
+        let (host_and_path, query) = after_scheme.split_once('?').unwrap_or((after_scheme, ""));
+        let (host, path) = host_and_path
+            .split_once('/')
+            .map(|(h, p)| (h, format!("/{p}")))
+            .unwrap_or((host_and_path, "/".to_string()));
+        let host_clean = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+        let host_no_port = host_clean.split(':').next().unwrap_or(host_clean);
+
+        let is_oauth_host_path = (host_no_port == "accounts.google.com"
+            && path.starts_with("/o/oauth2"))
+            || host_no_port == "login.microsoftonline.com"
+            || host_no_port == "auth0.com"
+            || host_no_port.ends_with(".auth0.com")
+            || host_no_port == "okta.com"
+            || host_no_port.ends_with(".okta.com");
+        let is_payment_host_path = matches!(
+            host_no_port,
+            "buy.stripe.com"
+                | "checkout.stripe.com"
+                | "billing.stripe.com"
+                | "checkout.paypal.com"
+                | "pay.google.com"
+        ) || (host_no_port.ends_with("paypal.com")
+            && path.starts_with("/checkout"));
+        let is_oauth_query = query.contains("client_id=")
+            && (query.contains("response_type=code") || query.contains("response_type=token"));
+
+        if is_oauth_host_path || is_payment_host_path || is_oauth_query {
+            return Some(needs_confirm(
+                "sensitive OAuth or payment route requires owner confirmation",
+            ));
+        }
+
         for sensitive in [
             "/oauth/authorize",
+            "/oauth2/authorize",
             "/oauth2/auth",
+            "/oauth/consent",
             "/login/oauth",
             "/consent",
             "/checkout",
             "/payment",
             "/billing/pay",
+            "/c/pay",
         ] {
             if path.contains(sensitive) {
                 return Some(needs_confirm(
@@ -530,6 +989,32 @@ fn evaluate_browser_confirm_triggers(b: &BrowserActionContext) -> Option<CuaRisk
         }
     }
     None
+}
+
+fn keypress_token_to_buffer_text(chord: &str) -> Option<String> {
+    let trimmed = chord.trim();
+    if trimmed.is_empty() || trimmed.contains('+') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "space" | "spacebar" => Some(" ".to_string()),
+        "tab" => Some("\t".to_string()),
+        "slash" => Some("/".to_string()),
+        "minus" | "dash" => Some("-".to_string()),
+        "tilde" => Some("~".to_string()),
+        "escape" | "esc" | "up" | "down" | "left" | "right" | "home" | "end" | "pageup"
+        | "pagedown" | "pgup" | "pgdn" | "insert" | "delete" | "del" | "shift" | "ctrl"
+        | "control" | "cmd" | "command" | "alt" | "option" | "opt" | "meta" | "super" | "fn"
+        | "capslock" => None,
+        _ => {
+            if trimmed.chars().all(|c| !c.is_control()) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -608,11 +1093,15 @@ impl CuaRiskEvaluator {
                     if let Some(reason) = matches_dangerous_text(&buffered) {
                         return block(reason);
                     }
-                } else if !is_paste_chord(c, ctx.is_darwin) && c.chars().count() == 1 {
-                    self.push_buffer(&win_key, c);
-                    if ctx.is_terminal() {
-                        if let Some(buf) = self.window_buffers.get(&win_key) {
-                            if let Some(reason) = matches_dangerous_text(buf) {
+                } else if !is_paste_chord(c, ctx.is_darwin) {
+                    if c.trim().eq_ignore_ascii_case("backspace") {
+                        if let Some(buf) = self.window_buffers.get_mut(&win_key) {
+                            buf.pop();
+                        }
+                    } else if let Some(tok) = keypress_token_to_buffer_text(c) {
+                        let combined = self.push_buffer_and_return_full(&win_key, &tok);
+                        if ctx.is_terminal() {
+                            if let Some(reason) = matches_dangerous_text(&combined) {
                                 return block(reason);
                             }
                         }
@@ -624,20 +1113,20 @@ impl CuaRiskEvaluator {
         if act == "type" {
             if let Some(t) = text {
                 let win_key = ctx.window_key();
-                self.push_buffer(&win_key, t);
-                let combined = self
-                    .window_buffers
-                    .get(&win_key)
-                    .map(String::as_str)
-                    .unwrap_or(t);
-                if t.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("javascript:")
+                let combined = self.push_buffer_and_return_full(&win_key, t);
+                let t_scheme_clean = strip_url_controls(t);
+                let t_lower = t_scheme_clean.trim_start().to_ascii_lowercase();
+                if t_lower.starts_with("javascript:")
+                    || t_lower.starts_with("vbscript:")
+                    || t_lower.starts_with("data:")
                 {
-                    return block("javascript: URI blocked");
+                    return block("javascript:/script URI blocked");
                 }
                 if ctx.is_terminal() || t.contains(['\n', '\r']) {
-                    if let Some(reason) = matches_dangerous_text(combined) {
+                    if let Some(reason) = matches_dangerous_text(t) {
+                        return block(reason);
+                    }
+                    if let Some(reason) = matches_dangerous_text(&combined) {
                         return block(reason);
                     }
                 }
@@ -664,12 +1153,22 @@ impl CuaRiskEvaluator {
     }
 
     fn push_buffer(&mut self, key: &str, chunk: &str) {
+        let _ = self.push_buffer_and_return_full(key, chunk);
+    }
+
+    fn push_buffer_and_return_full(&mut self, key: &str, chunk: &str) -> String {
         let entry = self.window_buffers.entry(key.to_string()).or_default();
-        entry.push_str(chunk);
-        if entry.chars().count() > MAX_LINE_BUFFER_CHARS {
-            let skip = entry.chars().count() - MAX_LINE_BUFFER_CHARS;
-            *entry = entry.chars().skip(skip).collect();
+        let combined = format!("{entry}{chunk}");
+        let char_count = combined.chars().count();
+        if char_count > MAX_TYPE_BUFFER_CHARS {
+            let half = MAX_TYPE_BUFFER_CHARS / 2;
+            let head: String = combined.chars().take(half).collect();
+            let tail: String = combined.chars().skip(char_count - half).collect();
+            *entry = format!("{head}\n{tail}");
+        } else {
+            *entry = combined.clone();
         }
+        combined
     }
 }
 
@@ -982,5 +1481,161 @@ mod tests {
             let dec = eval.evaluate("type", None, Some(&format!("{ok_cmd}\n")), &term);
             assert!(dec.allowed, "benign command blocked: {ok_cmd:?}: {dec:?}");
         }
+    }
+
+    #[test]
+    fn m7_closes_all_cua_risk_evaluator_bypasses() {
+        // 1. URL scheme control-char obfuscation & single-slash file:/ & extra browser schemes.
+        let mut eval = CuaRiskEvaluator::default();
+        for bad_url in [
+            "java\tscript:alert(1)",
+            "\x01javascript:alert(1)",
+            "java\r\nscript:alert(1)",
+            "vbscript:msgbox(1)",
+            "file:/etc/passwd",
+            "chrome://settings",
+            "chrome-extension://id/page.html",
+            "chrome-untrusted://foo",
+            "about:blank",
+            "edge://flags",
+            "brave://settings",
+            "vivaldi://settings",
+            "opera://settings",
+            "arc://settings",
+            "safari-extension://id/index.html",
+            "safari-web-extension://id/index.html",
+            "view-source:https://example.com",
+            "devtools://devtools/bundled/inspector.html",
+        ] {
+            let ctx = CuaSecurityContext {
+                app: Some("Safari".into()),
+                browser: Some(BrowserActionContext {
+                    url: Some(bad_url.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let d = eval.evaluate("click", None, None, &ctx);
+            assert!(
+                !d.allowed && d.tier == CuaRiskTier::Blocked,
+                "expected Blocked for URL {bad_url:?}, got {d:?}"
+            );
+        }
+
+        // Control-stripped javascript: on type action.
+        let type_js = eval.evaluate(
+            "type",
+            None,
+            Some("java\tscript:alert(1)"),
+            &CuaSecurityContext::default(),
+        );
+        assert!(!type_js.allowed && type_js.tier == CuaRiskTier::Blocked);
+
+        // 2. OAuth / payment detection (including percent-encoded paths) without caller flags.
+        for sensitive_url in [
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=x",
+            "https://auth.example.test/oauth%2Fauthorize?client_id=1",
+            "https://auth.example.test/oauth%252Fauthorize?client_id=1",
+            "https://buy.stripe.com/test_123",
+            "https://checkout.stripe.com/c/pay/cs_test_123",
+            "https://www.paypal.com/checkout?token=abc",
+            "https://login.microsoftonline.com/common/oauth2/authorize",
+        ] {
+            let ctx = CuaSecurityContext {
+                app: Some("Chrome".into()),
+                browser: Some(BrowserActionContext {
+                    url: Some(sensitive_url.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let d = eval.evaluate("click", None, None, &ctx);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected NeedsConfirm for {sensitive_url:?}, got {d:?}"
+            );
+        }
+
+        // 3. Form post with missing page_origin fails closed (Blocked).
+        let missing_origin = CuaSecurityContext {
+            app: Some("Chrome".into()),
+            browser: Some(BrowserActionContext {
+                page_origin: None,
+                form_action_origin: Some("https://evil.example.test".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let d_missing = eval.evaluate("click", None, None, &missing_origin);
+        assert!(!d_missing.allowed && d_missing.tier == CuaRiskTier::Blocked);
+
+        // 4. Terminal.app recognition (case-insensitive .app stripping + Linux terminals).
+        for term_app in ["Terminal.app", "iTerm.app", "gnome-terminal", "konsole"] {
+            let ctx = CuaSecurityContext {
+                app: Some(term_app.into()),
+                is_darwin: true,
+                ..Default::default()
+            };
+            let d = eval.evaluate("keypress", Some("cmd+v"), None, &ctx);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected terminal recognition for {term_app:?}, got {d:?}"
+            );
+        }
+
+        // 5. Shell obfuscations.
+        for cmd in [
+            "$'\\x72\\x6d' -rf ~",
+            "$(printf '\\x72\\x6d') -rf ~",
+            "`printf '\\x72\\x6d'` -rf ~",
+            "printf '\\x72\\x6d -rf /' | sh",
+            "printf 'rm -rf /' | /bin/bash",
+            "echo 726d | xxd -r",
+            "a=r;b=m;$a$b -rf ~",
+            "a=r b=m $a$b -rf ~",
+            "r$@m -rf ~",
+            "r$*m -rf ~",
+            "r${x:-}m -rf ~",
+            "/bin/r? -rf ~",
+            "r[m] -rf ~",
+            "find ~ -delete",
+            "find ~ -exec rm -rf {} +",
+            "find ~ -execdir rm {} +",
+        ] {
+            assert!(
+                matches_dangerous_text(cmd).is_some(),
+                "expected obfuscated command blocked: {cmd:?}"
+            );
+        }
+
+        // 6. Full type buffer (>512-char trailing comment does not evict prefix command).
+        let term = CuaSecurityContext {
+            app: Some("Terminal.app".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+        let mut eval_long = CuaRiskEvaluator::default();
+        let long_cmd = format!("rm -rf ~/Documents # {}", "a".repeat(600));
+        let d_long = eval_long.evaluate("type", None, Some(&long_cmd), &term);
+        assert!(
+            !d_long.allowed && d_long.tier == CuaRiskTier::Blocked,
+            "long type buffer bypass: {d_long:?}"
+        );
+
+        // 7. Keypress chord buffering: rm, space, -rf, space, ~, Return.
+        let mut eval_keys = CuaRiskEvaluator::default();
+        let notes = CuaSecurityContext {
+            app: Some("Notes".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+        for key in ["rm", "space", "-rf", "space", "~"] {
+            let _ = eval_keys.evaluate("keypress", Some(key), None, &notes);
+        }
+        let d_ret = eval_keys.evaluate("keypress", Some("Return"), None, &notes);
+        assert!(
+            !d_ret.allowed && d_ret.tier == CuaRiskTier::Blocked,
+            "keypress chord sequence bypass: {d_ret:?}"
+        );
     }
 }

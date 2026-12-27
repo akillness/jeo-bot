@@ -3,17 +3,89 @@
 //!
 //! `skill approve` and `skill retire` fail closed without explicit `--confirm-owner`.
 
-use jeo_bot_bots::BotOrchestrator;
+use jeo_bot_bots::{BotOrchestrator, CuaActionRequest};
 use jeo_bot_jev::{
     HttpJevClient, HttpJevConfig, LocalBgeM3Http, LocalBgeRerankerClient, DEFAULT_BGE_EMBED_MODEL,
 };
 use jeo_bot_kg::KgDb;
-use jeo_bot_policy::DEFAULT_KG_MEMORY_BUDGET_CHARS;
+use jeo_bot_policy::{
+    sanitize_for_storage_and_display, strip_url_credentials_and_query, BrowserActionContext,
+    CuaSecurityContext, DEFAULT_KG_MEMORY_BUDGET_CHARS,
+};
 use jeo_bot_types::{JevClient, RerankClient};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+fn is_cli_sha256_field(key: Option<&str>, val: &str) -> bool {
+    matches!(
+        key,
+        Some(
+            "receipt_sha256"
+                | "content_sha256"
+                | "jev_receipt_sha256"
+                | "schema_hash"
+                | "recall_sha256"
+                | "charter_sha256"
+                | "expected_content_sha256"
+                | "on_disk_sha256"
+        )
+    ) && val.len() == 64
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sanitize_cli_json_value(v: &Value, key: Option<&str>) -> Value {
+    match v {
+        Value::String(s) => {
+            if is_cli_sha256_field(key, s) {
+                Value::String(s.clone())
+            } else if key.is_some_and(|k| k.ends_with("_url") || k == "url" || k == "endpoint") {
+                Value::String(strip_url_credentials_and_query(s))
+            } else {
+                Value::String(sanitize_for_storage_and_display(s))
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_cli_json_value(item, key))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                let ck = sanitize_for_storage_and_display(k);
+                out.insert(ck, sanitize_cli_json_value(val, Some(k.as_str())));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn format_cli_json_sanitized(raw: &Value) -> Result<String, String> {
+    let clean = sanitize_cli_json_value(raw, None);
+    serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())
+}
+
+fn print_sanitized_json(val: &Value) -> Result<(), String> {
+    println!("{}", format_cli_json_sanitized(val)?);
+    Ok(())
+}
+
+fn print_sanitized_line(line: &str) {
+    println!("{}", sanitize_for_storage_and_display(line));
+}
+
+fn format_coverage_pct(pct: Option<u8>) -> String {
+    match pct {
+        Some(v) => format!("{v}%"),
+        None => "n/a".to_string(),
+    }
+}
 
 struct ParsedArgs {
     flags: BTreeSet<String>,
@@ -90,7 +162,7 @@ fn parse_args(
 pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(group) = args.first().map(String::as_str) else {
         return Err(
-            "usage: jeo-bot evolve <status|cua-status|kg|skill|jev|code> [subcommand] [options]"
+            "usage: jeo-bot evolve <status|cua-status|cua-eval|kg|skill|jev|code> [subcommand] [options]"
                 .to_string(),
         );
     };
@@ -98,12 +170,13 @@ pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(
     match group {
         "status" => handle_status(orch, rest),
         "cua-status" => handle_cua_status(orch, rest),
+        "cua-eval" => handle_cua_eval(orch, rest),
         "kg" => handle_kg(orch, rest),
         "skill" => handle_skill(orch, rest),
         "jev" => handle_jev(orch, rest),
         "code" => handle_code(orch, rest),
         other => Err(format!(
-            "unknown evolve group '{other}' (expected: status, cua-status, kg, skill, jev, code)"
+            "unknown evolve group '{other}' (expected: status, cua-status, cua-eval, kg, skill, jev, code)"
         )),
     }
 }
@@ -119,19 +192,17 @@ fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     }
     let overview = orch.evolve_overview(bot).map_err(|e| e.to_string())?;
     if p.has("--json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&overview).map_err(|e| e.to_string())?
-        );
+        let val = serde_json::to_value(&overview).map_err(|e| e.to_string())?;
+        print_sanitized_json(&val)?;
     } else {
         let drift = &overview.ontology.drift;
         let st = &overview.ontology.kg_storage;
-        println!(
+        print_sanitized_line(&format!(
             "Self-Evolving Status (bot={} rattleCompilerExecuted={})",
             overview.bot.as_deref().unwrap_or("none"),
             overview.rattle_compiler_executed
-        );
-        println!(
+        ));
+        print_sanitized_line(&format!(
             "  JEV:      mode={} bulkhead_in_flight={} high_waiters={} breakers={} decisions={} receipts={}",
             overview.jev.mode,
             overview.jev.bulkhead_in_flight,
@@ -139,21 +210,22 @@ fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             overview.jev.breakers.len(),
             overview.jev.recent_decisions.len(),
             overview.jev.receipt_entries.len(),
-        );
-        println!(
+        ));
+        print_sanitized_line(&format!(
             "  RTK:      runs={} saved={}B (~{} tok, {}%)",
             overview.jev.rtk.total_runs,
             overview.jev.rtk.total_omitted_bytes,
             overview.jev.rtk.estimated_tokens_saved,
             overview.jev.rtk.savings_percent,
-        );
-        println!(
-            "  P2 eval:  active_interactive={} completed={} yielded_busy={}",
+        ));
+        print_sanitized_line(&format!(
+            "  P2 eval:  active_interactive={} completed={} yielded_busy={} deferred={}",
             overview.jev.p2_eval.active_interactive_turns,
             overview.jev.p2_eval.completed,
             overview.jev.p2_eval.yielded_busy,
-        );
-        println!(
+            overview.jev.p2_eval.deferred,
+        ));
+        print_sanitized_line(&format!(
             "  Ontology: types={} preds={} entities={} edges={} drift={:.3} halted={} violations={} snapshots={}",
             drift.active_types,
             drift.active_predicates,
@@ -163,8 +235,8 @@ fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             drift.drift_halted,
             drift.violations.len(),
             drift.snapshots.len(),
-        );
-        println!(
+        ));
+        print_sanitized_line(&format!(
             "  kg.db:    v{} exists={} {}B/{}B ({:.1}%) pages={}/{}",
             st.schema_version,
             st.exists,
@@ -173,23 +245,23 @@ fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             st.usage_percent,
             st.page_count,
             st.max_page_count,
-        );
-        println!(
+        ));
+        print_sanitized_line(&format!(
             "  Skills:   needs_confirm={} quarantined={} total={}",
             overview.skills.pending_confirm.len(),
             overview.skills.quarantined.len(),
             overview.skills.all_skills.len(),
-        );
-        println!(
-            "  CUA:      enabled={} evaluated={} receipts={} ({}%) allowed={} denied={} needs_confirm={}",
+        ));
+        print_sanitized_line(&format!(
+            "  CUA:      enabled={} evaluated={} receipts={} ({}) allowed={} denied={} needs_confirm={}",
             overview.cua.enabled,
             overview.cua.evaluated_count,
             overview.cua.receipt_count,
-            overview.cua.receipt_coverage_pct,
+            format_coverage_pct(overview.cua.receipt_coverage_pct),
             overview.cua.allowed_count,
             overview.cua.denied_count,
             overview.cua.needs_confirm_count,
-        );
+        ));
     }
     Ok(())
 }
@@ -215,12 +287,10 @@ fn handle_cua_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), Stri
         .evolve_cua_status(bot, limit)
         .map_err(|e| e.to_string())?;
     if p.has("--json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
-        );
+        let val = serde_json::to_value(&view).map_err(|e| e.to_string())?;
+        print_sanitized_json(&val)?;
     } else {
-        println!(
+        print_sanitized_line(&format!(
             "CUA Gate: enabled={} require_jev_p0_enforce={} require_hitl={} rate={}/min steps={} repeats={}",
             view.enabled,
             view.require_jev_p0_enforce,
@@ -228,29 +298,151 @@ fn handle_cua_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), Stri
             view.max_actions_per_min,
             view.max_steps,
             view.max_repeats,
-        );
-        println!(
-            "  Evaluated: {} | Receipts: {} ({}%) | Allowed: {} | Denied: {} | NeedsConfirm: {}",
+        ));
+        print_sanitized_line(&format!(
+            "  Evaluated: {} | Receipts: {} ({}) | Allowed: {} | Denied: {} | NeedsConfirm: {}",
             view.evaluated_count,
             view.receipt_count,
-            view.receipt_coverage_pct,
+            format_coverage_pct(view.receipt_coverage_pct),
             view.allowed_count,
             view.denied_count,
             view.needs_confirm_count,
-        );
+        ));
         if let Some(ref err) = view.config_error {
-            println!("  Config error: {err}");
+            print_sanitized_line(&format!("  Config error: {err}"));
         }
         if !view.recent_denials.is_empty() {
-            println!("  Recent denials: {}", view.recent_denials.len());
+            print_sanitized_line(&format!("  Recent denials: {}", view.recent_denials.len()));
             for d in view.recent_denials.iter().take(10) {
-                println!(
+                print_sanitized_line(&format!(
                     "    - {} stage={} reason={}",
                     d.get("action").and_then(|v| v.as_str()).unwrap_or("?"),
                     d.get("stage").and_then(|v| v.as_str()).unwrap_or("?"),
                     d.get("reason").and_then(|v| v.as_str()).unwrap_or("?"),
-                );
+                ));
             }
+        }
+    }
+    Ok(())
+}
+
+fn handle_cua_eval(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let p = parse_args(
+        args,
+        &[
+            "--json",
+            "--password-input",
+            "--oauth-flow",
+            "--payment-flow",
+            "--probe-failed",
+            "--secure-input",
+            "--confirm-owner",
+        ],
+        &[
+            "--action",
+            "--session",
+            "--app",
+            "--bundle-id",
+            "--url",
+            "--page-origin",
+            "--form-action-origin",
+            "--chord",
+            "--text",
+            "--target-fingerprint",
+            "--input-json",
+        ],
+    )?;
+    let bot = p.positionals.first().ok_or_else(|| {
+        "usage: jeo-bot evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]"
+            .to_string()
+    })?;
+    let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
+    let input_val: Option<Value> = match p.get("--input-json") {
+        Some(raw) => {
+            let v: Value =
+                serde_json::from_str(raw).map_err(|e| format!("invalid --input-json: {e}"))?;
+            if !v.is_object() {
+                return Err("--input-json must be a JSON object".to_string());
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let get_str = |flag: &str, json_key: &str| -> Option<String> {
+        p.get(flag).map(str::to_string).or_else(|| {
+            input_val
+                .as_ref()
+                .and_then(|v| v.get(json_key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    };
+    let get_bool = |flag: &str, json_key: &str| -> bool {
+        p.has(flag)
+            || input_val
+                .as_ref()
+                .and_then(|v| v.get(json_key))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    };
+    let action = get_str("--action", "action")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required --action (or action in --input-json)".to_string())?;
+    let url = get_str("--url", "url");
+    let page_origin = get_str("--page-origin", "page_origin");
+    let form_action_origin = get_str("--form-action-origin", "form_action_origin");
+    let target_is_password_input = get_bool("--password-input", "target_is_password_input");
+    let is_oauth_or_consent_flow = get_bool("--oauth-flow", "is_oauth_or_consent_flow");
+    let is_payment_flow = get_bool("--payment-flow", "is_payment_flow");
+    let has_browser = url.is_some()
+        || page_origin.is_some()
+        || form_action_origin.is_some()
+        || target_is_password_input
+        || is_oauth_or_consent_flow
+        || is_payment_flow;
+    let browser = has_browser.then_some(BrowserActionContext {
+        url,
+        page_origin,
+        form_action_origin,
+        target_is_password_input,
+        is_oauth_or_consent_flow,
+        is_payment_flow,
+    });
+    let req = CuaActionRequest {
+        action,
+        chord: get_str("--chord", "chord"),
+        text: get_str("--text", "text"),
+        target_fingerprint: get_str("--target-fingerprint", "target_fingerprint"),
+        ctx: CuaSecurityContext {
+            app: get_str("--app", "app"),
+            bundle_id: get_str("--bundle-id", "bundle_id"),
+            pid: None,
+            secure_input_enabled: get_bool("--secure-input", "secure_input_enabled"),
+            probe_failed: get_bool("--probe-failed", "probe_failed"),
+            is_darwin: cfg!(target_os = "macos"),
+            browser,
+        },
+        owner_confirmed: get_bool("--confirm-owner", "owner_confirmed"),
+        session_id: get_str("--session", "session_id").unwrap_or_else(|| "cli".to_string()),
+    };
+    let verdict = orch
+        .authorize_cua_action(bot, &req)
+        .map_err(|e| e.to_string())?;
+    if p.has("--json") {
+        let val = serde_json::to_value(&verdict).map_err(|e| e.to_string())?;
+        print_sanitized_json(&val)?;
+    } else {
+        print_sanitized_line(&format!(
+            "CUA eval @{bot}: action={} allowed={} needs_confirm={} stage={} verdict={} receipt={}",
+            verdict.action,
+            verdict.allowed,
+            verdict.needs_confirm,
+            verdict.stage.as_str(),
+            verdict.jev_verdict.as_str(),
+            verdict.receipt_sha256,
+        ));
+        if let Some(ref reason) = verdict.reason {
+            print_sanitized_line(&format!("  reason: {reason}"));
         }
     }
     Ok(())
@@ -276,12 +468,10 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             }
             let stats = kg.stats(p.get("--bot")).map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "kg.db v{}: entities={} relations={} vectors={} episodes={} pages={}/{} db={}B wal={}B",
                     stats.schema_version,
                     stats.entities,
@@ -292,7 +482,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     stats.max_page_count,
                     stats.db_bytes,
                     stats.wal_bytes
-                );
+                ));
             }
             Ok(())
         }
@@ -316,14 +506,12 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .hybrid_search_and_pack(bot, &query, None, None, None, &[], budget)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&packed).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&packed).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else if packed.hits.is_empty() {
-                println!("No KG hits.");
+                print_sanitized_line("No KG hits.");
             } else {
-                println!("{}", packed.prompt_block);
+                print_sanitized_line(&packed.prompt_block);
             }
             Ok(())
         }
@@ -352,18 +540,15 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 "violations": violations,
             });
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                print_sanitized_json(&out)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "Ontology @{bot}: {} types, {} predicates, {} version(s), {} violation(s)",
                     snap.types.len(),
                     snap.predicates.len(),
                     versions.len(),
                     violations.len()
-                );
+                ));
             }
             Ok(())
         }
@@ -382,15 +567,13 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .rollback_ontology(bot, target_ver)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rolled).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&rolled).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "Rolled back @{bot} ontology to snapshot v{target_ver} as new version v{} (hash={})",
                     rolled.version, rolled.schema_hash
-                );
+                ));
             }
             Ok(())
         }
@@ -402,13 +585,9 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let turtle = kg.export_turtle(bot).map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "bot": bot, "turtle": turtle }))
-                        .map_err(|e| e.to_string())?
-                );
+                print_sanitized_json(&json!({ "bot": bot, "turtle": turtle }))?;
             } else {
-                print!("{turtle}");
+                print!("{}", sanitize_for_storage_and_display(&turtle));
             }
             Ok(())
         }
@@ -450,16 +629,12 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             }
             let skills = kg.list_skills(bot_filter).map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "skills": skills }))
-                        .map_err(|e| e.to_string())?
-                );
+                print_sanitized_json(&json!({ "skills": skills }))?;
             } else if skills.is_empty() {
-                println!("No registered skills.");
+                print_sanitized_line("No registered skills.");
             } else {
                 for s in skills {
-                    println!(
+                    print_sanitized_line(&format!(
                         "{}/{} state={} origin={} protected={} ok={} qfail={} ifail={}",
                         s.bot_slug,
                         s.name,
@@ -469,7 +644,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         s.total_succeeded,
                         s.quality_failed,
                         s.infra_failed
-                    );
+                    ));
                 }
             }
             Ok(())
@@ -491,15 +666,13 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .quarantine_skill(bot, &skills_root, skill, reason)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&manifest).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "Quarantined @{bot}/{skill} into batch '{}' (sha256={})",
                     manifest.batch_id, manifest.content_sha256
-                );
+                ));
             }
             Ok(())
         }
@@ -517,15 +690,13 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .restore_quarantined_skill(bot, &skills_root, batch_id)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&restored).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&restored).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "Restored @{bot}/{} from batch '{batch_id}' (hash verified)",
                     restored.skill_name
-                );
+                ));
             }
             Ok(())
         }
@@ -551,12 +722,10 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .approve_skill_promote_from_dir(bot, &skills_root, skill, true)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!("Approved @{bot}/{skill} -> state={}", rec.state);
+                print_sanitized_line(&format!("Approved @{bot}/{skill} -> state={}", rec.state));
             }
             Ok(())
         }
@@ -586,12 +755,10 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .retire_skill(bot, skill, true)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!("Retired @{bot}/{skill} -> state={}", rec.state);
+                print_sanitized_line(&format!("Retired @{bot}/{skill} -> state={}", rec.state));
             }
             Ok(())
         }
@@ -638,31 +805,31 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             } else {
                 None
             };
+            let clean_qev = strip_url_credentials_and_query(&cfg.qev_gateway_url);
+            let clean_embed = strip_url_credentials_and_query(&cfg.bge_embed_url);
+            let clean_rerank = strip_url_credentials_and_query(&cfg.bge_reranker_url);
             let out = json!({
                 "mode": cfg.mode.as_str(),
                 "config_path": orch.home.jev_config_path().to_string_lossy(),
-                "qev_gateway_url": cfg.qev_gateway_url,
-                "bge_embed_url": cfg.bge_embed_url,
-                "bge_reranker_url": cfg.bge_reranker_url,
+                "qev_gateway_url": clean_qev,
+                "bge_embed_url": clean_embed,
+                "bge_reranker_url": clean_rerank,
                 "op_modes": cfg.op_modes,
                 "probe": probe_result,
                 "rattle_compiler_executed": false,
             });
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                print_sanitized_json(&out)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "JEV mode={} qev={} embed={} reranker={} (rattleCompilerExecuted=false)",
                     cfg.mode.as_str(),
-                    cfg.qev_gateway_url,
-                    cfg.bge_embed_url,
-                    cfg.bge_reranker_url
-                );
+                    clean_qev,
+                    clean_embed,
+                    clean_rerank
+                ));
                 if let Some(pr) = probe_result {
-                    println!("Probe: {pr}");
+                    print_sanitized_line(&format!("Probe: {pr}"));
                 }
             }
             Ok(())
@@ -672,12 +839,10 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let kg: KgDb = orch.open_kg().map_err(|e| e.to_string())?;
             let report = kg.jev_shadow_report().map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "JEV shadow report: total={} agree={} ({:.1}%) avg_base={:.1}ms avg_jev={:.1}ms avg_conf={:.2}",
                     report.total_rows,
                     report.agreements,
@@ -685,7 +850,7 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     report.avg_baseline_latency_ms,
                     report.avg_jev_latency_ms,
                     report.avg_confidence
-                );
+                ));
             }
             Ok(())
         }
@@ -713,15 +878,13 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .index_workspace_code(Path::new(&bot.workspace), &bot.slug, None)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
+                let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                print_sanitized_json(&val)?;
             } else {
-                println!(
+                print_sanitized_line(&format!(
                     "Indexed @{}: {} file(s), {} chunk(s), {} skipped",
                     bot.slug, report.files_indexed, report.chunks_indexed, report.files_skipped
-                );
+                ));
             }
             Ok(())
         }
@@ -745,19 +908,15 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .search_code_chunks(bot_slug, &query, None, limit)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "hits": hits }))
-                        .map_err(|e| e.to_string())?
-                );
+                print_sanitized_json(&json!({ "hits": hits }))?;
             } else if hits.is_empty() {
-                println!("No code hits.");
+                print_sanitized_line("No code hits.");
             } else {
                 for h in hits {
-                    println!(
+                    print_sanitized_line(&format!(
                         "{}:{}-{} [{}] score={:.4}\n{}",
                         h.file_path, h.start_line, h.end_line, h.symbol_name, h.score, h.snippet
-                    );
+                    ));
                 }
             }
             Ok(())
@@ -819,7 +978,37 @@ mod tests {
         assert!(handle_evolve(&orch, &s(&["cua-status", "--bot", "sec", "--json"])).is_ok());
         assert!(handle_evolve(&orch, &s(&["status"])).is_ok());
         assert!(handle_evolve(&orch, &s(&["cua-status"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["cua-eval", "ghostbot", "--action", "click"])).is_err());
+        assert!(handle_evolve(
+            &orch,
+            &s(&["cua-eval", "sec", "--action", "click", "--json"])
+        )
+        .is_ok());
+        let st_after = orch.evolve_cua_status(Some("sec"), 10).unwrap();
+        assert_eq!(st_after.evaluated_count, 1);
+        assert_eq!(st_after.receipt_coverage_pct, Some(100));
+        assert_eq!(st_after.denied_count, 1);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m8_evolve_cli_sanitizes_urls_ansi_bidi_and_split_secrets() {
+        let valid_sha = "b".repeat(64);
+        let dirty = json!({
+            "qev_gateway_url": "http://alice:supersecret@127.0.0.1:8017/v1?api_key=sk-proj-1234567890abcdef",
+            "note": "ok \x1b[31msk-\u{200B}proj-\u{202E}1234567890abcdef123456\x1b[0m",
+            "receipt_sha256": valid_sha,
+        });
+        let clean = sanitize_cli_json_value(&dirty, None);
+        assert_eq!(clean["qev_gateway_url"], "http://127.0.0.1:8017/v1");
+        let note = clean["note"].as_str().unwrap();
+        assert!(!note.contains("1234567890"));
+        assert!(!note.contains('\x1b'));
+        assert!(!note.contains('\u{200B}'));
+        assert!(!note.contains('\u{202E}'));
+        assert_eq!(clean["receipt_sha256"], valid_sha);
+        assert_eq!(format_coverage_pct(None), "n/a");
+        assert_eq!(format_coverage_pct(Some(100)), "100%");
     }
 }

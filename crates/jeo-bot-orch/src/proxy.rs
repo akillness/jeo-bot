@@ -444,7 +444,21 @@ fn execute_proxy_target(
         .map(|m| m.content.clone())
         .unwrap_or_default();
 
-    let router = build_router(home, runtime);
+    let orch = BotOrchestrator::new(home.clone());
+    let _turn_guard = orch.enter_interactive_turn_guard();
+    let mut router = build_router(home, runtime);
+    let jev_cfg_opt = orch.load_jev_config().ok();
+    let attached_jev = jev_cfg_opt.as_ref().and_then(|cfg| {
+        match cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel) {
+            jeo_bot_types::JevRuntimeMode::Advisory | jeo_bot_types::JevRuntimeMode::Enforce => {
+                orch.shared_jev_router(cfg)
+            }
+            jeo_bot_types::JevRuntimeMode::Off | jeo_bot_types::JevRuntimeMode::Shadow => None,
+        }
+    });
+    if let Some(ref jev) = attached_jev {
+        router = router.with_jev_router(std::sync::Arc::clone(jev));
+    }
     let resp = match target {
         ProxyTarget::Router(profile) => {
             let req = ChatRequest {
@@ -466,7 +480,14 @@ fn execute_proxy_target(
                 thinking,
                 progress_tx: None,
             };
-            let (r, _decision) = router.complete(&req).map_err(|e| {
+            let res = router.complete(&req);
+            if let Some(ref jev) = attached_jev {
+                orch.record_router_snapshot(jev);
+            }
+            if let Some(ref advice) = router.take_last_jev_route_advice() {
+                orch.record_jev_route_advice_audit(Some("proxy"), advice);
+            }
+            let (r, _decision) = res.map_err(|e| {
                 (
                     502,
                     "Bad Gateway",
@@ -568,14 +589,25 @@ fn execute_proxy_target(
                 messages: Some(messages),
                 max_tokens,
                 temperature,
-                router_profile: Some(RouterProfile::Default),
+                router_profile: if use_router {
+                    None
+                } else {
+                    Some(RouterProfile::Default)
+                },
                 thinking: thinking
                     .or(bot.thinking)
                     .or_else(|| router_cfg.map(|c| c.default_thinking)),
                 progress_tx: None,
             };
             if use_router {
-                router.complete(&req).map(|(r, _)| r).map_err(|e| {
+                let res = router.complete(&req);
+                if let Some(ref jev) = attached_jev {
+                    orch.record_router_snapshot(jev);
+                }
+                if let Some(ref advice) = router.take_last_jev_route_advice() {
+                    orch.record_jev_route_advice_audit(Some(&bot.slug), advice);
+                }
+                res.map(|(r, _)| r).map_err(|e| {
                     (
                         502,
                         "Bad Gateway",

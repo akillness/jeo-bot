@@ -1268,7 +1268,43 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
     assert.equal(cuaRes.status, 0, cuaRes.stderr);
     const cua = JSON.parse(cuaRes.stdout);
     assert.equal(cua.enabled, false);
-    assert.equal(cua.receipt_coverage_pct, 100);
+    assert.equal(cua.evaluated_count, 0);
+    assert.equal(cua.receipt_coverage_pct, null);
+
+    // M1: live-wired `evolve cua-eval` defaults to deny (`stage === "opt_in"`) with 64-hex Receipt v2
+    const evalRes = runCli(["evolve", "cua-eval", "sec", "--action", "click", "--json"], env);
+    assert.equal(evalRes.status, 0, evalRes.stderr);
+    const evalJson = JSON.parse(evalRes.stdout);
+    assert.equal(evalJson.allowed, false);
+    assert.equal(evalJson.stage, "opt_in");
+    assert.match(evalJson.receipt_sha256, /^[0-9a-f]{64}$/);
+    const cuaAfter = JSON.parse(runCli(["evolve", "cua-status", "--bot", "sec", "--json"], env).stdout);
+    assert.equal(cuaAfter.evaluated_count, 1);
+    assert.equal(cuaAfter.receipt_coverage_pct, 100);
+
+    // M8: URL credentials and query parameters stripped from `evolve status` and `evolve jev status`
+    const jevCfgPath = path.join(env.JEO_BOT_HOME, "jev.json");
+    fs.writeFileSync(
+      jevCfgPath,
+      JSON.stringify({
+        mode: "off",
+        qev_gateway_url:
+          "http://user:secretpass@127.0.0.1:8017/v1?token=sk-proj-1234567890abcdef1234567890abcdef",
+      }),
+    );
+    const stDirtyRes = runCli(["evolve", "status", "--bot", "sec", "--json"], env);
+    assert.equal(stDirtyRes.status, 0, stDirtyRes.stderr);
+    assert.ok(!stDirtyRes.stdout.includes("secretpass"), stDirtyRes.stdout);
+    assert.ok(!stDirtyRes.stdout.includes("sk-proj-"), stDirtyRes.stdout);
+    const stDirty = JSON.parse(stDirtyRes.stdout);
+    assert.equal(stDirty.jev.qev_gateway_url, "http://127.0.0.1:8017/v1");
+
+    const jevDirtyRes = runCli(["evolve", "jev", "status", "--json"], env);
+    assert.equal(jevDirtyRes.status, 0, jevDirtyRes.stderr);
+    assert.ok(!jevDirtyRes.stdout.includes("secretpass"), jevDirtyRes.stdout);
+    assert.ok(!jevDirtyRes.stdout.includes("sk-proj-"), jevDirtyRes.stdout);
+    const jevDirty = JSON.parse(jevDirtyRes.stdout);
+    assert.equal(jevDirty.qev_gateway_url, "http://127.0.0.1:8017/v1");
 
     // R4-L1 + R4-L3: Hangul left boundary + additional count without plaintext echo
     const add1 = JSON.parse(runCli(["memory", "add", "sec", "GIRAFFE77", "--json"], env).stdout);
@@ -1293,7 +1329,7 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
     assert.ok(!left.includes("비번GIRAFFE77"));
     assert.ok(!left.includes("암호는GIRAFFE77입니다"));
 
-    // R4-L5: README.md and README.ko.md reflect 11 crates, kg.db v1, and all 6 Rattle spec crates
+    // R4-L5 & L7: README and EVALUATION docs reflect 11 crates, kg.db v1, and all 6 Rattle spec crates
     for (const file of ["README.md", "README.ko.md"]) {
       const content = fs.readFileSync(path.join(root, file), "utf8");
       assert.ok(!content.includes("9-Crate"), `${file} still mentions 9-Crate`);
@@ -1304,6 +1340,10 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
       assert.ok(content.includes("140"), `${file} missing 140 parity count`);
       assert.ok(content.includes("36"), `${file} missing 36 transitions count`);
     }
+    const evalEn = fs.readFileSync(path.join(root, "docs/EVALUATION.md"), "utf8");
+    const evalKo = fs.readFileSync(path.join(root, "docs/EVALUATION.ko.md"), "utf8");
+    assert.ok(!evalEn.includes("all 9 crates"), "docs/EVALUATION.md still mentions all 9 crates");
+    assert.ok(!evalKo.includes("9개 전체 크레이트"), "docs/EVALUATION.ko.md still mentions 9개 전체 크레이트");
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

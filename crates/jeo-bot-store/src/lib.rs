@@ -229,6 +229,73 @@ impl BotHome {
         self.root.join("router.json")
     }
 
+    pub fn active_turns_dir(&self) -> PathBuf {
+        self.root.join("runtime").join("active-turns")
+    }
+
+    /// Create a lightweight cross-process active-turn lockfile under
+    /// `$JEO_BOT_HOME/runtime/active-turns/` (zero SQLite schema bump).
+    pub fn enter_cross_process_turn(&self) -> Option<CrossProcessTurnGuard> {
+        static NEXT_TURN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = self.active_turns_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let pid = std::process::id();
+        let seq = NEXT_TURN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let path = dir.join(format!("turn-{pid}-{seq}.lock"));
+        let payload = format!("{pid}\n{now_ms}\n");
+        if fs::write(&path, payload).is_err() {
+            return None;
+        }
+        Some(CrossProcessTurnGuard { path })
+    }
+
+    /// Count live cross-process active turns, reaping dead-PID or stale (>15 min) lockfiles.
+    pub fn count_active_cross_process_turns(&self) -> usize {
+        const STALE_TURN_MS: u64 = 15 * 60 * 1000;
+        let dir = self.active_turns_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return 0;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut live = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("turn-") || !name.ends_with(".lock") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let mut lines = content.lines();
+            let pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
+            let ts_ms = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+            match (pid, ts_ms) {
+                (Some(p), Some(ts))
+                    if is_pid_alive(p) && now_ms.saturating_sub(ts) <= STALE_TURN_MS =>
+                {
+                    live += 1;
+                }
+                _ => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        live
+    }
+
     pub fn load_router_config(&self) -> Result<Option<RouterConfig>, StoreError> {
         let path = self.router_config_path();
         let meta = match fs::symlink_metadata(&path) {
@@ -3800,20 +3867,32 @@ impl StateDb {
         detail: serde_json::Value,
     ) -> Result<AuditEvent, StoreError> {
         let ts = now_iso();
-        let detail_json = serde_json::to_string(&detail)?;
+        let clean_cat = jeo_bot_policy::strip_ansi_bidi_and_controls(category);
+        let clean_act = jeo_bot_policy::strip_ansi_bidi_and_controls(action);
+        let clean_bot = bot_slug.map(jeo_bot_policy::strip_ansi_bidi_and_controls);
+        let clean_room = room_id.map(jeo_bot_policy::strip_ansi_bidi_and_controls);
+        let clean_detail = sanitize_audit_json_value(&detail, None);
+        let detail_json = serde_json::to_string(&clean_detail)?;
         self.conn.execute(
             "INSERT INTO bot_audit_events(category, action, bot_slug, room_id, detail_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![category, action, bot_slug, room_id, detail_json, ts],
+            params![
+                clean_cat,
+                clean_act,
+                clean_bot.as_deref(),
+                clean_room.as_deref(),
+                detail_json,
+                ts
+            ],
         )?;
         let id = self.conn.last_insert_rowid() as u64;
         Ok(AuditEvent {
             id,
-            category: category.to_string(),
-            action: action.to_string(),
-            bot_slug: bot_slug.map(str::to_string),
-            room_id: room_id.map(str::to_string),
-            detail,
+            category: clean_cat,
+            action: clean_act,
+            bot_slug: clean_bot,
+            room_id: clean_room,
+            detail: clean_detail,
             created_at: ts,
         })
     }
@@ -6025,6 +6104,64 @@ fn in_mem_lease_epochs(
     EPOCHS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+fn is_audit_sha256_field(key: Option<&str>, val: &str) -> bool {
+    matches!(
+        key,
+        Some(
+            "receipt_sha256"
+                | "content_sha256"
+                | "jev_receipt_sha256"
+                | "schema_hash"
+                | "recall_sha256"
+                | "charter_sha256"
+                | "expected_content_sha256"
+                | "on_disk_sha256"
+        )
+    ) && val.len() == 64
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sanitize_audit_json_value(v: &serde_json::Value, key: Option<&str>) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            if is_audit_sha256_field(key, s) {
+                serde_json::Value::String(s.clone())
+            } else if key.is_some_and(|k| k.ends_with("_url") || k == "url" || k == "endpoint") {
+                serde_json::Value::String(jeo_bot_policy::strip_url_credentials_and_query(s))
+            } else {
+                serde_json::Value::String(jeo_bot_policy::sanitize_for_storage_and_display(s))
+            }
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_audit_json_value(item, key))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                let ck = jeo_bot_policy::sanitize_for_storage_and_display(k);
+                out.insert(ck, sanitize_audit_json_value(val, Some(k.as_str())));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub struct CrossProcessTurnGuard {
+    path: PathBuf,
+}
+
+impl Drop for CrossProcessTurnGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -7505,7 +7642,7 @@ mod tests {
         assert_eq!(claimed.id, task.id);
         assert_eq!(claimed.state, TaskState::Running);
         let lease_key = format!("task-run:{}", task.id);
-        assert!(StateDb::is_lease_held_in_proc(&lease_key));
+        assert!(db.is_lease_held_in_proc_for_db(&lease_key));
 
         // Both same-PID and other-PID startup recovery must skip the freshly claimed task.
         let rec_self = db.recover_stale_running_tasks(4242, 120).unwrap();
@@ -7514,7 +7651,7 @@ mod tests {
         assert!(rec_other.is_empty());
 
         db.release_lease(&lease_key).unwrap();
-        assert!(!StateDb::is_lease_held_in_proc(&lease_key));
+        assert!(!db.is_lease_held_in_proc_for_db(&lease_key));
     }
 
     #[test]
@@ -8443,5 +8580,60 @@ mod tests {
         assert_eq!(slug, "sec");
         assert_eq!(count, 3);
         assert_eq!(db.count_memories("sec").unwrap().0, 1);
+    }
+
+    #[test]
+    fn m8_append_audit_event_strips_controls_before_redacting_and_preserves_sha256() {
+        let db = StateDb::open_in_memory().unwrap();
+        let valid_sha = "a".repeat(64);
+        let obfuscated = "Bearer \x1b[31msk-\u{200B}proj-\u{202E}1234567890\u{FEFF}abcdef123456\x1b[0m\u{200C}\u{200D}";
+        let ev = db
+            .append_audit_event(
+                "jev_\x1b[31mreceipt\x1b[0m",
+                "decide\u{200B}-action",
+                Some("sec\u{202E}"),
+                None,
+                serde_json::json!({
+                    "reason": obfuscated,
+                    "receipt_sha256": valid_sha,
+                    "qev_gateway_url": "http://admin:pw123@127.0.0.1:8017/v1?token=secret",
+                }),
+            )
+            .unwrap();
+        assert_eq!(ev.category, "jev_receipt");
+        assert_eq!(ev.action, "decide-action");
+        assert_eq!(ev.bot_slug.as_deref(), Some("sec"));
+        let stored_reason = ev.detail.get("reason").and_then(|v| v.as_str()).unwrap();
+        assert!(!stored_reason.contains("1234567890"));
+        assert!(!stored_reason.contains('\x1b'));
+        assert!(!stored_reason.contains('\u{200B}'));
+        assert!(!stored_reason.contains('\u{202E}'));
+        assert!(!stored_reason.contains('\u{FEFF}'));
+        assert_eq!(
+            ev.detail.get("receipt_sha256").and_then(|v| v.as_str()),
+            Some(valid_sha.as_str())
+        );
+        assert_eq!(
+            ev.detail.get("qev_gateway_url").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:8017/v1")
+        );
+    }
+
+    #[test]
+    fn m9_cross_process_turn_lockfile_counts_live_and_reaps_dead_pid() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-xproc-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.clone());
+        assert_eq!(home.count_active_cross_process_turns(), 0);
+        {
+            let _g1 = home.enter_cross_process_turn().expect("create lockfile");
+            assert_eq!(home.count_active_cross_process_turns(), 1);
+            // Plant a dead-PID lockfile and ensure it gets reaped without counting.
+            let stale_path = home.active_turns_dir().join("turn-999999-1.lock");
+            fs::write(&stale_path, "999999\n1000\n").unwrap();
+            assert_eq!(home.count_active_cross_process_turns(), 1);
+            assert!(!stale_path.exists());
+        }
+        assert_eq!(home.count_active_cross_process_turns(), 0);
+        let _ = fs::remove_dir_all(&base);
     }
 }

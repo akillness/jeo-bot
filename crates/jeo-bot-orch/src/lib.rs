@@ -1428,6 +1428,7 @@ fn handle_connection(
             let bot = parsed["bot"].as_str().unwrap_or("");
             let prompt = parsed["prompt"].as_str().unwrap_or("");
             let dry_run = parsed["dry_run"].as_bool().unwrap_or(true);
+            let _turn_guard = orch.enter_interactive_turn_guard();
             match orch.ask(
                 bot,
                 prompt,
@@ -1465,6 +1466,7 @@ fn handle_connection(
             };
             let id = parsed.get("id").cloned().unwrap_or(Value::Null);
             let rpc_method = parsed["method"].as_str().unwrap_or("");
+            let params_val = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
             let result = match rpc_method {
                 "health" => Ok(json!({ "status": "ok" })),
                 "bots.list" => orch
@@ -1477,6 +1479,82 @@ fn handle_connection(
                     .map_err(|e| e.to_string()),
                 "policy.verify" => Ok(json!(run_policy_verification())),
                 "orch.status" => Ok(json!(orch_status(home, None))),
+                "cua.evaluate" => (|| -> Result<Value, String> {
+                    let bot = params_val
+                        .get("bot")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "missing required params.bot".to_string())?;
+                    let action = params_val
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "missing required params.action".to_string())?;
+                    let opt_str = |k: &str| -> Option<String> {
+                        params_val
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    };
+                    let has_browser = params_val.get("url").is_some()
+                        || params_val.get("page_origin").is_some()
+                        || params_val.get("form_action_origin").is_some()
+                        || params_val.get("target_is_password_input").is_some()
+                        || params_val.get("is_oauth_or_consent_flow").is_some()
+                        || params_val.get("is_payment_flow").is_some();
+                    let browser = has_browser.then(|| jeo_bot_policy::BrowserActionContext {
+                        url: opt_str("url"),
+                        page_origin: opt_str("page_origin"),
+                        form_action_origin: opt_str("form_action_origin"),
+                        target_is_password_input: params_val
+                            .get("target_is_password_input")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        is_oauth_or_consent_flow: params_val
+                            .get("is_oauth_or_consent_flow")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        is_payment_flow: params_val
+                            .get("is_payment_flow")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                    let req = jeo_bot_bots::CuaActionRequest {
+                        action: action.to_string(),
+                        chord: opt_str("chord"),
+                        text: opt_str("text"),
+                        target_fingerprint: opt_str("target_fingerprint"),
+                        ctx: jeo_bot_policy::CuaSecurityContext {
+                            app: opt_str("app"),
+                            bundle_id: opt_str("bundle_id"),
+                            pid: params_val
+                                .get("pid")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as u32),
+                            secure_input_enabled: params_val
+                                .get("secure_input_enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            probe_failed: params_val
+                                .get("probe_failed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            is_darwin: cfg!(target_os = "macos"),
+                            browser,
+                        },
+                        owner_confirmed: params_val
+                            .get("owner_confirmed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        session_id: opt_str("session_id").unwrap_or_else(|| "rpc".to_string()),
+                    };
+                    let verdict = orch
+                        .authorize_cua_action(bot, &req)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(verdict).map_err(|e| e.to_string())
+                })(),
                 other => Err(format!("unknown rpc method '{other}'")),
             };
             match result {

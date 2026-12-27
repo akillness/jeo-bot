@@ -60,7 +60,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
 | `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |
 | `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
-| `GET /api/ui/evolve/cua` | 옵트인 CUA 게이트 상태(기본 `enabled = false`), `Receipt v2` 커버리지 %, 최근 영수증 및 거부 로그 조회. `?bot=<slug>&limit=<n>` 선택 지원. |
+| `GET /api/ui/evolve/cua` | 옵트인 CUA 게이트 상태(기본 `enabled = false`), `Receipt v2` 커버리지(`evaluated_count = 0`일 때 `null`), 최근 영수증 및 거부 로그 조회. `?bot=<slug>&limit=<n>` 선택 지원. |
 | `POST /api/ui/evolve/ontology/rollback` | CSRF 보호 원자적 온톨로지 스냅샷 롤백(`{bot?, version}`, `version > 0`; `GET`은 `405`). SSE `evolve_update` 발행. |
 | `POST /api/ui/evolve/skills/decision` | CSRF 보호 스킬 HITL 결정(`approve\|reject\|defer`). `owner_confirmed: true` 및 `expected_content_sha256` 필수, `jeo-bot-policy::skill_lifecycle_fsm` 및 `jeo-bot-kg` 경유. SSE `evolve_update` 발행. |
 | `POST /api/ui/evolve/skills/restore` | CSRF 보호 `.quarantine/` 복원(`owner_confirmed: true` 및 `expected_content_sha256` 필수). SSE `evolve_update` 발행. |
@@ -69,9 +69,10 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ## SSE 실시간 스트림
 
-`GET /api/ui/events`는 브라우저의 지수 백오프 자동 재연결과 함께 실시간 서버 전송 이벤트를 제공합니다.
+`GET /api/ui/events`(선택적 `?bot=<slug>` 검증 쿼리로 `snapshot.evolve`와 `evolve_update`를 선택된 봇으로 스코핑; 잘못된 슬러그는 `400`, 미존재 봇은 `404`)는 브라우저의 지수 백오프 자동 재연결과 함께 실시간 서버 전송 이벤트를 제공합니다.
 
-- 이벤트 종류: `snapshot`(`evolve` 포함), `task_update`, `needs_confirm`, `bot_update`, `evolve_update`, `ping`.
+- 이벤트 종류: `snapshot`(`evolve` 포함), `task_update`, `needs_confirm`, `bot_update`, `evolve_update`(`bot` 포함), `ping`.
+- SPA에서 봇을 전환하면 기존 `EventSource`를 닫고 `/api/ui/events?bot=<slug>`로 재연결하며, `payload.bot !== state.selectedBot`인 `evolve_update`는 무시합니다.
 - 짧은 SQLite WAL 읽기만 수행하며(`state.db`/`kg.db` 핸들을 프레임 전송·대기 전에 즉시 해제) 스트리밍 중 락을 유지하지 않습니다.
 - `evolve_update`를 포함한 모든 프레임 전송 전에 세션 유효성을 재확인하여 로그아웃 시 열린 쿠키 SSE 스트림이 즉시 종료됩니다.
 - 논블로킹 연결 해제 감지로 닫힌 탭의 `MAX_SSE_CONNS` 슬롯을 즉시 반환합니다.
@@ -79,10 +80,10 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 ## 자가 진화 탭 (한/영, 다크/라이트)
 
 내장 `자가 진화` 탭은 `textContent` 전용 4개 카드로 한/영 및 다크/라이트 테마를 지원합니다.
-1. **스킬 HITL 승인**: 명시적 `owner_confirmed` 체크박스, `content_sha256` 및 디스크 해시 불일치 경고, 린트 결과, 평가 지표(`d3_preserved_bps`, `rubric_bps`, `comparative_delta_bps`, `jev_receipt_sha256`), 격리 유예 일수, 승인/거절/보류 버튼 및 `.quarantine/` 복원 카드.
+1. **스킬 HITL 승인**: 명시적 `owner_confirmed` 체크박스(`decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` 키로 해시 변경 시 체크 자동 해제), `content_sha256` 및 디스크 해시 불일치 경고, 린트 결과, 평가 지표(`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), 격리 유예 일수, 승인/거절/보류 버튼 및 `.quarantine/` 복원 카드.
 2. **온톨로지 드리프트 & 스냅샷**: `drift_halted` 경고 배너, 개수 요약, `kg.db` `256 MiB`(`max_page_count = 65536`) 사용률 바, 위반 내역 및 CSRF POST 롤백 버튼.
-3. **JEV 라우팅 추적 & RTK**: 런타임 모드, 벌크헤드/서킷 브레이커 상태, 유휴 P2 평가 카운터, RTK 바이트/토큰 절감 요약, 최근 결정 및 `Receipt v2` 기록.
-4. **브라우저 / CUA 게이트**: 기본 비활성 옵트인 상태, `Receipt v2` 커버리지 %, 허용/거부/`needs_confirm` 수, 최근 거부 기록.
+3. **JEV 라우팅 추적 & RTK**: 런타임 모드, 벌크헤드 및 백엔드별 서킷 브레이커 상태(`closed`/`open`/`half_open` + 실패 횟수), 유휴 P2 평가 카운터(`ok`, `yield`, `def`), RTK 바이트/토큰 절감 요약, 최근 결정(`op`, `lane`, `backend`, `verdict`) 및 `Receipt v2` 기록.
+4. **브라우저 / CUA 게이트**: 기본 비활성 옵트인 상태(`jeo-bot evolve cua-eval` 및 `/rpc` `cua.evaluate` 정책 게이트 연결; 외부 OS GUI 드라이버는 미포함), 정직한 `Receipt v2` 커버리지(평가 0건 시 `0/0 (n/a)`), 허용/거부/`needs_confirm` 수, 최근 거부 기록.
 
 ## `jeo-bot tui` 및 `state.db` v5 실시간 동기화
 

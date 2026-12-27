@@ -193,6 +193,8 @@
       evolveLintFindings: "Lint",
       evolveGrace: "Grace",
       evolveEval: "Eval",
+      evolveEvalPass: "PASS",
+      evolveEvalFail: "FAIL",
       evolveHashMismatch: "ON-DISK HASH MISMATCH",
       evolveToastSkillDone: "Skill decision applied: ",
       evolveToastRestored: "Quarantined skill restored: ",
@@ -372,6 +374,8 @@
       evolveLintFindings: "린트",
       evolveGrace: "유예",
       evolveEval: "평가",
+      evolveEvalPass: "통과",
+      evolveEvalFail: "실패",
       evolveHashMismatch: "디스크 해시 불일치",
       evolveToastSkillDone: "스킬 결정 완료: ",
       evolveToastRestored: "격리 스킬 복원 완료: ",
@@ -1017,7 +1021,9 @@
       state.csrfToken = payload.csrf_token;
     }
     if (payload.evolve && typeof payload.evolve === "object") {
-      state.evolve = payload.evolve;
+      if (!state.selectedBot || !payload.evolve.bot || payload.evolve.bot === state.selectedBot) {
+        state.evolve = payload.evolve;
+      }
     }
     if (typeof payload.latest_event_id === "number" && payload.latest_event_id > state.latestEventId) {
       state.latestEventId = payload.latest_event_id;
@@ -1867,11 +1873,20 @@
           const rec = cardData.record || {};
           const insp = cardData.inspection || {};
           const evalRun = cardData.eval || null;
-          const checkKey = "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name);
+          const checkPrefix = "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name) + ":";
+          const checkKey = checkPrefix + safeStr(rec.content_sha256);
+          state.evolveOwnerChecks.forEach(function (_v, k) {
+            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) {
+              state.evolveOwnerChecks.delete(k);
+            }
+          });
           const item = el("div", "evolve-item is-confirm");
           const top = el("div", "evolve-item-row");
           top.appendChild(el("strong", "", safeStr(rec.name)));
           top.appendChild(el("span", "meta-pill", safeStr(rec.confirm_intent || "needs_confirm")));
+          if (evalRun && typeof evalRun.passed === "boolean") {
+            top.appendChild(el("span", "badge " + (evalRun.passed ? "badge-live" : "badge-confirm"), evalRun.passed ? t("evolveEvalPass") : t("evolveEvalFail")));
+          }
           item.appendChild(top);
 
           item.appendChild(el("div", "evolve-hash", "sha256: " + safeStr(rec.content_sha256)));
@@ -1885,8 +1900,8 @@
           ];
           if (evalRun) {
             metaLine.push(
-              t("evolveEval") + ": D3=" + Number(evalRun.d3_preserved_bps || 0) + "bps rubric=" +
-              Number(evalRun.rubric_bps || 0) + "bps delta=" + Number(evalRun.comparative_delta_bps || 0) + "bps"
+              t("evolveEval") + ": D3=" + Number(evalRun.d3_stage2_preserved_bps || 0) + "bps rubric=" +
+              Number(evalRun.rubric_score_bps || 0) + "bps delta=" + Number(evalRun.comparative_delta_bps || 0) + "bps"
             );
           }
           item.appendChild(el("div", "task-card-title", metaLine.join(" · ")));
@@ -1927,7 +1942,13 @@
           const q = quarantined[i];
           const rec = q.record || {};
           const batchId = safeStr(rec.quarantine_batch_id);
-          const checkKey = "restore:" + safeStr(rec.bot_slug) + ":" + batchId;
+          const checkPrefix = "restore:" + safeStr(rec.bot_slug) + ":" + batchId + ":";
+          const checkKey = checkPrefix + safeStr(rec.content_sha256);
+          state.evolveOwnerChecks.forEach(function (_v, k) {
+            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) {
+              state.evolveOwnerChecks.delete(k);
+            }
+          });
           const item = el("div", "evolve-item");
           const top = el("div", "evolve-item-row");
           top.appendChild(el("strong", "", safeStr(rec.name)));
@@ -2020,9 +2041,13 @@
     const jevGrid = el("div", "evolve-kv-grid");
     addEvolveKv(jevGrid, t("evolveMode"), jev.mode || "off");
     addEvolveKv(jevGrid, t("evolveBulkhead"), (jev.bulkhead_in_flight ? "busy" : "idle") + " (q=" + Number(jev.bulkhead_high_waiters || 0) + ")");
-    addEvolveKv(jevGrid, t("evolveBreakers"), Array.isArray(jev.breakers) ? jev.breakers.length : 0);
+    const breakers = Array.isArray(jev.breakers) ? jev.breakers : [];
+    const breakerSummary = breakers.length === 0 ? "0" : breakers.map(function (b) {
+      return safeStr(b.backend) + ":" + safeStr(b.state || "closed") + "(" + Number(b.consecutive_failures || 0) + ")";
+    }).join(", ");
+    addEvolveKv(jevGrid, t("evolveBreakers"), breakerSummary);
     addEvolveKv(jevGrid, t("evolveRtkSaved"), formatBytes(rtk.total_omitted_bytes) + " (~" + Number(rtk.estimated_tokens_saved || 0) + "t)");
-    addEvolveKv(jevGrid, t("evolveP2Eval"), "ok=" + Number(p2.completed || 0) + " yield=" + Number(p2.yielded_busy || 0));
+    addEvolveKv(jevGrid, t("evolveP2Eval"), "ok=" + Number(p2.completed || 0) + " yield=" + Number(p2.yielded_busy || 0) + " def=" + Number(p2.deferred || 0));
     dom.evolveJevBody.appendChild(jevGrid);
 
     const decisions = Array.isArray(jev.recent_decisions) ? jev.recent_decisions : [];
@@ -2034,7 +2059,7 @@
       for (let i = 0; i < Math.min(decisions.length, 10); i += 1) {
         const d = decisions[i];
         const row = el("div", "evolve-item");
-        row.appendChild(el("div", "evolve-item-row", safeStr(d.task_class || "turn") + " → " + safeStr(d.backend || "fallback") + " (" + Number(d.latency_ms || 0) + "ms)"));
+        row.appendChild(el("div", "evolve-item-row", safeStr(d.op || "jev") + " [" + safeStr(d.lane || "P1") + "] → " + safeStr(d.backend || "fallback") + " · " + safeStr(d.verdict || "") + " (" + Number(d.latency_ms || 0) + "ms)"));
         if (d.receipt_sha256) {
           row.appendChild(el("div", "evolve-hash", safeStr(d.receipt_sha256)));
         }
@@ -2069,7 +2094,10 @@
     clearNode(dom.evolveCuaBody);
     const cuaGrid = el("div", "evolve-kv-grid");
     addEvolveKv(cuaGrid, t("evolveCuaEnabled"), cua.enabled ? t("yes") : t("no"));
-    addEvolveKv(cuaGrid, t("evolveCuaCoverage"), Number(cua.receipt_coverage_pct !== undefined ? cua.receipt_coverage_pct : 100) + "%");
+    const cuaCovLabel = (cua.receipt_coverage_pct === null || cua.receipt_coverage_pct === undefined)
+      ? (Number(cua.receipt_count || 0) + "/" + Number(cua.evaluated_count || 0) + " (n/a)")
+      : (Number(cua.receipt_coverage_pct) + "%");
+    addEvolveKv(cuaGrid, t("evolveCuaCoverage"), cuaCovLabel);
     addEvolveKv(cuaGrid, t("evolveCuaAllowed"), Number(cua.allowed_count || 0));
     addEvolveKv(cuaGrid, t("evolveCuaDenied"), Number(cua.denied_count || 0));
     addEvolveKv(cuaGrid, t("evolveCuaConfirm"), Number(cua.needs_confirm_count || 0));
@@ -2582,6 +2610,9 @@
       return;
     }
     if (eventName === "evolve_update") {
+      if (state.selectedBot && payload && payload.bot !== state.selectedBot) {
+        return;
+      }
       state.evolve = payload;
       renderEvolve();
       return;
@@ -2640,7 +2671,10 @@
       return;
     }
     updateSseBadge(state.sseAttempt > 0 ? "reconnecting" : "connecting");
-    const source = new EventSource("/api/ui/events");
+    const sseUrl = state.selectedBot
+      ? ("/api/ui/events?bot=" + encodeURIComponent(state.selectedBot))
+      : "/api/ui/events";
+    const source = new EventSource(sseUrl);
     state.sseSource = source;
 
     source.addEventListener("open", function () {
@@ -2799,6 +2833,9 @@
       renderBotStrip();
       renderTaskList();
       renderThread(true);
+      if (state.authenticated) {
+        connectSse();
+      }
       if (state.activeTab === "evolve" && state.authenticated) {
         loadEvolveOverview();
       }

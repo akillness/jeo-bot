@@ -566,6 +566,123 @@ pub fn is_invisible_or_bidi_char(c: char) -> bool {
     )
 }
 
+/// Strip ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, 2-byte ESC), 8-bit C1
+/// controls, C0 controls except `\n` and `\t`, DEL, and invisible/BiDi/zero-width
+/// Unicode formatting characters.
+pub fn strip_ansi_bidi_and_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends with a final byte in 0x40..=0x7E.
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends with BEL (\x07) or ST (\x1b\\).
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    // DCS/APC/PM/SOS string ends with ST (\x1b\\) or BEL.
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        let code = c as u32;
+        if code == 0x9B {
+            // 8-bit C1 CSI
+            for n in chars.by_ref() {
+                if ('@'..='~').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if code == 0x9D {
+            // 8-bit C1 OSC
+            while let Some(n) = chars.next() {
+                if n == '\x07' || n as u32 == 0x9C {
+                    break;
+                }
+                if n == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        if (0x80..=0x9F).contains(&code) {
+            continue;
+        }
+        if (code < 0x20 && c != '\n' && c != '\t') || code == 0x7F {
+            continue;
+        }
+        if is_invisible_or_bidi_char(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Strip ANSI/BiDi/C0/C1/zero-width characters FIRST so obfuscated split secrets
+/// are reassembled, then redact secrets and PII.
+pub fn sanitize_for_storage_and_display(input: &str) -> String {
+    let stripped = strip_ansi_bidi_and_controls(input);
+    redact_secrets_and_pii(&stripped).text
+}
+
+/// Strip URL `userinfo@` credentials, `?query` parameters, and `#fragment`
+/// suffixes, plus ANSI/BiDi/C0/C1/zero-width controls and secret/PII tokens.
+pub fn strip_url_credentials_and_query(raw: &str) -> String {
+    let clean = strip_ansi_bidi_and_controls(raw);
+    let trimmed = clean.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        let tail = &rest[auth_end..];
+        let path_only = tail.split(['?', '#']).next().unwrap_or("");
+        let rebuilt = format!("{scheme}://{host_port}{path_only}");
+        redact_secrets_and_pii(&rebuilt).text
+    } else {
+        let no_query = trimmed.split(['?', '#']).next().unwrap_or("");
+        redact_secrets_and_pii(no_query).text
+    }
+}
+
 fn line_awaits_secret_continuation(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
@@ -2003,5 +2120,37 @@ https://example.com/cb#access_token=xyz
             );
         }
         assert!(!is_never_read_import_path(Path::new("src/main.rs")));
+    }
+
+    #[test]
+    fn m8_strip_ansi_bidi_controls_before_redaction_and_url_scrubbing() {
+        let obfuscated = "token=\x1b[31msk-\u{200B}proj-\u{202E}1234567890\u{FEFF}abcdef123456\x1b[0m\u{200C}\u{200D}";
+        let cleaned = sanitize_for_storage_and_display(obfuscated);
+        assert!(
+            !cleaned.contains("1234567890"),
+            "split secret leaked: {cleaned:?}"
+        );
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\u{200B}'));
+        assert!(!cleaned.contains('\u{200C}'));
+        assert!(!cleaned.contains('\u{200D}'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{FEFF}'));
+
+        let c1_input = "hello\u{009B}31mworld\u{009D}0;title\x07\x08!";
+        assert_eq!(strip_ansi_bidi_and_controls(c1_input), "helloworld!");
+
+        let osc_input = "ok\x1b]8;;https://evil.example\x1b\\label\x1b]8;;\x1b\\";
+        assert_eq!(strip_ansi_bidi_and_controls(osc_input), "oklabel");
+
+        let url = "http://admin:supersecret@127.0.0.1:8017/v1?api_key=sk-proj-1234567890abcdef1234567890abcdef#frag";
+        assert_eq!(
+            strip_url_credentials_and_query(url),
+            "http://127.0.0.1:8017/v1"
+        );
+        assert_eq!(
+            strip_url_credentials_and_query("http://user:pw@localhost:18018/?token=abc"),
+            "http://localhost:18018/"
+        );
     }
 }

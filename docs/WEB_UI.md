@@ -60,7 +60,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
 | `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |
 | `GET /api/ui/evolve/skills` | Pending `NeedsConfirm` promotion/retirement cards (`content_sha256`, lint findings, eval metrics, grace days) and `.quarantine/` entries. |
-| `GET /api/ui/evolve/cua` | Gated CUA opt-in state (`enabled = false` default), `Receipt v2` coverage %, recent receipts, and denial log. Optional `?bot=<slug>&limit=<n>`. |
+| `GET /api/ui/evolve/cua` | Gated CUA opt-in state (`enabled = false` default), `Receipt v2` coverage (`null` when `evaluated_count = 0`), recent receipts, and denial log. Optional `?bot=<slug>&limit=<n>`. |
 | `POST /api/ui/evolve/ontology/rollback` | CSRF-protected atomic ontology snapshot rollback (`{bot?, version}` with `version > 0`; `GET` returns `405`). Emits SSE `evolve_update`. |
 | `POST /api/ui/evolve/skills/decision` | CSRF-protected HITL skill decision (`approve\|reject\|defer`). Requires `owner_confirmed: true` and matching `expected_content_sha256`; routed through `jeo-bot-policy::skill_lifecycle_fsm` and `jeo-bot-kg`. Emits SSE `evolve_update`. |
 | `POST /api/ui/evolve/skills/restore` | CSRF-protected `.quarantine/` restore requiring `owner_confirmed: true` and matching `expected_content_sha256`. Emits SSE `evolve_update`. |
@@ -69,9 +69,10 @@ All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` require the per-
 
 ## SSE Live Stream
 
-`GET /api/ui/events` streams server-sent events with automatic exponential-backoff reconnection in the browser:
+`GET /api/ui/events` (optional validated `?bot=<slug>` query scoping `snapshot.evolve` and `evolve_update` to the selected bot; invalid slug returns `400`, unknown bot returns `404`) streams server-sent events with automatic exponential-backoff reconnection in the browser:
 
-- Event types: `snapshot` (includes `evolve`), `task_update`, `needs_confirm`, `bot_update`, `evolve_update`, `ping`.
+- Event types: `snapshot` (includes `evolve`), `task_update`, `needs_confirm`, `bot_update`, `evolve_update` (includes `bot`), `ping`.
+- Switching bots in the SPA closes the prior `EventSource`, reconnects `/api/ui/events?bot=<slug>`, and ignores any `evolve_update` whose `payload.bot !== state.selectedBot`.
 - Uses short SQLite WAL reads only (`state.db` and `kg.db` handles are dropped strictly before writing frames or sleeping).
 - Checks session validity before every emitted frame (including `evolve_update`) so logout immediately closes active cookie SSE streams.
 - Performs non-blocking disconnect detection so closed tabs promptly release their `MAX_SSE_CONNS` slot.
@@ -79,10 +80,10 @@ All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` require the per-
 ## Self-Evolving Tab (EN/KO, Dark/Light)
 
 The embedded `Self-Evolving` tab renders 4 `textContent`-only bilingual cards with full dark/light theme support:
-1. **Skill HITL Approvals**: `NeedsConfirm` promotion/retirement cards with explicit `owner_confirmed` checkbox, `content_sha256` & on-disk hash mismatch warning, lint findings, eval metrics (`d3_preserved_bps`, `rubric_bps`, `comparative_delta_bps`, `jev_receipt_sha256`), quarantine grace days, Approve/Reject/Defer buttons, and `.quarantine/` Restore cards.
+1. **Skill HITL Approvals**: `NeedsConfirm` promotion/retirement cards with explicit `owner_confirmed` checkbox (keyed by `decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` so hash changes reset confirmation), `content_sha256` & on-disk hash mismatch warning, lint findings, eval metrics (`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), quarantine grace days, Approve/Reject/Defer buttons, and `.quarantine/` Restore cards.
 2. **Ontology Drift & Snapshots**: `drift_halted` alert banner, counts, `kg.db` usage bar vs `256 MiB` (`max_page_count = 65536`), violations, and ring-16 snapshots with CSRF POST Rollback buttons.
-3. **JEV Routing Trace & RTK**: runtime mode, bulkhead & circuit-breaker state, idle-only P2 eval counters, RTK bytes/tokens saved, recent routing decisions, and `Receipt v2` entries.
-4. **Browser / CUA Gate**: disabled-by-default opt-in status, `Receipt v2` coverage %, allowed/denied/`needs_confirm` counters, and recent denial log.
+3. **JEV Routing Trace & RTK**: runtime mode, bulkhead & per-backend circuit-breaker state (`closed`/`open`/`half_open` + failure count), idle-only P2 eval counters (`ok`, `yield`, `def`), RTK bytes/tokens saved, recent routing decisions (`op`, `lane`, `backend`, `verdict`), and `Receipt v2` entries.
+4. **Browser / CUA Gate**: disabled-by-default opt-in status for live-wired policy/gate evaluation (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`; no external OS GUI driver is shipped), honest `Receipt v2` coverage (`0/0 (n/a)` when unevaluated), allowed/denied/`needs_confirm` counters, and recent denial log.
 
 ## Live Sync with `jeo-bot tui` & `state.db` v5
 

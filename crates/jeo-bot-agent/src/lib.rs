@@ -518,6 +518,32 @@ impl ToolGate {
         self.cua.evaluate(action, chord, text, ctx)
     }
 
+    /// Gate a tool call with hard static policy FIRST, then optional JEV `gate-tool` (`P0`),
+    /// returning the `JevDecisionOutcome` even on `Reject` so callers can persist Receipt v2.
+    pub fn check_tool_with_jev_outcome(
+        &self,
+        bot: &BotConfig,
+        tool: &str,
+        args_summary: &str,
+        jev: Option<&JevRouter>,
+        enforce_mode: bool,
+    ) -> Result<(JevGateVerdict, Option<jeo_bot_jev::JevDecisionOutcome>), AgentError> {
+        self.check_tool(bot, tool)?;
+        let Some(router) = jev else {
+            return Ok((JevGateVerdict::Permit, None));
+        };
+        let outcome = jeo_bot_jev::jev_gate_tool(
+            router,
+            tool,
+            args_summary,
+            &bot.slug,
+            enforce_mode,
+            Instant::now() + Duration::from_millis(300),
+        );
+        let verdict = outcome.verdict;
+        Ok((verdict, Some(outcome)))
+    }
+
     /// Gate a tool call with hard static policy FIRST, then optional JEV `gate-tool` (`P0`).
     /// Never weakens fail-closed static checks.
     pub fn check_tool_with_jev(
@@ -528,19 +554,9 @@ impl ToolGate {
         jev: Option<&JevRouter>,
         enforce_mode: bool,
     ) -> Result<JevGateVerdict, AgentError> {
-        self.check_tool(bot, tool)?;
-        let Some(router) = jev else {
-            return Ok(JevGateVerdict::Permit);
-        };
-        let outcome = jeo_bot_jev::jev_gate_tool(
-            router,
-            tool,
-            args_summary,
-            &bot.slug,
-            enforce_mode,
-            Instant::now() + Duration::from_millis(300),
-        );
-        match outcome.verdict {
+        let (verdict, _outcome) =
+            self.check_tool_with_jev_outcome(bot, tool, args_summary, jev, enforce_mode)?;
+        match verdict {
             JevGateVerdict::Reject => Err(AgentError::ToolDenied(
                 tool.to_string(),
                 bot.slug.clone(),

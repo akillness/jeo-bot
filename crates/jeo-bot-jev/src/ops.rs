@@ -24,6 +24,12 @@ pub struct JevRouteModelAdvice {
     pub fallback_used: bool,
     pub shed: bool,
     pub tier: JevAttestationTier,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub latency_ms: u64,
     pub receipt_sha256: String,
     pub reason: String,
 }
@@ -124,9 +130,19 @@ impl IdleP2EvalRunner {
     }
 
     pub fn try_run_or_defer(&self, job: PendingP2EvalJob, deadline: Instant) -> IdleP2EvalOutcome {
-        let outcome = run_idle_only_p2_eval(
+        self.try_run_or_defer_with_external_busy(job, 0, deadline)
+    }
+
+    pub fn try_run_or_defer_with_external_busy(
+        &self,
+        job: PendingP2EvalJob,
+        external_active_turns: usize,
+        deadline: Instant,
+    ) -> IdleP2EvalOutcome {
+        let outcome = run_idle_only_p2_eval_with_external_busy(
             &self.router,
             &self.active_interactive_turns,
+            external_active_turns,
             &job.prompt,
             &job.output,
             job.exit_ok,
@@ -151,13 +167,22 @@ impl IdleP2EvalRunner {
     }
 
     pub fn drain_one_if_idle(&self, deadline: Instant) -> Option<IdleP2EvalOutcome> {
+        self.drain_one_if_idle_with_external_busy(0, deadline)
+    }
+
+    pub fn drain_one_if_idle_with_external_busy(
+        &self,
+        external_active_turns: usize,
+        deadline: Instant,
+    ) -> Option<IdleP2EvalOutcome> {
         let job = {
             let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
             q.pop_front()?
         };
-        let outcome = run_idle_only_p2_eval(
+        let outcome = run_idle_only_p2_eval_with_external_busy(
             &self.router,
             &self.active_interactive_turns,
+            external_active_turns,
             &job.prompt,
             &job.output,
             job.exit_ok,
@@ -178,6 +203,13 @@ impl IdleP2EvalRunner {
             }
         }
         Some(outcome)
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn snapshot(&self) -> IdleP2EvalSnapshot {
@@ -213,11 +245,38 @@ pub fn run_idle_only_p2_eval(
     session_id: &str,
     deadline: Instant,
 ) -> IdleP2EvalOutcome {
+    run_idle_only_p2_eval_with_external_busy(
+        router,
+        active_interactive_turns,
+        0,
+        prompt,
+        output,
+        exit_ok,
+        loop_ok,
+        session_id,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_idle_only_p2_eval_with_external_busy(
+    router: &JevRouter,
+    active_interactive_turns: &AtomicUsize,
+    external_active_turns: usize,
+    prompt: &str,
+    output: &str,
+    exit_ok: bool,
+    loop_ok: bool,
+    session_id: &str,
+    deadline: Instant,
+) -> IdleP2EvalOutcome {
     let redacted_prompt = redact_secrets_and_pii(prompt).text;
     let output_report = redact_secrets_and_pii(output);
     let proposal_digest =
         sha256_hex(format!("{redacted_prompt}\n---\n{}", output_report.text).as_bytes());
-    let active = active_interactive_turns.load(Ordering::SeqCst);
+    let active = active_interactive_turns
+        .load(Ordering::SeqCst)
+        .max(external_active_turns);
     let (in_flight, high_waiters) = router.bulkhead().active_and_queued();
     let bulkhead_busy = in_flight || high_waiters > 0;
     if active > 0 || bulkhead_busy {
@@ -292,6 +351,9 @@ pub fn static_route_model_advice(prompt: &str, reason: &str) -> JevRouteModelAdv
         fallback_used: true,
         shed: false,
         tier: JevAttestationTier::OfflineFallback,
+        backend: JevBackendKind::OfflineFallback.as_str().to_string(),
+        model: "static-classifier".to_string(),
+        latency_ms: 0,
         receipt_sha256: digest,
         reason: reason.to_string(),
     }
@@ -364,6 +426,13 @@ pub fn jev_route_model(
     if outcome.fallback_used || outcome.response.backend == JevBackendKind::OfflineFallback {
         let mut advice = static_route_model_advice(&redacted, "jev fallback to static classifier");
         advice.shed = outcome.shed;
+        advice.backend = outcome.response.backend.as_str().to_string();
+        advice.model = outcome
+            .response
+            .served_model
+            .clone()
+            .unwrap_or_else(|| advice.backend.clone());
+        advice.latency_ms = outcome.response.latency_ms;
         advice.receipt_sha256 = outcome.receipt_sha256;
         return advice;
     }
@@ -424,6 +493,13 @@ pub fn jev_route_model(
         fallback_used: false,
         shed: outcome.shed,
         tier: outcome.response.tier,
+        backend: outcome.response.backend.as_str().to_string(),
+        model: outcome
+            .response
+            .served_model
+            .clone()
+            .unwrap_or_else(|| outcome.response.backend.as_str().to_string()),
+        latency_ms: outcome.response.latency_ms,
         receipt_sha256: outcome.receipt_sha256,
         reason: format!("jev route-model: complexity={complexity} reasoning_p={reasoning_p:.2}"),
     }
@@ -616,7 +692,7 @@ pub fn jev_decide_cua_action(
     };
     let state = json!({
         "action": action,
-        "summary": redacted.chars().take(1024).collect::<String>(),
+        "summary": redacted.chars().take(4096).collect::<String>(),
     });
     let mut outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
     if outcome.verdict == JevGateVerdict::Unavailable {

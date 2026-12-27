@@ -489,6 +489,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("usage: jeo-bot ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
             }
             let opts = parse_ask_options(rest)?;
+            let _turn_guard = orch.enter_interactive_turn_guard();
             let resp = orch
                 .ask(&pos[0], &pos[1..].join(" "), &opts)
                 .map_err(|e| e.to_string())?;
@@ -2294,6 +2295,7 @@ fn repl_ask(
     prompt: &str,
     default_opts: &AskOptions,
 ) {
+    let _turn_guard = orch.enter_interactive_turn_guard();
     let opts = AskOptions {
         history: history.turns(slug),
         ..default_opts.clone()
@@ -2930,7 +2932,7 @@ COMMANDS:
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
-  evolve status|cua-status|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
+  evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress

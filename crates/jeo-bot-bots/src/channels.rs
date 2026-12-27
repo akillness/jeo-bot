@@ -385,6 +385,7 @@ pub fn dispatch_channel_prompt(
     prompt: &str,
     ask_opts: &AskOptions,
 ) -> Result<String, BotsError> {
+    let _turn_guard = orch.enter_interactive_turn_guard();
     if let Some(ref room_id) = channel.room_id {
         let needle = format!("@{}", channel.bot_slug.to_ascii_lowercase());
         let routed_prompt = if prompt.to_ascii_lowercase().contains(&needle) {

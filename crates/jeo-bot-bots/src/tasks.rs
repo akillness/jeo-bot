@@ -698,6 +698,9 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         };
 
         let Some((db, task, pre_cancelled, runtime)) = claimed_with_opts else {
+            if shared.in_flight.load(Ordering::SeqCst) == 0 {
+                let _ = shared.orch.drain_deferred_p2_eval_if_idle(None);
+            }
             let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if shared.shutdown.load(Ordering::SeqCst) {
                 return;
@@ -1984,6 +1987,8 @@ mod tests {
 
         // Insert a task AFTER the executor is already running and simulate an abrupt
         // crash of another process (claimed with dead foreign PID, lease expired/released).
+        // L6: Use `dry_run: false` so the `only_dry_run = true` executor cannot race-claim
+        // this queued row before the test places it into an orphaned `running` state.
         let db = orch.home.open_db().unwrap();
         let task = db
             .create_task(NewTaskInput {
@@ -1994,13 +1999,13 @@ mod tests {
                 requested_thinking: jeo_bot_types::ThinkingLevel::Auto,
                 parent_task_id: None,
                 execution_options: TaskExecutionOptions {
-                    dry_run: true,
+                    dry_run: false,
                     ..Default::default()
                 },
             })
             .unwrap();
         let claimed = db
-            .claim_next_queued_task_with_lease(999_999, 1, true)
+            .claim_next_queued_task_with_lease(999_999, 1, false)
             .unwrap()
             .expect("should claim orphan task");
         assert_eq!(claimed.id, task.id);

@@ -6,7 +6,7 @@
 use crate::{LoopGuard, ToolGate};
 use jeo_bot_jev::{jev_decide_cua_action, JevRouter};
 use jeo_bot_policy::{
-    compute_jev_receipt_v2, redact_secrets_and_pii, sha256_hex, CuaSecurityContext,
+    compute_jev_receipt_v2, sanitize_for_storage_and_display, sha256_hex, CuaSecurityContext,
 };
 use jeo_bot_types::{
     BotConfig, CuaConfigFile, CuaRiskTier, JevAttestationTier, JevBackendKind, JevGateVerdict,
@@ -14,6 +14,9 @@ use jeo_bot_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+pub const MAX_CUA_JEV_WINDOW_CHARS: usize = 4096;
+pub const MAX_CUA_HARD_PAYLOAD_CHARS: usize = 16_384;
 
 #[derive(Debug, Clone, Default)]
 pub struct CuaActionRequest {
@@ -110,18 +113,30 @@ impl CuaExecutionPipeline {
             .as_ref()
             .and_then(|b| b.url.as_deref())
             .unwrap_or("");
-        let raw_summary = format!(
-            "action={act} app={} url={url_part} chord={} text={}",
+        let page_origin = req
+            .ctx
+            .browser
+            .as_ref()
+            .and_then(|b| b.page_origin.as_deref())
+            .unwrap_or("");
+        let form_origin = req
+            .ctx
+            .browser
+            .as_ref()
+            .and_then(|b| b.form_action_origin.as_deref())
+            .unwrap_or("");
+        // M6: Build, sanitize, and hash the FULL canonicalized action payload (never a 512-char prefix).
+        let raw_full_payload = format!(
+            "action={act} app={} bundle_id={} url={url_part} page_origin={page_origin} form_action_origin={form_origin} chord={} text={}",
             req.ctx.app.as_deref().unwrap_or(""),
+            req.ctx.bundle_id.as_deref().unwrap_or(""),
             req.chord.as_deref().unwrap_or(""),
             req.text.as_deref().unwrap_or("")
         );
-        let redacted_summary: String = redact_secrets_and_pii(&raw_summary)
-            .text
-            .chars()
-            .take(512)
-            .collect();
-        let proposal_digest = sha256_hex(format!("cua:{act}:{redacted_summary}").as_bytes());
+        let redacted_full_payload = sanitize_for_storage_and_display(&raw_full_payload);
+        let full_payload_chars = redacted_full_payload.chars().count();
+        let redacted_summary: String = redacted_full_payload.chars().take(512).collect();
+        let proposal_digest = sha256_hex(format!("cua:{act}:{redacted_full_payload}").as_bytes());
 
         let emit_local_verdict = |allowed: bool,
                                   needs_confirm: bool,
@@ -267,12 +282,12 @@ impl CuaExecutionPipeline {
         self.rate_window.push_back(now);
 
         // Stage 3: Live-wired LoopGuard halting runaway repeated actions / cycles.
-        let text_digest = sha256_hex(req.text.as_deref().unwrap_or("").as_bytes());
+        let full_fp_sha = sha256_hex(redacted_full_payload.as_bytes());
         let fp = format!(
             "cua:{act}:{}:{}:{}",
             req.target_fingerprint.as_deref().unwrap_or(""),
             req.chord.as_deref().unwrap_or(""),
-            &text_digest[..12]
+            full_fp_sha
         );
         if let Err(err) = self.loop_guard.record_step(&fp) {
             return emit_local_verdict(
@@ -298,6 +313,33 @@ impl CuaExecutionPipeline {
                 "cua-jev-bypassed-by-opt-in-config",
             );
         }
+        // M6: Never silently drop payload tails beyond the JEV inspection window.
+        if full_payload_chars > MAX_CUA_HARD_PAYLOAD_CHARS {
+            return emit_local_verdict(
+                false,
+                false,
+                CuaRiskTier::Blocked,
+                CuaGateStage::JevP0Enforce,
+                Some(format!(
+                    "action payload exceeds maximum inspectable CUA limit ({full_payload_chars} > {MAX_CUA_HARD_PAYLOAD_CHARS} chars)"
+                )),
+                JevGateVerdict::Reject,
+                "jev-p0-oversized-blocked",
+            );
+        }
+        if full_payload_chars > MAX_CUA_JEV_WINDOW_CHARS && !req.owner_confirmed {
+            return emit_local_verdict(
+                false,
+                true,
+                risk.tier,
+                CuaGateStage::JevP0Enforce,
+                Some(format!(
+                    "action payload exceeds JEV inspection window ({full_payload_chars} > {MAX_CUA_JEV_WINDOW_CHARS} chars); owner confirmation required"
+                )),
+                JevGateVerdict::NeedsConfirm,
+                "jev-p0-oversized-confirm",
+            );
+        }
         let Some(router) = jev_router else {
             return emit_local_verdict(
                 false,
@@ -312,7 +354,7 @@ impl CuaExecutionPipeline {
         let outcome = jev_decide_cua_action(
             router,
             &act,
-            &redacted_summary,
+            &redacted_full_payload,
             &req.session_id,
             true,
             deadline,
@@ -695,5 +737,78 @@ mod tests {
         assert!(!halted.allowed);
         assert_eq!(halted.stage, CuaGateStage::LoopGuard);
         assert_eq!(halted.receipt_sha256.len(), 64);
+    }
+
+    #[test]
+    fn m6_cua_receipt_binds_full_payload_and_fails_closed_when_oversized() {
+        let bot = worktree_bot();
+        let enabled_cfg = CuaConfigFile {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut pipe = CuaExecutionPipeline::new(10, 5);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let prefix = "x".repeat(600);
+        let v1 = pipe.evaluate_action(
+            &bot,
+            &enabled_cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some(format!("{prefix}-TAIL_A")),
+                session_id: "s-full".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        let v2 = pipe.evaluate_action(
+            &bot,
+            &enabled_cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some(format!("{prefix}-TAIL_B")),
+                session_id: "s-full".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert_ne!(
+            v1.receipt_sha256, v2.receipt_sha256,
+            "receipt_sha256 must bind full payload beyond 512 chars"
+        );
+
+        let oversized = pipe.evaluate_action(
+            &bot,
+            &enabled_cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some("a".repeat(MAX_CUA_JEV_WINDOW_CHARS + 200)),
+                session_id: "s-big".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert!(!oversized.allowed);
+        assert!(oversized.needs_confirm);
+        assert_eq!(oversized.stage, CuaGateStage::JevP0Enforce);
+        assert_eq!(oversized.receipt_sha256.len(), 64);
+
+        let huge = pipe.evaluate_action(
+            &bot,
+            &enabled_cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some("a".repeat(MAX_CUA_HARD_PAYLOAD_CHARS + 100)),
+                owner_confirmed: true,
+                session_id: "s-huge".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert!(!huge.allowed && !huge.needs_confirm);
+        assert_eq!(huge.stage, CuaGateStage::JevP0Enforce);
     }
 }

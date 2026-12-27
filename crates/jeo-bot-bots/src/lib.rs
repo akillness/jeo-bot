@@ -261,8 +261,19 @@ impl BotOrchestrator {
         Ok(())
     }
 
-    pub fn build_jev_router(&self, cfg: &jeo_bot_types::JevConfigFile) -> Option<JevRouter> {
-        self.build_jev_router_with_shared_bulkhead(cfg)
+    pub fn build_jev_router(
+        &self,
+        cfg: &jeo_bot_types::JevConfigFile,
+    ) -> Option<std::sync::Arc<JevRouter>> {
+        self.shared_jev_router(cfg)
+    }
+
+    pub fn authorize_cua_action(
+        &self,
+        slug: &str,
+        req: &jeo_bot_agent::CuaActionRequest,
+    ) -> Result<jeo_bot_agent::CuaActionVerdict, BotsError> {
+        self.evaluate_cua_action_gated(slug, req)
     }
 
     pub fn authorize_tool_guarded(
@@ -290,13 +301,19 @@ impl BotOrchestrator {
                 guard
                     .tool_gate
                     .check_tool_with_jev(&bot, tool, args_summary, None, false)?;
-            let shadow_verdict = guard.tool_gate.check_tool_with_jev(
+            let (shadow_verdict, shadow_outcome) = guard.tool_gate.check_tool_with_jev_outcome(
                 &bot,
                 tool,
                 args_summary,
-                jev_router.as_ref(),
+                jev_router.as_deref(),
                 false,
             )?;
+            if let Some(ref jev) = jev_router {
+                self.record_router_snapshot(jev);
+            }
+            if let Some(ref outcome) = shadow_outcome {
+                self.record_jev_receipt_audit(Some(slug), "gate-tool", "P0", outcome);
+            }
             if let Ok(kg) = self.open_kg() {
                 let b_str = base_verdict.as_str();
                 let s_str = shadow_verdict.as_str();
@@ -314,13 +331,27 @@ impl BotOrchestrator {
             }
             return Ok(base_verdict);
         }
-        Ok(guard.tool_gate.check_tool_with_jev(
+        let (verdict, outcome) = guard.tool_gate.check_tool_with_jev_outcome(
             &bot,
             tool,
             args_summary,
-            jev_router.as_ref(),
+            jev_router.as_deref(),
             enforce,
-        )?)
+        )?;
+        if let Some(ref jev) = jev_router {
+            self.record_router_snapshot(jev);
+        }
+        if let Some(ref out) = outcome {
+            self.record_jev_receipt_audit(Some(slug), "gate-tool", "P0", out);
+        }
+        if verdict == jeo_bot_types::JevGateVerdict::Reject {
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                tool.to_string(),
+                bot.slug.clone(),
+                "rejected by JEV gate-tool".to_string(),
+            )));
+        }
+        Ok(verdict)
     }
 
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {
@@ -536,6 +567,7 @@ impl BotOrchestrator {
         prompt: &str,
         opts: &AskOptions,
     ) -> Result<ChatResponse, BotsError> {
+        let _turn_guard = self.enter_interactive_turn_guard();
         let bot = self.home.load_bot(slug)?;
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));

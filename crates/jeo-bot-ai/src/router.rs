@@ -218,6 +218,7 @@ pub struct SmartRouterProvider {
     claude_bin: String,
     jev_router: Option<Arc<JevRouter>>,
     jev_thinking_cap: Option<ThinkingLevel>,
+    last_jev_route_advice: Arc<std::sync::Mutex<Option<jeo_bot_jev::JevRouteModelAdvice>>>,
     #[cfg(any(test, feature = "test-loopback"))]
     test_loopback: bool,
     #[cfg(any(test, feature = "test-loopback"))]
@@ -246,6 +247,7 @@ impl SmartRouterProvider {
             claude_bin: DEFAULT_CLAUDE_BIN.to_string(),
             jev_router: None,
             jev_thinking_cap: None,
+            last_jev_route_advice: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(any(test, feature = "test-loopback"))]
             test_loopback: false,
             #[cfg(any(test, feature = "test-loopback"))]
@@ -255,6 +257,13 @@ impl SmartRouterProvider {
             #[cfg(any(test, feature = "test-loopback"))]
             test_ollama_reachable: None,
         }
+    }
+
+    pub fn take_last_jev_route_advice(&self) -> Option<jeo_bot_jev::JevRouteModelAdvice> {
+        self.last_jev_route_advice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn with_jev_router(mut self, router: Arc<JevRouter>) -> Self {
@@ -699,11 +708,24 @@ impl SmartRouterProvider {
                     &req.bot_slug,
                     Instant::now() + Duration::from_millis(300),
                 );
-                (Some(advice.profile), Some(advice.thinking))
+                let out = (Some(advice.profile), Some(advice.thinking));
+                *self
+                    .last_jev_route_advice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(advice);
+                out
             } else {
+                *self
+                    .last_jev_route_advice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 (None, None)
             }
         } else {
+            *self
+                .last_jev_route_advice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
         let (decision, candidates) = self.plan_routes(

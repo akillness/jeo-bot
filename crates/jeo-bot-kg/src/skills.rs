@@ -1350,7 +1350,6 @@ impl KgDb {
             )));
         }
         fs::rename(&src, &dst)?;
-        let _ = fs::remove_dir_all(&q_root);
 
         // H8: Restore pre-quarantine state (NEVER auto-elevate Drafted/Linted/NeedsConfirm -> Active).
         let restored_state = db_pre_state
@@ -1363,7 +1362,9 @@ impl KgDb {
             .and_then(|s| parse_confirm_intent(s).ok())
             .unwrap_or(ConfirmIntent::NoConfirm);
         let ts = now_iso();
-        self.with_immediate("sp_skill_restore", |conn| {
+        // L5: Keep `.quarantine/<batch_id>/manifest.json` until AFTER DB commit succeeds,
+        // and roll back the directory rename if the DB transaction fails.
+        if let Err(db_err) = self.with_immediate("sp_skill_restore", |conn| {
             conn.execute(
                 "UPDATE skill_registry
                  SET quarantine_batch_id = NULL, quarantined_at = NULL,
@@ -1383,7 +1384,11 @@ impl KgDb {
                 &ts,
             )?;
             Ok(())
-        })?;
+        }) {
+            let _ = fs::rename(&dst, &src);
+            return Err(db_err);
+        }
+        let _ = fs::remove_dir_all(&q_root);
         Ok(manifest)
     }
 
@@ -2287,6 +2292,72 @@ mod tests {
             .find(|s| s.name == "q-clean")
             .unwrap();
         assert_eq!(rec.state, "drafted");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn l5_restore_quarantined_skill_is_crash_safe_on_db_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-l5-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skills_root = base.join("skills");
+        let skill_dir = skills_root.join("q-lock");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "# q-lock\nhello\n").unwrap();
+
+        let db_path = base.join("kg.db");
+        let db = KgDb::open(&db_path).unwrap();
+        db.register_skill(
+            "sec",
+            "q-lock",
+            "lock test",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "c1",
+            None,
+        )
+        .unwrap();
+        let man = db
+            .quarantine_skill("sec", &skills_root, "q-lock", "test")
+            .unwrap();
+        let q_root = skills_root.join(".quarantine").join(&man.batch_id);
+        assert!(q_root.join("manifest.json").exists());
+        assert!(q_root.join("q-lock").join("SKILL.md").exists());
+
+        // Hold an EXCLUSIVE lock on a second connection so DB commit fails during restore.
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let err = db.restore_quarantined_skill("sec", &skills_root, &man.batch_id);
+        assert!(err.is_err(), "expected restore to fail while DB locked");
+        // Both manifest and skill directory must still reside in `.quarantine/`!
+        assert!(q_root.join("manifest.json").exists());
+        assert!(q_root.join("q-lock").join("SKILL.md").exists());
+        assert!(!skills_root.join("q-lock").exists());
+
+        let rec_locked = db
+            .list_skills(Some("sec"))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "q-lock")
+            .unwrap();
+        assert_eq!(rec_locked.state, "quarantined");
+
+        // Release lock and confirm retry succeeds cleanly.
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+        db.restore_quarantined_skill("sec", &skills_root, &man.batch_id)
+            .unwrap();
+        assert!(skills_root.join("q-lock").join("SKILL.md").exists());
+        assert!(!q_root.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

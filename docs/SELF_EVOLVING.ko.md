@@ -30,9 +30,10 @@
 - `jeo-bot evolve` 명령은 봇 존재 여부를 검증하며, `skill approve`는 디스크 `content_sha256` 일치 검증(미존재 시 거부), `skill retire`는 DB `quarantined_at` 경과일만 사용합니다.
 
 **Phase C 추가 항목 (웹 대시보드, 옵트인 CUA 게이트, 유휴 전용 P2 평가, R4 수정):**
-- `jeo-bot ui` 내장 `자가 진화` 탭: `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 짧은 WAL 읽기 SSE(`snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, `redact_secrets_and_pii` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
-- 옵트인 Jev 브라우저 / CUA 실행 파이프라인(기본 `cua.enabled = false`): 옵트인 검사 -> 강화된 `CuaRiskEvaluator`(`chrome://`/`file://`/`about:`/`javascript:`/`data:`, 비밀번호 입력, 크로스-오리진 폼, OAuth/결제 HITL, `probe_failed` 시 `click`/`double_click`/`drag` 포함 `base_tier >= Elevated` 전면 거부, 난독화 `cmd+v` `r\m -rf` / `base64 -d | sh` 차단) -> 실시간 연결된 `ToolGate` -> `LoopGuard` -> Jev `P0 enforce`(`100%` `Receipt v2` 커버리지, shed/타임아웃/비허용 시 fail-closed).
-- 유휴 전용 P2 백그라운드 평가 러너(Use Case #5): `P0`/`P1` 대화형 턴(`active_interactive_turns`) 또는 공유 `PriorityBulkhead`가 바쁘면 즉시 양보/지연.
+- `jeo-bot ui` 내장 `자가 진화` 탭: `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 봇 범위 짧은 WAL 읽기 SSE(`GET /api/ui/events?bot=<slug>`, `snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, 해시 기반 확인 체크박스, 쓰기 경계·출력 `sanitize_for_storage_and_display` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
+- 엔드포인트별 공유 `Arc<JevRouter>` 기반 실시간 `route-model`(P1) 및 `gate-tool`(P0) `Receipt v2` 감사·스냅샷 기록(`bots/src/router.rs`, `bots/src/lib.rs`, `orch/src/proxy.rs`). 서킷 브레이커 실패 횟수가 턴 간 누적되며 `JevRuntimeMode::Shadow`는 라우팅·게이트 결과를 절대 바꾸지 않습니다.
+- 실시간 연결된 옵트인 브라우저 / CUA 정책 게이트(`jeo-bot evolve cua-eval`, `/rpc` `cua.evaluate`, `BotOrchestrator::authorize_cua_action`; 기본 `cua.enabled = false`): 옵트인 검사 → 강화된 `CuaRiskEvaluator` → 실시간 `ToolGate` → 세션별 `LoopGuard`(설정 실시간 반영) → 전체 정규화 페이로드를 `Receipt v2`에 바인딩하는 Jev `P0 enforce`(shed/타임아웃/초과 크기/영수증 저장 실패 시 fail-closed). 평가 0건 시 `null`(`0/0 (n/a)`)로 정직하게 보고합니다. **외부 OS GUI 드라이버 및 OS GUI 주입 기능은 포함되어 있지 않습니다.**
+- 유휴 전용 P2 백그라운드 평가 러너(Use Case #5): 제한된 지연 큐(`P2_EVAL_QUEUE_CAP = 64`)로 유휴 태스크 실행기 폴에서 재시도하며, 프로세스 내 `InteractiveTurnGuard`(`tasks.rs`, `ask`, `POST /v1/bots`, `proxy.rs`, `channels.rs`, CLI `ask`/`chat`) 및 `$JEO_BOT_HOME/runtime/active-turns/` 프로세스 간 락파일(dead-PID 정리, 스키마 변경 없음) 모두를 감지해 양보합니다.
 - `R4-L1`: `contains_normalized_key_on_token_boundary`에서 ASCII 영숫자 키 바로 앞 한글을 왼쪽 토큰 경계로 인정(`비번GIRAFFE77`, `암호는GIRAFFE77입니다` 5개 저장소 모두 삭제; `XGIRAFFE77`, `GIRAFFE778`, `tea` → `steak`/`Team`/`# Team`/`Instead` 보존).
 - `R4-L3`: `jeo-bot memory forget`이 평문 시크릿을 출력하지 않고 추가 삭제된 `state.db` 사실 개수(`removed_count` / `additional_removed`)를 보고.
 
@@ -45,6 +46,7 @@
 
 - `jeo-bot evolve status [--bot <slug>] [--json]`
 - `jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
+- `jeo-bot evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]`
 - `jeo-bot evolve kg stats|search|ontology|rollback|export-turtle`
 - `jeo-bot evolve skill list|quarantine|restore|approve|retire` (`approve`/`retire`는 `--confirm-owner` HITL 플래그 필수; `retire`는 DB `quarantined_at` 기준 계산)
 - `jeo-bot evolve jev status|shadow-report`

@@ -123,13 +123,15 @@ impl BotOrchestrator {
             // L4: Surface corrupt jev.json instead of silently running as Off.
             let jev_cfg = self.load_jev_config()?;
             let route_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel);
+            let mut active_jev: Option<std::sync::Arc<jeo_bot_jev::JevRouter>> = None;
             let shadow_jev = match route_mode {
                 jeo_bot_types::JevRuntimeMode::Off => None,
-                jeo_bot_types::JevRuntimeMode::Shadow => self.build_jev_router(&jev_cfg),
+                jeo_bot_types::JevRuntimeMode::Shadow => self.shared_jev_router(&jev_cfg),
                 jeo_bot_types::JevRuntimeMode::Advisory
                 | jeo_bot_types::JevRuntimeMode::Enforce => {
-                    if let Some(jev) = self.build_jev_router(&jev_cfg) {
-                        router = router.with_jev_router(std::sync::Arc::new(jev));
+                    if let Some(jev) = self.shared_jev_router(&jev_cfg) {
+                        active_jev = Some(std::sync::Arc::clone(&jev));
+                        router = router.with_jev_router(jev);
                     }
                     None
                 }
@@ -140,7 +142,14 @@ impl BotOrchestrator {
                 }
             }
             let base_start = Instant::now();
-            let (resp, decision) = router.complete(req)?;
+            let complete_res = router.complete(req);
+            if let Some(ref jev) = active_jev {
+                self.record_router_snapshot(jev);
+            }
+            if let Some(ref advice) = router.take_last_jev_route_advice() {
+                self.record_jev_route_advice_audit(Some(&req.bot_slug), advice);
+            }
+            let (resp, decision) = complete_res?;
             let base_ms = base_start.elapsed().as_millis() as u64;
             // M4: In Shadow mode, NEVER alter routing/thinking — only log comparison to jev_shadow_log.
             if let Some(ref jev) = shadow_jev {
@@ -153,6 +162,8 @@ impl BotOrchestrator {
                         Instant::now() + Duration::from_millis(300),
                     );
                     let jev_ms = jev_start.elapsed().as_millis() as u64;
+                    self.record_router_snapshot(jev);
+                    self.record_jev_route_advice_audit(Some(&req.bot_slug), &advice);
                     let base_choice = decision.profile.as_str();
                     let jev_choice = advice.profile.as_str();
                     let agreement = base_choice == jev_choice;

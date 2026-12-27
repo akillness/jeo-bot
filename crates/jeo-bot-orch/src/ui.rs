@@ -2139,9 +2139,23 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     }
 
     // 9. SSE stream endpoint (`GET /api/ui/events`) with dedicated MAX_SSE_CONNS budget
+    // and optional validated `?bot=<slug>` scoping for `snapshot.evolve` / `evolve_update`.
     if method == "GET" && path == "/api/ui/events" {
+        let sse_bot = match parse_evolve_bot_query(home, &query_params) {
+            Ok(b) => b,
+            Err((status, reason, err)) => {
+                return write_ui_json_evolve_scrub(
+                    stream,
+                    status,
+                    reason,
+                    &json!({ "error": err }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
         return handle_ui_sse(
-            home, stream, runtime, active_sse, conn_guard, ui_state, auth_kind,
+            home, stream, runtime, active_sse, conn_guard, ui_state, auth_kind, sse_bot,
         );
     }
 
@@ -2198,7 +2212,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     // 11. REST route dispatch
     match (method, path) {
         ("GET", "/api/ui/state") => {
-            let payload = read_ui_state_payload(home, ui_state, false);
+            let payload = read_ui_state_payload(home, ui_state, false, None);
             match payload {
                 Ok(mut v) => {
                     if let Some(obj) = v.as_object_mut() {
@@ -2611,6 +2625,7 @@ fn read_ui_state_payload(
     home: &BotHome,
     ui_state: &UiServerState,
     include_tasks: bool,
+    evolve_bot: Option<&str>,
 ) -> Result<Value, String> {
     let orch = BotOrchestrator::new(home.clone());
     let bots = orch.list_bots().unwrap_or_default();
@@ -2680,9 +2695,10 @@ fn read_ui_state_payload(
         obj.insert("tasks".to_string(), json!(tasks));
     }
     if include_tasks {
-        let evolve_val = match orch.evolve_overview(ui_state.active_bot.as_deref()) {
+        let effective_evolve_bot = evolve_bot.or(ui_state.active_bot.as_deref());
+        let evolve_val = match orch.evolve_overview(effective_evolve_bot) {
             Ok(ov) => json!(ov),
-            Err(e) => json!({ "error": e.to_string() }),
+            Err(e) => json!({ "bot": effective_evolve_bot, "error": e.to_string() }),
         };
         obj.insert("evolve".to_string(), evolve_val);
     }
@@ -2888,12 +2904,20 @@ fn resolve_evolve_mutation_bot(
     ui_state: &UiServerState,
     parsed: &Value,
 ) -> Result<String, (u16, &'static str, String)> {
-    let bot_slug = parsed
-        .get("bot")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let explicit_bot = match parsed.get("bot") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err((400, "Bad Request", "invalid_or_missing_bot".to_string()));
+            }
+            Some(t.to_string())
+        }
+        Some(_) => {
+            return Err((400, "Bad Request", "invalid_bot_field_type".to_string()));
+        }
+    };
+    let bot_slug = explicit_bot
         .or_else(|| ui_state.active_bot.clone())
         .or_else(|| {
             home.list_bots()
@@ -4242,6 +4266,7 @@ fn compute_bots_fingerprint(
     (version, bots)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ui_sse(
     home: &BotHome,
     stream: &TcpStream,
@@ -4250,6 +4275,7 @@ fn handle_ui_sse(
     conn_guard: &mut ActiveConnGuard,
     ui_state: &UiServerState,
     auth: UiAuthKind,
+    sse_bot: Option<String>,
 ) -> Result<(), std::io::Error> {
     // Dedicated SSE slot budget completely separate from MAX_CONNS and MAX_PROXY_CONNS.
     let Some(_sse_guard) = try_acquire_slot(active_sse, runtime.max_sse_conns) else {
@@ -4282,7 +4308,8 @@ fn handle_ui_sse(
     s.flush()?;
 
     let scrub = ui_state.active_token_scrub.as_deref();
-    let snapshot = match read_ui_state_payload(home, ui_state, true) {
+    let effective_evolve_bot = sse_bot.as_deref().or(ui_state.active_bot.as_deref());
+    let snapshot = match read_ui_state_payload(home, ui_state, true, effective_evolve_bot) {
         Ok(v) => v,
         Err(e) => {
             if ui_state.is_sse_auth_still_valid(&auth) {
@@ -4380,7 +4407,9 @@ fn handle_ui_sse(
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
-                if let Ok(state_val) = read_ui_state_payload(home, ui_state, false) {
+                if let Ok(state_val) =
+                    read_ui_state_payload(home, ui_state, false, effective_evolve_bot)
+                {
                     let bot_payload = json!({
                         "bots": state_val.get("bots"),
                         "active_bot": state_val.get("active_bot"),
@@ -4407,10 +4436,10 @@ fn handle_ui_sse(
                     return Ok(());
                 }
                 let evolve_payload = match BotOrchestrator::new(home.clone())
-                    .evolve_overview(ui_state.active_bot.as_deref())
+                    .evolve_overview(effective_evolve_bot)
                 {
                     Ok(ov) => json!(ov),
-                    Err(e) => json!({ "error": e.to_string() }),
+                    Err(e) => json!({ "bot": effective_evolve_bot, "error": e.to_string() }),
                 };
                 if !ui_state.is_sse_auth_still_valid(&auth) {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -7189,6 +7218,12 @@ mod tests {
         }
         assert!(UI_APP_JS.contains("X-Jeo-Csrf-Token"));
         assert!(UI_APP_JS.contains("evolve_update"));
+        assert!(UI_APP_JS.contains("d3_stage2_preserved_bps"));
+        assert!(UI_APP_JS.contains("rubric_score_bps"));
+        assert!(UI_APP_JS.contains("payload.bot !== state.selectedBot"));
+        assert!(!UI_APP_JS.contains("d3_preserved_bps"));
+        assert!(!UI_APP_JS.contains("rubric_bps"));
+        assert!(!UI_APP_JS.contains("d.task_class"));
         assert!(UI_INDEX_HTML.contains("tab-evolve"));
 
         // Evolve JSON scrub preserves 64-hex hashes while redacting secrets, ANSI, C1, BiDi, PII, and active token
@@ -7216,5 +7251,149 @@ mod tests {
         assert!(!note.contains("010-1234-5678"), "{note}");
         let reason = clean["reason"].as_str().unwrap();
         assert!(!reason.contains("7Op8Qr9St0UvWxYz"), "{reason}");
+    }
+
+    #[test]
+    fn m3_l4_sse_bot_scoping_and_non_string_bot_rejection() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-m3l4-{}", random_hex(6).unwrap()));
+        let ws_a = base.join("ws-a");
+        let ws_b = base.join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        for (name, slug, ws) in [("Alpha", "alpha", ws_a), ("Beta", "beta", ws_b)] {
+            orch.create_bot(CreateBotParams {
+                name: name.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws,
+                model: None,
+                provider: Some("mock".into()),
+                thinking: None,
+                template_id: Some("secretary".into()),
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+        let kg = orch.open_kg().unwrap();
+        let _ = kg.ensure_bootstrap_ontology("beta").unwrap();
+        let snap_v1 = kg
+            .record_ontology_snapshot("beta", "v1-m3-test", None, "owner")
+            .unwrap();
+        drop(kg);
+
+        let token = "M3L4TESTTOKEN0123456789ABCDEF012345".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_ui_with_listener(
+                h_c,
+                listener,
+                addr,
+                t_c,
+                Some("alpha".into()),
+                true,
+                None,
+                300,
+                None,
+                s_c,
+            );
+        });
+
+        // Invalid / unknown ?bot= on SSE returns 400 / 404.
+        let r_bad = send_http(
+            addr,
+            &format!("GET /api/ui/events?bot=../x HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_bad), 400, "{r_bad}");
+        let r_missing = send_http(
+            addr,
+            &format!("GET /api/ui/events?bot=ghost HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_missing), 404, "{r_missing}");
+
+        // Fetch CSRF token.
+        let r_state = send_http(
+            addr,
+            &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        let state_json: Value = serde_json::from_str(http_body(&r_state)).unwrap();
+        let csrf = state_json["csrf_token"].as_str().unwrap().to_string();
+
+        // L4: Non-string `bot` returns HTTP 400.
+        for (path, body_val) in [
+            (
+                "/api/ui/evolve/ontology/rollback",
+                json!({ "bot": 123, "version": snap_v1.version }),
+            ),
+            (
+                "/api/ui/evolve/skills/decision",
+                json!({ "bot": 123, "skill": "s", "action": "defer", "owner_confirmed": true, "expected_content_sha256": "a".repeat(64) }),
+            ),
+        ] {
+            let body_s = serde_json::to_string(&body_val).unwrap();
+            let r_num = send_http(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_s}",
+                    body_s.len()
+                ),
+            );
+            assert_eq!(http_status(&r_num), 400, "{path}: {r_num}");
+        }
+
+        // M3: Connect SSE scoped to non-active bot `beta`, trigger rollback on `beta`, confirm evolve_update carries `bot: "beta"`.
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        sse.write_all(
+            format!(
+                "GET /api/ui/events?bot=beta HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let init = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        assert!(
+            init.contains("\"bot\":\"beta\""),
+            "snapshot not scoped to beta: {init}"
+        );
+
+        let rb_body =
+            serde_json::to_string(&json!({ "bot": "beta", "version": snap_v1.version })).unwrap();
+        let r_rb = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/ontology/rollback HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rb_body}",
+                rb_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_rb), 200, "{r_rb}");
+        let ev = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(2));
+        assert!(ev.contains("event: evolve_update"), "{ev}");
+        assert!(
+            ev.contains("\"bot\":\"beta\""),
+            "evolve_update not scoped to beta: {ev}"
+        );
+        assert!(
+            !ev.contains("\"bot\":\"alpha\""),
+            "evolve_update leaked alpha: {ev}"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
     }
 }
