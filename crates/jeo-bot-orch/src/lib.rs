@@ -714,6 +714,7 @@ fn serve_with_runtime(
                         }
                     }
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(15));
                 }
@@ -729,6 +730,7 @@ fn serve_with_runtime(
         for incoming in listener.incoming() {
             let stream = match incoming {
                 Ok(s) => s,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(20));
                     continue;

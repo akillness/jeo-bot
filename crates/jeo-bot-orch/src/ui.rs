@@ -5965,16 +5965,113 @@ mod tests {
             };
             let _ = crate::serve_with_runtime(home_c, listener, tok_c, 300, None, runtime);
         });
+        wait_for_ui_ready(addr);
         (base, home, addr, token, shutdown, handle, exec)
     }
 
+    fn connect_loopback_with_retry(addr: SocketAddr) -> TcpStream {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => return s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused
+                            | ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => panic!("connect_loopback_with_retry({addr}) failed: {e:?}"),
+            }
+        }
+    }
+
+    fn http_response_complete(buf: &[u8]) -> bool {
+        let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let header_end = pos + 4;
+        let headers = String::from_utf8_lossy(&buf[..pos]);
+        for line in headers.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    if let Ok(content_len) = v.trim().parse::<usize>() {
+                        return buf.len() >= header_end + content_len;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn send_http(addr: SocketAddr, req: &str) -> String {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req_line = req.lines().next().unwrap_or("");
+        let mut s = connect_loopback_with_retry(addr);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
         s.write_all(req.as_bytes()).unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        out
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if http_response_complete(&buf) {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!(
+                    "send_http failed for {req_line:?} on {addr} (bytes_read={}): {e:?}; partial={:?}",
+                    buf.len(),
+                    String::from_utf8_lossy(&buf)
+                ),
+            }
+        }
+        if buf.is_empty() {
+            panic!("send_http received empty EOF (0 bytes) for {req_line:?} on {addr}");
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn wait_for_ui_ready(addr: SocketAddr) {
+        let host = format!("127.0.0.1:{}", addr.port());
+        let req = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                if s.write_all(req.as_bytes()).is_ok() && s.flush().is_ok() {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if http_response_complete(&buf) {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let resp = String::from_utf8_lossy(&buf);
+                    if http_status(&resp) == 200 {
+                        return;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("wait_for_ui_ready({addr}) timed out after 5s");
     }
 
     fn http_status(resp: &str) -> u16 {
@@ -6037,7 +6134,8 @@ mod tests {
         while Instant::now() < deadline {
             let rem = deadline
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(150));
+                .min(Duration::from_millis(150))
+                .max(Duration::from_millis(1));
             let _ = stream.set_read_timeout(Some(rem));
             match stream.read(&mut chunk) {
                 Ok(0) => break,
@@ -6048,7 +6146,11 @@ mod tests {
                         return s.into_owned();
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
                 Err(_) => break,
             }
         }
@@ -6115,7 +6217,7 @@ mod tests {
                 addr,
                 &format!("GET {asset} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
             );
-            assert_eq!(http_status(&resp), 200, "asset {asset}");
+            assert_eq!(http_status(&resp), 200, "asset {asset}: {resp}");
             assert_security_headers(&resp);
         }
 
@@ -6141,7 +6243,7 @@ mod tests {
             assert_eq!(
                 http_status(&resp),
                 403,
-                "{method} {path} must reject evil Origin"
+                "{method} {path} must reject evil Origin: {resp}"
             );
             assert_security_headers(&resp);
         }
@@ -6159,7 +6261,7 @@ mod tests {
                     "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nOrigin: {bad_origin}\r\nAuthorization: Bearer {token}\r\n\r\n"
                 ),
             );
-            assert_eq!(http_status(&resp), 403, "origin {bad_origin}");
+            assert_eq!(http_status(&resp), 403, "origin {bad_origin}: {resp}");
             assert_security_headers(&resp);
         }
         let bad_host = send_http(
@@ -6168,7 +6270,7 @@ mod tests {
                 "GET /api/ui/state HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        assert_eq!(http_status(&bad_host), 403);
+        assert_eq!(http_status(&bad_host), 403, "bad_host: {bad_host}");
         assert_security_headers(&bad_host);
 
         let bad_sfs = send_http(
@@ -6177,13 +6279,13 @@ mod tests {
                 "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        assert_eq!(http_status(&bad_sfs), 403);
+        assert_eq!(http_status(&bad_sfs), 403, "bad_sfs: {bad_sfs}");
         assert_security_headers(&bad_sfs);
 
         // Query-string tokens rejected with 400
         for p in ["/api/ui/events?token=abc", "/api/ui/state?api_key=abc"] {
             let resp = send_http(addr, &format!("GET {p} HTTP/1.1\r\nHost: {host}\r\n\r\n"));
-            assert_eq!(http_status(&resp), 400, "{p}");
+            assert_eq!(http_status(&resp), 400, "{p}: {resp}");
             assert_security_headers(&resp);
         }
 
@@ -6197,7 +6299,7 @@ mod tests {
                 addr,
                 &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
             );
-            assert_eq!(http_status(&resp), 401, "unauth {path}");
+            assert_eq!(http_status(&resp), 401, "unauth {path}: {resp}");
             assert_security_headers(&resp);
         }
 
@@ -6213,7 +6315,11 @@ mod tests {
                     "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nOrigin: {valid_origin}\r\nAuthorization: Bearer {token}\r\n\r\n"
                 ),
             );
-            assert_eq!(http_status(&resp), 200, "valid origin {valid_origin}");
+            assert_eq!(
+                http_status(&resp),
+                200,
+                "valid origin {valid_origin}: {resp}"
+            );
             assert_security_headers(&resp);
         }
 
@@ -6226,7 +6332,7 @@ mod tests {
                 auth_body.len()
             ),
         );
-        assert_eq!(http_status(&auth_resp), 200);
+        assert_eq!(http_status(&auth_resp), 200, "auth_resp: {auth_resp}");
         assert_security_headers(&auth_resp);
         let auth_json: Value = serde_json::from_str(http_body(&auth_resp)).unwrap();
         let csrf = auth_json["csrf_token"]
@@ -6243,18 +6349,27 @@ mod tests {
             addr,
             &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\n\r\n"),
         );
-        assert_eq!(http_status(&state_cookie), 200);
+        assert_eq!(
+            http_status(&state_cookie),
+            200,
+            "state_cookie: {state_cookie}"
+        );
         assert_security_headers(&state_cookie);
 
         // SSE authenticates via cookie without URL query token
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
-        assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+        sse.flush().unwrap();
+        let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        assert!(
+            first.starts_with("HTTP/1.1 200 OK"),
+            "SSE cookie handshake failed (len={}): {first:?}",
+            first.len()
+        );
         assert_security_headers(&first);
         drop(sse);
 
@@ -6265,7 +6380,11 @@ mod tests {
                 "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\nContent-Length: 0\r\n\r\n"
             ),
         );
-        assert_eq!(http_status(&logout_no_csrf), 403);
+        assert_eq!(
+            http_status(&logout_no_csrf),
+            403,
+            "logout_no_csrf: {logout_no_csrf}"
+        );
 
         // Logout with CSRF revokes cookie session
         let logout = send_http(
@@ -6274,12 +6393,16 @@ mod tests {
                 "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Length: 0\r\n\r\n"
             ),
         );
-        assert_eq!(http_status(&logout), 200);
+        assert_eq!(http_status(&logout), 200, "logout: {logout}");
         let after_logout = send_http(
             addr,
             &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\n\r\n"),
         );
-        assert_eq!(http_status(&after_logout), 401);
+        assert_eq!(
+            http_status(&after_logout),
+            401,
+            "after_logout: {after_logout}"
+        );
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -6322,9 +6445,10 @@ mod tests {
             };
             let _ = crate::serve_with_runtime(home_c, listener, tok_c, 300, None, runtime);
         });
+        wait_for_ui_ready(addr);
 
         let open_sse = || {
-            let mut s = TcpStream::connect(addr).unwrap();
+            let mut s = connect_loopback_with_retry(addr);
             s.write_all(
                 format!(
                     "GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
@@ -6332,7 +6456,8 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-            let got = read_sse_until(&mut s, "data: {", Duration::from_secs(2));
+            s.flush().unwrap();
+            let got = read_sse_until(&mut s, "data: {", Duration::from_secs(8));
             assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
             assert!(got.contains("event: snapshot"), "{got}");
             s
@@ -6434,13 +6559,14 @@ mod tests {
         }
 
         // Open SSE stream before mutating state
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        sse.flush().unwrap();
+        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
         assert!(snap.contains("event: snapshot"));
 
         // N1 rejection on bot config
@@ -6492,7 +6618,7 @@ mod tests {
         assert_eq!(sub_json["task"]["state"], "needs_confirm");
 
         // SSE receives needs_confirm and bot_update without secrets or OSC 52
-        let sse_tail = read_sse_until(&mut sse, "event: needs_confirm", Duration::from_secs(2));
+        let sse_tail = read_sse_until(&mut sse, "event: needs_confirm", Duration::from_secs(8));
         assert!(sse_tail.contains("event: needs_confirm"), "{sse_tail}");
         assert!(!sse_tail.contains("TESTSECRET1234567890"));
         assert!(!sse_tail.contains("\\u001b"));
@@ -6888,6 +7014,7 @@ mod tests {
         });
 
         // 1. Omitted mode on submit
+        wait_for_ui_ready(addr);
         let csrf = fetch_csrf_bearer(addr, &token);
         let b1 = r#"{"bot":"auto","prompt":"hello omitted","dry_run":true}"#;
         let r1 = send_http(
@@ -7032,6 +7159,7 @@ mod tests {
             );
         });
 
+        wait_for_ui_ready(addr);
         let st_resp = send_http(
             addr,
             &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
@@ -7169,17 +7297,19 @@ mod tests {
                 .to_string();
             (cookie, csrf)
         };
+        wait_for_ui_ready(addr);
         let bearer_csrf = fetch_csrf_bearer(addr, &token);
 
         // 1. Logout terminates open cookie SSE stream, blocks new events, and releases slot
         let (cookie1, csrf1) = get_cookie();
-        let mut sse1 = TcpStream::connect(addr).unwrap();
+        let mut sse1 = connect_loopback_with_retry(addr);
         sse1.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let snap1 = read_sse_until(&mut sse1, "event: snapshot", Duration::from_secs(2));
+        sse1.flush().unwrap();
+        let snap1 = read_sse_until(&mut sse1, "event: snapshot", Duration::from_secs(8));
         assert!(snap1.contains("event: snapshot"));
 
         let logout = send_http(
@@ -7200,7 +7330,7 @@ mod tests {
         );
         assert_eq!(http_status(&sub_resp), 201);
 
-        sse1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sse1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut rest1 = String::new();
         sse1.read_to_string(&mut rest1).unwrap();
         assert!(!rest1.contains("secret-after-logout"), "{rest1}");
@@ -7211,18 +7341,19 @@ mod tests {
             .sessions
             .lock()
             .unwrap()
-            .set_ttl(Duration::from_millis(120));
+            .set_ttl(Duration::from_millis(500));
         let (cookie2, _csrf2) = get_cookie();
-        let mut sse2 = TcpStream::connect(addr).unwrap();
+        let mut sse2 = connect_loopback_with_retry(addr);
         sse2.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie2}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(2));
+        sse2.flush().unwrap();
+        let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(8));
         assert!(snap2.contains("event: snapshot"), "{snap2}");
 
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(Duration::from_millis(650));
         let sub_body2 = r#"{"bot":"sec","prompt":"secret-after-ttl","dry_run":true}"#;
         let sub_resp2 = send_http(
             addr,
@@ -7233,7 +7364,7 @@ mod tests {
         );
         assert_eq!(http_status(&sub_resp2), 201);
 
-        sse2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sse2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut rest2 = String::new();
         sse2.read_to_string(&mut rest2).unwrap();
         assert!(!rest2.contains("secret-after-ttl"), "{rest2}");
@@ -7386,13 +7517,14 @@ mod tests {
         drop(db);
 
         // Open SSE and verify newline-split & invisible-char secret scrubbing in REST + SSE
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        sse.flush().unwrap();
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
 
         let nl_prompt = format!(
             "a\nsk-ant-\napi03-SSENLSECRET1234567890\n{}\u{FEFF}{}",
@@ -7415,7 +7547,7 @@ mod tests {
         assert_eq!(http_status(&sub_resp), 201);
         assert!(!sub_resp.contains("SSENLSECRET1234567890"));
         assert!(!sub_resp.contains(&token));
-        let sse_tail = read_sse_until(&mut sse, "event: task_update", Duration::from_secs(2));
+        let sse_tail = read_sse_until(&mut sse, "event: task_update", Duration::from_secs(8));
         assert!(sse_tail.contains("event: task_update"));
         assert!(!sse_tail.contains("SSENLSECRET1234567890"));
         assert!(!sse_tail.contains(&token));
@@ -8093,13 +8225,14 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        sse.flush().unwrap();
+        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
         assert!(
             snap.contains("\"evolve\""),
             "snapshot must include evolve: {snap}"
@@ -8352,13 +8485,14 @@ mod tests {
         };
 
         // Open SSE before HITL transitions
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n")
                 .as_bytes(),
         )
         .unwrap();
-        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        sse.flush().unwrap();
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
 
         // 1. owner_confirmed=false rejected (403)
         let body_no_owner = serde_json::to_string(&json!({
@@ -8455,7 +8589,7 @@ mod tests {
         assert_eq!(http_status(&r_ok), 200, "{r_ok}");
         let ok_json: Value = serde_json::from_str(http_body(&r_ok)).unwrap();
         assert_eq!(ok_json["skill"]["state"], "active");
-        let sse_hit = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(2));
+        let sse_hit = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(8));
         assert!(sse_hit.contains("event: evolve_update"), "{sse_hit}");
 
         // 6. Defer keeps needs_confirm; Reject transitions to rejected
@@ -8726,6 +8860,7 @@ mod tests {
                 s_c,
             );
         });
+        wait_for_ui_ready(addr);
 
         // Invalid / unknown ?bot= on SSE returns 400 / 404.
         let r_bad = send_http(
@@ -8770,7 +8905,7 @@ mod tests {
         }
 
         // M3: Connect SSE scoped to non-active bot `beta`, trigger rollback on `beta`, confirm evolve_update carries `bot: "beta"`.
-        let mut sse = TcpStream::connect(addr).unwrap();
+        let mut sse = connect_loopback_with_retry(addr);
         sse.set_read_timeout(Some(Duration::from_millis(250)))
             .unwrap();
         sse.write_all(
@@ -8780,7 +8915,7 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let init = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        let init = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
         assert!(
             init.contains("\"bot\":\"beta\""),
             "snapshot not scoped to beta: {init}"
@@ -8796,7 +8931,7 @@ mod tests {
             ),
         );
         assert_eq!(http_status(&r_rb), 200, "{r_rb}");
-        let ev = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(2));
+        let ev = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(8));
         assert!(ev.contains("event: evolve_update"), "{ev}");
         assert!(
             ev.contains("\"bot\":\"beta\""),
@@ -8916,6 +9051,7 @@ mod tests {
                 s_c,
             );
         });
+        wait_for_ui_ready(addr);
 
         let csrf = fetch_csrf_bearer(addr, &token);
         let count_route_model = |bot: &str| -> usize {
@@ -9202,6 +9338,7 @@ esac"#,
             let _ = crate::serve_with_runtime(h_c, listener, t_c, 300, None, runtime);
         });
 
+        wait_for_ui_ready(addr);
         let csrf = fetch_csrf_bearer(addr, &token);
 
         // 1. Auth 401 & evil Origin 403 & method 405 & CSRF 403 matrix
@@ -9911,6 +10048,7 @@ exit 0
         });
 
         // 1. Unauthenticated GET /api/ui/accounts -> 401
+        wait_for_ui_ready(addr);
         let r_unauth = send_http(
             addr,
             &format!("GET /api/ui/accounts HTTP/1.1\r\nHost: {host}\r\n\r\n"),

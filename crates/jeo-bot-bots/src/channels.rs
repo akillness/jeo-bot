@@ -90,7 +90,8 @@ impl ChannelTransport {
     #[cfg(any(test, feature = "test-loopback"))]
     pub fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .max_idle_connections(0)
             .redirects(0)
             .build();
         Self {
@@ -1609,18 +1610,25 @@ mod tests {
         let rec_clone = Arc::clone(&recorded);
         let handle = std::thread::spawn(move || {
             for (status, extra_headers, resp_body) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => panic!("mock server accept failed: {e:?}"),
+                    }
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let mut header_end = None;
                 let mut content_len = 0usize;
                 loop {
                     let n = match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     };
                     raw.extend_from_slice(&buf[..n]);
                     if header_end.is_none() {
@@ -1675,6 +1683,7 @@ mod tests {
                 resp.push_str(&resp_body);
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         (format!("http://{addr}"), recorded, handle)
@@ -1948,7 +1957,7 @@ mod tests {
             require_mention: false,
         })
         .unwrap();
-        let (seed_url, _seed_reqs, seed_handle) = spawn_mock_server(vec![
+        let (seed_url, seed_reqs, seed_handle) = spawn_mock_server(vec![
             (
                 200,
                 vec![],
@@ -2002,9 +2011,13 @@ mod tests {
         assert!(!db.has_channel_event("disc-seed", "2003").unwrap());
 
         // --once returns error on HTTP 500
-        assert!(orch
+        let once_err = orch
             .channel_listen_with_transport("disc-seed", &opts, &seed_transport)
-            .is_err());
+            .unwrap_err();
+        assert!(
+            once_err.to_string().contains("HTTP 500"),
+            "expected HTTP 500 on --once poll, got: {once_err}"
+        );
 
         // Multi-poll loop retries transient error and records poll_errors
         let retry_r = orch
@@ -2025,7 +2038,12 @@ mod tests {
             .unwrap();
         seed_handle.join().unwrap();
         assert_eq!(retry_r.polls, 2);
-        assert_eq!(retry_r.poll_errors, 1);
+        assert_eq!(
+            retry_r.poll_errors, 1,
+            "unexpected poll_errors={}: report={retry_r:?}",
+            retry_r.poll_errors
+        );
+        assert_eq!(seed_reqs.lock().unwrap().len(), 5);
 
         // Slack poll test (pre-seed cursor so history messages are processed)
         orch.channel_add(AddChannelParams {

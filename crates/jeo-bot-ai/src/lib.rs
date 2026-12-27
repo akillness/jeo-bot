@@ -2017,6 +2017,14 @@ fn signal_process_group(pgid: u32, signal: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SPAWN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    SPAWN_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(unix)]
 fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::ChildStdin>)> {
     use std::os::unix::process::CommandExt;
@@ -2039,7 +2047,10 @@ fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::C
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut wd = cmd.spawn().ok()?;
+    let mut wd = {
+        let _spawn_guard = spawn_lock();
+        cmd.spawn().ok()?
+    };
     let wd_stdin = wd.stdin.take();
     Some((wd, wd_stdin))
 }
@@ -2217,7 +2228,11 @@ pub(crate) fn run_cli_bounded(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let spawned = cmd.spawn().map_err(|e| {
+    let spawned = {
+        let _spawn_guard = spawn_lock();
+        cmd.spawn()
+    }
+    .map_err(|e| {
         let message = format!("failed to spawn '{bin}': {e}");
         if e.kind() == std::io::ErrorKind::NotFound {
             AiError::NotInstalled { provider, message }
