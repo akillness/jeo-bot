@@ -105,8 +105,11 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             String::new()
         };
         let label = if compact {
-            let short = truncate_width(view.title(app.lang), 10);
-            format!("[{}] {short}{needs_badge}", view.index())
+            format!(
+                "[{}]{}{needs_badge}",
+                view.index(),
+                view.short_title(app.lang)
+            )
         } else {
             format!("[{}] {}{needs_badge}", view.index(), view.title(app.lang))
         };
@@ -126,6 +129,19 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     let bar = Paragraph::new(Line::from(spans));
     frame.render_widget(bar, area);
+}
+
+fn scroll_offset_for_row(selected_line: usize, viewport_height: u16, total_lines: usize) -> u16 {
+    let vh = viewport_height as usize;
+    if vh == 0 || total_lines <= vh {
+        return 0;
+    }
+    let max_scroll = total_lines.saturating_sub(vh);
+    if selected_line >= vh {
+        (selected_line + 1 - vh).min(max_scroll) as u16
+    } else {
+        0
+    }
 }
 
 fn compute_sidebar_width(total_width: u16) -> u16 {
@@ -535,12 +551,12 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                sanitize_terminal_text(&task.title),
+                sanitize_tui_text(&task.title),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(Span::styled(
-            sanitize_terminal_text(&format!(
+            sanitize_tui_text(&format!(
                 "{} | {provider}/{model} | think:{eff_think} | {latency} | fallbacks:{}",
                 task.mode, task.fallback_count
             )),
@@ -550,7 +566,7 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
 
     if let Some(note) = &task.thinking_note {
         lines.push(Line::from(Span::styled(
-            format!("note: {}", sanitize_terminal_text(note)),
+            format!("note: {}", sanitize_tui_text(note)),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -702,10 +718,10 @@ fn draw_event_log(frame: &mut Frame<'_>, area: Rect, events: &[TaskEventRecord])
             };
             Line::from(vec![
                 Span::styled(
-                    format!("[{}] ", sanitize_terminal_text(label)),
+                    format!("[{}] ", sanitize_tui_text(label)),
                     Style::default().fg(Color::DarkGray),
                 ),
-                Span::styled(sanitize_terminal_text(&ev.message), msg_style),
+                Span::styled(sanitize_tui_text(&ev.message), msg_style),
             ])
         })
         .collect();
@@ -721,6 +737,7 @@ fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(2), Constraint::Min(3)])
         .split(area);
+    let compact = area.width < 100;
     let mut filter_spans = Vec::new();
     for flt in [
         TaskFilter::All,
@@ -737,13 +754,19 @@ fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         } else {
             Style::default().fg(Color::Gray)
         };
-        filter_spans.push(Span::styled(format!(" {} ", flt.label(app.lang)), style));
+        let lbl = if compact {
+            flt.short_label(app.lang)
+        } else {
+            flt.label(app.lang)
+        };
+        filter_spans.push(Span::styled(format!(" {lbl} "), style));
         filter_spans.push(Span::raw(" "));
     }
-    let hint = if app.lang == TuiLang::Ko {
-        "[f] 필터  [1/2/3] 승인  [x] 취소  [r] 새로고침"
-    } else {
-        "[f] Filter  [1/2/3] Confirm  [x] Cancel  [r] Refresh"
+    let hint = match (app.lang, compact) {
+        (TuiLang::Ko, true) => "[f]필터 [1-3]승인 [x]취소 [r]갱신",
+        (TuiLang::Ko, false) => "[f] 필터  [1/2/3] 승인  [x] 취소  [r] 새로고침",
+        (TuiLang::En, true) => "[f]Filter [1-3]OK [x]Cancel [r]Ref",
+        (TuiLang::En, false) => "[f] Filter  [1/2/3] Confirm  [x] Cancel  [r] Refresh",
     };
     filter_spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     let filter_bar = Paragraph::new(Line::from(filter_spans)).block(
@@ -793,10 +816,7 @@ fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .highlight_symbol("▸ ")
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
         let mut st = ListState::default();
-        let sel_id = app.selected_task().map(|t| t.id);
-        let idx = sel_id
-            .and_then(|id| filtered.iter().position(|t| t.id == id))
-            .unwrap_or(0);
+        let idx = app.tasks_view_idx.min(filtered.len().saturating_sub(1));
         st.select(Some(idx));
         frame.render_stateful_widget(list, panes[0], &mut st);
     }
@@ -826,6 +846,7 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
 
     let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut selected_line = 0usize;
     let hdr_pending = if app.lang == TuiLang::Ko {
         format!("대기 중인 승인 ({})", ov.skills.pending_confirm.len())
     } else {
@@ -849,6 +870,9 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     for (idx, card) in ov.skills.pending_confirm.iter().enumerate() {
         let sel = idx == app.skill_cursor;
+        if sel {
+            selected_line = lines.len();
+        }
         let sha_ok = card
             .inspection
             .on_disk_sha256
@@ -906,6 +930,9 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     for (qi, card) in ov.skills.quarantined.iter().enumerate() {
         let sel = base_idx + qi == app.skill_cursor;
+        if sel {
+            selected_line = lines.len();
+        }
         let row = format!(
             "{} {} | state:{} | grace:{}/{}d",
             if sel { "▸" } else { " " },
@@ -924,10 +951,9 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
+        Paragraph::new(lines).scroll((scroll_y, 0)).block(block),
         area,
     );
 }
@@ -1007,8 +1033,12 @@ fn draw_ontology_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default().fg(Color::DarkGray),
         )));
     }
+    let mut selected_line = 0usize;
     for (idx, snap) in d.snapshots.iter().enumerate() {
         let sel = idx == app.ontology_cursor;
+        if sel {
+            selected_line = lines.len();
+        }
         let row = format!(
             "{} v{} | {} | drift:{:.3}",
             if sel { "▸" } else { " " },
@@ -1026,10 +1056,9 @@ fn draw_ontology_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
+        Paragraph::new(lines).scroll((scroll_y, 0)).block(block),
         area,
     );
 }
@@ -1055,10 +1084,14 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ));
 
     let mut top_lines: Vec<Line<'_>> = Vec::new();
+    let mut selected_agent_line = 0usize;
     if let Some(snap) = app.agents_snapshot.as_ref() {
         let max_w = chunks[0].width.saturating_sub(4) as usize;
         for (idx, ag) in snap.agents.iter().enumerate() {
             let sel = idx == app.agent_cursor;
+            if sel {
+                selected_agent_line = top_lines.len();
+            }
             let avail = ag.models.iter().filter(|m| m.available).count();
             let disc = ag
                 .models
@@ -1129,7 +1162,17 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "Loading agents snapshot... (press r to refresh)",
         ));
     }
-    frame.render_widget(Paragraph::new(top_lines).block(top_block), chunks[0]);
+    let agents_scroll_y = scroll_offset_for_row(
+        selected_agent_line,
+        chunks[0].height.saturating_sub(2),
+        top_lines.len(),
+    );
+    frame.render_widget(
+        Paragraph::new(top_lines)
+            .scroll((agents_scroll_y, 0))
+            .block(top_block),
+        chunks[0],
+    );
 
     let bot_title = if app.lang == TuiLang::Ko {
         " JEV 라우팅 · RTK 압축 · 영수증 v2 "

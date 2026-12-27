@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
 use jeo_bot_policy::{
     clamp_fallback_hops, classify_prompt_task, default_api_key_env_for_provider, redact_secrets,
-    validate_provider_base_url, validate_router_config, validate_router_provider_name,
+    validate_managed_profile_dir_containment, validate_provider_base_url, validate_router_config,
+    validate_router_provider_name,
 };
 #[cfg(any(test, feature = "test-loopback"))]
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
@@ -550,28 +551,45 @@ impl SmartRouterProvider {
         route_account: Option<&str>,
         base_profile_dir: Option<&Path>,
         accounts: &ManagedAccountsFile,
-    ) -> Option<PathBuf> {
+    ) -> Result<Option<PathBuf>, AiError> {
+        let accounts_root = self.home.accounts_dir();
         if let Some(dir) = base_profile_dir {
-            return Some(dir.to_path_buf());
+            let canon = validate_managed_profile_dir_containment(&accounts_root, dir)
+                .map_err(|e| AiError::Router(e.to_string()))?;
+            return Ok(Some(canon));
         }
         if let Some(sel) = route_account.map(str::trim).filter(|s| !s.is_empty()) {
             if sel.eq_ignore_ascii_case("system") {
-                return None;
+                return Ok(None);
             }
-            if let Some(entry) = accounts
+            let target_id = accounts
                 .accounts
                 .iter()
                 .find(|a| a.agent == kind && (a.id == sel || a.label.eq_ignore_ascii_case(sel)))
-            {
-                return self.home.account_profile_dir(kind, &entry.id).ok();
-            }
-            return self.home.account_profile_dir(kind, sel).ok();
+                .map(|entry| entry.id.as_str())
+                .unwrap_or(sel);
+            let prof = self
+                .home
+                .account_profile_dir(kind, target_id)
+                .map_err(|e| AiError::Router(e.to_string()))?;
+            let canon = validate_managed_profile_dir_containment(&accounts_root, &prof)
+                .map_err(|e| AiError::Router(e.to_string()))?;
+            return Ok(Some(canon));
         }
-        accounts
+        if let Some(entry) = accounts
             .accounts
             .iter()
             .find(|a| a.agent == kind && a.active)
-            .and_then(|entry| self.home.account_profile_dir(kind, &entry.id).ok())
+        {
+            let prof = self
+                .home
+                .account_profile_dir(kind, &entry.id)
+                .map_err(|e| AiError::Router(e.to_string()))?;
+            let canon = validate_managed_profile_dir_containment(&accounts_root, &prof)
+                .map_err(|e| AiError::Router(e.to_string()))?;
+            return Ok(Some(canon));
+        }
+        Ok(None)
     }
 
     pub fn is_route_available(
@@ -582,7 +600,10 @@ impl SmartRouterProvider {
         probe_ollama: bool,
         claude_config_dir: Option<&str>,
     ) -> (bool, String) {
-        let accounts = self.home.load_accounts_file().unwrap_or_default();
+        let accounts = match self.home.load_accounts_file() {
+            Ok(a) => a,
+            Err(e) => return (false, format!("corrupt accounts.json: {e}")),
+        };
         self.is_route_available_with_profile(
             route,
             claude_cache,
@@ -623,12 +644,15 @@ impl SmartRouterProvider {
                         .to_string(),
                     );
                 }
-                let profile_dir = self.resolve_profile_dir_for_route(
+                let profile_dir = match self.resolve_profile_dir_for_route(
                     CliAgentKind::Claude,
                     route.managed_account.as_deref(),
                     base_profile_dir,
                     accounts,
-                );
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return (false, e.to_string()),
+                };
                 let ok = if let Some(ref pd) = profile_dir {
                     let s = pd.to_string_lossy();
                     let st = probe_claude_cli_with_bin(&self.claude_bin, Some(s.as_ref()));
@@ -665,12 +689,15 @@ impl SmartRouterProvider {
                         );
                     }
                 }
-                let profile_dir = self.resolve_profile_dir_for_route(
+                let profile_dir = match self.resolve_profile_dir_for_route(
                     kind,
                     route.managed_account.as_deref(),
                     base_profile_dir,
                     accounts,
-                );
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return (false, e.to_string()),
+                };
                 let st = AgentLoginManager::new(self.agent_bins.clone()).probe_single_with_profile(
                     kind,
                     claude_config_dir,
@@ -779,7 +806,10 @@ impl SmartRouterProvider {
     ) -> Result<(RouteDecision, Vec<ProviderRouteEntry>), AiError> {
         let profile = profile_override.unwrap_or(cfg.default_profile);
         let task_kind = classify_prompt_task(prompt, Some(profile));
-        let accounts = self.home.load_accounts_file().unwrap_or_default();
+        let accounts = self
+            .home
+            .load_accounts_file()
+            .map_err(|e| AiError::Router(format!("failed to load accounts.json: {e}")))?;
         let health_rows = if self.home.db_path().exists() {
             self.home
                 .open_db()
@@ -892,6 +922,20 @@ impl SmartRouterProvider {
                         }
                         let mut alt = route.clone();
                         alt.managed_account = Some(extra.id.clone());
+                        let profile_ok = self
+                            .home
+                            .account_profile_dir(kind, &extra.id)
+                            .ok()
+                            .is_some_and(|p| {
+                                validate_managed_profile_dir_containment(
+                                    &self.home.accounts_dir(),
+                                    &p,
+                                )
+                                .is_ok()
+                            });
+                        if !profile_ok {
+                            continue;
+                        }
                         let (alt_avail, alt_reason) = if dry_run {
                             (true, format!("managed account '{}' (failover)", extra.id))
                         } else {
@@ -1600,26 +1644,32 @@ impl SmartRouterProvider {
                 ai.complete(&req)
             }
             "claude-cli" => {
-                let accounts = self.home.load_accounts_file().unwrap_or_default();
+                let accounts = self
+                    .home
+                    .load_accounts_file()
+                    .map_err(|e| AiError::Router(format!("failed to load accounts.json: {e}")))?;
                 req.profile_dir = self.resolve_profile_dir_for_route(
                     CliAgentKind::Claude,
                     route.managed_account.as_deref(),
                     base_req.profile_dir.as_deref(),
                     &accounts,
-                );
+                )?;
                 req.provider = Some(ProviderKind::ClaudeCli);
                 ai.complete(&req)
             }
             "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
                     .expect("known cli agent provider");
-                let accounts = self.home.load_accounts_file().unwrap_or_default();
+                let accounts = self
+                    .home
+                    .load_accounts_file()
+                    .map_err(|e| AiError::Router(format!("failed to load accounts.json: {e}")))?;
                 req.profile_dir = self.resolve_profile_dir_for_route(
                     kind,
                     route.managed_account.as_deref(),
                     base_req.profile_dir.as_deref(),
                     &accounts,
-                );
+                )?;
                 req.provider = Some(ProviderKind::from_cli_agent(kind));
                 req.orca_account = route.orca_account.clone();
                 req.agent_role = route.role;
@@ -1852,7 +1902,9 @@ fn classify_failure(err: &AiError) -> FailureAction {
                 FailureAction::StopNoRetry
             }
         }
-        AiError::MissingApiKey(_, _) => FailureAction::FailoverRecordHealth,
+        AiError::MissingApiKey(_, _)
+        | AiError::NotInstalled { .. }
+        | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
         AiError::NoProviderConfigured(_) | AiError::BadResponse { .. } | AiError::Router(_) => {
             FailureAction::StopNoRetry
         }
@@ -1865,6 +1917,8 @@ fn failure_code(err: &AiError) -> String {
         AiError::Timeout { .. } => "timeout".to_string(),
         AiError::Http { .. } => "transport_error".to_string(),
         AiError::Cli { .. } => "cli_error".to_string(),
+        AiError::NotInstalled { .. } => "not_installed".to_string(),
+        AiError::NotAuthenticated { .. } => "not_authenticated".to_string(),
         AiError::MissingApiKey(_, _) => "missing_api_key".to_string(),
         AiError::NoProviderConfigured(_) => "no_provider".to_string(),
         AiError::BadResponse { .. } => "bad_response".to_string(),

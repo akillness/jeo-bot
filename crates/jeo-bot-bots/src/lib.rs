@@ -653,6 +653,11 @@ impl BotOrchestrator {
         if let Some(v) = params.workspace {
             bot.workspace = v.to_string_lossy().to_string();
         }
+        let prev_agent = bot.agent.or_else(|| {
+            bot.provider
+                .as_deref()
+                .and_then(CliAgentKind::from_provider_name)
+        });
         let new_provider = params
             .provider
             .map(|v| {
@@ -678,13 +683,26 @@ impl BotOrchestrator {
         } else if new_provider.as_deref() == Some("router") {
             bot.model = None;
         }
-        if let Some(p) = new_provider {
-            bot.provider = Some(p);
+        if let Some(ref p) = new_provider {
+            bot.provider = Some(p.clone());
+            if params.agent.is_none() {
+                bot.agent = ProviderKind::from_str(p)
+                    .ok()
+                    .and_then(ProviderKind::cli_agent);
+            }
         } else if let Some(a) = params.agent {
             bot.provider = Some(a.provider_name().to_string());
         }
         if let Some(a) = params.agent {
             bot.agent = Some(a);
+        }
+        let next_agent = bot.agent.or_else(|| {
+            bot.provider
+                .as_deref()
+                .and_then(CliAgentKind::from_provider_name)
+        });
+        if params.managed_account.is_none() && prev_agent != next_agent {
+            bot.managed_account = None;
         }
         if let Some(r) = params.role {
             bot.role = Some(r);
@@ -1098,35 +1116,43 @@ impl BotOrchestrator {
                     );
                 if can_failover {
                     if let Some(kind) = direct_cli_kind {
-                        if let Ok(accounts) = self.home.load_accounts_file() {
-                            let active_id = accounts
-                                .accounts
-                                .iter()
-                                .find(|a| a.agent == kind && a.active)
-                                .map(|a| a.id.clone());
-                            for alt in accounts
-                                .accounts
-                                .iter()
-                                .filter(|a| a.agent == kind && a.last_logged_in)
-                            {
-                                if active_id.as_deref() == Some(alt.id.as_str()) {
+                        let accounts = self.home.load_accounts_file()?;
+                        let accounts_root = self.home.accounts_dir();
+                        let active_id = accounts
+                            .accounts
+                            .iter()
+                            .find(|a| a.agent == kind && a.active)
+                            .map(|a| a.id.clone());
+                        for alt in accounts
+                            .accounts
+                            .iter()
+                            .filter(|a| a.agent == kind && a.last_logged_in)
+                        {
+                            if active_id.as_deref() == Some(alt.id.as_str()) {
+                                continue;
+                            }
+                            if let Ok(alt_prof) = self.home.account_profile_dir(kind, &alt.id) {
+                                let Ok(canon_prof) =
+                                    jeo_bot_policy::validate_managed_profile_dir_containment(
+                                        &accounts_root,
+                                        &alt_prof,
+                                    )
+                                else {
                                     continue;
-                                }
-                                if let Ok(alt_prof) = self.home.account_profile_dir(kind, &alt.id) {
-                                    let mut alt_req = req.clone();
-                                    alt_req.profile_dir = Some(alt_prof);
-                                    if let Ok(r) = self.complete_chat(&alt_req) {
-                                        recovered = Some(r);
-                                        break;
-                                    }
+                                };
+                                let mut alt_req = req.clone();
+                                alt_req.profile_dir = Some(canon_prof);
+                                if let Ok(r) = self.complete_chat(&alt_req) {
+                                    recovered = Some(r);
+                                    break;
                                 }
                             }
-                            if recovered.is_none() && active_id.is_some() {
-                                let mut sys_req = req.clone();
-                                sys_req.profile_dir = None;
-                                if let Ok(r) = self.complete_chat(&sys_req) {
-                                    recovered = Some(r);
-                                }
+                        }
+                        if recovered.is_none() && active_id.is_some() {
+                            let mut sys_req = req.clone();
+                            sys_req.profile_dir = None;
+                            if let Ok(r) = self.complete_chat(&sys_req) {
+                                recovered = Some(r);
                             }
                         }
                     }
@@ -1426,33 +1452,53 @@ impl BotOrchestrator {
                                             .resolve_thinking_level(opts.thinking, &bot)
                                             .map(|(lvl, _)| lvl)
                                             .unwrap_or(ThinkingLevel::Auto);
-                                        let req = ChatRequest {
-                                            bot_slug: bot.slug.clone(),
-                                            system_prompt,
-                                            user_prompt: trigger_text,
-                                            model: req_model,
-                                            provider,
-                                            thinking: Some(resolved_thinking),
-                                            agent_role: bot.role,
-                                            orca_account: bot.orca_account.clone(),
-                                            require_agent_login_even_in_dry_run: false,
-                                            dry_run: opts.dry_run,
-                                            mock_replies: opts.mock_replies.clone(),
-                                            claude_config_dir: opts.claude_config_dir.clone(),
-                                            profile_dir: None,
-                                            workspace: Some(bot.workspace.clone()),
-                                            timeout_secs: opts.timeout_secs,
-                                            fail_on_unconfigured_provider: opts
-                                                .fail_on_unconfigured_provider,
-                                            messages: None,
-                                            max_tokens: None,
-                                            temperature: None,
-                                            router_profile: opts.router_profile,
-                                            progress_tx: opts.progress_tx.clone(),
-                                        };
-                                        self.complete_chat(&req)
-                                            .map(|r| (r.text, r.router_trace))
-                                            .map_err(|e| e.to_string())
+                                        let resolved_profile_dir =
+                                            match provider.and_then(ProviderKind::cli_agent) {
+                                                Some(kind) => self
+                                                    .resolve_managed_account_profile(
+                                                        kind,
+                                                        None,
+                                                        bot.managed_account.as_deref(),
+                                                        None,
+                                                    )
+                                                    .map(|(_, p)| p)
+                                                    .map_err(|e| e.to_string()),
+                                                None => Ok(None),
+                                            };
+                                        match resolved_profile_dir {
+                                            Err(e) => Err(e),
+                                            Ok(profile_dir) => {
+                                                let req = ChatRequest {
+                                                    bot_slug: bot.slug.clone(),
+                                                    system_prompt,
+                                                    user_prompt: trigger_text,
+                                                    model: req_model,
+                                                    provider,
+                                                    thinking: Some(resolved_thinking),
+                                                    agent_role: bot.role,
+                                                    orca_account: bot.orca_account.clone(),
+                                                    require_agent_login_even_in_dry_run: false,
+                                                    dry_run: opts.dry_run,
+                                                    mock_replies: opts.mock_replies.clone(),
+                                                    claude_config_dir: opts
+                                                        .claude_config_dir
+                                                        .clone(),
+                                                    profile_dir,
+                                                    workspace: Some(bot.workspace.clone()),
+                                                    timeout_secs: opts.timeout_secs,
+                                                    fail_on_unconfigured_provider: opts
+                                                        .fail_on_unconfigured_provider,
+                                                    messages: None,
+                                                    max_tokens: None,
+                                                    temperature: None,
+                                                    router_profile: opts.router_profile,
+                                                    progress_tx: opts.progress_tx.clone(),
+                                                };
+                                                self.complete_chat(&req)
+                                                    .map(|r| (r.text, r.router_trace))
+                                                    .map_err(|e| e.to_string())
+                                            }
+                                        }
                                     }
                                 }
                             }

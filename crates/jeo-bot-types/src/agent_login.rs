@@ -64,6 +64,37 @@ pub fn scrub_host_paths(raw: &str) -> String {
             }
         }
     }
+    for marker in ["/Volumes/", "/opt/"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel;
+            let after_marker = start + marker.len();
+            let mut seg_end = out[after_marker..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                })
+                .map(|r| after_marker + r)
+                .unwrap_or(out.len());
+            while seg_end > after_marker && out[..seg_end].ends_with('.') {
+                seg_end -= 1;
+            }
+            if seg_end > after_marker {
+                let slice = &out[start..seg_end];
+                let base = Path::new(slice)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty());
+                let replacement = match base {
+                    Some(name) => format!(".../{name}"),
+                    None => "[path]".to_string(),
+                };
+                out.replace_range(start..seg_end, &replacement);
+                cursor = start + replacement.len();
+            } else {
+                cursor = after_marker;
+            }
+        }
+    }
     out
 }
 
@@ -715,6 +746,14 @@ mod tests {
             scrub_host_paths("err at /Users/someone/proj/a.rs and /home/dev/b.rs"),
             "err at ~/proj/a.rs and ~/b.rs"
         );
+        let ext_scrubbed = scrub_host_paths(
+            "mounted /Volumes/WorkSSD/repo/src/lib.rs and tool /opt/homebrew/bin/node.",
+        );
+        assert!(
+            !ext_scrubbed.contains("/Volumes/") && !ext_scrubbed.contains("/opt/"),
+            "{ext_scrubbed}"
+        );
+        assert_eq!(ext_scrubbed, "mounted .../lib.rs and tool .../node.");
         let ws = redact_workspace_display("/private/tmp/jeo-bot-xyz/my-repo");
         assert!(!ws.starts_with('/'), "unexpected raw abs path: {ws}");
         assert!(ws.contains("my-repo"), "{ws}");

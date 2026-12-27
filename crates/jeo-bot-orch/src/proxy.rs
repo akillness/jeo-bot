@@ -578,6 +578,30 @@ fn execute_proxy_target(
                 std::env::var("JEO_BOT_ROUTER_TIMEOUT_SECS").ok().as_deref(),
                 None,
             );
+            let resolved_profile_dir = if !use_router {
+                match bot_provider.and_then(jeo_bot_ai::ProviderKind::cli_agent) {
+                    Some(kind) => orch
+                        .resolve_managed_account_profile(
+                            kind,
+                            None,
+                            bot.managed_account.as_deref(),
+                            None,
+                        )
+                        .map(|(_, p)| p)
+                        .map_err(|e| {
+                            (
+                                502,
+                                "Bad Gateway",
+                                "api_error",
+                                "upstream_error",
+                                redact_secrets(&e.to_string()).text,
+                            )
+                        })?,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let req = ChatRequest {
                 bot_slug: bot.slug.clone(),
                 system_prompt: combined_sys,
@@ -587,7 +611,7 @@ fn execute_proxy_target(
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: None,
-                profile_dir: None,
+                profile_dir: resolved_profile_dir,
                 workspace: Some(bot.workspace.clone()),
                 timeout_secs: Some(timeout),
                 fail_on_unconfigured_provider: true,
@@ -2765,6 +2789,127 @@ mod tests {
 
         let _ = srv.join();
         let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pass5_l9_proxy_direct_cli_bot_uses_active_managed_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-proxy-l9-{}-{}",
+            std::process::id(),
+            jeo_bot_store::now_ms()
+        ));
+        let ws = base.join("ws");
+        let bin_dir = base.join("bins");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let claude_path = bin_dir.join("claude");
+        fs::write(
+            &claude_path,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; echo "${CLAUDE_CONFIG_DIR##*/}" > "$CLAUDE_CONFIG_DIR/acct.txt"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":true,"authMethod":"oauth"}'; exit 0; fi
+if [ "$1" = "--help" ]; then echo "--effort"; exit 0; fi
+ID="SYSTEM"
+[ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ] && ID=$(cat "$CLAUDE_CONFIG_DIR/acct.txt")
+echo "{\"result\":\"CLAUDE_ID=${ID}\",\"modelUsage\":{\"sonnet\":{}}}"
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&claude_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&claude_path, perms).unwrap();
+
+        let prev_path = std::env::var_os("PATH");
+        let new_path = format!(
+            "{}:{}",
+            bin_dir.to_string_lossy(),
+            prev_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        let _guard = PathGuard(prev_path);
+        std::env::set_var("PATH", new_path);
+
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default()
+                .with_bin(
+                    jeo_bot_types::CliAgentKind::Claude,
+                    claude_path.to_string_lossy().to_string(),
+                )
+                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string()),
+        );
+        orch.init().unwrap();
+        orch.account_add(jeo_bot_bots::AccountAddParams {
+            agent: jeo_bot_types::CliAgentKind::Claude,
+            label: Some("proxy-acct".into()),
+            jeo_provider: None,
+            device_auth: false,
+            select: true,
+            sync_router: false,
+            stdout_to_stderr: false,
+        })
+        .unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "ProxyBot".into(),
+            slug: Some("pbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: Some("sonnet".into()),
+            provider: Some("claude-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Claude),
+            role: Some(jeo_bot_types::AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = PROXY_TOKEN.to_string();
+        let runtime = RuntimeIngressConfig::default();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(1), runtime);
+        });
+        let req_body = json!({
+            "model": "bot:pbot",
+            "messages": [{"role": "user", "content": "ping"}]
+        })
+        .to_string();
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req_body}",
+                req_body.len()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("CLAUDE_ID=proxy-acct"), "{resp}");
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

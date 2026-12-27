@@ -1666,6 +1666,40 @@ fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     }
 }
 
+fn apply_tui_account_switch(
+    orch: &BotOrchestrator,
+    app: &mut tui::TuiApp,
+    default_opts: &mut AskOptions,
+    agent: jeo_bot_types::CliAgentKind,
+    account: &str,
+) {
+    match orch.account_select(jeo_bot_bots::AccountSelectParams {
+        agent,
+        account: account.to_string(),
+        model: None,
+        role: None,
+        claude_config_dir: default_opts.claude_config_dir.clone(),
+    }) {
+        Ok(sel) => {
+            let snap = orch.auth_status(true, default_opts.claude_config_dir.as_deref());
+            app.apply_agents_snapshot(snap);
+            // M3: Never store a per-agent account selection as a global override across
+            // other agents; `account_select` already persists the active account per agent.
+            app.managed_account = None;
+            default_opts.managed_account = None;
+            app.notice = Some(format!(
+                "Switched {} account -> {} ({})",
+                agent.as_str(),
+                sel.selected_account,
+                sel.label
+            ));
+        }
+        Err(e) => {
+            app.notice = Some(format!("Account switch failed: {e}"));
+        }
+    }
+}
+
 fn run_tui_session(
     orch: &BotOrchestrator,
     default_bot: Option<&str>,
@@ -1984,29 +2018,7 @@ fn run_tui_session(
             Ok(())
         }
         tui::TuiAction::SelectManagedAccount { agent, account } => {
-            match orch.account_select(jeo_bot_bots::AccountSelectParams {
-                agent,
-                account: account.clone(),
-                model: None,
-                role: None,
-                claude_config_dir: default_opts.claude_config_dir.clone(),
-            }) {
-                Ok(sel) => {
-                    let snap = orch.auth_status(true, default_opts.claude_config_dir.as_deref());
-                    app.apply_agents_snapshot(snap);
-                    app.managed_account = Some(sel.selected_account.clone());
-                    default_opts.managed_account = Some(sel.selected_account.clone());
-                    app.notice = Some(format!(
-                        "Switched {} account -> {} ({})",
-                        agent.as_str(),
-                        sel.selected_account,
-                        sel.label
-                    ));
-                }
-                Err(e) => {
-                    app.notice = Some(format!("Account switch failed: {e}"));
-                }
-            }
+            apply_tui_account_switch(orch, app, &mut default_opts, agent, &account);
             Ok(())
         }
         tui::TuiAction::SyncRouter => {
@@ -4572,5 +4584,126 @@ mod tests {
             flag_value(&args, "--args-json").as_deref(),
             Some(r#"{"a":1}"#)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pass5_m3_tui_account_switch_does_not_leak_globally_to_other_agents() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-m3-tui-{}-{}",
+            std::process::id(),
+            jeo_bot_store::now_ms()
+        ));
+        let ws = dir.join("ws");
+        let bin_dir = dir.join("bins");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let write_exec = |name: &str, body: &str| -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p.to_string_lossy().to_string()
+        };
+        let mock_claude = write_exec(
+            "claude",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; echo "${CLAUDE_CONFIG_DIR##*/}" > "$CLAUDE_CONFIG_DIR/acct.txt"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":true,"authMethod":"oauth"}'; exit 0; fi
+echo '{"result":"CLAUDE_OK"}'
+exit 0"#,
+        );
+        let mock_codex = write_exec(
+            "codex",
+            r#"if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT"; exit 0; fi
+if [ "$1" = "login" ]; then mkdir -p "$CODEX_HOME"; echo "${CODEX_HOME##*/}" > "$CODEX_HOME/acct.txt"; exit 0; fi
+ID="SYSTEM"
+[ -n "$CODEX_HOME" ] && [ -f "$CODEX_HOME/acct.txt" ] && ID=$(cat "$CODEX_HOME/acct.txt")
+echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"CODEX_ID=${ID}\"}}"
+exit 0"#,
+        );
+        let bins = jeo_bot_bots::AgentBinaryOverrides::default()
+            .with_bin(jeo_bot_types::CliAgentKind::Claude, mock_claude)
+            .with_bin(jeo_bot_types::CliAgentKind::Codex, mock_codex)
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home).with_binary_overrides(bins);
+        orch.init().unwrap();
+        orch.account_add(jeo_bot_bots::AccountAddParams {
+            agent: jeo_bot_types::CliAgentKind::Claude,
+            label: Some("claude-work".into()),
+            jeo_provider: None,
+            device_auth: false,
+            select: true,
+            sync_router: false,
+            stdout_to_stderr: false,
+        })
+        .unwrap();
+        orch.account_add(jeo_bot_bots::AccountAddParams {
+            agent: jeo_bot_types::CliAgentKind::Codex,
+            label: Some("codex-work".into()),
+            jeo_provider: None,
+            device_auth: false,
+            select: true,
+            sync_router: false,
+            stdout_to_stderr: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "CodexBot".into(),
+            slug: Some("codexbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("codex-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Codex),
+            role: Some(jeo_bot_types::AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let mut app = tui::TuiApp::new(
+            "codexbot",
+            false,
+            jeo_bot_types::ExecutionMode::agent(jeo_bot_types::CliAgentKind::Codex, None),
+            ThinkingLevel::Auto,
+            "global",
+        );
+        app.managed_account = Some("stale-global".into());
+        let mut default_opts = AskOptions {
+            managed_account: Some("stale-global".into()),
+            ..Default::default()
+        };
+        apply_tui_account_switch(
+            &orch,
+            &mut app,
+            &mut default_opts,
+            jeo_bot_types::CliAgentKind::Claude,
+            "claude-work",
+        );
+        assert!(app.managed_account.is_none());
+        assert!(default_opts.managed_account.is_none());
+        let resp = orch
+            .ask("codexbot", "hi", &default_opts)
+            .expect("codex bot must use its own active managed account");
+        assert!(
+            resp.text.contains("CODEX_ID=codex-work"),
+            "unexpected codex output: {}",
+            resp.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -258,6 +258,22 @@ impl TuiView {
             (Self::Cua, TuiLang::Ko) => "브라우저·CUA",
         }
     }
+    pub const fn short_title(self, lang: TuiLang) -> &'static str {
+        match (self, lang) {
+            (Self::Chat, TuiLang::En) => "Chat",
+            (Self::Tasks, TuiLang::En) => "Tasks",
+            (Self::Skills, TuiLang::En) => "Skills",
+            (Self::Ontology, TuiLang::En) => "Onto",
+            (Self::AgentsJev, TuiLang::En) => "Agents",
+            (Self::Cua, TuiLang::En) => "CUA",
+            (Self::Chat, TuiLang::Ko) => "대화",
+            (Self::Tasks, TuiLang::Ko) => "작업",
+            (Self::Skills, TuiLang::Ko) => "스킬",
+            (Self::Ontology, TuiLang::Ko) => "지식",
+            (Self::AgentsJev, TuiLang::Ko) => "계정",
+            (Self::Cua, TuiLang::Ko) => "CUA",
+        }
+    }
 }
 
 impl FromStr for TuiView {
@@ -328,6 +344,19 @@ impl TaskFilter {
             (Self::All, TuiLang::Ko) => "전체",
             (Self::NeedsConfirm, TuiLang::Ko) => "확인 필요",
             (Self::Running, TuiLang::Ko) => "실행 중",
+            (Self::Done, TuiLang::Ko) => "완료",
+        }
+    }
+
+    pub const fn short_label(self, lang: TuiLang) -> &'static str {
+        match (self, lang) {
+            (Self::All, TuiLang::En) => "All",
+            (Self::NeedsConfirm, TuiLang::En) => "Confirm",
+            (Self::Running, TuiLang::En) => "Run",
+            (Self::Done, TuiLang::En) => "Done",
+            (Self::All, TuiLang::Ko) => "전체",
+            (Self::NeedsConfirm, TuiLang::Ko) => "확인",
+            (Self::Running, TuiLang::Ko) => "실행",
             (Self::Done, TuiLang::Ko) => "완료",
         }
     }
@@ -422,6 +451,7 @@ pub struct TuiApp {
     pub tasks: Vec<TaskRecord>,
     pub task_events: BTreeMap<u64, Vec<TaskEventRecord>>,
     pub selected_task_idx: usize,
+    pub tasks_view_idx: usize,
     pub counts: TaskCounts,
     pub confirm_cursor: usize,
     pub body_scroll: u16,
@@ -470,6 +500,7 @@ impl TuiApp {
             tasks: Vec::new(),
             task_events: BTreeMap::new(),
             selected_task_idx: 0,
+            tasks_view_idx: 0,
             counts: TaskCounts::default(),
             confirm_cursor: 0,
             body_scroll: 0,
@@ -501,6 +532,7 @@ impl TuiApp {
 
     pub fn replace_tasks(&mut self, tasks: Vec<TaskRecord>) {
         let prev_id = self.selected_task().map(|t| t.id);
+        let prev_filtered_id = self.filtered_tasks().get(self.tasks_view_idx).map(|t| t.id);
         self.tasks = tasks;
         if let Some(id) = prev_id {
             if let Some(idx) = self.tasks.iter().position(|t| t.id == id) {
@@ -512,6 +544,18 @@ impl TuiApp {
             }
         } else {
             self.clamp_selected_task();
+        }
+        let filtered_len = self.filtered_tasks().len();
+        if let Some(fid) = prev_filtered_id {
+            if let Some(pos) = self.filtered_tasks().iter().position(|t| t.id == fid) {
+                self.tasks_view_idx = pos;
+            } else {
+                self.tasks_view_idx = self.tasks_view_idx.min(filtered_len.saturating_sub(1));
+                self.confirm_cursor = 0;
+                self.body_scroll = 0;
+            }
+        } else {
+            self.tasks_view_idx = self.tasks_view_idx.min(filtered_len.saturating_sub(1));
         }
         self.clamp_confirm_cursor();
         self.recompute_counts();
@@ -532,6 +576,11 @@ impl TuiApp {
         } else {
             FocusPane::Main
         };
+        if view == TuiView::Tasks {
+            let flen = self.filtered_tasks().len();
+            self.tasks_view_idx = self.tasks_view_idx.min(flen.saturating_sub(1));
+            self.clamp_confirm_cursor();
+        }
         self.set_notice(format!("View [{}] {}", view.index(), view.title(self.lang)));
         match view {
             TuiView::Skills | TuiView::Ontology | TuiView::Cua => {
@@ -547,7 +596,11 @@ impl TuiApp {
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
-        self.tasks.get(self.selected_task_idx)
+        if self.active_view == TuiView::Tasks {
+            self.filtered_tasks().get(self.tasks_view_idx).copied()
+        } else {
+            self.tasks.get(self.selected_task_idx)
+        }
     }
 
     pub fn spinner_char(&self) -> char {
@@ -936,18 +989,25 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('f' | 'F') => {
                 self.task_filter = self.task_filter.next();
+                self.tasks_view_idx = 0;
+                self.confirm_cursor = 0;
+                self.body_scroll = 0;
+                self.clamp_confirm_cursor();
                 self.set_notice(format!("Filter: {}", self.task_filter.label(self.lang)));
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_task_idx = self.selected_task_idx.saturating_sub(1);
+                self.tasks_view_idx = self.tasks_view_idx.saturating_sub(1);
                 self.confirm_cursor = 0;
                 self.body_scroll = 0;
+                self.clamp_confirm_cursor();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_task_idx + 1 < self.tasks.len() {
-                    self.selected_task_idx += 1;
+                let len = self.filtered_tasks().len();
+                if self.tasks_view_idx + 1 < len {
+                    self.tasks_view_idx += 1;
                     self.confirm_cursor = 0;
                     self.body_scroll = 0;
+                    self.clamp_confirm_cursor();
                 }
             }
             KeyCode::Char(ch @ '1'..='3') => {
@@ -1623,9 +1683,20 @@ impl TuiApp {
     }
 
     fn upsert_task(&mut self, record: TaskRecord) {
-        let prev_selected_id = self.selected_task().map(|t| t.id);
+        let prev_selected_id = self.tasks.get(self.selected_task_idx).map(|t| t.id);
+        let prev_filtered_id = self.filtered_tasks().get(self.tasks_view_idx).map(|t| t.id);
         if let Some(pos) = self.tasks.iter().position(|t| t.id == record.id) {
             self.tasks[pos] = record;
+            let flen = self.filtered_tasks().len();
+            if let Some(fid) = prev_filtered_id {
+                if let Some(new_fidx) = self.filtered_tasks().iter().position(|t| t.id == fid) {
+                    self.tasks_view_idx = new_fidx;
+                } else {
+                    self.tasks_view_idx = self.tasks_view_idx.min(flen.saturating_sub(1));
+                }
+            } else {
+                self.tasks_view_idx = self.tasks_view_idx.min(flen.saturating_sub(1));
+            }
             return;
         }
 
@@ -1637,6 +1708,15 @@ impl TuiApp {
             }
         } else {
             self.selected_task_idx = 0;
+        }
+        if let Some(fid) = prev_filtered_id {
+            if let Some(new_fidx) = self.filtered_tasks().iter().position(|t| t.id == fid) {
+                self.tasks_view_idx = new_fidx;
+            } else {
+                self.tasks_view_idx = 0;
+            }
+        } else {
+            self.tasks_view_idx = 0;
         }
     }
 

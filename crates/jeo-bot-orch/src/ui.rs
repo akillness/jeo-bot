@@ -2581,17 +2581,26 @@ fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
 
 fn scrub_tmp_and_var_paths(raw: &str) -> String {
     let mut out = raw.to_string();
-    for marker in ["/private/tmp/", "/var/folders/", "/tmp/"] {
+    for marker in [
+        "/private/tmp/",
+        "/var/folders/",
+        "/tmp/",
+        "/Volumes/",
+        "/opt/",
+    ] {
         let mut cursor = 0usize;
         while let Some(rel) = out[cursor..].find(marker) {
             let start = cursor + rel;
             let after_marker = start + marker.len();
-            let seg_end = out[after_marker..]
+            let mut seg_end = out[after_marker..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
                 })
                 .map(|r| after_marker + r)
                 .unwrap_or(out.len());
+            while seg_end > after_marker && out[..seg_end].ends_with('.') {
+                seg_end -= 1;
+            }
             if seg_end > after_marker {
                 let path_slice = &out[start..seg_end];
                 let replacement = redact_workspace_display(path_slice);
@@ -5424,9 +5433,11 @@ fn handle_ui_bot_config(
                 None
             };
             updated.model = None;
+            updated.managed_account = None;
         }
         if clear_agent {
             updated.agent = None;
+            updated.managed_account = None;
         }
         if clear_role {
             updated.role = None;
@@ -9821,7 +9832,14 @@ exit 0
             fs::set_permissions(&mock_jeo, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let home = BotHome::new(home_dir);
+        let no_cli = bin_dir.join("no-cli").to_string_lossy().to_string();
         let bins = jeo_bot_ai::AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, no_cli.clone())
+            .with_bin(CliAgentKind::Claude, no_cli.clone())
+            .with_bin(CliAgentKind::Codex, no_cli.clone())
+            .with_bin(CliAgentKind::Gemini, no_cli.clone())
+            .with_bin(CliAgentKind::OpenCode, no_cli.clone())
+            .with_bin(CliAgentKind::Pi, no_cli)
             .with_bin(CliAgentKind::Jeo, mock_jeo.to_string_lossy().to_string())
             .with_orca_bin(bin_dir.join("no-orca").to_string_lossy().to_string());
         let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
@@ -9952,6 +9970,167 @@ exit 0
             .unwrap();
         assert_eq!(jeo_card["active_managed_account"], b_res.account.id);
         assert_eq!(jeo_card["default_model"], "anthropic/jeo-work-b");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass5_l2_scrubs_volumes_and_opt_paths_and_l4_clears_managed_account() {
+        let mut task = jeo_bot_types::TaskRecord {
+            id: 77,
+            bot_slug: "sec".into(),
+            mode: "agent:claude".into(),
+            title: "check".into(),
+            prompt: "check".into(),
+            state: TaskState::Done,
+            stage: "done".into(),
+            provider: Some("claude-cli".into()),
+            model: Some("sonnet".into()),
+            requested_thinking: ThinkingLevel::Auto,
+            effective_thinking: None,
+            thinking_note: None,
+            fallback_count: 0,
+            route_summary: None,
+            latency_ms: Some(12),
+            result_text: Some(
+                "read /Volumes/WorkSSD/repo/src/lib.rs and /opt/homebrew/bin/node.".into(),
+            ),
+            error_text: Some("missing /opt/custom/tool".into()),
+            confirm_question: None,
+            confirm_options: vec![],
+            confirm_choice_index: None,
+            confirm_choice_label: None,
+            dry_run: false,
+            started_at: None,
+            finished_at: None,
+            parent_task_id: None,
+            execution_options: jeo_bot_types::TaskExecutionOptions::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let scrubbed_task = sanitize_task_for_ui_with_workspaces(&task, &[]);
+        let res_s = scrubbed_task["result_text"].as_str().unwrap();
+        let err_s = scrubbed_task["error_text"].as_str().unwrap();
+        assert!(
+            !res_s.contains("/Volumes/") && !res_s.contains("/opt/homebrew"),
+            "{res_s}"
+        );
+        assert!(
+            res_s.contains(".../lib.rs") && res_s.contains(".../node."),
+            "{res_s}"
+        );
+        assert!(
+            !err_s.contains("/opt/custom") && err_s.contains(".../tool"),
+            "{err_s}"
+        );
+
+        task.result_text = None;
+        let ev = TaskEventRecord {
+            id: 1,
+            task_id: 77,
+            event_kind: "progress".into(),
+            stage: Some("running".into()),
+            message: "loaded /Volumes/Ext/app/main.rs via /opt/homebrew/bin/cargo".into(),
+            payload_json: Some(json!({ "path": "/opt/homebrew/lib/foo.dylib" })),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let ev_v = sanitize_task_event_for_ui(&ev, &[]);
+        let ev_s = serde_json::to_string(&ev_v).unwrap();
+        assert!(
+            !ev_s.contains("/Volumes/") && !ev_s.contains("/opt/homebrew"),
+            "{ev_s}"
+        );
+
+        // L4: Switching mode to router:default via Web UI clears stale managed_account.
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ui-l4-{}-{}",
+            std::process::id(),
+            jeo_bot_store::now_ms()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        let mut bot = orch
+            .create_bot(CreateBotParams {
+                name: "Sec".into(),
+                slug: Some("sec".into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws,
+                model: Some("sonnet".into()),
+                provider: Some("claude-cli".into()),
+                agent: Some(CliAgentKind::Claude),
+                role: Some(AgentRole::Chat),
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        bot.managed_account = Some("work".into());
+        home.save_bot(&bot).unwrap();
+
+        let token = "L4TESTTOKEN0123456789ABCDEF012345".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let exec = Arc::new(
+            TaskExecutor::start_with_options(BotOrchestrator::new(home.clone()), None, false)
+                .unwrap(),
+        );
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let e_c = Arc::clone(&exec);
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
+                addr,
+                None,
+                false,
+                Some(e_c),
+                Arc::clone(&s_c),
+                Some(t_c.clone()),
+                jeo_bot_ai::AgentBinaryOverrides::default(),
+            ));
+            let runtime = RuntimeIngressConfig {
+                sse_poll_interval: Duration::from_millis(40),
+                sse_ping_interval: Duration::from_secs(10),
+                ui: Some(ui_state),
+                shutdown: Some(s_c),
+                ..Default::default()
+            };
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 100, Some(2), runtime);
+        });
+        let r_state = send_http(
+            addr,
+            &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        let csrf = serde_json::from_str::<Value>(http_body(&r_state)).unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = json!({ "mode": "router:default" }).to_string();
+        let r_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_cfg), 200, "{r_cfg}");
+        assert_eq!(home.load_bot("sec").unwrap().managed_account, None);
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

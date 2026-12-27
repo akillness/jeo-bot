@@ -1060,4 +1060,319 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn pass5_m4_filtered_tasks_never_act_on_hidden_task() {
+        let mut app = TuiApp::new(
+            "sec",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let mut t3 = sample_task(3, "Hidden confirm", TaskState::NeedsConfirm);
+        t3.confirm_question = Some("Approve hidden write?".into());
+        t3.confirm_options = vec!["Proceed".into(), "Dry-run".into(), "Cancel".into()];
+        let t5 = sample_task(5, "Visible running", TaskState::Running);
+        app.replace_tasks(vec![t3, t5]);
+        app.switch_view(state::TuiView::Tasks);
+
+        // Cycle filter: All -> NeedsConfirm -> Running
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.task_filter, state::TaskFilter::NeedsConfirm);
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.task_filter, state::TaskFilter::Running);
+        assert_eq!(app.selected_task().map(|t| t.id), Some(5));
+
+        let screen = render_to_string(&app, 100, 24);
+        assert!(screen.contains("#5"), "{screen}");
+        assert!(
+            !screen.contains("Hidden confirm"),
+            "hidden task must not render: {screen}"
+        );
+
+        // Pressing '1' must NEVER confirm hidden NeedsConfirm task #3!
+        assert!(app.handle_key(key(KeyCode::Char('1'))).is_empty());
+        // Pressing 'x' must cancel visible #5, NOT hidden #3!
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('x'))),
+            vec![TuiAction::CancelTask { task_id: 5 }]
+        );
+
+        // Empty filter (Done): both '1' and 'x' return empty.
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.task_filter, state::TaskFilter::Done);
+        assert_eq!(app.selected_task(), None);
+        assert!(app.handle_key(key(KeyCode::Char('1'))).is_empty());
+        assert!(app.handle_key(key(KeyCode::Char('x'))).is_empty());
+    }
+
+    #[test]
+    fn pass5_l6_l7_l8_masking_korean_80col_tabs_and_list_scrolling() {
+        let mut app = TuiApp::new(
+            "sec",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+        // L6: title, thinking_note, and event log must mask emails, /Users/ paths, and sk-ant- tokens.
+        let mut t = sample_task(
+            1,
+            "Task alice@example.test /Users/alice/secret/file.rs sk-ant-api03-TESTSECRET1234567890",
+            TaskState::Running,
+        );
+        t.thinking_note = Some(
+            "note bob@example.test /Users/bob/proj/a.rs sk-ant-api03-NOTESECRET1234567890".into(),
+        );
+        app.replace_tasks(vec![t]);
+        app.ingest_external_events(vec![TaskEventRecord {
+            id: 1,
+            task_id: 1,
+            event_kind: "progress".into(),
+            stage: Some("running".into()),
+            message: "ev ops@example.test /Users/ops/dir/x.rs sk-ant-api03-EVSECRET1234567890"
+                .into(),
+            payload_json: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        }]);
+        let s_l6 = render_to_string(&app, 120, 36);
+        for leaked in [
+            "alice@example.test",
+            "bob@example.test",
+            "ops@example.test",
+            "/Users/alice/",
+            "/Users/bob/",
+            "/Users/ops/",
+            "TESTSECRET1234567890",
+            "NOTESECRET1234567890",
+            "EVSECRET1234567890",
+        ] {
+            assert!(
+                !s_l6.contains(leaked),
+                "raw PII/secret leaked ({leaked}): {s_l6}"
+            );
+        }
+
+        // L7: Korean at 80x24 shows all 6 tabs [1]..[6] and full Tasks hint without truncation.
+        app.lang = state::TuiLang::Ko;
+        app.switch_view(state::TuiView::Tasks);
+        let s80_ko = render_to_string(&app, 80, 24);
+        for marker in ["[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[r]갱신"] {
+            assert!(
+                s80_ko.contains(marker),
+                "missing '{marker}' in 80x24 KO screen:\n{s80_ko}"
+            );
+        }
+
+        // L8: Vertical scroll keeps the last selected row visible in Skills, Ontology, and Agents views.
+        let pending_skills: Vec<jeo_bot_bots::SkillHitlCard> = (0..15)
+            .map(|i| jeo_bot_bots::SkillHitlCard {
+                record: jeo_bot_kg::SkillRegistryRecord {
+                    id: format!("id-{i}"),
+                    bot_slug: "sec".into(),
+                    name: format!("skill-{i:02}"),
+                    description: "desc".into(),
+                    state: "pending_confirm".into(),
+                    confirm_intent: "promote".into(),
+                    origin: "auto".into(),
+                    protection_class: "standard".into(),
+                    is_protected: false,
+                    has_live_refs: false,
+                    revision: 1,
+                    content_sha256: "abc".into(),
+                    quarantine_batch_id: None,
+                    quarantined_at: None,
+                    total_succeeded: 1,
+                    quality_failed: 0,
+                    infra_failed: 0,
+                    decayed_score_milli: 900,
+                },
+                inspection: jeo_bot_kg::SkillDiskInspection {
+                    on_disk_present: true,
+                    on_disk_sha256: Some("abc".into()),
+                    declarative_only: true,
+                    lint_findings: Vec::new(),
+                },
+                eval: None,
+                quarantine_grace_days_elapsed: 0,
+                quarantine_grace_min_days: 7,
+                can_approve_promote: true,
+                can_approve_retire: false,
+            })
+            .collect();
+        let snaps: Vec<jeo_bot_kg::OntologySnapshotSummary> = (1..=15)
+            .map(|v| jeo_bot_kg::OntologySnapshotSummary {
+                version: v,
+                label: format!("snap-{v}"),
+                parent_version: if v > 1 { Some(v - 1) } else { None },
+                schema_hash: format!("h{v}"),
+                type_count: 1,
+                predicate_count: 1,
+                drift_score: 0.05,
+                conservative_verdict: "ok".into(),
+                created_by: "bot".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect();
+        app.evolve_overview = Some(jeo_bot_bots::EvolveOverview {
+            bot: Some("sec".into()),
+            jev: jeo_bot_bots::JevOverviewView {
+                mode: "off".into(),
+                op_modes: std::collections::BTreeMap::new(),
+                qev_gateway_url: "http://127.0.0.1:8017".into(),
+                bge_embed_url: "http://127.0.0.1:18018".into(),
+                bge_reranker_url: "http://127.0.0.1:18019".into(),
+                config_error: None,
+                bulkhead_in_flight: false,
+                bulkhead_high_waiters: 0,
+                bulkhead_wait_cap_ms: 500,
+                cache_entries: 0,
+                breakers: Vec::new(),
+                recent_decisions: Vec::new(),
+                receipt_entries: Vec::new(),
+                shadow_report: jeo_bot_kg::JevShadowReport {
+                    total_rows: 0,
+                    agreements: 0,
+                    agreement_rate: 0.0,
+                    avg_baseline_latency_ms: 0.0,
+                    avg_jev_latency_ms: 0.0,
+                    avg_confidence: 0.0,
+                    by_op: std::collections::BTreeMap::new(),
+                },
+                recent_shadow: Vec::new(),
+                rtk: jeo_bot_bots::RtkCompressionSummary {
+                    total_runs: 0,
+                    total_original_bytes: 0,
+                    total_compressed_bytes: 0,
+                    total_omitted_bytes: 0,
+                    estimated_tokens_saved: 0,
+                    savings_percent: 0,
+                    recent_recalls: Vec::new(),
+                },
+                p2_eval: jeo_bot_jev::IdleP2EvalSnapshot {
+                    active_interactive_turns: 0,
+                    bulkhead_in_flight: false,
+                    bulkhead_high_waiters: 0,
+                    completed: 0,
+                    yielded_busy: 0,
+                    deferred: 0,
+                },
+            },
+            ontology: jeo_bot_bots::OntologyOverviewView {
+                kg_storage: jeo_bot_bots::KgStorageSummary {
+                    exists: true,
+                    schema_version: 1,
+                    db_bytes: 4096,
+                    wal_bytes: 0,
+                    total_bytes: 4096,
+                    max_bytes: 256 * 1024 * 1024,
+                    page_size: 4096,
+                    page_count: 1,
+                    max_page_count: 65536,
+                    usage_percent: 0.1,
+                    pending_wal_scrub: false,
+                },
+                bot_slug: Some("sec".into()),
+                drift: jeo_bot_kg::OntologyDriftOverview {
+                    bot_slug: "sec".into(),
+                    active_types: 1,
+                    candidate_types: 0,
+                    active_predicates: 1,
+                    entities: 1,
+                    relations: 0,
+                    latest_version: Some(15),
+                    latest_schema_hash: Some("h15".into()),
+                    drift_score: 0.05,
+                    reclassified_ratio: 0.0,
+                    drift_threshold: 0.35,
+                    drift_halted: false,
+                    violations: Vec::new(),
+                    snapshots: snaps,
+                },
+            },
+            skills: jeo_bot_bots::SkillsOverviewView {
+                pending_confirm: pending_skills,
+                quarantined: Vec::new(),
+                all_skills: Vec::new(),
+            },
+            cua: jeo_bot_bots::CuaStatusView {
+                enabled: false,
+                allowed_actions: Vec::new(),
+                max_actions_per_min: 10,
+                max_steps: 20,
+                max_repeats: 3,
+                require_jev_p0_enforce: true,
+                require_hitl_for_sensitive: true,
+                config_error: None,
+                evaluated_count: 0,
+                receipt_count: 0,
+                receipt_coverage_pct: None,
+                allowed_count: 0,
+                denied_count: 0,
+                needs_confirm_count: 0,
+                recent_receipts: Vec::new(),
+                recent_denials: Vec::new(),
+            },
+            rattle_compiler_executed: false,
+        });
+        let agents: Vec<jeo_bot_types::AgentAuthStatus> = jeo_bot_types::CliAgentKind::ALL
+            .iter()
+            .copied()
+            .map(|kind| jeo_bot_types::AgentAuthStatus {
+                agent: kind,
+                display_name: kind.display_name().to_string(),
+                installed: true,
+                version: Some("1.0".into()),
+                logged_in: false,
+                cli_session_logged_in: false,
+                auth_source: jeo_bot_types::AuthSource::None,
+                auth_method: None,
+                account_label: None,
+                default_model: None,
+                models: Vec::new(),
+                orca_accounts: Vec::new(),
+                orca_active_account: None,
+                orca_selection_applies_to_direct_cli: false,
+                managed_accounts: Vec::new(),
+                active_managed_account: None,
+                auth_note: None,
+                remediation: None,
+                supports_chat: true,
+                supports_coding: true,
+                supports_model_discovery: false,
+            })
+            .collect();
+        app.agents_snapshot = Some(jeo_bot_types::LoginRouterSnapshot {
+            checked_at: "2026-01-01T00:00:00Z".into(),
+            orca_available: false,
+            orca_error: None,
+            agents,
+            logged_in_agents: Vec::new(),
+            total_available_models: 0,
+        });
+
+        app.lang = state::TuiLang::En;
+        app.switch_view(state::TuiView::Skills);
+        app.skill_cursor = 14;
+        let s_skills = render_to_string(&app, 80, 14);
+        assert!(
+            s_skills.contains("skill-14"),
+            "skills scroll failed:\n{s_skills}"
+        );
+
+        app.switch_view(state::TuiView::Ontology);
+        app.ontology_cursor = 14;
+        let s_onto = render_to_string(&app, 80, 14);
+        assert!(s_onto.contains("v15"), "ontology scroll failed:\n{s_onto}");
+
+        app.switch_view(state::TuiView::AgentsJev);
+        app.agent_cursor = 6;
+        let s_agents = render_to_string(&app, 80, 14);
+        assert!(s_agents.contains("pi"), "agents scroll failed:\n{s_agents}");
+    }
 }

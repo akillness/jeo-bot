@@ -12,7 +12,7 @@
 
 use crate::{
     build_claude_args, build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress,
-    is_pre_exec_coding_retryable_raw, is_retryable_cli_error_raw,
+    is_retryable_cli_error_raw,
     orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
     parse_first_json_object, probe_claude_cli_with_bin, run_cli_bounded, AiError, AiRouter,
     ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
@@ -617,7 +617,7 @@ fn parse_ndjson_cli_output(
             "CLI exited with non-zero status"
         };
         let retryable = if is_coding {
-            is_pre_exec_coding_retryable_raw(err_raw)
+            false
         } else {
             out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw)
         };
@@ -1879,7 +1879,7 @@ impl CliAgentAdapter for CodexAdapter {
             return Err(AiError::Cli {
                 provider: "codex-cli",
                 message: sanitize_output(err_raw),
-                retryable: is_pre_exec_coding_retryable_raw(err_raw),
+                retryable: false,
             });
         }
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
@@ -3058,8 +3058,7 @@ fn parse_generic_cli_output_inner(
                 })
                 .unwrap_or_else(|| format!("{provider_label} exited with status {}", out.status));
             let retryable = if is_coding {
-                is_pre_exec_coding_retryable_raw(&raw_err)
-                    || is_pre_exec_coding_retryable_raw(&stderr_s)
+                false
             } else {
                 out.status.code() == Some(2)
                     || is_retryable_cli_error_raw(&raw_err)
@@ -3131,7 +3130,7 @@ fn parse_generic_cli_output_inner(
         "CLI exited without output"
     };
     let retryable = if is_coding {
-        is_pre_exec_coding_retryable_raw(err_raw)
+        false
     } else {
         out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw)
     };

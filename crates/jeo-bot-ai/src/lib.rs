@@ -157,6 +157,16 @@ pub enum AiError {
         message: String,
         retryable: bool,
     },
+    #[error("cli agent '{provider}' is not installed: {message}")]
+    NotInstalled {
+        provider: &'static str,
+        message: String,
+    },
+    #[error("cli agent '{provider}' is not authenticated: {message}")]
+    NotAuthenticated {
+        provider: &'static str,
+        message: String,
+    },
     #[error("timeout from provider '{provider}' after {timeout_secs}s")]
     Timeout {
         provider: &'static str,
@@ -679,16 +689,23 @@ impl AiRouter {
                     req.profile_dir.as_deref(),
                 );
                 if !st.logged_in {
-                    return Err(AiError::Cli {
-                        provider: kind.provider_name(),
-                        message: st.remediation.unwrap_or_else(|| {
-                            format!(
-                                "agent '{}' is not logged in; run `jeo-bot auth login {}`",
-                                kind.as_str(),
-                                kind.as_str()
-                            )
-                        }),
-                        retryable: false,
+                    let message = st.remediation.unwrap_or_else(|| {
+                        format!(
+                            "agent '{}' is not logged in; run `jeo-bot auth login {}`",
+                            kind.as_str(),
+                            kind.as_str()
+                        )
+                    });
+                    return Err(if !st.installed {
+                        AiError::NotInstalled {
+                            provider: kind.provider_name(),
+                            message,
+                        }
+                    } else {
+                        AiError::NotAuthenticated {
+                            provider: kind.provider_name(),
+                            message,
+                        }
                     });
                 }
             }
@@ -1788,36 +1805,6 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Strict retryability check for write-capable coding agents (L-a).
-///
-/// Never retries on generic exit code 2 or broad `"usage:"` substrings (such as
-/// `"Token usage: ..."`), because a coding agent may already have edited files.
-/// Only retries on pre-execution unavailability or unambiguous CLI flag-parse failures.
-pub fn is_pre_exec_coding_retryable_raw(raw: &str) -> bool {
-    let lower = raw
-        .replace(['\u{2019}', '\u{2018}'], "'")
-        .to_ascii_lowercase();
-    [
-        "failed to spawn",
-        "not installed",
-        "command not found",
-        "not logged in",
-        "not authenticated",
-        "authentication required",
-        "login required",
-        "unauthorized",
-        "please login",
-        "please log in",
-        "took \"",
-        "unexpected argument",
-        "unknown option",
-        "unrecognized option",
-        "invalid option",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 fn map_ureq_err(
     provider: &'static str,
     err: ureq::Error,
@@ -2179,10 +2166,17 @@ pub(crate) fn run_cli_bounded(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let spawned = cmd.spawn().map_err(|e| AiError::Cli {
-        provider,
-        message: format!("failed to spawn '{bin}': {e}"),
-        retryable: false,
+    let spawned = cmd.spawn().map_err(|e| {
+        let message = format!("failed to spawn '{bin}': {e}");
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AiError::NotInstalled { provider, message }
+        } else {
+            AiError::Cli {
+                provider,
+                message,
+                retryable: false,
+            }
+        }
     })?;
     let mut guard = ChildGuard::new(spawned);
 
@@ -3618,17 +3612,44 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
     }
 
     #[test]
-    fn pre_exec_coding_retryable_rejects_broad_usage_substring() {
+    fn missing_binary_returns_not_installed_and_post_spawn_failure_is_non_retryable() {
         assert!(!is_retryable_cli_error_raw("Token usage: 1200 tokens"));
-        assert!(!is_pre_exec_coding_retryable_raw(
-            "Token usage: 1200 tokens"
-        ));
-        assert!(!is_pre_exec_coding_retryable_raw("usage: generic error"));
-        assert!(!is_pre_exec_coding_retryable_raw("rate limit exceeded"));
-        assert!(is_pre_exec_coding_retryable_raw(
-            "error: -p took \"--output-format\" as its prompt"
-        ));
-        assert!(is_pre_exec_coding_retryable_raw("unknown option --foo"));
-        assert!(is_pre_exec_coding_retryable_raw("not logged in"));
+        let env = BTreeMap::new();
+        let missing = run_cli_bounded(
+            "agy-cli",
+            "/nonexistent-jeo-bot-binary-check-l1",
+            &[],
+            &env,
+            None,
+            None,
+            2,
+        );
+        assert!(
+            matches!(missing, Err(AiError::NotInstalled { .. })),
+            "expected NotInstalled for missing binary, got {:?}",
+            missing.err()
+        );
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("jeo-bot-l1-fail-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let res = run_cli_bounded(
+                "agy-cli",
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "echo 'command not found: pnpm' >&2; exit 1".to_string(),
+                ],
+                &env,
+                Some(&dir),
+                None,
+                2,
+            );
+            let out = res.expect("spawned process must return Ok(CliOutput)");
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("command not found: pnpm"));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
