@@ -100,6 +100,8 @@
       emptyTasks: "No tasks match the active filter or search.",
       needsConfirmTitle: "Needs you — Pending Decisions",
       needsConfirmHint: "Select a choice (1-based, matching CLI tasks confirm):",
+      inlineConfirmMorePrefix: "+",
+      inlineConfirmMoreSuffix: " more pending → Tasks",
       confirming: "Submitting…",
       viewDetail: "Inspect",
       replyTurn: "Reply",
@@ -418,6 +420,8 @@
       evolveRestore: "복원",
       evolveRollback: "롤백",
       evolveRollbackPromptPrefix: "정말 v",
+      inlineConfirmMorePrefix: "외 ",
+      inlineConfirmMoreSuffix: "건 승인 대기 → 작업함",
       evolveRollbackPromptSuffix: " 스냅샷으로 롤백할까요? 이 스냅샷에 없는 타입·술어는 비활성화됩니다.",
       evolvePending: "승인 대기 카드",
       evolveQuarantined: "격리 복원 대상",
@@ -511,6 +515,7 @@
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
     executor: { enabled: false, dry_run: false, in_flight: 0 },
     evolve: null,
+    evolveFetchSeq: 0,
     evolveOwnerChecks: new Map(),
     evolveBusy: new Set(),
     expandedHashes: new Set(),
@@ -527,6 +532,8 @@
     drawerOpen: false,
     replyParentId: null,
     parentCleared: false,
+    parentClearedAfterId: 0,
+    lastWasNarrowMobile: window.innerWidth <= 680,
     pendingConfirm: new Set(),
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
@@ -543,6 +550,8 @@
 
   const dom = {
     toastContainer: document.getElementById("toast-container"),
+    appShell: document.getElementById("app-shell"),
+    mainColumn: document.getElementById("main-column"),
     authOverlay: document.getElementById("auth-overlay"),
     authLogoSlot: document.getElementById("auth-logo-slot"),
     authTitle: document.getElementById("auth-title"),
@@ -1200,6 +1209,7 @@
     state.selectedBot = "";
     state.router = null;
     state.evolve = null;
+    state.evolveFetchSeq += 1;
     state.evolveOwnerChecks.clear();
     state.evolveBusy.clear();
     state.expandedHashes.clear();
@@ -1211,6 +1221,7 @@
     state.inspectorOpen = false;
     state.replyParentId = null;
     state.parentCleared = false;
+    state.parentClearedAfterId = 0;
     state.pendingConfirm.clear();
     state.pendingCancel.clear();
     state.notifiedConfirmIds.clear();
@@ -1238,6 +1249,7 @@
       dom.authError.hidden = true;
     }
     dom.authOverlay.hidden = false;
+    syncModalInert();
     window.setTimeout(function () {
       dom.authTokenInput.focus();
     }, 20);
@@ -1248,6 +1260,7 @@
     dom.authError.hidden = true;
     dom.authError.textContent = "";
     dom.authOverlay.hidden = true;
+    syncModalInert();
   }
 
   function recomputeCountsFallback() {
@@ -1478,6 +1491,105 @@
 
   let lastDrawerTrigger = null;
   let lastInspectorTrigger = null;
+  let lastInspectorTriggerMeta = null;
+
+  function syncModalInert() {
+    const authOpen = !dom.authOverlay.hidden;
+    const isMobile = window.innerWidth < 1024;
+    if (dom.appShell) {
+      dom.appShell.inert = authOpen;
+    }
+    if (authOpen) {
+      return;
+    }
+    if (state.inspectorOpen) {
+      dom.navSidebar.inert = true;
+      if (dom.mainColumn) {
+        dom.mainColumn.inert = true;
+      }
+      dom.inspectorDrawer.inert = false;
+    } else if (isMobile && state.drawerOpen) {
+      dom.navSidebar.inert = false;
+      if (dom.mainColumn) {
+        dom.mainColumn.inert = true;
+      }
+      dom.inspectorDrawer.inert = true;
+    } else {
+      dom.navSidebar.inert = isMobile;
+      if (dom.mainColumn) {
+        dom.mainColumn.inert = false;
+      }
+      dom.inspectorDrawer.inert = true;
+    }
+  }
+
+  function getFocusableElements(container) {
+    if (!container) {
+      return [];
+    }
+    const nodes = container.querySelectorAll(
+      "button, [href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])"
+    );
+    const out = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (node.disabled || node.hidden || node.closest("[hidden]")) {
+        continue;
+      }
+      if (node.offsetParent !== null || node.getClientRects().length > 0) {
+        out.push(node);
+      }
+    }
+    return out;
+  }
+
+  function trapModalTab(e, container) {
+    const items = getFocusableElements(container);
+    if (items.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (!container.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function findInspectorTriggerFallback(meta) {
+    if (!meta || meta.taskId === null || meta.taskId === undefined) {
+      return null;
+    }
+    const idStr = String(meta.taskId);
+    const exactBtns = document.querySelectorAll("[data-inspect-task]");
+    let fallbackBtn = null;
+    for (let i = 0; i < exactBtns.length; i += 1) {
+      const btn = exactBtns[i];
+      if (btn.getAttribute("data-inspect-task") !== idStr) {
+        continue;
+      }
+      if (btn.closest("[hidden]")) {
+        continue;
+      }
+      if (meta.source && btn.getAttribute("data-inspect-source") === meta.source) {
+        return btn;
+      }
+      if (!fallbackBtn) {
+        fallbackBtn = btn;
+      }
+    }
+    return fallbackBtn;
+  }
 
   function openDrawer() {
     lastDrawerTrigger = document.activeElement;
@@ -1485,6 +1597,7 @@
     dom.navSidebar.classList.add("is-open");
     dom.sidebarBackdrop.hidden = false;
     dom.mobileMenuBtn.setAttribute("aria-expanded", "true");
+    syncModalInert();
     dom.sidebarCloseBtn.focus();
   }
 
@@ -1494,17 +1607,29 @@
     dom.navSidebar.classList.remove("is-open");
     dom.sidebarBackdrop.hidden = true;
     dom.mobileMenuBtn.setAttribute("aria-expanded", "false");
-    if (wasOpen && lastDrawerTrigger && typeof lastDrawerTrigger.focus === "function") {
+    syncModalInert();
+    if (wasOpen && lastDrawerTrigger && lastDrawerTrigger.isConnected && typeof lastDrawerTrigger.focus === "function") {
       lastDrawerTrigger.focus();
       lastDrawerTrigger = null;
     }
   }
 
-  function openInspector(taskId) {
-    lastInspectorTrigger = document.activeElement;
+  function openInspector(taskId, triggerEl) {
+    if (!state.inspectorOpen) {
+      const activeEl = triggerEl || document.activeElement;
+      lastInspectorTrigger = activeEl;
+      lastInspectorTriggerMeta = {
+        taskId: (taskId !== undefined && taskId !== null)
+          ? taskId
+          : (activeEl && activeEl.getAttribute ? activeEl.getAttribute("data-inspect-task") : null),
+        source: activeEl && activeEl.getAttribute ? activeEl.getAttribute("data-inspect-source") : "",
+        view: state.activeView
+      };
+    }
     state.inspectorOpen = true;
     dom.inspectorDrawer.hidden = false;
     dom.inspectorBackdrop.hidden = false;
+    syncModalInert();
     if (taskId !== undefined && taskId !== null) {
       selectTask(taskId, false);
     } else {
@@ -1515,12 +1640,24 @@
 
   function closeInspector() {
     const wasOpen = state.inspectorOpen;
+    const savedTrigger = lastInspectorTrigger;
+    const savedMeta = lastInspectorTriggerMeta;
+    lastInspectorTrigger = null;
+    lastInspectorTriggerMeta = null;
     state.inspectorOpen = false;
     dom.inspectorDrawer.hidden = true;
     dom.inspectorBackdrop.hidden = true;
-    if (wasOpen && lastInspectorTrigger && typeof lastInspectorTrigger.focus === "function") {
-      lastInspectorTrigger.focus();
-      lastInspectorTrigger = null;
+    syncModalInert();
+    if (!wasOpen) {
+      return;
+    }
+    if (savedTrigger && savedTrigger.isConnected && !savedTrigger.closest("[hidden]") && typeof savedTrigger.focus === "function") {
+      savedTrigger.focus();
+      return;
+    }
+    const fallback = findInspectorTriggerFallback(savedMeta);
+    if (fallback && typeof fallback.focus === "function") {
+      fallback.focus();
     }
   }
 
@@ -1574,15 +1711,17 @@
       return;
     }
     state.selectedBot = slug;
+    state.evolveFetchSeq += 1;
+    state.evolve = null;
     state.replyParentId = null;
     state.parentCleared = false;
+    state.parentClearedAfterId = 0;
     state.pendingRollbackConfirmKey = null;
     closeCustomPinned();
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
     syncSelectors();
-    renderSidebar();
-    renderTopbar();
+    renderEvolveViews();
     renderThread(true);
     renderTaskList();
     if (window.innerWidth < 1024) {
@@ -1773,8 +1912,10 @@
     const headActions = el("div", "msg-actions");
     const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
     inspectBtn.type = "button";
+    inspectBtn.setAttribute("data-inspect-task", String(task.id));
+    inspectBtn.setAttribute("data-inspect-source", compactMode ? "chat-confirm" : "tasks-confirm");
     inspectBtn.addEventListener("click", function () {
-      openInspector(task.id);
+      openInspector(task.id, inspectBtn);
     });
     headActions.appendChild(inspectBtn);
 
@@ -1827,7 +1968,7 @@
 
   function resolveComposerParentId() {
     const bot = getSelectedBotObj();
-    if (!bot || state.parentCleared) {
+    if (!bot) {
       return null;
     }
     const resetAfter = Number(bot.reset_after_task_id || 0);
@@ -1838,9 +1979,10 @@
       }
       return null;
     }
+    const cutoff = Math.max(resetAfter, Number(state.parentClearedAfterId || 0));
     let latest = null;
     state.tasksById.forEach(function (task) {
-      if (task && task.bot_slug === bot.slug && task.state === "done" && Number(task.id || 0) > resetAfter) {
+      if (task && task.bot_slug === bot.slug && task.state === "done" && Number(task.id || 0) > cutoff) {
         if (!latest || Number(task.id) > Number(latest.id)) {
           latest = task;
         }
@@ -1880,8 +2022,26 @@
     } else {
       dom.chatConfirmBanner.hidden = false;
       const inner = el("div", "inline-confirm-inner");
-      for (let i = 0; i < Math.min(bannerTasks.length, 2); i += 1) {
+      const maxCards = window.innerWidth <= 680 ? 1 : 2;
+      for (let i = 0; i < Math.min(bannerTasks.length, maxCards); i += 1) {
         inner.appendChild(buildConfirmCard(bannerTasks[i], true));
+      }
+      if (bannerTasks.length > maxCards) {
+        const moreBar = el("div", "inline-confirm-more-bar");
+        const remaining = bannerTasks.length - maxCards;
+        const moreBtn = el(
+          "button",
+          "btn btn-confirm btn-xs",
+          t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix")
+        );
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", function () {
+          state.filter = "needs_confirm";
+          setActiveView("tasks");
+          renderTaskList();
+        });
+        moreBar.appendChild(moreBtn);
+        inner.appendChild(moreBar);
       }
       dom.chatConfirmBanner.appendChild(inner);
     }
@@ -1993,6 +2153,7 @@
         return function () {
           state.replyParentId = taskId;
           state.parentCleared = false;
+          state.parentClearedAfterId = 0;
           renderComposerParentBar();
           dom.promptInput.focus();
         };
@@ -2001,9 +2162,11 @@
 
       const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
       inspectBtn.type = "button";
-      inspectBtn.addEventListener("click", (function (taskId) {
-        return function () { openInspector(taskId); };
-      })(task.id));
+      inspectBtn.setAttribute("data-inspect-task", String(task.id));
+      inspectBtn.setAttribute("data-inspect-source", "chat");
+      inspectBtn.addEventListener("click", (function (taskId, btnEl) {
+        return function () { openInspector(taskId, btnEl); };
+      })(task.id, inspectBtn));
       actions.appendChild(inspectBtn);
       footer.appendChild(actions);
 
@@ -2160,9 +2323,11 @@
       const side = el("div", "task-row-side");
       const inspectBtn = el("button", "btn btn-ghost btn-sm", t("viewDetail"));
       inspectBtn.type = "button";
-      inspectBtn.addEventListener("click", (function (taskId) {
-        return function () { openInspector(taskId); };
-      })(task.id));
+      inspectBtn.setAttribute("data-inspect-task", String(task.id));
+      inspectBtn.setAttribute("data-inspect-source", "tasks");
+      inspectBtn.addEventListener("click", (function (taskId, btnEl) {
+        return function () { openInspector(taskId, btnEl); };
+      })(task.id, inspectBtn));
       side.appendChild(inspectBtn);
 
       if (!isTerminalState(task.state)) {
@@ -2989,14 +3154,29 @@
   }
 
   async function loadEvolveOverview() {
-    const query = state.selectedBot ? "?bot=" + encodeURIComponent(state.selectedBot) : "";
-    const res = await apiFetch("/api/ui/evolve/overview" + query);
+    const targetBot = state.selectedBot;
+    const seq = ++state.evolveFetchSeq;
+    const query = targetBot ? "?bot=" + encodeURIComponent(targetBot) : "";
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/evolve/overview" + query);
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    }
+    if (seq !== state.evolveFetchSeq || targetBot !== state.selectedBot) {
+      return;
+    }
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
       return;
     }
     if (!res.ok) {
+      state.evolve = null;
+      renderEvolveViews();
       showToast(extractErrMsg(res.data, res.status), "error");
+      return;
+    }
+    if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) {
       return;
     }
     state.evolve = res.data;
@@ -3291,6 +3471,7 @@
     bot.reset_after_task_id = resetId;
     state.replyParentId = null;
     state.parentCleared = false;
+    state.parentClearedAfterId = 0;
     renderThread(false);
     showToast(t("toastChatReset") + resetId, "success");
   }
@@ -3325,8 +3506,9 @@
     }
     const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
     if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
-      // Omit unchanged router:default so live JEV route-model runs instead of forcing profile override
-      if (!(bot.provider === "router" && modeVal === "router:default")) {
+      // Omit router:default (for both explicit router bots and bots inheriting router.json)
+      // so live JEV route-model runs instead of forcing an explicit profile override.
+      if (modeVal !== "router:default") {
         payload.mode = modeVal;
       }
     }
@@ -3752,8 +3934,21 @@
     });
 
     dom.composerParentClear.addEventListener("click", function () {
+      let maxId = 0;
+      const bot = getSelectedBotObj();
+      if (bot) {
+        state.tasksById.forEach(function (task) {
+          if (task && task.bot_slug === bot.slug) {
+            const tid = Number(task.id || 0);
+            if (tid > maxId) {
+              maxId = tid;
+            }
+          }
+        });
+      }
       state.replyParentId = null;
       state.parentCleared = true;
+      state.parentClearedAfterId = maxId;
       renderComposerParentBar();
     });
 
@@ -3772,9 +3967,33 @@
 
     dom.resetChatBtn.addEventListener("click", resetChat);
 
-    // Keyboard shortcuts: 1-6 switch views when outside inputs, Escape closes overlays
+    window.addEventListener("resize", function () {
+      if (window.innerWidth >= 1024 && state.drawerOpen) {
+        closeDrawer();
+      } else {
+        syncModalInert();
+      }
+      const isNarrow = window.innerWidth <= 680;
+      if (isNarrow !== state.lastWasNarrowMobile) {
+        state.lastWasNarrowMobile = isNarrow;
+        renderThread(false);
+      }
+    });
+
+    // Keyboard shortcuts: 1-6 switch views when outside inputs/modals, Tab traps inside modal, Escape closes overlays
     document.addEventListener("keydown", function (e) {
       if (!dom.authOverlay.hidden) {
+        if (e.key === "Tab") {
+          trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
+        }
+        return;
+      }
+      if (e.key === "Tab") {
+        if (state.inspectorOpen) {
+          trapModalTab(e, dom.inspectorDrawer);
+        } else if (state.drawerOpen && window.innerWidth < 1024) {
+          trapModalTab(e, dom.navSidebar);
+        }
         return;
       }
       if (e.key === "Escape") {
@@ -3790,6 +4009,9 @@
         }
         return;
       }
+      if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) {
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) {
         return;
       }
@@ -3799,6 +4021,7 @@
         setActiveView(VIEWS[idx]);
       }
     });
+    syncModalInert();
   }
 
   mountStaticIcons();

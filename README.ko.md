@@ -167,7 +167,7 @@ jeo-bot chat --bot secretary --live --provider router
 # 헤드리스 SQLite v5 다중 태스크 큐 (`task_fsm`, MAX_CONCURRENT_TASKS = 4, 원자적 NeedsConfirm)
 jeo-bot tasks submit secretary "릴리스 노트를 요약해줘" --thinking high --require-confirm
 jeo-bot tasks list
-jeo-bot tasks confirm <task-id> 1   # 1부터 시작: 1 = 첫 번째 옵션(Proceed); Web UI 버튼 라벨은 [0]부터 시작(스크린샷의 [1]은 "Preview dry-run first")
+jeo-bot tasks confirm <task-id> 1   # 1부터 시작: 1 = 첫 번째 옵션(Proceed); Web UI 버튼 라벨도 1부터 시작([1] = Proceed, CLI tasks confirm과 동일)
 jeo-bot tasks cancel <task-id>
 ```
 

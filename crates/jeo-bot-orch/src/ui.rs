@@ -3635,7 +3635,9 @@ fn handle_ui_submit_task(
             if bot_cfg.provider.as_deref() == Some("router")
                 || (bot_cfg.provider.is_none() && has_router)
             {
-                saved_prof.map(|profile| ExecutionMode::Router { profile })
+                saved_prof
+                    .filter(|profile| *profile != RouterProfile::Default)
+                    .map(|profile| ExecutionMode::Router { profile })
             } else {
                 None
             }
@@ -4084,7 +4086,7 @@ fn handle_ui_bot_config(
             .bot_profiles
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if clear_profile {
+        if clear_profile || new_profile == Some(RouterProfile::Default) {
             profs.remove(slug);
         } else if let Some(prof) = new_profile {
             profs.insert(slug.to_string(), prof);
@@ -7404,6 +7406,215 @@ mod tests {
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m2_default_router_profile_preserves_jev_route_model() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-m2-jev-{}", random_hex(6).unwrap()));
+        let ws_inh = base.join("ws-inh");
+        let ws_rtr = base.join("ws-rtr");
+        fs::create_dir_all(&ws_inh).unwrap();
+        fs::create_dir_all(&ws_rtr).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        home.save_router_config(&jeo_bot_types::RouterConfig {
+            version: 1,
+            strategy: jeo_bot_types::RoutingStrategy::Priority,
+            default_profile: RouterProfile::Default,
+            default_thinking: ThinkingLevel::Auto,
+            max_fallback_hops: 1,
+            default_timeout_secs: None,
+            routes: vec![jeo_bot_types::ProviderRouteEntry {
+                provider: "mock".to_string(),
+                model: "mock-v1".to_string(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: jeo_bot_types::CostTier::Free,
+                max_context_tokens: 32_768,
+                priority: 1,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: RouterProfile::ALL.to_vec(),
+            }],
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+        // Hermetic unreachable loopback URL exercises JEV route-model offline fallback cleanly.
+        orch.save_jev_config(&jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Advisory,
+            qev_gateway_url: "http://127.0.0.1:9/v1/systemone".to_string(),
+            ..jeo_bot_types::JevConfigFile::default()
+        })
+        .unwrap();
+        for (name, slug, ws, provider) in [
+            ("Inherit Bot", "inherit-bot", ws_inh, None),
+            (
+                "Router Bot",
+                "router-bot",
+                ws_rtr,
+                Some("router".to_string()),
+            ),
+        ] {
+            orch.create_bot(CreateBotParams {
+                name: name.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws,
+                model: None,
+                provider,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+
+        let token = "M2JEVTESTTOKEN0123456789ABCDEF01234".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let exec = Arc::new(
+            TaskExecutor::start_with_options(BotOrchestrator::new(home.clone()), None, false)
+                .unwrap(),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let e_c = Arc::clone(&exec);
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_ui_with_listener(
+                h_c,
+                listener,
+                addr,
+                t_c,
+                Some("inherit-bot".into()),
+                false,
+                Some(e_c),
+                300,
+                None,
+                s_c,
+            );
+        });
+
+        let csrf = fetch_csrf_bearer(addr, &token);
+        let count_route_model = |bot: &str| -> usize {
+            let resp = send_http(
+                addr,
+                &format!(
+                    "GET /api/ui/evolve/overview?bot={bot} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&resp), 200, "{resp}");
+            let body: Value = serde_json::from_str(http_body(&resp)).unwrap();
+            body["jev"]["recent_decisions"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|d| d["op"].as_str() == Some("route-model"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let submit_and_wait = |bot: &str, prompt: &str| -> Value {
+            let body =
+                serde_json::to_string(&json!({ "bot": bot, "prompt": prompt, "dry_run": false }))
+                    .unwrap();
+            let resp = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(http_status(&resp), 201, "{resp}");
+            let created: Value = serde_json::from_str(http_body(&resp)).unwrap();
+            let task_id = created["task"]["id"].as_u64().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let get = send_http(
+                    addr,
+                    &format!(
+                        "GET /api/ui/tasks/{task_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                    ),
+                );
+                assert_eq!(http_status(&get), 200, "{get}");
+                let detail: Value = serde_json::from_str(http_body(&get)).unwrap();
+                let state = detail["task"]["state"].as_str().unwrap_or("");
+                if state == "done" || state == "failed" || state == "cancelled" {
+                    assert_eq!(state, "done", "{detail}");
+                    return detail["task"].clone();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "task #{task_id} timed out: {detail}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let set_mode = |bot: &str, mode: &str| {
+            let body = serde_json::to_string(&json!({ "mode": mode })).unwrap();
+            let resp = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/{bot}/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(http_status(&resp), 200, "{resp}");
+            let parsed: Value = serde_json::from_str(http_body(&resp)).unwrap();
+            assert_eq!(parsed["execution_mode"].as_str(), Some(mode), "{parsed}");
+        };
+
+        // (a) Bot with provider=None inheriting router.json runs JEV route-model when mode is omitted.
+        let before_a = count_route_model("inherit-bot");
+        let task_a = submit_and_wait("inherit-bot", "Write a Rust parser for JSON lines");
+        assert_eq!(task_a["mode"].as_str(), Some("router:default"), "{task_a}");
+        let after_a = count_route_model("inherit-bot");
+        assert!(
+            after_a > before_a,
+            "expected inherited router bot to invoke JEV route-model: before={before_a} after={after_a}"
+        );
+
+        // (b) Explicit router:coding pins profile (skips route-model), then switching back to
+        // router:default clears/ignores the default override so JEV route-model resumes without restart.
+        set_mode("router-bot", "router:coding");
+        let before_coding = count_route_model("router-bot");
+        let task_coding = submit_and_wait("router-bot", "Refactor this Rust module");
+        assert_eq!(
+            task_coding["mode"].as_str(),
+            Some("router:coding"),
+            "{task_coding}"
+        );
+        let after_coding = count_route_model("router-bot");
+        assert_eq!(
+            after_coding, before_coding,
+            "expected explicit router:coding override to skip JEV route-model"
+        );
+
+        set_mode("router-bot", "router:default");
+        let task_default = submit_and_wait("router-bot", "Summarize release changelog notes");
+        assert_eq!(
+            task_default["mode"].as_str(),
+            Some("router:default"),
+            "{task_default}"
+        );
+        let after_default = count_route_model("router-bot");
+        assert!(
+            after_default > after_coding,
+            "expected router:coding -> router:default switch to resume JEV route-model: before={after_coding} after={after_default}"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&base);
     }
 }

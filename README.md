@@ -167,7 +167,7 @@ jeo-bot chat --bot secretary --live --provider router
 # Headless SQLite v5 multi-task queue (`task_fsm`, MAX_CONCURRENT_TASKS = 4, atomic NeedsConfirm)
 jeo-bot tasks submit secretary "Summarize release notes" --thinking high --require-confirm
 jeo-bot tasks list
-jeo-bot tasks confirm <task-id> 1   # 1-based: 1 = first option (Proceed); Web UI labels start at [0] (so [1] in the screenshot is "Preview dry-run first")
+jeo-bot tasks confirm <task-id> 1   # 1-based: 1 = first option (Proceed); Web UI labels are also 1-based ([1] = Proceed, matching CLI tasks confirm)
 jeo-bot tasks cancel <task-id>
 ```
 
