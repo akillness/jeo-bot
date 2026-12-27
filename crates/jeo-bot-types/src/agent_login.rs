@@ -1,0 +1,395 @@
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CliAgentKind {
+    Agy,
+    Claude,
+    Codex,
+    Jeo,
+    Gemini,
+    OpenCode,
+    Pi,
+}
+
+impl CliAgentKind {
+    pub const FIRST_CLASS: [Self; 4] = [Self::Agy, Self::Claude, Self::Codex, Self::Jeo];
+
+    pub const ALL: [Self; 7] = [
+        Self::Agy,
+        Self::Claude,
+        Self::Codex,
+        Self::Jeo,
+        Self::Gemini,
+        Self::OpenCode,
+        Self::Pi,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Jeo => "jeo",
+            Self::Gemini => "gemini",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Agy => "Antigravity CLI",
+            Self::Claude => "Claude Code CLI",
+            Self::Codex => "OpenAI Codex CLI",
+            Self::Jeo => "Jeo Code CLI",
+            Self::Gemini => "Gemini CLI",
+            Self::OpenCode => "OpenCode CLI",
+            Self::Pi => "Pi CLI",
+        }
+    }
+
+    pub const fn provider_name(self) -> &'static str {
+        match self {
+            Self::Agy => "agy-cli",
+            Self::Claude => "claude-cli",
+            Self::Codex => "codex-cli",
+            Self::Jeo => "jeo-cli",
+            Self::Gemini => "gemini-cli",
+            Self::OpenCode => "opencode-cli",
+            Self::Pi => "pi-cli",
+        }
+    }
+
+    pub fn from_provider_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agy-cli" => Some(Self::Agy),
+            "claude-cli" => Some(Self::Claude),
+            "codex-cli" => Some(Self::Codex),
+            "jeo-cli" => Some(Self::Jeo),
+            "gemini-cli" => Some(Self::Gemini),
+            "opencode-cli" => Some(Self::OpenCode),
+            "pi-cli" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
+    pub const fn orca_agent_id(self) -> Option<&'static str> {
+        match self {
+            Self::Agy => Some("antigravity"),
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::OpenCode => Some("opencode"),
+            Self::Jeo | Self::Gemini | Self::Pi => None,
+        }
+    }
+
+    pub const fn supports_orca_add(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::OpenCode)
+    }
+
+    pub const fn login_hint(self) -> &'static str {
+        match self {
+            Self::Agy => "agy login",
+            Self::Claude => "claude auth login",
+            Self::Codex => "codex login",
+            Self::Jeo => "jeo auth login",
+            Self::Gemini => "gemini",
+            Self::OpenCode => "opencode auth login",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+impl fmt::Display for CliAgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CliAgentKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agy" | "agy-cli" | "antigravity" => Ok(Self::Agy),
+            "claude" | "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => {
+                Ok(Self::Claude)
+            }
+            "codex" | "codex-cli" | "codex_cli" => Ok(Self::Codex),
+            "jeo" | "jeo-cli" | "jeo-code" | "jeo_cli" | "jeo_code" => Ok(Self::Jeo),
+            "gemini" | "gemini-cli" | "gemini_cli" => Ok(Self::Gemini),
+            "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCode),
+            "pi" | "pi-cli" | "pi_cli" => Ok(Self::Pi),
+            _ => Err(
+                "invalid agent (expected: agy, claude, codex, jeo, gemini, opencode, pi)"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRole {
+    #[default]
+    Chat,
+    Coding,
+}
+
+impl AgentRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Coding => "coding",
+        }
+    }
+}
+
+impl fmt::Display for AgentRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentRole {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chat" | "general" => Ok(Self::Chat),
+            "coding" | "code" => Ok(Self::Coding),
+            _ => Err("invalid agent role (expected: chat, coding)".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthSource {
+    OrcaAccount,
+    CliSession,
+    ApiKey,
+    LocalDaemon,
+    #[default]
+    None,
+}
+
+impl AuthSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OrcaAccount => "orca_account",
+            Self::CliSession => "cli_session",
+            Self::ApiKey => "api_key",
+            Self::LocalDaemon => "local_daemon",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for AuthSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Discovered,
+    #[default]
+    Catalog,
+}
+
+impl ModelSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discovered => "discovered",
+            Self::Catalog => "catalog",
+        }
+    }
+}
+
+impl fmt::Display for ModelSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelInfo {
+    pub agent: CliAgentKind,
+    pub id: String,
+    pub display_name: String,
+    pub source: ModelSource,
+    pub available: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<AgentRole>,
+    #[serde(default)]
+    pub supports_thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrcaAccountSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthStatus {
+    pub agent: CliAgentKind,
+    pub display_name: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub logged_in: bool,
+    #[serde(default)]
+    pub cli_session_logged_in: bool,
+    pub auth_source: AuthSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<AgentModelInfo>,
+    #[serde(default)]
+    pub orca_accounts: Vec<OrcaAccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_active_account: Option<String>,
+    #[serde(default)]
+    pub orca_selection_applies_to_direct_cli: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default)]
+    pub supports_chat: bool,
+    #[serde(default)]
+    pub supports_coding: bool,
+    #[serde(default)]
+    pub supports_model_discovery: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRouterSnapshot {
+    pub checked_at: String,
+    pub orca_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_error: Option<String>,
+    pub agents: Vec<AgentAuthStatus>,
+    pub logged_in_agents: Vec<CliAgentKind>,
+    pub total_available_models: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingExecutionPlan {
+    pub agent: CliAgentKind,
+    pub provider: String,
+    pub model: String,
+    pub workspace: String,
+    pub role: AgentRole,
+    pub thinking: crate::ThinkingLevel,
+    pub command_preview: Vec<String>,
+    pub requires_confirmation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingRunResult {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub needs_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    pub plan: CodingExecutionPlan,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_execution_mode, BotConfig, ExecutionMode, RouterConfig};
+
+    #[test]
+    fn cli_agent_kind_parsing_and_provider_mapping() {
+        for kind in CliAgentKind::ALL {
+            assert_eq!(CliAgentKind::from_str(kind.as_str()).unwrap(), kind);
+            assert_eq!(
+                CliAgentKind::from_provider_name(kind.provider_name()),
+                Some(kind)
+            );
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(CliAgentKind::Agy.orca_agent_id(), Some("antigravity"));
+        assert_eq!(CliAgentKind::Claude.orca_agent_id(), Some("claude"));
+        assert_eq!(CliAgentKind::Codex.orca_agent_id(), Some("codex"));
+        assert_eq!(CliAgentKind::Jeo.orca_agent_id(), None);
+        assert!(!CliAgentKind::Agy.supports_orca_add());
+        assert!(CliAgentKind::Claude.supports_orca_add());
+        assert!(CliAgentKind::Codex.supports_orca_add());
+
+        let secret = format!("{}-{}-{}", "sk", "proj", "DO_NOT_ECHO_12345");
+        let err = CliAgentKind::from_str(&secret).unwrap_err();
+        assert!(!err.contains("DO_NOT_ECHO"));
+    }
+
+    #[test]
+    fn execution_mode_agent_roundtrip_and_backward_compat() {
+        let m1 = parse_execution_mode("agent:agy").unwrap();
+        assert_eq!(m1, ExecutionMode::agent(CliAgentKind::Agy, None));
+        assert_eq!(m1.to_string(), "agent:agy");
+
+        let m2 = parse_execution_mode("agent:codex/gpt-5.3-codex").unwrap();
+        assert_eq!(
+            m2,
+            ExecutionMode::agent(CliAgentKind::Codex, Some("gpt-5.3-codex".into()))
+        );
+        assert_eq!(m2.to_string(), "agent:codex/gpt-5.3-codex");
+        assert!(parse_execution_mode("agent:").is_err());
+        assert!(parse_execution_mode("agent:agy/-bad").is_err());
+
+        // Legacy v1 router.json and BotConfig deserialize cleanly with None defaults.
+        let legacy_router = r#"{"version":1,"strategy":"task_auto","default_profile":"default","routes":[{"provider":"openai","model":"gpt-4o-mini"}]}"#;
+        let rc: RouterConfig = serde_json::from_str(legacy_router).unwrap();
+        assert_eq!(rc.routes[0].agent, None);
+        assert_eq!(rc.routes[0].role, None);
+        assert_eq!(rc.routes[0].orca_account, None);
+        assert_eq!(rc.routes[0].coding_workspace, None);
+
+        let legacy_bot = r#"{"version":1,"slug":"old","name":"Old","workspace":"/tmp","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#;
+        let bc: BotConfig = serde_json::from_str(legacy_bot).unwrap();
+        assert_eq!(bc.agent, None);
+        assert_eq!(bc.role, None);
+        assert_eq!(bc.orca_account, None);
+        assert_eq!(bc.coding_workspace, None);
+    }
+}

@@ -11,12 +11,18 @@ use jeo_bot_types::{RouterConfig, RouterProfile, TaskKind};
 use std::net::IpAddr;
 use thiserror::Error;
 
-pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 7] = [
+pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
     "anthropic",
     "openai",
     "gemini",
     "openrouter",
     "claude-cli",
+    "agy-cli",
+    "codex-cli",
+    "jeo-cli",
+    "gemini-cli",
+    "opencode-cli",
+    "pi-cli",
     "ollama",
     "mock",
 ];
@@ -27,7 +33,7 @@ pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterPolicyError {
-    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, ollama, mock)")]
+    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, ollama, mock)")]
     UnsupportedProvider,
     #[error("invalid model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,
@@ -48,6 +54,12 @@ pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPol
         "gemini" | "google" => "gemini",
         "openrouter" => "openrouter",
         "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => "claude-cli",
+        "agy" | "agy-cli" | "antigravity" => "agy-cli",
+        "codex-cli" | "codex_cli" => "codex-cli",
+        "jeo" | "jeo-cli" | "jeo-code" | "jeo_cli" | "jeo_code" => "jeo-cli",
+        "gemini-cli" | "gemini_cli" => "gemini-cli",
+        "opencode" | "opencode-cli" | "opencode_cli" => "opencode-cli",
+        "pi" | "pi-cli" | "pi_cli" => "pi-cli",
         "ollama" | "local" => "ollama",
         "mock" | "dry-run" | "offline" => "mock",
         _ => return Err(RouterPolicyError::UnsupportedProvider),
@@ -360,6 +372,28 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), RouterPolicyErro
                 route.model
             )));
         }
+        if let Some(ref acct) = route.orca_account {
+            crate::agent_login::validate_orca_account_selector(acct)
+                .map_err(|e| RouterPolicyError::InvalidConfig(e.to_string()))?;
+        }
+        if let Some(ref ws) = route.coding_workspace {
+            let trimmed = ws.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || ws.chars().any(|c| c.is_ascii_control() || c == '\0')
+            {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "invalid coding_workspace on route".to_string(),
+                ));
+            }
+        }
+        if let Some(agent) = route.agent {
+            if norm_provider != agent.provider_name() {
+                return Err(RouterPolicyError::InvalidConfig(format!(
+                    "route provider '{norm_provider}' does not match agent '{agent}'"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -478,6 +512,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             }],
             updated_at: String::new(),
         };

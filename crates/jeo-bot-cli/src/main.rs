@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod auth;
 mod evolve;
 mod tui;
 
@@ -13,13 +14,14 @@ use jeo_bot_orch::{
     UiServeConfig, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_UI_PORT,
 };
 use jeo_bot_policy::{
-    run_policy_verification, validate_env_var_name, CHANNEL_POLL_MIN_INTERVAL_SECS,
-    DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
+    run_policy_verification, validate_cli_agent_name, validate_env_var_name,
+    CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS,
+    RATTLE_UPSTREAM_COMMIT,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    parse_execution_mode, AccessMode, ChannelEnvStatus, ChannelKind, CostTier, DeliveryMode,
-    ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
+    parse_execution_mode, AccessMode, AgentRole, ChannelEnvStatus, ChannelKind, CostTier,
+    DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
     TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
@@ -75,10 +77,20 @@ fn run(args: &[String]) -> Result<(), String> {
         "tui" => {
             validate_flags(
                 rest,
-                &["--live", "--dry-run", "--plain", "--no-tui", "--json"],
+                &[
+                    "--live",
+                    "--dry-run",
+                    "--plain",
+                    "--no-tui",
+                    "--json",
+                    "--confirm-owner",
+                ],
                 &[
                     "--bot",
                     "--provider",
+                    "--agent",
+                    "--role",
+                    "--workspace",
                     "--profile",
                     "--model",
                     "--thinking",
@@ -119,10 +131,20 @@ fn run(args: &[String]) -> Result<(), String> {
         "chat" => {
             validate_flags(
                 rest,
-                &["--live", "--dry-run", "--plain", "--no-tui", "--json"],
+                &[
+                    "--live",
+                    "--dry-run",
+                    "--plain",
+                    "--no-tui",
+                    "--json",
+                    "--confirm-owner",
+                ],
                 &[
                     "--bot",
                     "--provider",
+                    "--agent",
+                    "--role",
+                    "--workspace",
                     "--profile",
                     "--model",
                     "--thinking",
@@ -143,14 +165,35 @@ fn run(args: &[String]) -> Result<(), String> {
             let json_out = has_flag(rest, "--json");
             let policy = run_policy_verification();
             let tmux = probe_tmux();
-            let claude_cli = probe_claude_cli(flag_value(rest, "--claude-config-dir").as_deref());
+            let claude_cfg = flag_value(rest, "--claude-config-dir");
+            let claude_cli = probe_claude_cli(claude_cfg.as_deref());
+            let login_snap = orch.auth_status(false, claude_cfg.as_deref());
             let bots = orch.list_bots().unwrap_or_default();
             let status = orch_status(&home, None);
-            let router_st = orch
-                .router_status(false, 0, flag_value(rest, "--claude-config-dir").as_deref())
-                .ok();
+            let router_st = orch.router_status(false, 0, claude_cfg.as_deref()).ok();
             let router_configured = router_st.as_ref().is_some_and(|s| s.configured);
             let router_available_routes = router_st.as_ref().map_or(0, |s| s.available_routes);
+            // Strictly omit account emails / '@' labels from doctor output (privacy + npm-cli invariant).
+            let safe_agents: Vec<serde_json::Value> = login_snap
+                .agents
+                .iter()
+                .map(|st| {
+                    let avail_models = st.models.iter().filter(|m| m.available).count();
+                    let rem = st.remediation.as_deref().map(|r| r.replace('@', "(at)"));
+                    json!({
+                        "agent": st.agent.as_str(),
+                        "installed": st.installed,
+                        "version": st.version,
+                        "logged_in": st.logged_in,
+                        "cli_session_logged_in": st.cli_session_logged_in,
+                        "auth_source": st.auth_source.as_str(),
+                        "available_model_count": avail_models,
+                        "default_model": st.default_model,
+                        "orca_account_count": st.orca_accounts.len(),
+                        "remediation": rem,
+                    })
+                })
+                .collect();
             if json_out {
                 println!(
                     "{}",
@@ -165,6 +208,10 @@ fn run(args: &[String]) -> Result<(), String> {
                         "claude_cli_logged_in": claude_cli.logged_in,
                         "claude_cli_auth_method": claude_cli.auth_method,
                         "claude_cli_supports_effort": claude_cli.supports_effort,
+                        "orca_available": login_snap.orca_available,
+                        "logged_in_agent_count": login_snap.logged_in_agents.len(),
+                        "available_agent_model_count": login_snap.total_available_models,
+                        "agents": safe_agents,
                         "router_configured": router_configured,
                         "router_available_routes": router_available_routes,
                         "orch_backend": status.resolved.as_str(),
@@ -189,6 +236,33 @@ fn run(args: &[String]) -> Result<(), String> {
                     },
                     router_available_routes
                 );
+                println!(
+                    "  Orca bridge:    {}",
+                    if login_snap.orca_available {
+                        "connected"
+                    } else {
+                        "unavailable"
+                    }
+                );
+                println!(
+                    "  CLI agents:     {} logged-in, {} model(s) ready",
+                    login_snap.logged_in_agents.len(),
+                    login_snap.total_available_models
+                );
+                for st in &login_snap.agents {
+                    if !st.installed && !st.logged_in && st.orca_accounts.is_empty() {
+                        continue;
+                    }
+                    let avail = st.models.iter().filter(|m| m.available).count();
+                    println!(
+                        "    - {:<10} installed={} logged_in={} models={} orca_accts={}",
+                        st.agent.as_str(),
+                        st.installed,
+                        st.logged_in,
+                        avail,
+                        st.orca_accounts.len()
+                    );
+                }
                 println!(
                     "  tmux:           {}",
                     if tmux {
@@ -253,228 +327,36 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        "create" => {
-            validate_flags(
-                rest,
-                &["--allow-mcp", "--json"],
-                &[
-                    "--slug",
-                    "--name",
-                    "--description",
-                    "--workspace",
-                    "--access",
-                    "--template",
-                    "--model",
-                    "--provider",
-                    "--thinking",
-                    "--tools",
-                    "--skills-dir",
-                ],
-            )?;
-            let positional = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
-            let explicit_name = flag_value(rest, "--name");
-            let explicit_slug = flag_value(rest, "--slug");
-            let (name, slug) = match (explicit_name, explicit_slug) {
-                (Some(n), Some(s)) => (n, Some(s)),
-                (Some(n), None) => (n, Some(positional)),
-                (None, s) => (positional, s),
-            };
-            let description = flag_value(rest, "--description");
-            let access_mode = flag_value(rest, "--access")
-                .map(|s| AccessMode::from_str(&s))
-                .transpose()?
-                .unwrap_or(AccessMode::Readonly);
-            let workspace = flag_value(rest, "--workspace")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let template_id = flag_value(rest, "--template");
-            let model = flag_value(rest, "--model");
-            let provider = flag_value(rest, "--provider");
-            let thinking = flag_value(rest, "--thinking")
-                .map(|s| ThinkingLevel::from_str(&s))
-                .transpose()?;
-            let tools_allow = flag_value(rest, "--tools").map(|s| {
-                s.split(',')
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect()
-            });
-            let skills_dirs_vec = flag_values(rest, "--skills-dir");
-            let skills_dirs = if skills_dirs_vec.is_empty() {
-                None
-            } else {
-                Some(skills_dirs_vec)
-            };
-            let allow_mcp_in_readonly = has_flag(rest, "--allow-mcp");
-            let bot = orch
-                .create_bot(CreateBotParams {
-                    name,
-                    slug,
-                    description,
-                    access_mode,
-                    workspace,
-                    model,
-                    provider,
-                    thinking,
-                    template_id,
-                    soul: None,
-                    tools_allow,
-                    skills_allow: None,
-                    skills_dirs,
-                    allow_mcp_in_readonly,
-                })
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&bot).unwrap());
-            } else {
-                println!(
-                    "Created bot '{}' ({}, workspace={})",
-                    bot.slug, bot.access_mode, bot.workspace
-                );
+        "create" => handle_bot_create(&orch, rest),
+        "list" => handle_bot_list(&orch, rest),
+        "show" => handle_bot_show(&orch, rest),
+        "edit" => handle_bot_edit(&orch, rest),
+        "rm" | "remove" => handle_bot_rm(&orch, rest),
+        "bot" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("list");
+            let sub_rest = if rest.is_empty() { rest } else { &rest[1..] };
+            match sub {
+                "create" | "new" => handle_bot_create(&orch, sub_rest),
+                "list" | "ls" => handle_bot_list(&orch, sub_rest),
+                "show" => handle_bot_show(&orch, sub_rest),
+                "edit" => handle_bot_edit(&orch, sub_rest),
+                "rm" | "remove" => handle_bot_rm(&orch, sub_rest),
+                other => Err(format!(
+                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm)"
+                )),
             }
-            Ok(())
         }
-        "list" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let bots = orch.list_bots().map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "bots": bots })).unwrap()
-                );
-            } else if bots.is_empty() {
-                println!("No bots configured. Run `jeo-bot create <name>` to add one.");
-            } else {
-                for b in bots {
-                    println!(
-                        "{:<20} {:<15} {:<8} {}",
-                        b.slug,
-                        b.access_mode.as_str(),
-                        if b.paused { "paused" } else { "active" },
-                        b.name
-                    );
-                }
-            }
-            Ok(())
-        }
-        "show" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot show <slug> [--json]".to_string())?;
-            let bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&bot).unwrap());
-            Ok(())
-        }
-        "edit" => {
-            validate_flags(
-                rest,
-                &["--pause", "--resume", "--allow-mcp", "--json"],
-                &[
-                    "--name",
-                    "--description",
-                    "--access",
-                    "--workspace",
-                    "--model",
-                    "--provider",
-                    "--thinking",
-                    "--tools",
-                    "--skills",
-                    "--skills-dir",
-                ],
-            )?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--pause|--resume] [--model <m>]".to_string())?;
-            let paused = if has_flag(rest, "--pause") {
-                Some(true)
-            } else if has_flag(rest, "--resume") {
-                Some(false)
-            } else {
-                None
-            };
-            let access_mode = flag_value(rest, "--access")
-                .map(|s| AccessMode::from_str(&s))
-                .transpose()?;
-            let thinking = flag_value(rest, "--thinking")
-                .map(|s| {
-                    if s.trim().is_empty() {
-                        Ok(None)
-                    } else {
-                        ThinkingLevel::from_str(&s).map(Some)
-                    }
-                })
-                .transpose()?;
-            let bot = orch
-                .edit_bot(
-                    &slug,
-                    EditBotParams {
-                        name: flag_value(rest, "--name"),
-                        description: flag_value(rest, "--description"),
-                        access_mode,
-                        workspace: flag_value(rest, "--workspace").map(PathBuf::from),
-                        model: flag_value(rest, "--model"),
-                        provider: flag_value(rest, "--provider"),
-                        thinking,
-                        paused,
-                        allow_mcp_in_readonly: if has_flag(rest, "--allow-mcp") {
-                            Some(true)
-                        } else {
-                            None
-                        },
-                        tools_allow: flag_value(rest, "--tools").map(|s| {
-                            s.split(',')
-                                .map(|t| t.trim().to_string())
-                                .filter(|t| !t.is_empty())
-                                .collect()
-                        }),
-                        skills_allow: flag_value(rest, "--skills").map(|s| {
-                            s.split(',')
-                                .map(|t| t.trim().to_string())
-                                .filter(|t| !t.is_empty())
-                                .collect()
-                        }),
-                        skills_dirs: {
-                            let dirs = flag_values(rest, "--skills-dir");
-                            if dirs.is_empty() {
-                                None
-                            } else {
-                                Some(dirs)
-                            }
-                        },
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&bot).unwrap());
-            } else {
-                println!(
-                    "Updated bot '{}' (access={}, paused={})",
-                    bot.slug, bot.access_mode, bot.paused
-                );
-            }
-            Ok(())
-        }
-        "rm" | "remove" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let slug =
-                first_positional(rest).ok_or_else(|| "usage: jeo-bot rm <slug>".to_string())?;
-            orch.remove_bot(&slug).map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "ok": true, "removed": slug })).unwrap()
-                );
-            } else {
-                println!("Removed bot '{slug}'");
-            }
-            Ok(())
-        }
+        "auth" | "agents" => auth::handle_auth(&orch, rest),
+        "code" => auth::handle_code(&orch, rest),
         "ask" => {
             validate_flags(
                 rest,
-                &["--dry-run", "--json"],
+                &["--dry-run", "--confirm-owner", "--json"],
                 &[
                     "--provider",
+                    "--agent",
+                    "--role",
+                    "--workspace",
                     "--profile",
                     "--model",
                     "--thinking",
@@ -1980,6 +1862,13 @@ fn run_tui_session(
                     default_opts.model = model.clone();
                     default_opts.router_profile = None;
                 }
+                ExecutionMode::Agent { agent, model } => {
+                    default_opts.agent = Some(*agent);
+                    default_opts.provider = Some(ProviderKind::from_cli_agent(*agent));
+                    default_opts.model = model.clone();
+                    default_opts.router_profile = None;
+                    default_opts.require_agent_login_even_in_dry_run = true;
+                }
             }
             app.mode = mode;
             app.notice = Some(format!("Mode set to {}", app.mode));
@@ -2443,6 +2332,15 @@ fn run_repl(
                                     Err(e) => println!("error: {e}"),
                                 }
                             }
+                            Ok(ExecutionMode::Agent { agent, model }) => {
+                                let mode_disp = ExecutionMode::agent(agent, model.clone());
+                                default_opts.agent = Some(agent);
+                                default_opts.provider = Some(ProviderKind::from_cli_agent(agent));
+                                default_opts.model = model;
+                                default_opts.router_profile = None;
+                                default_opts.require_agent_login_even_in_dry_run = true;
+                                println!("  mode set to {mode_disp}");
+                            }
                             Err(e) => println!("error: {e}"),
                         }
                     }
@@ -2750,10 +2648,24 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    let agent = flag_value(args, "--agent")
+        .map(|s| validate_cli_agent_name(&s).map_err(|e| e.to_string()))
+        .transpose()?;
+    let role = flag_value(args, "--role")
+        .map(|s| AgentRole::from_str(&s))
+        .transpose()?;
+    let workspace_override = flag_value(args, "--workspace").map(PathBuf::from);
+    let confirm_owner = has_flag(args, "--confirm-owner");
+    let require_agent_login_even_in_dry_run = agent.is_some();
     Ok(AskOptions {
         dry_run: has_flag(args, "--dry-run"),
         provider,
         model,
+        agent,
+        role,
+        workspace_override,
+        confirm_owner,
+        require_agent_login_even_in_dry_run,
         thinking,
         mock_replies,
         claude_config_dir: flag_value(args, "--claude-config-dir"),
@@ -2766,6 +2678,253 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     })
 }
 
+fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(
+        rest,
+        &["--allow-mcp", "--json"],
+        &[
+            "--slug",
+            "--name",
+            "--description",
+            "--workspace",
+            "--access",
+            "--template",
+            "--model",
+            "--provider",
+            "--agent",
+            "--role",
+            "--orca-account",
+            "--thinking",
+            "--tools",
+            "--skills-dir",
+        ],
+    )?;
+    let positional = first_positional(rest)
+        .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
+    let explicit_name = flag_value(rest, "--name");
+    let explicit_slug = flag_value(rest, "--slug");
+    let (name, slug) = match (explicit_name, explicit_slug) {
+        (Some(n), Some(s)) => (n, Some(s)),
+        (Some(n), None) => (n, Some(positional)),
+        (None, s) => (positional, s),
+    };
+    let description = flag_value(rest, "--description");
+    let access_mode = flag_value(rest, "--access")
+        .map(|s| AccessMode::from_str(&s))
+        .transpose()?
+        .unwrap_or(AccessMode::Readonly);
+    let workspace = flag_value(rest, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let template_id = flag_value(rest, "--template");
+    let model = flag_value(rest, "--model");
+    let provider = flag_value(rest, "--provider");
+    let agent = flag_value(rest, "--agent")
+        .map(|s| validate_cli_agent_name(&s).map_err(|e| e.to_string()))
+        .transpose()?;
+    let role = flag_value(rest, "--role")
+        .map(|s| AgentRole::from_str(&s))
+        .transpose()?;
+    let orca_account = flag_value(rest, "--orca-account");
+    let thinking = flag_value(rest, "--thinking")
+        .map(|s| ThinkingLevel::from_str(&s))
+        .transpose()?;
+    let tools_allow = flag_value(rest, "--tools").map(|s| {
+        s.split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    });
+    let skills_dirs_vec = flag_values(rest, "--skills-dir");
+    let skills_dirs = if skills_dirs_vec.is_empty() {
+        None
+    } else {
+        Some(skills_dirs_vec)
+    };
+    let allow_mcp_in_readonly = has_flag(rest, "--allow-mcp");
+    let bot = orch
+        .create_bot(CreateBotParams {
+            name,
+            slug,
+            description,
+            access_mode,
+            workspace,
+            model,
+            provider,
+            agent,
+            role,
+            orca_account,
+            thinking,
+            template_id,
+            soul: None,
+            tools_allow,
+            skills_allow: None,
+            skills_dirs,
+            allow_mcp_in_readonly,
+        })
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&bot).unwrap());
+    } else {
+        println!(
+            "Created bot '{}' ({}, workspace={})",
+            bot.slug, bot.access_mode, bot.workspace
+        );
+    }
+    Ok(())
+}
+
+fn handle_bot_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let bots = orch.list_bots().map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "bots": bots })).unwrap()
+        );
+    } else if bots.is_empty() {
+        println!("No bots configured. Run `jeo-bot create <name>` to add one.");
+    } else {
+        for b in bots {
+            println!(
+                "{:<20} {:<15} {:<8} {}",
+                b.slug,
+                b.access_mode.as_str(),
+                if b.paused { "paused" } else { "active" },
+                b.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_bot_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let slug =
+        first_positional(rest).ok_or_else(|| "usage: jeo-bot show <slug> [--json]".to_string())?;
+    let bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&bot).unwrap());
+    Ok(())
+}
+
+fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(
+        rest,
+        &["--pause", "--resume", "--allow-mcp", "--json"],
+        &[
+            "--name",
+            "--description",
+            "--access",
+            "--workspace",
+            "--model",
+            "--provider",
+            "--agent",
+            "--role",
+            "--orca-account",
+            "--thinking",
+            "--tools",
+            "--skills",
+            "--skills-dir",
+        ],
+    )?;
+    let slug = first_positional(rest).ok_or_else(|| {
+        "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--pause|--resume] [--model <m>]"
+            .to_string()
+    })?;
+    let paused = if has_flag(rest, "--pause") {
+        Some(true)
+    } else if has_flag(rest, "--resume") {
+        Some(false)
+    } else {
+        None
+    };
+    let access_mode = flag_value(rest, "--access")
+        .map(|s| AccessMode::from_str(&s))
+        .transpose()?;
+    let agent = flag_value(rest, "--agent")
+        .map(|s| validate_cli_agent_name(&s).map_err(|e| e.to_string()))
+        .transpose()?;
+    let role = flag_value(rest, "--role")
+        .map(|s| AgentRole::from_str(&s))
+        .transpose()?;
+    let thinking = flag_value(rest, "--thinking")
+        .map(|s| {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                ThinkingLevel::from_str(&s).map(Some)
+            }
+        })
+        .transpose()?;
+    let bot = orch
+        .edit_bot(
+            &slug,
+            EditBotParams {
+                name: flag_value(rest, "--name"),
+                description: flag_value(rest, "--description"),
+                access_mode,
+                workspace: flag_value(rest, "--workspace").map(PathBuf::from),
+                model: flag_value(rest, "--model"),
+                provider: flag_value(rest, "--provider"),
+                agent,
+                role,
+                orca_account: flag_value(rest, "--orca-account"),
+                thinking,
+                paused,
+                allow_mcp_in_readonly: if has_flag(rest, "--allow-mcp") {
+                    Some(true)
+                } else {
+                    None
+                },
+                tools_allow: flag_value(rest, "--tools").map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                }),
+                skills_allow: flag_value(rest, "--skills").map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                }),
+                skills_dirs: {
+                    let dirs = flag_values(rest, "--skills-dir");
+                    if dirs.is_empty() {
+                        None
+                    } else {
+                        Some(dirs)
+                    }
+                },
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&bot).unwrap());
+    } else {
+        println!(
+            "Updated bot '{}' (access={}, paused={})",
+            bot.slug, bot.access_mode, bot.paused
+        );
+    }
+    Ok(())
+}
+
+fn handle_bot_rm(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let slug = first_positional(rest).ok_or_else(|| "usage: jeo-bot rm <slug>".to_string())?;
+    orch.remove_bot(&slug).map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": true, "removed": slug })).unwrap()
+        );
+    } else {
+        println!("Removed bot '{slug}'");
+    }
+    Ok(())
+}
+
 fn is_value_flag(arg: &str) -> bool {
     matches!(
         arg,
@@ -2776,6 +2935,11 @@ fn is_value_flag(arg: &str) -> bool {
             | "--template"
             | "--model"
             | "--provider"
+            | "--agent"
+            | "--role"
+            | "--account"
+            | "--orca-account"
+            | "--parent-task"
             | "--profile"
             | "--thinking"
             | "--strategy"
@@ -2956,8 +3120,11 @@ COMMANDS:
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
+  auth status|login|logout|models|select|sync-router Manage CLI agent logins (agy|claude|codex|jeo), Orca accounts & models (alias: agents)
+  code \"<prompt>\" [--agent <k>] [--model <m>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
-  create <slug|name> [--name <display>] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
+  bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
+  create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
   edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume
@@ -3099,6 +3266,29 @@ fn handle_setup_io<R: BufRead, W: Write>(
             detection.claude_cli.available, detection.claude_cli.logged_in
         )
         .map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
+            "  Orca bridge: {}",
+            if detection.orca_available {
+                "connected"
+            } else {
+                "unavailable"
+            }
+        )
+        .map_err(|e| e.to_string())?;
+        for st in &detection.cli_agents {
+            if st.installed || st.logged_in {
+                writeln!(
+                    writer,
+                    "  Agent {:<8}: installed={} logged_in={} models={}",
+                    st.agent.as_str(),
+                    st.installed,
+                    st.logged_in,
+                    st.models.iter().filter(|m| m.available).count()
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         for (k, v) in &detection.env_keys_present {
             writeln!(writer, "  Env {k}: {}", if *v { "set" } else { "missing" })
                 .map_err(|e| e.to_string())?;
@@ -3255,6 +3445,9 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         workspace,
                         model: None,
                         provider: Some("router".to_string()),
+                        agent: None,
+                        role: None,
+                        orca_account: None,
                         thinking: None,
                         template_id: Some("secretary".to_string()),
                         soul: None,
@@ -3676,6 +3869,9 @@ mod tests {
             workspace,
             model: None,
             provider: Some("router".to_string()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3787,6 +3983,9 @@ mod tests {
                 workspace: ws.clone(),
                 model: Some("opus".into()),
                 provider: Some("router".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -3806,6 +4005,9 @@ mod tests {
             workspace: ws,
             model: Some("opus".into()),
             provider: Some("claude-cli".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3956,6 +4158,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("openai".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4017,6 +4222,9 @@ mod tests {
             workspace: ws,
             model: Some("claude-sonnet-4-6".into()),
             provider: Some("anthropic".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4068,6 +4276,9 @@ mod tests {
             workspace: ws,
             model: Some("claude-sonnet-4-6".into()),
             provider: Some("anthropic".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,

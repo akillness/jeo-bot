@@ -13,8 +13,8 @@ use jeo_bot_policy::{
     validate_router_model_name, validate_router_provider_name, MAX_ROUTER_FALLBACK_HOPS,
 };
 use jeo_bot_types::{
-    CostTier, ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
-    RoutingStrategy, ThinkingLevel,
+    AgentAuthStatus, CostTier, ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig,
+    RouterProfile, RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +34,10 @@ pub struct SetupDetectionReport {
     pub discord_env_present: BTreeMap<String, bool>,
     pub slack_env_present: BTreeMap<String, bool>,
     pub suggested_providers: Vec<String>,
+    #[serde(default)]
+    pub cli_agents: Vec<AgentAuthStatus>,
+    #[serde(default)]
+    pub orca_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,8 +235,20 @@ impl BotOrchestrator {
             slack_env_present.insert(key.to_string(), env_present(key));
         }
 
+        let login_snap = self.auth_status(false, claude_config_dir);
         let mut suggested_providers = Vec::new();
-        if claude_cli.available && claude_cli.logged_in {
+        for st in &login_snap.agents {
+            if st.logged_in {
+                let p = st.agent.provider_name().to_string();
+                if !suggested_providers.contains(&p) {
+                    suggested_providers.push(p);
+                }
+            }
+        }
+        if claude_cli.available
+            && claude_cli.logged_in
+            && !suggested_providers.iter().any(|p| p == "claude-cli")
+        {
             suggested_providers.push("claude-cli".to_string());
         }
         if env_keys_present.get("ANTHROPIC_API_KEY") == Some(&true) {
@@ -263,6 +279,8 @@ impl BotOrchestrator {
             discord_env_present,
             slack_env_present,
             suggested_providers,
+            cli_agents: login_snap.agents,
+            orca_available: login_snap.orca_available,
         }
     }
 
@@ -445,6 +463,10 @@ impl BotOrchestrator {
             } else {
                 params.profiles
             },
+            agent: jeo_bot_types::CliAgentKind::from_provider_name(&norm_provider),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         };
 
         self.with_router_config_lease(|| {
@@ -518,6 +540,9 @@ impl BotOrchestrator {
                 max_tokens: None,
                 temperature: None,
                 router_profile: profile,
+                agent_role: None,
+                orca_account: None,
+                require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
             },
         )?;
@@ -712,6 +737,9 @@ mod tests {
                 workspace: ws.clone(),
                 model: Some("opus".into()),
                 provider: Some("router".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -732,6 +760,9 @@ mod tests {
             workspace: ws.clone(),
             model: Some("opus".into()),
             provider: Some("claude-cli".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,

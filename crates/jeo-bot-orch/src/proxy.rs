@@ -478,6 +478,9 @@ fn execute_proxy_target(
                 temperature,
                 router_profile: Some(*profile),
                 thinking,
+                agent_role: None,
+                orca_account: None,
+                require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
             };
             let res = router.complete(&req);
@@ -597,6 +600,9 @@ fn execute_proxy_target(
                 thinking: thinking
                     .or(bot.thinking)
                     .or_else(|| router_cfg.map(|c| c.default_thinking)),
+                agent_role: bot.role,
+                orca_account: bot.orca_account.clone(),
+                require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
             };
             if use_router {
@@ -651,6 +657,10 @@ fn execute_proxy_target(
                             enabled: true,
                             cooldown_secs: 60,
                             profiles: vec![RouterProfile::Default],
+                            agent: None,
+                            role: None,
+                            orca_account: None,
+                            coding_workspace: None,
                         });
                     base.model = model.clone();
                     base
@@ -672,6 +682,9 @@ fn execute_proxy_target(
                 temperature,
                 router_profile: Some(RouterProfile::Default),
                 thinking,
+                agent_role: None,
+                orca_account: None,
+                require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
             };
             router
@@ -1565,6 +1578,10 @@ mod tests {
             workspace: ws.to_string_lossy().to_string(),
             model: None,
             provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
             thinking: None,
             tools_allow: None,
             skills_allow: None,
@@ -1616,6 +1633,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             },
             ProviderRouteEntry {
                 provider: "openai".into(),
@@ -1628,6 +1649,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             },
             ProviderRouteEntry {
                 provider: "openai".into(),
@@ -1640,6 +1665,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             },
         ];
 
@@ -1948,6 +1977,10 @@ mod tests {
             enabled: true,
             cooldown_secs: 60,
             profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("m4-l10", routes);
         let cfg = ServeConfig {
@@ -2128,6 +2161,10 @@ mod tests {
                 enabled: false,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             },
             ProviderRouteEntry {
                 provider: "openai".into(),
@@ -2140,6 +2177,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             },
         ];
         let (base, home) = setup_proxy_env("l8", routes);
@@ -2284,6 +2325,10 @@ mod tests {
             enabled: true,
             cooldown_secs: 60,
             profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("l12", routes);
         let cfg = ServeConfig {
@@ -2406,6 +2451,10 @@ mod tests {
             enabled: true,
             cooldown_secs: 60,
             profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("n1-legacy", routes);
         let ws = base.join("ws");
@@ -2418,6 +2467,10 @@ mod tests {
             workspace: ws.to_string_lossy().to_string(),
             model: Some("opus".into()),
             provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
             thinking: None,
             tools_allow: None,
             skills_allow: None,
@@ -2550,6 +2603,10 @@ mod tests {
             enabled: true,
             cooldown_secs: 60,
             profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("r3-m3-skills", routes);
         let ws = base.join("ws");
@@ -2562,6 +2619,10 @@ mod tests {
             workspace: ws.to_string_lossy().to_string(),
             model: None,
             provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
             thinking: None,
             tools_allow: None,
             skills_allow: None,

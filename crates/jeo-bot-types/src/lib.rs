@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
+pub mod agent_login;
+pub use agent_login::*;
 pub mod jev;
 pub use jev::*;
 
@@ -119,6 +121,14 @@ pub struct BotConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<CliAgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_workspace: Option<String>,
     #[serde(
         default,
         alias = "thinking_level",
@@ -898,6 +908,14 @@ pub struct ProviderRouteEntry {
     pub cooldown_secs: u64,
     #[serde(default)]
     pub profiles: Vec<RouterProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<CliAgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1034,6 +1052,11 @@ pub enum ExecutionMode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    Agent {
+        agent: CliAgentKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 impl ExecutionMode {
@@ -1044,6 +1067,20 @@ impl ExecutionMode {
     pub fn pinned(provider: impl Into<String>, model: Option<String>) -> Self {
         Self::Pinned {
             provider: provider.into(),
+            model: model.and_then(|m| {
+                let t = m.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }),
+        }
+    }
+
+    pub fn agent(agent: CliAgentKind, model: Option<String>) -> Self {
+        Self::Agent {
+            agent,
             model: model.and_then(|m| {
                 let t = m.trim();
                 if t.is_empty() {
@@ -1068,6 +1105,10 @@ impl fmt::Display for ExecutionMode {
             Self::Pinned { provider, model } => match model.as_deref() {
                 Some(m) if !m.trim().is_empty() => write!(f, "pinned:{provider}/{m}"),
                 _ => write!(f, "pinned:{provider}"),
+            },
+            Self::Agent { agent, model } => match model.as_deref() {
+                Some(m) if !m.trim().is_empty() => write!(f, "agent:{agent}/{m}"),
+                _ => write!(f, "agent:{agent}"),
             },
         }
     }
@@ -1129,6 +1170,25 @@ pub fn parse_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
                 .to_string()
         })?;
         return Ok(ExecutionMode::Router { profile });
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "agent:") {
+        let inner = rest.trim();
+        if inner.is_empty() {
+            return Err("agent mode requires <kind> or <kind>/<model>".into());
+        }
+        if let Some((agent_raw, model_raw)) = inner.split_once('/') {
+            let agent = CliAgentKind::from_str(agent_raw.trim())?;
+            let model = model_raw.trim();
+            if model.is_empty() || !is_safe_mode_model(model) {
+                return Err("invalid model identifier in agent mode".into());
+            }
+            return Ok(ExecutionMode::Agent {
+                agent,
+                model: Some(model.to_string()),
+            });
+        }
+        let agent = CliAgentKind::from_str(inner)?;
+        return Ok(ExecutionMode::Agent { agent, model: None });
     }
     if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "pinned:") {
         let inner = rest.trim();
@@ -1272,6 +1332,14 @@ pub struct TaskExecutionOptions {
     pub skills_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mock_replies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<CliAgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_override: Option<String>,
+    #[serde(default)]
+    pub confirm_owner: bool,
 }
 
 impl TaskExecutionOptions {

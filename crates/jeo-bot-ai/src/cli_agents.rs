@@ -1,0 +1,3171 @@
+//! Unified adapter registry, login & model discovery, and dual-role (`Chat` / `Coding`)
+//! runners for local CLI agents:
+//! - First-class: `agy`, `claude`, `codex`, `jeo`
+//! - Extensible: `gemini`, `opencode`, `pi`
+//!
+//! Security invariants:
+//! - Sanctioned official CLI subcommands only (zero token/cookie/keychain scraping).
+//! - Direct `Command::new(bin).args(&argv)` spawns — never `sh -c`.
+//! - Scrubbed child environments stripped of unrelated secrets & `jeo-bot` tokens.
+//! - ANSI/C1/BiDi stripping + secret redaction on all captured output/errors.
+//! - Strict input validation for model IDs, workspace paths, and leading-dash prompts.
+
+use crate::{
+    build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress, is_retryable_cli_error_raw,
+    orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
+    parse_first_json_object, probe_claude_cli_with_bin, run_cli_bounded, AiError, AiRouter,
+    ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
+    MAX_CLI_OUTPUT_BYTES, MAX_CLI_TIMEOUT_SECS,
+};
+use chrono::Utc;
+use jeo_bot_policy::{
+    build_bot_child_env, redact_secrets, strip_ansi_bidi_and_controls, validate_agent_model_id,
+};
+use jeo_bot_types::{
+    AgentAuthStatus, AgentModelInfo, AgentRole, AuthSource, CliAgentKind, CodingExecutionPlan,
+    LoginRouterSnapshot, ModelSource, TaskProgressSignal, ThinkingLevel,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const AGENT_PROBE_TIMEOUT_SECS: u64 = 4;
+const LOGIN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+const STRIPPED_NON_AGENT_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "KIMI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "OLLAMA_HOST",
+    "JEO_GEMINI_CREDS_PATH",
+    "JEO_BOT_HOME",
+    "JEO_BOTS_HOME",
+    "JEO_BOT_TURN_SLUG",
+    "JEO_SESSION_DIR",
+    "JEO_WIKI_ROOT",
+    "JEO_NO_MEMORY",
+    "JEO_STATIC_MEMORY",
+];
+
+#[derive(Debug, Clone)]
+pub struct AgentBinaryOverrides {
+    pub bins: BTreeMap<CliAgentKind, String>,
+    pub orca_bin: String,
+}
+
+impl Default for AgentBinaryOverrides {
+    fn default() -> Self {
+        Self {
+            bins: BTreeMap::new(),
+            orca_bin: DEFAULT_ORCA_BIN.to_string(),
+        }
+    }
+}
+
+impl AgentBinaryOverrides {
+    pub fn with_bin(mut self, kind: CliAgentKind, bin: impl Into<String>) -> Self {
+        self.bins.insert(kind, bin.into());
+        self
+    }
+
+    pub fn with_orca_bin(mut self, bin: impl Into<String>) -> Self {
+        self.orca_bin = bin.into();
+        self
+    }
+
+    pub fn bin_for(&self, kind: CliAgentKind) -> &str {
+        self.bins
+            .get(&kind)
+            .map(String::as_str)
+            .unwrap_or_else(|| kind.as_str())
+    }
+
+    pub fn orca_bridge(&self) -> OrcaAccountBridge {
+        OrcaAccountBridge::new(self.orca_bin.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CliCodingRequest {
+    pub model: Option<String>,
+    pub workspace: PathBuf,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub thinking: ThinkingLevel,
+    pub timeout_secs: u64,
+    pub claude_config_dir: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliCodingOutput {
+    pub model: String,
+    pub output: String,
+    pub exit_code: i32,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentProbeResult {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub cli_session_logged_in: bool,
+    pub auth_source: AuthSource,
+    pub auth_method: Option<String>,
+    pub account_label: Option<String>,
+    pub default_model: Option<String>,
+    pub models: Vec<AgentModelInfo>,
+    pub supports_chat: bool,
+    pub supports_coding: bool,
+    pub supports_model_discovery: bool,
+    pub auth_note: Option<String>,
+}
+
+pub trait CliAgentAdapter: Send + Sync {
+    fn kind(&self) -> CliAgentKind;
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)];
+    fn default_model_hint(&self) -> &'static str;
+    fn probe(&self, bin: &str, claude_config_dir: Option<&str>) -> AgentProbeResult;
+    fn login_argv(&self, device_auth: bool) -> Vec<String>;
+    fn logout_argv(&self) -> Vec<String>;
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError>;
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        prompt: &str,
+        thinking: ThinkingLevel,
+        prompt_file: Option<&Path>,
+        output_file: Option<&Path>,
+    ) -> (Vec<String>, bool);
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError>;
+}
+
+pub fn adapter_for(kind: CliAgentKind) -> Box<dyn CliAgentAdapter> {
+    match kind {
+        CliAgentKind::Agy => Box::new(AgyAdapter),
+        CliAgentKind::Claude => Box::new(ClaudeAdapter),
+        CliAgentKind::Codex => Box::new(CodexAdapter),
+        CliAgentKind::Jeo => Box::new(JeoAdapter),
+        CliAgentKind::Gemini => Box::new(GeminiAdapter),
+        CliAgentKind::OpenCode => Box::new(OpenCodeAdapter),
+        CliAgentKind::Pi => Box::new(PiAdapter),
+    }
+}
+
+pub fn build_cli_agent_env(
+    agent: CliAgentKind,
+    claude_config_dir: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
+    if agent == CliAgentKind::Claude {
+        return build_claude_cli_env(claude_config_dir);
+    }
+    let base: BTreeMap<String, String> = std::env::vars().collect();
+    build_cli_agent_env_from_base(agent, &base)
+}
+
+pub fn build_cli_agent_env_from_base(
+    agent: CliAgentKind,
+    base: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut filtered = build_bot_child_env(base, &BTreeMap::new());
+    filtered.retain(|k, _| {
+        !STRIPPED_NON_AGENT_KEYS.contains(&k.as_str())
+            && !k.starts_with("JEO_PROVIDER_")
+            && (agent == CliAgentKind::Jeo || k != "JEO_CONFIG_DIR")
+            && (agent == CliAgentKind::Codex || k != "CODEX_HOME")
+            && k != "CLAUDE_CONFIG_DIR"
+    });
+    if agent == CliAgentKind::Codex {
+        if let Some(ch) = filtered.get("CODEX_HOME") {
+            if ch.contains('\0') {
+                return Err("CODEX_HOME contains NUL byte".to_string());
+            }
+        }
+    }
+    Ok(filtered)
+}
+
+fn sanitize_output(raw: &str) -> String {
+    let stripped = strip_ansi_bidi_and_controls(raw);
+    redact_secrets(&stripped).text.trim().to_string()
+}
+
+fn sanitize_version(raw: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .map(sanitize_output)
+        .find(|line| !line.is_empty())
+        .map(|s| s.chars().take(120).collect())
+}
+
+fn safe_prompt_arg(prompt: &str) -> String {
+    if prompt.starts_with('-') {
+        format!("Prompt:\n{prompt}")
+    } else {
+        prompt.to_string()
+    }
+}
+
+fn validate_optional_model(
+    provider: &'static str,
+    model: Option<&str>,
+) -> Result<Option<String>, AiError> {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    validate_agent_model_id(raw)
+        .map(Some)
+        .map_err(|e| AiError::Cli {
+            provider,
+            message: e.to_string(),
+            retryable: false,
+        })
+}
+
+fn build_catalog_models(
+    agent: CliAgentKind,
+    catalog: &[(&str, &str, bool)],
+    logged_in: bool,
+    default_model: Option<&str>,
+) -> Vec<AgentModelInfo> {
+    let locked_reason = if logged_in {
+        None
+    } else {
+        Some(format!("Run `{}` to unlock", agent.login_hint()))
+    };
+    catalog
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, display, thinking))| AgentModelInfo {
+            agent,
+            id: (*id).to_string(),
+            display_name: (*display).to_string(),
+            source: ModelSource::Catalog,
+            available: logged_in,
+            is_default: default_model.map_or(idx == 0, |dm| dm == *id),
+            roles: vec![AgentRole::Chat, AgentRole::Coding],
+            supports_thinking: *thinking,
+            locked_reason: locked_reason.clone(),
+        })
+        .collect()
+}
+
+fn probe_version(
+    provider: &'static str,
+    bin: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>, AiError> {
+    let args = vec!["--version".to_string()];
+    let out = run_cli_bounded(
+        provider,
+        bin,
+        &args,
+        env,
+        None,
+        None,
+        AGENT_PROBE_TIMEOUT_SECS,
+    )?;
+    if !out.status.success() {
+        return Err(AiError::Cli {
+            provider,
+            message: "version probe exited non-zero".to_string(),
+            retryable: false,
+        });
+    }
+    Ok(sanitize_version(&out.stdout).or_else(|| sanitize_version(&out.stderr)))
+}
+
+fn compose_cli_prompt(system_prompt: &str, user_prompt: &str) -> String {
+    if system_prompt.trim().is_empty() {
+        user_prompt.to_string()
+    } else {
+        format!(
+            "<system-instructions>\n{}\n</system-instructions>\n\n{}",
+            system_prompt.trim(),
+            user_prompt
+        )
+    }
+}
+
+fn extract_json_text_field(val: &Value) -> Option<String> {
+    for key in ["response", "result", "text", "content", "message"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(item) = val.get("item") {
+        if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+            if let Some(s) = item.get("text").and_then(Value::as_str) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_codex_output_text(stdout: &str, file_text: Option<&str>) -> Option<String> {
+    if let Some(ft) = file_text.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ft.to_string());
+    }
+    let mut last_agent_msg: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let is_completed_agent_msg = val.get("type").and_then(Value::as_str)
+                == Some("item.completed")
+                && val
+                    .get("item")
+                    .and_then(|i| i.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("agent_message");
+            if is_completed_agent_msg {
+                if let Some(txt) = val
+                    .get("item")
+                    .and_then(|i| i.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    if !txt.trim().is_empty() {
+                        last_agent_msg = Some(txt.to_string());
+                    }
+                }
+            } else if let Some(txt) = extract_json_text_field(&val) {
+                last_agent_msg = Some(txt);
+            }
+        }
+    }
+    if last_agent_msg.is_some() {
+        return last_agent_msg;
+    }
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn resolve_prompt_tmp_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("JEO_BOT_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("tmp");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(".jeo-bot").join("tmp");
+    }
+    std::env::temp_dir().join("jeo-bot-tmp")
+}
+
+struct PrivateOutputFile {
+    path: PathBuf,
+}
+
+impl PrivateOutputFile {
+    fn create(prefix: &str) -> Result<Self, AiError> {
+        let dir = resolve_prompt_tmp_dir();
+        fs::create_dir_all(&dir).map_err(|e| AiError::Cli {
+            provider: "codex-cli",
+            message: format!("failed to create private output dir: {e}"),
+            retryable: false,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let mut rand_bytes = [0u8; 8];
+        getrandom::getrandom(&mut rand_bytes).map_err(|e| AiError::Cli {
+            provider: "codex-cli",
+            message: format!("failed to generate temp output filename: {e}"),
+            retryable: false,
+        })?;
+        let path = dir.join(format!(
+            "{prefix}-{}-{}.txt",
+            std::process::id(),
+            jeo_bot_policy::hex_encode(&rand_bytes)
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path).map_err(|e| AiError::Cli {
+            provider: "codex-cli",
+            message: format!("failed to create private output file: {e}"),
+            retryable: false,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_to_string(&self) -> Option<String> {
+        let meta = fs::symlink_metadata(&self.path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        if meta.len() > MAX_CLI_OUTPUT_BYTES as u64 {
+            return None;
+        }
+        fs::read_to_string(&self.path).ok()
+    }
+}
+
+impl Drop for PrivateOutputFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn map_agy_effort(thinking: ThinkingLevel) -> Option<&'static str> {
+    match thinking {
+        ThinkingLevel::Auto => None,
+        ThinkingLevel::Off => Some("none"),
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Max => Some("max"),
+    }
+}
+
+fn map_codex_effort(thinking: ThinkingLevel) -> Option<&'static str> {
+    match thinking {
+        ThinkingLevel::Auto | ThinkingLevel::Off => None,
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High | ThinkingLevel::Max => Some("high"),
+    }
+}
+
+fn map_jeo_thinking(thinking: ThinkingLevel) -> Option<&'static str> {
+    match thinking {
+        ThinkingLevel::Auto | ThinkingLevel::Off => None,
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Max => Some("max"),
+    }
+}
+
+fn map_claude_effort(thinking: ThinkingLevel) -> Option<&'static str> {
+    match thinking {
+        ThinkingLevel::Auto | ThinkingLevel::Off => None,
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Max => Some("max"),
+    }
+}
+
+fn extract_signed_in_account(line: &str) -> Option<String> {
+    // e.g. "Signed in as alice@example.test (Google OAuth)."
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("signed in as ")?;
+    let after = line[idx + "signed in as ".len()..].trim();
+    let token = after
+        .split([' ', '('])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(sanitize_output(token))
+}
+
+fn extract_auth_method_paren(line: &str) -> Option<String> {
+    let start = line.find('(')?;
+    let rest = &line[start + 1..];
+    let end = rest.find(')')?;
+    let method = rest[..end].trim();
+    if method.is_empty() {
+        None
+    } else {
+        Some(sanitize_output(method))
+    }
+}
+
+pub fn parse_agy_models_output(raw: &str, logged_in: bool) -> Vec<AgentModelInfo> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for seg in raw.split(['\r', '\n']) {
+        let clean = sanitize_output(seg);
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.contains("fetching available models")
+            || lower.starts_with("usage:")
+            || lower.starts_with("available models")
+            || lower.starts_with("error:")
+        {
+            continue;
+        }
+        let mut parts = clean.splitn(2, char::is_whitespace);
+        let Some(id_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if validate_agent_model_id(id_raw).is_err() {
+            continue;
+        }
+        // Filter lone spinner symbols or plain single-word prose without digits/hyphens
+        if !id_raw.contains('-')
+            && !id_raw.contains('/')
+            && !id_raw.bytes().any(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let display_name = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id_raw)
+            .to_string();
+        if !seen.insert(id_raw.to_string()) {
+            continue;
+        }
+        out.push(AgentModelInfo {
+            agent: CliAgentKind::Agy,
+            id: id_raw.to_string(),
+            display_name,
+            source: ModelSource::Discovered,
+            available: logged_in,
+            is_default: out.is_empty(),
+            roles: vec![AgentRole::Chat, AgentRole::Coding],
+            supports_thinking: true,
+            locked_reason: if logged_in {
+                None
+            } else {
+                Some("Run `agy login` to unlock".to_string())
+            },
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JeoParsedStatus {
+    pub version: Option<String>,
+    pub logged_in: bool,
+    pub default_model: Option<String>,
+    pub ready_providers: Vec<String>,
+    pub auth_kind: Option<String>,
+}
+
+pub fn parse_jeo_status_json(raw: &str) -> Option<JeoParsedStatus> {
+    let val = parse_first_json_object(raw.trim())?;
+    let version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(sanitize_output)
+        .filter(|s| !s.is_empty());
+    let default_model = val
+        .get("defaultModel")
+        .and_then(Value::as_str)
+        .map(sanitize_output)
+        .filter(|s| !s.is_empty());
+    let mut ready_providers = Vec::new();
+    let mut first_auth_kind = None;
+    let mut logged_in = false;
+    if let Some(arr) = val.get("providers").and_then(Value::as_array) {
+        for p in arr {
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let ready = p.get("ready").and_then(Value::as_bool).unwrap_or(false);
+            let auth_kind = p
+                .get("authKind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let explicit_logged = p.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
+            let is_authed = explicit_logged
+                || (ready && matches!(auth_kind.as_str(), "oauth" | "api_key" | "cli_session"));
+            if is_authed {
+                logged_in = true;
+                if first_auth_kind.is_none() && !auth_kind.is_empty() && auth_kind != "none" {
+                    first_auth_kind = Some(auth_kind);
+                }
+                if !name.is_empty() {
+                    ready_providers.push(sanitize_output(name));
+                }
+            }
+        }
+    }
+    Some(JeoParsedStatus {
+        version,
+        logged_in,
+        default_model,
+        ready_providers,
+        auth_kind: first_auth_kind,
+    })
+}
+
+pub fn parse_jeo_auth_status_text(
+    raw: &str,
+) -> (bool, Option<String>, Vec<String>, Option<String>) {
+    let mut logged_in = false;
+    let mut default_model = None;
+    let mut ready_providers = Vec::new();
+    let mut account_label = None;
+    for line in raw.lines() {
+        let clean = sanitize_output(line);
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(rest) = clean.strip_prefix("Default model:") {
+            let m = rest.trim();
+            if !m.is_empty() && validate_agent_model_id(m).is_ok() {
+                default_model = Some(m.to_string());
+            }
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.starts_with("provider")
+            || lower.starts_with("===")
+            || lower.starts_with("ollama base")
+            || lower.starts_with("openai base")
+        {
+            continue;
+        }
+        if lower.contains(" set ") || lower.ends_with(" set") {
+            let mut parts = clean.split_whitespace();
+            if let Some(prov) = parts.next() {
+                if !prov.is_empty() {
+                    logged_in = true;
+                    ready_providers.push(prov.to_string());
+                }
+            }
+            if account_label.is_none() {
+                if let (Some(lt), Some(gt)) = (clean.find('<'), clean.find('>')) {
+                    if gt > lt + 1 {
+                        account_label = Some(clean[lt + 1..gt].trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    (logged_in, default_model, ready_providers, account_label)
+}
+
+pub fn parse_jeo_provider_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let clean = sanitize_output(line);
+        let lower = clean.to_ascii_lowercase();
+        if clean.is_empty()
+            || lower.contains("no custom providers")
+            || lower.starts_with("add one:")
+            || lower.starts_with("or use a preset:")
+            || lower.starts_with("search providers")
+        {
+            continue;
+        }
+        if lower.contains("[ready]") {
+            if let Some(name) = clean.split_whitespace().next() {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub struct AgyAdapter;
+
+const AGY_CATALOG: &[(&str, &str, bool)] = &[
+    ("gemini-4-neon-high", "Gemini Neon (High)", true),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)", true),
+    ("gemini-helium-high", "Gemini Helium (High)", true),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", true),
+];
+
+impl CliAgentAdapter for AgyAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Agy
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        AGY_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "gemini-4-neon-high"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::Agy, None) else {
+            return unavailable_probe(true, true, true);
+        };
+        let Ok(version) = probe_version("agy-cli", bin, &env) else {
+            return unavailable_probe(true, true, true);
+        };
+        let status_args = vec!["login".to_string(), "--status".to_string()];
+        let (logged_in, auth_method, account_label) = match run_cli_bounded(
+            "agy-cli",
+            bin,
+            &status_args,
+            &env,
+            None,
+            None,
+            AGENT_PROBE_TIMEOUT_SECS,
+        ) {
+            Ok(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let clean = sanitize_output(&text);
+                let is_ok =
+                    out.status.success() && !clean.to_ascii_lowercase().contains("not signed in");
+                (
+                    is_ok,
+                    extract_auth_method_paren(&clean),
+                    if is_ok {
+                        extract_signed_in_account(&clean)
+                    } else {
+                        None
+                    },
+                )
+            }
+            Err(_) => (false, None, None),
+        };
+
+        let mut models = Vec::new();
+        if logged_in {
+            let model_args = vec!["models".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "agy-cli",
+                bin,
+                &model_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if out.status.success() && !out.stdout_truncated {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    models = parse_agy_models_output(&raw, true);
+                }
+            }
+        }
+        if models.is_empty() {
+            models = build_catalog_models(CliAgentKind::Agy, AGY_CATALOG, logged_in, None);
+        }
+        let default_model = models.first().map(|m| m.id.clone());
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method,
+            account_label,
+            default_model,
+            models,
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: true,
+            auth_note: None,
+        }
+    }
+
+    fn login_argv(&self, device_auth: bool) -> Vec<String> {
+        if device_auth {
+            vec!["login".to_string(), "--no-browser".to_string()]
+        } else {
+            vec!["login".to_string()]
+        }
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["logout".to_string()]
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("agy-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Agy, None).map_err(|msg| AiError::Cli {
+            provider: "agy-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let mut args = vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--mode".to_string(),
+            "plan".to_string(),
+            "--sandbox".to_string(),
+            "--disable-slash-commands".to_string(),
+        ];
+        if let Some(ref m) = model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if let Some(eff) = map_agy_effort(requested_thinking) {
+            args.push("--effort".to_string());
+            args.push(eff.to_string());
+        }
+        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        args.push("--".to_string());
+        args.push(prompt);
+        let cwd = req
+            .workspace
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!(
+                    "calling agy-cli ({})",
+                    model.as_deref().unwrap_or("default")
+                ),
+            },
+        );
+        let out = run_cli_bounded("agy-cli", bin, &args, &env, cwd, None, timeout_secs)?;
+        parse_generic_cli_chat_output(
+            "agy-cli",
+            ProviderKind::AgyCli,
+            out,
+            model.as_deref().unwrap_or("agy-default"),
+            requested_thinking,
+        )
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        prompt: &str,
+        thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--mode".to_string(),
+            "accept-edits".to_string(),
+            "--add-dir".to_string(),
+            workspace.to_string_lossy().to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        if let Some(eff) = map_agy_effort(thinking) {
+            args.push("--effort".to_string());
+            args.push(eff.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        (args, false)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("agy-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Agy, None).map_err(|msg| AiError::Cli {
+            provider: "agy-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let full_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &full_prompt,
+            req.thinking,
+            None,
+            None,
+        );
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "agy-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            None,
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "agy-cli",
+            ProviderKind::AgyCli,
+            out,
+            model.as_deref().unwrap_or("agy-default"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct ClaudeAdapter;
+
+const CLAUDE_CATALOG: &[(&str, &str, bool)] = &[
+    ("sonnet", "Claude Sonnet (alias)", true),
+    ("opus", "Claude Opus (alias)", true),
+    ("haiku", "Claude Haiku (alias)", false),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6", true),
+    ("claude-opus-4-6", "Claude Opus 4.6", true),
+    ("claude-haiku-4-5", "Claude Haiku 4.5", false),
+];
+
+impl CliAgentAdapter for ClaudeAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Claude
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        CLAUDE_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "sonnet"
+    }
+
+    fn probe(&self, bin: &str, claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let st = probe_claude_cli_with_bin(bin, claude_config_dir);
+        let models = build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None);
+        let default_model = models.first().map(|m| m.id.clone());
+        AgentProbeResult {
+            installed: st.available,
+            version: st.version,
+            cli_session_logged_in: st.logged_in,
+            auth_source: if st.logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method: st.auth_method,
+            account_label: None,
+            default_model,
+            models,
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: None,
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        vec!["auth".to_string(), "login".to_string()]
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["auth".to_string(), "logout".to_string()]
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let mut r = req.clone();
+        r.provider = Some(ProviderKind::ClaudeCli);
+        AiRouter::with_claude_bin(bin).complete(&r)
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        _prompt: &str,
+        thinking: ThinkingLevel,
+        prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "-p".to_string(),
+            "--no-session-persistence".to_string(),
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--permission-prompts".to_string(),
+            "none".to_string(),
+            "--add-dir".to_string(),
+            workspace.to_string_lossy().to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push(format!("--model={m}"));
+        }
+        if let Some(eff) = map_claude_effort(thinking) {
+            args.push("--effort".to_string());
+            args.push(eff.to_string());
+        }
+        if let Some(pf) = prompt_file {
+            args.push("--system-prompt-file".to_string());
+            args.push(pf.to_string_lossy().to_string());
+        }
+        (args, true)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("claude-cli", req.model.as_deref())?;
+        let env =
+            build_claude_cli_env(req.claude_config_dir.as_deref()).map_err(|msg| AiError::Cli {
+                provider: "claude-cli",
+                message: msg,
+                retryable: false,
+            })?;
+        let prompt_guard = if !req.system_prompt.trim().is_empty() {
+            Some(PrivatePromptFile::create(&req.system_prompt)?)
+        } else {
+            None
+        };
+        let pf = prompt_guard.as_ref().map(PrivatePromptFile::path);
+        let timeout_secs = req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let start = Instant::now();
+
+        let mut use_perm_prompts = true;
+        let mut use_effort = map_claude_effort(req.thinking).is_some();
+        let mut use_prompt_file = pf.is_some();
+
+        let build_args = |perm_prompts: bool, effort: bool, prompt_file: bool| {
+            let mut args = vec![
+                "-p".to_string(),
+                "--no-session-persistence".to_string(),
+                "--permission-mode".to_string(),
+                "acceptEdits".to_string(),
+            ];
+            if perm_prompts {
+                args.push("--permission-prompts".to_string());
+                args.push("none".to_string());
+            }
+            args.extend([
+                "--add-dir".to_string(),
+                req.workspace.to_string_lossy().to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+            ]);
+            if let Some(ref m) = model {
+                args.push(format!("--model={m}"));
+            }
+            if effort {
+                if let Some(eff) = map_claude_effort(req.thinking) {
+                    args.push("--effort".to_string());
+                    args.push(eff.to_string());
+                }
+            }
+            if !req.system_prompt.trim().is_empty() {
+                if prompt_file {
+                    if let Some(path) = pf {
+                        args.push("--system-prompt-file".to_string());
+                        args.push(path.to_string_lossy().to_string());
+                    }
+                } else {
+                    args.push(format!("--system-prompt={}", req.system_prompt));
+                }
+            }
+            args
+        };
+
+        let mut out = run_cli_bounded(
+            "claude-cli",
+            bin,
+            &build_args(use_perm_prompts, use_effort, use_prompt_file),
+            &env,
+            Some(&req.workspace),
+            Some(req.user_prompt.as_bytes()),
+            timeout_secs,
+        )?;
+
+        for _ in 0..3 {
+            if out.status.success() {
+                break;
+            }
+            let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let mut changed = false;
+            if use_perm_prompts
+                && stderr_lower.contains("--permission-prompts")
+                && (stderr_lower.contains("unknown option")
+                    || stderr_lower.contains("unrecognized"))
+            {
+                use_perm_prompts = false;
+                changed = true;
+            } else if use_effort
+                && stderr_lower.contains("--effort")
+                && (stderr_lower.contains("unknown option")
+                    || stderr_lower.contains("unrecognized"))
+            {
+                use_effort = false;
+                changed = true;
+            } else if use_prompt_file
+                && stderr_lower.contains("--system-prompt-file")
+                && (stderr_lower.contains("unknown option")
+                    || stderr_lower.contains("unrecognized"))
+                && req.system_prompt.len() <= 32 * 1024
+            {
+                use_prompt_file = false;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            out = run_cli_bounded(
+                "claude-cli",
+                bin,
+                &build_args(use_perm_prompts, use_effort, use_prompt_file),
+                &env,
+                Some(&req.workspace),
+                Some(req.user_prompt.as_bytes()),
+                remaining,
+            )?;
+        }
+        drop(prompt_guard);
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "claude-cli",
+            ProviderKind::ClaudeCli,
+            out,
+            model.as_deref().unwrap_or("claude-cli-default"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct CodexAdapter;
+
+const CODEX_CATALOG: &[(&str, &str, bool)] = &[
+    ("gpt-5.4", "GPT-5.4", true),
+    ("gpt-5.3-codex", "GPT-5.3 Codex", true),
+    ("gpt-5-codex", "GPT-5 Codex", true),
+    ("o4-mini", "o4-mini", true),
+    ("o3", "o3", true),
+];
+
+impl CliAgentAdapter for CodexAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Codex
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        CODEX_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "gpt-5.3-codex"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::Codex, None) else {
+            return unavailable_probe(true, true, false);
+        };
+        let Ok(version) = probe_version("codex-cli", bin, &env) else {
+            return unavailable_probe(true, true, false);
+        };
+        let args = vec!["login".to_string(), "status".to_string()];
+        let (logged_in, auth_method) = match run_cli_bounded(
+            "codex-cli",
+            bin,
+            &args,
+            &env,
+            None,
+            None,
+            AGENT_PROBE_TIMEOUT_SECS,
+        ) {
+            Ok(out) => {
+                let text = sanitize_output(&format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+                let lower = text.to_ascii_lowercase();
+                let is_ok = out.status.success()
+                    && lower.contains("logged in")
+                    && !lower.contains("not logged in");
+                let method = if lower.contains("chatgpt") {
+                    Some("chatgpt".to_string())
+                } else if lower.contains("api key") {
+                    Some("api_key".to_string())
+                } else if is_ok {
+                    Some("cli_session".to_string())
+                } else {
+                    None
+                };
+                (is_ok, method)
+            }
+            Err(_) => (false, None),
+        };
+        let models = build_catalog_models(CliAgentKind::Codex, CODEX_CATALOG, logged_in, None);
+        let default_model = models.first().map(|m| m.id.clone());
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method,
+            account_label: None,
+            default_model,
+            models,
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: None,
+        }
+    }
+
+    fn login_argv(&self, device_auth: bool) -> Vec<String> {
+        if device_auth {
+            vec!["login".to_string(), "--device-auth".to_string()]
+        } else {
+            vec!["login".to_string()]
+        }
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["logout".to_string()]
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("codex-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Codex, None).map_err(|msg| AiError::Cli {
+            provider: "codex-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let out_file = PrivateOutputFile::create("codex-last")?;
+        let mut args = vec![
+            "exec".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+            "--ephemeral".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--color".to_string(),
+            "never".to_string(),
+            "--json".to_string(),
+            "-o".to_string(),
+            out_file.path().to_string_lossy().to_string(),
+        ];
+        if let Some(ref m) = model {
+            args.push("-m".to_string());
+            args.push(m.clone());
+        }
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        if let Some(eff) = map_codex_effort(requested_thinking) {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort=\"{eff}\""));
+        }
+        args.push("-".to_string());
+        let stdin_prompt =
+            compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let cwd = req
+            .workspace
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir());
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!(
+                    "calling codex-cli ({})",
+                    model.as_deref().unwrap_or("default")
+                ),
+            },
+        );
+        let out = run_cli_bounded(
+            "codex-cli",
+            bin,
+            &args,
+            &env,
+            cwd,
+            Some(stdin_prompt.as_bytes()),
+            timeout_secs,
+        )?;
+        let file_text = out_file.read_to_string();
+        drop(out_file);
+        if out.stdout_truncated || out.stderr_truncated {
+            return Err(AiError::BadResponse {
+                provider: "codex-cli",
+                message: format!("CLI output exceeded {MAX_CLI_OUTPUT_BYTES} byte limit"),
+            });
+        }
+        let stdout_s = String::from_utf8_lossy(&out.stdout);
+        let stderr_s = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            let err_raw = if !stderr_s.trim().is_empty() {
+                stderr_s.trim()
+            } else {
+                stdout_s.trim()
+            };
+            let retryable = is_retryable_cli_error_raw(err_raw);
+            return Err(AiError::Cli {
+                provider: "codex-cli",
+                message: sanitize_output(err_raw),
+                retryable,
+            });
+        }
+        let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
+            .map(|t| sanitize_output(&t))
+            .ok_or_else(|| AiError::BadResponse {
+                provider: "codex-cli",
+                message: "codex exec produced no assistant message".to_string(),
+            })?;
+        Ok(ChatResponse {
+            provider: ProviderKind::CodexCli,
+            model: model.unwrap_or_else(|| "codex-default".to_string()),
+            text,
+            dry_run: false,
+            budget: None,
+            router_trace: None,
+            thinking_level: Some(requested_thinking),
+            thinking_note: None,
+        })
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        _prompt: &str,
+        thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "exec".to_string(),
+            "--sandbox".to_string(),
+            "workspace-write".to_string(),
+            "--ephemeral".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--color".to_string(),
+            "never".to_string(),
+            "--json".to_string(),
+            "-C".to_string(),
+            workspace.to_string_lossy().to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("-m".to_string());
+            args.push(m.to_string());
+        }
+        if let Some(eff) = map_codex_effort(thinking) {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort=\"{eff}\""));
+        }
+        if let Some(of) = output_file {
+            args.push("-o".to_string());
+            args.push(of.to_string_lossy().to_string());
+        }
+        args.push("-".to_string());
+        (args, true)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("codex-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Codex, None).map_err(|msg| AiError::Cli {
+            provider: "codex-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let out_file = PrivateOutputFile::create("codex-code-last")?;
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &req.user_prompt,
+            req.thinking,
+            None,
+            Some(out_file.path()),
+        );
+        let stdin_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "codex-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            Some(stdin_prompt.as_bytes()),
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let file_text = out_file.read_to_string();
+        drop(out_file);
+        let code = out.status.code().unwrap_or(1);
+        let stdout_s = String::from_utf8_lossy(&out.stdout);
+        let stderr_s = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            let err_raw = if !stderr_s.trim().is_empty() {
+                stderr_s.trim()
+            } else {
+                stdout_s.trim()
+            };
+            return Err(AiError::Cli {
+                provider: "codex-cli",
+                message: sanitize_output(err_raw),
+                retryable: is_retryable_cli_error_raw(err_raw),
+            });
+        }
+        let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
+            .map(|t| sanitize_output(&t))
+            .unwrap_or_default();
+        Ok(CliCodingOutput {
+            model: model.unwrap_or_else(|| "codex-default".to_string()),
+            output: text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct JeoAdapter;
+
+const JEO_CATALOG: &[(&str, &str, bool)] = &[
+    (
+        "antigravity/gemini-helium-tiered-xhigh",
+        "Jeo Antigravity Helium",
+        true,
+    ),
+    ("openai/gpt-5.4", "Jeo OpenAI GPT-5.4", true),
+    (
+        "anthropic/claude-sonnet-4-6",
+        "Jeo Anthropic Sonnet 4.6",
+        true,
+    ),
+];
+
+impl CliAgentAdapter for JeoAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Jeo
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        JEO_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "antigravity/gemini-helium-tiered-xhigh"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::Jeo, None) else {
+            return unavailable_probe(true, true, true);
+        };
+        let Ok(mut version) = probe_version("jeo-cli", bin, &env) else {
+            return unavailable_probe(true, true, true);
+        };
+        let mut logged_in = false;
+        let mut default_model: Option<String> = None;
+        let mut ready_providers: Vec<String> = Vec::new();
+        let mut auth_method: Option<String> = None;
+        let mut account_label: Option<String> = None;
+
+        let status_args = vec!["status".to_string(), "--json".to_string()];
+        if let Ok(out) = run_cli_bounded(
+            "jeo-cli",
+            bin,
+            &status_args,
+            &env,
+            None,
+            None,
+            AGENT_PROBE_TIMEOUT_SECS,
+        ) {
+            if out.status.success() && !out.stdout_truncated {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(parsed) = parse_jeo_status_json(&raw) {
+                    if version.is_none() {
+                        version = parsed.version;
+                    }
+                    logged_in = parsed.logged_in;
+                    default_model = parsed.default_model;
+                    ready_providers = parsed.ready_providers;
+                    auth_method = parsed.auth_kind;
+                }
+            }
+        }
+        if !logged_in && default_model.is_none() {
+            let auth_args = vec!["auth".to_string(), "status".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "jeo-cli",
+                bin,
+                &auth_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if !out.stdout_truncated {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    let (li, dm, rp, acct) = parse_jeo_auth_status_text(&raw);
+                    logged_in = li;
+                    default_model = dm;
+                    ready_providers = rp;
+                    account_label = acct;
+                }
+            }
+        }
+
+        let mut models = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(ref dm) = default_model {
+            if validate_agent_model_id(dm).is_ok() && seen.insert(dm.clone()) {
+                models.push(AgentModelInfo {
+                    agent: CliAgentKind::Jeo,
+                    id: dm.clone(),
+                    display_name: format!("{dm} (default)"),
+                    source: ModelSource::Discovered,
+                    available: logged_in,
+                    is_default: true,
+                    roles: vec![AgentRole::Chat, AgentRole::Coding],
+                    supports_thinking: true,
+                    locked_reason: if logged_in {
+                        None
+                    } else {
+                        Some("Run `jeo auth login` to unlock".to_string())
+                    },
+                });
+            }
+        }
+        if logged_in {
+            let prov_args = vec!["provider".to_string(), "list".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "jeo-cli",
+                bin,
+                &prov_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if out.status.success() && !out.stdout_truncated {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    for prov in parse_jeo_provider_list(&raw) {
+                        if !ready_providers.contains(&prov) {
+                            ready_providers.push(prov);
+                        }
+                    }
+                }
+            }
+        }
+        for (id, display, thinking) in JEO_CATALOG {
+            if !seen.insert((*id).to_string()) {
+                continue;
+            }
+            let prov_prefix = id.split('/').next().unwrap_or("");
+            let avail = logged_in
+                && (ready_providers.is_empty() || ready_providers.iter().any(|p| p == prov_prefix));
+            models.push(AgentModelInfo {
+                agent: CliAgentKind::Jeo,
+                id: (*id).to_string(),
+                display_name: (*display).to_string(),
+                source: ModelSource::Catalog,
+                available: avail,
+                is_default: models.is_empty(),
+                roles: vec![AgentRole::Chat, AgentRole::Coding],
+                supports_thinking: *thinking,
+                locked_reason: if avail {
+                    None
+                } else {
+                    Some("Run `jeo auth login` to unlock".to_string())
+                },
+            });
+        }
+        let note = if !ready_providers.is_empty() {
+            Some(format!("Ready providers: {}", ready_providers.join(", ")))
+        } else {
+            None
+        };
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method,
+            account_label,
+            default_model: default_model.or_else(|| models.first().map(|m| m.id.clone())),
+            models,
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: true,
+            auth_note: note,
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        vec!["auth".to_string(), "login".to_string()]
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["auth".to_string(), "logout".to_string()]
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("jeo-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Jeo, None).map_err(|msg| AiError::Cli {
+            provider: "jeo-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let mut args = Vec::new();
+        if let Some(ref m) = model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if let Some(th) = map_jeo_thinking(requested_thinking) {
+            args.push("--thinking".to_string());
+            args.push(th.to_string());
+        }
+        args.push("chat".to_string());
+        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        args.push(safe_prompt_arg(&prompt));
+        let cwd = req
+            .workspace
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir());
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!(
+                    "calling jeo-cli ({})",
+                    model.as_deref().unwrap_or("default")
+                ),
+            },
+        );
+        let out = run_cli_bounded("jeo-cli", bin, &args, &env, cwd, None, timeout_secs)?;
+        parse_generic_cli_chat_output(
+            "jeo-cli",
+            ProviderKind::JeoCli,
+            out,
+            model.as_deref().unwrap_or("jeo-default"),
+            requested_thinking,
+        )
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        prompt: &str,
+        thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = Vec::new();
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        if let Some(th) = map_jeo_thinking(thinking) {
+            args.push("--thinking".to_string());
+            args.push(th.to_string());
+        }
+        args.push("launch".to_string());
+        args.push("--worktree".to_string());
+        args.push(workspace.to_string_lossy().to_string());
+        args.push(safe_prompt_arg(prompt));
+        (args, false)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("jeo-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Jeo, None).map_err(|msg| AiError::Cli {
+            provider: "jeo-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &prompt,
+            req.thinking,
+            None,
+            None,
+        );
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "jeo-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            None,
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "jeo-cli",
+            ProviderKind::JeoCli,
+            out,
+            model.as_deref().unwrap_or("jeo-default"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct GeminiAdapter;
+
+const GEMINI_CATALOG: &[(&str, &str, bool)] = &[
+    ("gemini-2.5-pro", "Gemini 2.5 Pro", true),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", true),
+];
+
+impl CliAgentAdapter for GeminiAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Gemini
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        GEMINI_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "gemini-2.5-pro"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::Gemini, None) else {
+            return unavailable_probe(true, true, false);
+        };
+        let Ok(version) = probe_version("gemini-cli", bin, &env) else {
+            return unavailable_probe(true, true, false);
+        };
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: false,
+            auth_source: AuthSource::None,
+            auth_method: None,
+            account_label: None,
+            default_model: Some("gemini-2.5-pro".to_string()),
+            models: build_catalog_models(CliAgentKind::Gemini, GEMINI_CATALOG, false, None),
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: Some("gemini CLI has no non-interactive auth status command; sign in interactively with `gemini`".to_string()),
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
+            provider: "gemini-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let mut args = vec![
+            "-p".to_string(),
+            safe_prompt_arg(&prompt),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--approval-mode".to_string(),
+            "plan".to_string(),
+        ];
+        if let Some(ref m) = model {
+            args.push("-m".to_string());
+            args.push(m.clone());
+        }
+        let out = run_cli_bounded(
+            "gemini-cli",
+            bin,
+            &args,
+            &env,
+            req.workspace
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_dir()),
+            None,
+            req.timeout_secs
+                .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        parse_generic_cli_chat_output(
+            "gemini-cli",
+            ProviderKind::GeminiCli,
+            out,
+            model.as_deref().unwrap_or("gemini-2.5-pro"),
+            req.thinking.unwrap_or(ThinkingLevel::Auto),
+        )
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        _workspace: &Path,
+        prompt: &str,
+        _thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "-p".to_string(),
+            safe_prompt_arg(prompt),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--approval-mode".to_string(),
+            "auto_edit".to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("-m".to_string());
+            args.push(m.to_string());
+        }
+        (args, false)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
+            provider: "gemini-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &prompt,
+            req.thinking,
+            None,
+            None,
+        );
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "gemini-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            None,
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "gemini-cli",
+            ProviderKind::GeminiCli,
+            out,
+            model.as_deref().unwrap_or("gemini-2.5-pro"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct OpenCodeAdapter;
+
+impl CliAgentAdapter for OpenCodeAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::OpenCode
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        &[]
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "default"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::OpenCode, None) else {
+            return unavailable_probe(true, true, true);
+        };
+        let Ok(version) = probe_version("opencode-cli", bin, &env) else {
+            return unavailable_probe(true, true, true);
+        };
+        let auth_args = vec![
+            "auth".to_string(),
+            "list".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        let logged_in = run_cli_bounded(
+            "opencode-cli",
+            bin,
+            &auth_args,
+            &env,
+            None,
+            None,
+            AGENT_PROBE_TIMEOUT_SECS,
+        )
+        .is_ok_and(|out| {
+            if !out.status.success() || out.stdout_truncated {
+                return false;
+            }
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw.trim()) {
+                return !arr.is_empty();
+            }
+            false
+        });
+        let mut models = Vec::new();
+        if logged_in {
+            let m_args = vec!["models".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "opencode-cli",
+                bin,
+                &m_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if out.status.success() && !out.stdout_truncated {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let clean = sanitize_output(line);
+                        if validate_agent_model_id(&clean).is_ok() {
+                            models.push(AgentModelInfo {
+                                agent: CliAgentKind::OpenCode,
+                                id: clean.clone(),
+                                display_name: clean,
+                                source: ModelSource::Discovered,
+                                available: true,
+                                is_default: models.is_empty(),
+                                roles: vec![AgentRole::Chat, AgentRole::Coding],
+                                supports_thinking: false,
+                                locked_reason: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let default_model = models.first().map(|m| m.id.clone());
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method: if logged_in {
+                Some("opencode-auth".to_string())
+            } else {
+                None
+            },
+            account_label: None,
+            default_model,
+            models,
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: true,
+            auth_note: None,
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        vec!["auth".to_string(), "login".to_string()]
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["auth".to_string(), "logout".to_string()]
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("opencode-cli", req.model.as_deref())?;
+        let env =
+            build_cli_agent_env(CliAgentKind::OpenCode, None).map_err(|msg| AiError::Cli {
+                provider: "opencode-cli",
+                message: msg,
+                retryable: false,
+            })?;
+        let mut args = vec![
+            "run".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if let Some(ref m) = model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        args.push("--".to_string());
+        args.push(prompt);
+        let out = run_cli_bounded(
+            "opencode-cli",
+            bin,
+            &args,
+            &env,
+            req.workspace
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_dir()),
+            None,
+            req.timeout_secs
+                .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        parse_generic_cli_chat_output(
+            "opencode-cli",
+            ProviderKind::OpenCodeCli,
+            out,
+            model.as_deref().unwrap_or("opencode-default"),
+            req.thinking.unwrap_or(ThinkingLevel::Auto),
+        )
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        _workspace: &Path,
+        prompt: &str,
+        _thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "run".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+            "--auto".to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        (args, false)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("opencode-cli", req.model.as_deref())?;
+        let env =
+            build_cli_agent_env(CliAgentKind::OpenCode, None).map_err(|msg| AiError::Cli {
+                provider: "opencode-cli",
+                message: msg,
+                retryable: false,
+            })?;
+        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &prompt,
+            req.thinking,
+            None,
+            None,
+        );
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "opencode-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            None,
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "opencode-cli",
+            ProviderKind::OpenCodeCli,
+            out,
+            model.as_deref().unwrap_or("opencode-default"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+pub struct PiAdapter;
+
+impl CliAgentAdapter for PiAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Pi
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        &[]
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "default"
+    }
+
+    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env(CliAgentKind::Pi, None) else {
+            return unavailable_probe(true, true, false);
+        };
+        let Ok(version) = probe_version("pi-cli", bin, &env) else {
+            return unavailable_probe(true, true, false);
+        };
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: false,
+            auth_source: AuthSource::None,
+            auth_method: None,
+            account_label: None,
+            default_model: None,
+            models: Vec::new(),
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: Some(
+                "pi CLI has no non-interactive auth status command; configure credentials via `pi`"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("pi-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Pi, None).map_err(|msg| AiError::Cli {
+            provider: "pi-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let mut args = vec![
+            "-p".to_string(),
+            "--mode".to_string(),
+            "json".to_string(),
+            "--no-session".to_string(),
+            "--no-tools".to_string(),
+        ];
+        if let Some(ref m) = model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        args.push("--".to_string());
+        args.push(prompt);
+        let out = run_cli_bounded(
+            "pi-cli",
+            bin,
+            &args,
+            &env,
+            req.workspace
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_dir()),
+            None,
+            req.timeout_secs
+                .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        parse_generic_cli_chat_output(
+            "pi-cli",
+            ProviderKind::PiCli,
+            out,
+            model.as_deref().unwrap_or("pi-default"),
+            req.thinking.unwrap_or(ThinkingLevel::Auto),
+        )
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        _workspace: &Path,
+        prompt: &str,
+        _thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "-p".to_string(),
+            "--mode".to_string(),
+            "json".to_string(),
+            "--no-session".to_string(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        args.push("--".to_string());
+        args.push(prompt.to_string());
+        (args, false)
+    }
+
+    fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        let model = validate_optional_model("pi-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Pi, None).map_err(|msg| AiError::Cli {
+            provider: "pi-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let (args, _) = self.build_coding_argv(
+            model.as_deref(),
+            &req.workspace,
+            &prompt,
+            req.thinking,
+            None,
+            None,
+        );
+        let start = Instant::now();
+        let out = run_cli_bounded(
+            "pi-cli",
+            bin,
+            &args,
+            &env,
+            Some(&req.workspace),
+            None,
+            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+        )?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let code = out.status.code().unwrap_or(1);
+        let resp = parse_generic_cli_chat_output(
+            "pi-cli",
+            ProviderKind::PiCli,
+            out,
+            model.as_deref().unwrap_or("pi-default"),
+            req.thinking,
+        )?;
+        Ok(CliCodingOutput {
+            model: resp.model,
+            output: resp.text,
+            exit_code: code,
+            latency_ms,
+        })
+    }
+}
+
+fn unavailable_probe(
+    supports_chat: bool,
+    supports_coding: bool,
+    supports_model_discovery: bool,
+) -> AgentProbeResult {
+    AgentProbeResult {
+        installed: false,
+        version: None,
+        cli_session_logged_in: false,
+        auth_source: AuthSource::None,
+        auth_method: None,
+        account_label: None,
+        default_model: None,
+        models: Vec::new(),
+        supports_chat,
+        supports_coding,
+        supports_model_discovery,
+        auth_note: None,
+    }
+}
+
+fn parse_generic_cli_chat_output(
+    provider_label: &'static str,
+    provider_kind: ProviderKind,
+    out: crate::CliOutput,
+    fallback_model: &str,
+    thinking: ThinkingLevel,
+) -> Result<ChatResponse, AiError> {
+    if out.stdout_truncated || out.stderr_truncated {
+        return Err(AiError::BadResponse {
+            provider: provider_label,
+            message: format!("CLI output exceeded {MAX_CLI_OUTPUT_BYTES} byte limit"),
+        });
+    }
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let stderr_s = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stdout_s.trim();
+
+    if let Some(val) = parse_first_json_object(trimmed) {
+        let is_err = val
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || val.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+            });
+        if is_err || !out.status.success() {
+            let raw_err = extract_json_text_field(&val)
+                .or_else(|| val.get("error").and_then(Value::as_str).map(str::to_string))
+                .or_else(|| {
+                    let s = stderr_s.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                })
+                .unwrap_or_else(|| format!("{provider_label} exited with status {}", out.status));
+            let retryable =
+                is_retryable_cli_error_raw(&raw_err) || is_retryable_cli_error_raw(&stderr_s);
+            return Err(AiError::Cli {
+                provider: provider_label,
+                message: sanitize_output(&raw_err),
+                retryable,
+            });
+        }
+        let text = extract_json_text_field(&val)
+            .map(|t| sanitize_output(&t))
+            .ok_or_else(|| AiError::BadResponse {
+                provider: provider_label,
+                message: "JSON response missing assistant text field".to_string(),
+            })?;
+        let model = val
+            .get("model")
+            .and_then(Value::as_str)
+            .map(sanitize_output)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                val.get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.keys().next().cloned())
+            })
+            .unwrap_or_else(|| fallback_model.to_string());
+        return Ok(ChatResponse {
+            provider: provider_kind,
+            model,
+            text,
+            dry_run: false,
+            budget: None,
+            router_trace: None,
+            thinking_level: Some(thinking),
+            thinking_note: None,
+        });
+    }
+
+    if out.status.success() && !trimmed.is_empty() && !trimmed.starts_with('{') {
+        return Ok(ChatResponse {
+            provider: provider_kind,
+            model: fallback_model.to_string(),
+            text: sanitize_output(trimmed),
+            dry_run: false,
+            budget: None,
+            router_trace: None,
+            thinking_level: Some(thinking),
+            thinking_note: None,
+        });
+    }
+
+    let err_raw = if !stderr_s.trim().is_empty() {
+        stderr_s.trim()
+    } else if !trimmed.is_empty() {
+        trimmed
+    } else {
+        "CLI exited without output"
+    };
+    let retryable = is_retryable_cli_error_raw(err_raw);
+    Err(AiError::Cli {
+        provider: provider_label,
+        message: sanitize_output(err_raw),
+        retryable,
+    })
+}
+
+fn global_login_cache() -> &'static Mutex<Option<(Instant, LoginRouterSnapshot)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, LoginRouterSnapshot)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentLoginManager {
+    overrides: AgentBinaryOverrides,
+}
+
+impl AgentLoginManager {
+    pub fn new(overrides: AgentBinaryOverrides) -> Self {
+        Self { overrides }
+    }
+
+    pub fn default_manager() -> Self {
+        Self {
+            overrides: AgentBinaryOverrides::default(),
+        }
+    }
+
+    pub fn discover(&self, refresh: bool, claude_config_dir: Option<&str>) -> LoginRouterSnapshot {
+        let use_cache = !refresh
+            && self.overrides.bins.is_empty()
+            && self.overrides.orca_bin == DEFAULT_ORCA_BIN
+            && claude_config_dir.is_none();
+        if use_cache {
+            if let Some((ts, snap)) = global_login_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if ts.elapsed() < LOGIN_CACHE_TTL {
+                    return snap.clone();
+                }
+            }
+        }
+        let snap = self.discover_uncached(claude_config_dir);
+        if use_cache {
+            *global_login_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), snap.clone()));
+        }
+        snap
+    }
+
+    pub fn invalidate_cache() {
+        *global_login_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn discover_uncached(&self, claude_config_dir: Option<&str>) -> LoginRouterSnapshot {
+        let orca_bridge = self.overrides.orca_bridge();
+        let (orca_snap, probes): (OrcaBridgeSnapshot, Vec<(CliAgentKind, AgentProbeResult)>) =
+            std::thread::scope(|s| {
+                let orca_handle = s.spawn(|| orca_bridge.list_accounts());
+                let agent_handles: Vec<_> = CliAgentKind::ALL
+                    .iter()
+                    .copied()
+                    .map(|kind| {
+                        let bin = self.overrides.bin_for(kind).to_string();
+                        s.spawn(move || {
+                            let adapter = adapter_for(kind);
+                            (kind, adapter.probe(&bin, claude_config_dir))
+                        })
+                    })
+                    .collect();
+                let orca_res = orca_handle.join().unwrap_or_default();
+                let mut results = Vec::with_capacity(agent_handles.len());
+                for h in agent_handles {
+                    if let Ok(item) = h.join() {
+                        results.push(item);
+                    }
+                }
+                (orca_res, results)
+            });
+
+        let mut agents = Vec::with_capacity(probes.len());
+        let mut logged_in_agents = Vec::new();
+        let mut total_available_models = 0usize;
+
+        for (kind, probe) in probes {
+            let orca_entry = orca_snap.by_agent.get(&kind);
+            let status = merge_probe_and_orca(kind, probe, orca_entry);
+            if status.logged_in {
+                logged_in_agents.push(kind);
+            }
+            total_available_models += status.models.iter().filter(|m| m.available).count();
+            agents.push(status);
+        }
+
+        LoginRouterSnapshot {
+            checked_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            orca_available: orca_snap.available,
+            orca_error: orca_snap.error,
+            agents,
+            logged_in_agents,
+            total_available_models,
+        }
+    }
+
+    pub fn probe_single(
+        &self,
+        kind: CliAgentKind,
+        claude_config_dir: Option<&str>,
+    ) -> AgentAuthStatus {
+        let orca_snap = self.overrides.orca_bridge().list_accounts();
+        let adapter = adapter_for(kind);
+        let probe = adapter.probe(self.overrides.bin_for(kind), claude_config_dir);
+        merge_probe_and_orca(kind, probe, orca_snap.by_agent.get(&kind))
+    }
+
+    pub fn run_login(
+        &self,
+        agent: CliAgentKind,
+        via_orca: bool,
+        device_auth: bool,
+    ) -> Result<i32, AiError> {
+        let code = if via_orca {
+            self.overrides
+                .orca_bridge()
+                .add_account_interactive(agent)?
+        } else {
+            let adapter = adapter_for(agent);
+            let argv = adapter.login_argv(device_auth);
+            if argv.is_empty() {
+                return Err(AiError::Cli {
+                    provider: agent.provider_name(),
+                    message: format!(
+                        "agent '{}' has no automated login subcommand; run `{}` directly",
+                        agent.as_str(),
+                        agent.login_hint()
+                    ),
+                    retryable: false,
+                });
+            }
+            let env = build_cli_agent_env(agent, None).map_err(|msg| AiError::Cli {
+                provider: agent.provider_name(),
+                message: msg,
+                retryable: false,
+            })?;
+            let status = Command::new(self.overrides.bin_for(agent))
+                .args(&argv)
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|e| AiError::Cli {
+                    provider: agent.provider_name(),
+                    message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                    retryable: false,
+                })?;
+            status.code().unwrap_or(1)
+        };
+        Self::invalidate_cache();
+        Ok(code)
+    }
+
+    pub fn run_logout(&self, agent: CliAgentKind) -> Result<i32, AiError> {
+        let adapter = adapter_for(agent);
+        let argv = adapter.logout_argv();
+        if argv.is_empty() {
+            return Err(AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!(
+                    "agent '{}' has no automated logout subcommand",
+                    agent.as_str()
+                ),
+                retryable: false,
+            });
+        }
+        let env = build_cli_agent_env(agent, None).map_err(|msg| AiError::Cli {
+            provider: agent.provider_name(),
+            message: msg,
+            retryable: false,
+        })?;
+        let status = Command::new(self.overrides.bin_for(agent))
+            .args(&argv)
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                retryable: false,
+            })?;
+        Self::invalidate_cache();
+        Ok(status.code().unwrap_or(1))
+    }
+
+    pub fn execute_chat(
+        &self,
+        agent: CliAgentKind,
+        req: &ChatRequest,
+    ) -> Result<ChatResponse, AiError> {
+        let adapter = adapter_for(agent);
+        adapter.chat(self.overrides.bin_for(agent), req)
+    }
+
+    pub fn build_coding_plan(
+        &self,
+        agent: CliAgentKind,
+        model: Option<&str>,
+        workspace: &Path,
+        prompt: &str,
+        thinking: ThinkingLevel,
+        requires_confirmation: bool,
+    ) -> Result<CodingExecutionPlan, AiError> {
+        let clean_model = validate_optional_model(agent.provider_name(), model)?;
+        let adapter = adapter_for(agent);
+        let effective_model = clean_model
+            .clone()
+            .unwrap_or_else(|| adapter.default_model_hint().to_string());
+        let (argv, uses_stdin) = adapter.build_coding_argv(
+            clean_model.as_deref(),
+            workspace,
+            "<prompt>",
+            thinking,
+            None,
+            None,
+        );
+        let _ = prompt;
+        let mut command_preview = Vec::with_capacity(argv.len() + 2);
+        command_preview.push(agent.as_str().to_string());
+        for arg in argv {
+            command_preview.push(sanitize_output(&arg));
+        }
+        if uses_stdin {
+            command_preview.push("[prompt via stdin]".to_string());
+        }
+        Ok(CodingExecutionPlan {
+            agent,
+            provider: agent.provider_name().to_string(),
+            model: effective_model,
+            workspace: workspace.to_string_lossy().to_string(),
+            role: AgentRole::Coding,
+            thinking,
+            command_preview,
+            requires_confirmation,
+        })
+    }
+
+    pub fn execute_coding(
+        &self,
+        agent: CliAgentKind,
+        req: &CliCodingRequest,
+    ) -> Result<CliCodingOutput, AiError> {
+        let adapter = adapter_for(agent);
+        adapter.coding(self.overrides.bin_for(agent), req)
+    }
+}
+
+fn merge_probe_and_orca(
+    kind: CliAgentKind,
+    probe: AgentProbeResult,
+    orca_entry: Option<&OrcaProviderAccounts>,
+) -> AgentAuthStatus {
+    let orca_accounts = orca_entry.map(|e| e.accounts.clone()).unwrap_or_default();
+    let orca_active_account = orca_entry.and_then(|e| e.active_label.clone());
+    // Direct CLI execution by jeo-bot uses the CLI's own login session — NEVER fake logged_in=true
+    // when Orca holds a managed account but direct CLI status reports signed out.
+    let logged_in = probe.installed && probe.cli_session_logged_in;
+    let mut auth_note = probe.auth_note;
+    let remediation = if !probe.installed {
+        Some(format!(
+            "Install `{}` and ensure it is on PATH.",
+            kind.as_str()
+        ))
+    } else if !probe.cli_session_logged_in {
+        if !orca_accounts.is_empty() {
+            let extra = format!(
+                "Orca has {} managed account(s) for '{}', but direct `{}` CLI session is not logged in. Orca account selection applies to Orca launches, not direct jeo-bot CLI spawns.",
+                orca_accounts.len(),
+                kind.as_str(),
+                kind.as_str()
+            );
+            auth_note = Some(match auth_note {
+                Some(prev) => format!("{prev}; {extra}"),
+                None => extra,
+            });
+        }
+        Some(format!(
+            "Run `jeo-bot auth login {}` (or `{}`).",
+            kind.as_str(),
+            kind.login_hint()
+        ))
+    } else {
+        None
+    };
+    let models = if probe.models.is_empty() {
+        build_catalog_models(
+            kind,
+            adapter_for(kind).default_catalog_models(),
+            logged_in,
+            probe.default_model.as_deref(),
+        )
+    } else {
+        probe.models
+    };
+    AgentAuthStatus {
+        agent: kind,
+        display_name: kind.display_name().to_string(),
+        installed: probe.installed,
+        version: probe.version,
+        logged_in,
+        cli_session_logged_in: probe.cli_session_logged_in,
+        auth_source: probe.auth_source,
+        auth_method: probe.auth_method,
+        account_label: probe.account_label,
+        default_model: probe.default_model,
+        models,
+        orca_accounts,
+        orca_active_account,
+        orca_selection_applies_to_direct_cli: false,
+        auth_note,
+        remediation,
+        supports_chat: probe.supports_chat,
+        supports_coding: probe.supports_coding,
+        supports_model_discovery: probe.supports_model_discovery,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_stub_dir(name: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-agents-{}-{}-{id}",
+            std::process::id(),
+            name
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_exec(dir: &Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn parses_agy_models_spinner_jeo_status_and_orca_json_ignoring_home() {
+        let raw_agy = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\ngemini-4-carbon-low           Gemini Carbon (Low)\n";
+        let models = parse_agy_models_output(raw_agy, true);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].source, ModelSource::Discovered);
+        assert!(models[0].is_default);
+        assert!(models[0].available);
+
+        // Keyless-only providers MUST NOT count as logged-in in jeo status --json.
+        let jeo_keyless = r#"{"version":"1.0.30","defaultModel":"ollama/llama3","providers":[{"name":"ollama","ready":true,"authKind":"keyless"},{"name":"openai","ready":false,"authKind":"none","loggedIn":false}]}"#;
+        let parsed_keyless = parse_jeo_status_json(jeo_keyless).unwrap();
+        assert!(!parsed_keyless.logged_in);
+
+        let jeo_authed = r#"{"version":"1.0.30","defaultModel":"antigravity/gemini-4-neon-high","providers":[{"name":"antigravity","ready":true,"authKind":"oauth","loggedIn":true}]}"#;
+        let parsed_ok = parse_jeo_status_json(jeo_authed).unwrap();
+        assert_eq!(parsed_ok.version.as_deref(), Some("1.0.30"));
+        assert!(parsed_ok.logged_in);
+        assert_eq!(
+            parsed_ok.default_model.as_deref(),
+            Some("antigravity/gemini-4-neon-high")
+        );
+        assert_eq!(parsed_ok.ready_providers, vec!["antigravity"]);
+        assert_eq!(parsed_ok.auth_kind.as_deref(), Some("oauth"));
+
+        let orca_raw = r#"{
+            "ok": true,
+            "result": {
+                "claude": {
+                    "accounts": [{
+                        "id": "acct-1",
+                        "email": "alice@example.test",
+                        "authMethod": "subscription-oauth",
+                        "home": "/secret/private/orca/profile"
+                    }],
+                    "activeAccountId": "acct-1"
+                },
+                "codex": {
+                    "accounts": [{
+                        "id": "acct-2",
+                        "email": "bob@example.test",
+                        "workspaceLabel": "Work"
+                    }],
+                    "activeAccountId": "acct-2"
+                },
+                "antigravity": {
+                    "accounts": [{
+                        "id": "acct-3",
+                        "email": "carol@example.test"
+                    }],
+                    "activeAccountId": "acct-3",
+                    "selectedAccountId": "acct-3"
+                }
+            }
+        }"#;
+        let snap = crate::orca_bridge::parse_orca_account_list_json(orca_raw);
+        assert!(snap.available);
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("/secret/private/orca/profile"));
+        assert_eq!(
+            snap.by_agent[&CliAgentKind::Claude].active_label.as_deref(),
+            Some("alice@example.test")
+        );
+        assert_eq!(
+            snap.by_agent[&CliAgentKind::Agy].active_label.as_deref(),
+            Some("carol@example.test")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_cli_discovery_honest_orca_mismatch_and_graceful_degradation() {
+        let dir = make_stub_dir("discover");
+        let agy_bin = write_exec(
+            &dir,
+            "agy",
+            r#"case "${1:-}" in
+  --version) echo "1.6.4";;
+  login) echo "Signed in as alice@example.test (Google OAuth).";;
+  models) printf '\r⠋ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\n';;
+esac"#,
+        );
+        let claude_bin = write_exec(
+            &dir,
+            "claude",
+            r#"case "${1:-}" in
+  --version) echo "2.1.354 (Claude Code)";;
+  auth) echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;
+  --help) echo "--effort";;
+esac"#,
+        );
+        let codex_bin = write_exec(
+            &dir,
+            "codex",
+            r#"case "${1:-}" in
+  --version) echo "codex-cli 0.172.0";;
+  login) echo "Logged in using ChatGPT";;
+esac"#,
+        );
+        let jeo_bin = write_exec(
+            &dir,
+            "jeo",
+            r#"case "${1:-}" in
+  --version) echo "jeo v1.0.30";;
+  status) echo '{"version":"1.0.30","defaultModel":"openai/gpt-5.4","providers":[{"name":"openai","ready":true,"authKind":"oauth","loggedIn":true}]}';;
+  provider) echo "No custom providers registered.";;
+esac"#,
+        );
+        let orca_bin = write_exec(
+            &dir,
+            "orca",
+            r#"echo '{"ok":true,"result":{"claude":{"accounts":[{"id":"c1","email":"bob@example.test"}],"activeAccountId":"c1"},"codex":{"accounts":[],"activeAccountId":null},"antigravity":{"accounts":[],"activeAccountId":null}}}'"#,
+        );
+
+        let overrides = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, &agy_bin)
+            .with_bin(CliAgentKind::Claude, &claude_bin)
+            .with_bin(CliAgentKind::Codex, &codex_bin)
+            .with_bin(CliAgentKind::Jeo, &jeo_bin)
+            .with_bin(
+                CliAgentKind::Gemini,
+                dir.join("missing-gemini").to_string_lossy(),
+            )
+            .with_bin(
+                CliAgentKind::OpenCode,
+                dir.join("missing-oc").to_string_lossy(),
+            )
+            .with_bin(CliAgentKind::Pi, dir.join("missing-pi").to_string_lossy())
+            .with_orca_bin(&orca_bin);
+
+        let snap = AgentLoginManager::new(overrides.clone()).discover(true, None);
+        assert!(snap.orca_available);
+        let agy = snap
+            .agents
+            .iter()
+            .find(|a| a.agent == CliAgentKind::Agy)
+            .unwrap();
+        assert!(agy.logged_in);
+        assert_eq!(agy.account_label.as_deref(), Some("alice@example.test"));
+        assert_eq!(agy.models[0].source, ModelSource::Discovered);
+
+        // Claude has Orca account, but direct CLI is signed out -> MUST report logged_in=false!
+        let claude = snap
+            .agents
+            .iter()
+            .find(|a| a.agent == CliAgentKind::Claude)
+            .unwrap();
+        assert!(!claude.logged_in);
+        assert!(!claude.cli_session_logged_in);
+        assert!(!claude.orca_selection_applies_to_direct_cli);
+        assert_eq!(claude.orca_accounts.len(), 1);
+        assert!(claude
+            .auth_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Orca has 1 managed account"));
+        assert!(claude
+            .models
+            .iter()
+            .all(|m| !m.available && m.source == ModelSource::Catalog));
+
+        let codex = snap
+            .agents
+            .iter()
+            .find(|a| a.agent == CliAgentKind::Codex)
+            .unwrap();
+        assert!(codex.logged_in);
+        assert_eq!(codex.models[0].source, ModelSource::Catalog);
+        assert!(codex.models[0].available);
+
+        let jeo = snap
+            .agents
+            .iter()
+            .find(|a| a.agent == CliAgentKind::Jeo)
+            .unwrap();
+        assert!(jeo.logged_in);
+        assert_eq!(jeo.default_model.as_deref(), Some("openai/gpt-5.4"));
+        assert_eq!(jeo.models[0].source, ModelSource::Discovered);
+
+        // Graceful degradation when Orca binary is missing
+        let no_orca = overrides.with_orca_bin(dir.join("missing-orca").to_string_lossy());
+        let snap2 = AgentLoginManager::new(no_orca).discover(true, None);
+        assert!(!snap2.orca_available);
+        assert!(snap2.orca_error.is_some());
+        assert!(snap2.logged_in_agents.contains(&CliAgentKind::Agy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dual_role_flags_secret_redaction_and_timeout_reap() {
+        let dir = make_stub_dir("roles");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let agy_bin = write_exec(
+            &dir,
+            "agy",
+            r#"ESC=$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{"status":"SUCCESS","response":"AGY:%s","model":"gemini-4-neon-high"}\n' "$ESC""#,
+        );
+        let codex_bin = write_exec(
+            &dir,
+            "codex",
+            r#"cat >/dev/null
+ESC=$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"CODEX:%s"}}\n' "$ESC""#,
+        );
+        let jeo_bin = write_exec(
+            &dir,
+            "jeo",
+            r#"ARGS="$*"
+printf 'JEO:%s\n' "$ARGS""#,
+        );
+        let secret_bin = write_exec(
+            &dir,
+            "agy-secret",
+            r#"printf 'failed with %s-%s\n' "sk-ant" "api03-SUPERSECRET1234567890" >&2
+exit 1"#,
+        );
+        let slow_bin = write_exec(&dir, "codex-slow", "exec sleep 3");
+
+        let overrides = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, &agy_bin)
+            .with_bin(CliAgentKind::Codex, &codex_bin)
+            .with_bin(CliAgentKind::Jeo, &jeo_bin);
+        let mgr = AgentLoginManager::new(overrides);
+
+        // Chat role uses read-only flags
+        let agy_chat = mgr
+            .execute_chat(
+                CliAgentKind::Agy,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hi".into(),
+                    model: Some("gemini-4-neon-high".into()),
+                    thinking: Some(ThinkingLevel::High),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(agy_chat.text.contains("--mode plan"));
+        assert!(agy_chat.text.contains("--sandbox"));
+
+        let codex_chat = mgr
+            .execute_chat(
+                CliAgentKind::Codex,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hi".into(),
+                    model: Some("gpt-5.3-codex".into()),
+                    thinking: Some(ThinkingLevel::Medium),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(codex_chat.text.contains("--sandbox read-only"));
+
+        let jeo_chat = mgr
+            .execute_chat(
+                CliAgentKind::Jeo,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "--flag-like".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(jeo_chat.text.contains("chat Prompt:"));
+
+        // Coding role uses workspace-write flags
+        let agy_code = mgr
+            .execute_coding(
+                CliAgentKind::Agy,
+                &CliCodingRequest {
+                    model: Some("gemini-4-neon-high".into()),
+                    workspace: ws.clone(),
+                    system_prompt: String::new(),
+                    user_prompt: "fix".into(),
+                    thinking: ThinkingLevel::High,
+                    timeout_secs: 5,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(agy_code.output.contains("--mode accept-edits"));
+        assert!(agy_code.output.contains("--add-dir"));
+
+        let codex_code = mgr
+            .execute_coding(
+                CliAgentKind::Codex,
+                &CliCodingRequest {
+                    model: Some("gpt-5.3-codex".into()),
+                    workspace: ws.clone(),
+                    system_prompt: String::new(),
+                    user_prompt: "fix".into(),
+                    thinking: ThinkingLevel::High,
+                    timeout_secs: 5,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(codex_code.output.contains("--sandbox workspace-write"));
+        assert!(codex_code.output.contains("-C"));
+
+        let jeo_code = mgr
+            .execute_coding(
+                CliAgentKind::Jeo,
+                &CliCodingRequest {
+                    model: None,
+                    workspace: ws.clone(),
+                    system_prompt: String::new(),
+                    user_prompt: "fix".into(),
+                    thinking: ThinkingLevel::Medium,
+                    timeout_secs: 5,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(jeo_code.output.contains("launch --worktree"));
+
+        // Secret redaction on stderr
+        let sec_mgr = AgentLoginManager::new(
+            AgentBinaryOverrides::default().with_bin(CliAgentKind::Agy, &secret_bin),
+        );
+        let err = sec_mgr
+            .execute_chat(
+                CliAgentKind::Agy,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hi".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("SUPERSECRET1234567890"));
+
+        // Timeout reaps child cleanly
+        let slow_mgr = AgentLoginManager::new(
+            AgentBinaryOverrides::default().with_bin(CliAgentKind::Codex, &slow_bin),
+        );
+        let start = Instant::now();
+        let terr = slow_mgr
+            .execute_coding(
+                CliAgentKind::Codex,
+                &CliCodingRequest {
+                    model: None,
+                    workspace: ws,
+                    system_prompt: String::new(),
+                    user_prompt: "hang".into(),
+                    thinking: ThinkingLevel::Auto,
+                    timeout_secs: 1,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(terr, AiError::Timeout { .. }));
+        assert!(start.elapsed() < Duration::from_millis(2200));
+
+        // Orca select rejects antigravity + system and shell injection
+        let bridge = OrcaAccountBridge::default();
+        assert!(bridge.select_account(CliAgentKind::Agy, "system").is_err());
+        assert!(bridge.select_account(CliAgentKind::Claude, "a;id").is_err());
+        assert!(bridge.select_account(CliAgentKind::Jeo, "acct").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

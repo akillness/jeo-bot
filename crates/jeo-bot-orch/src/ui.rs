@@ -3981,6 +3981,11 @@ fn handle_ui_bot_config(
                 new_model = Some(model.unwrap_or_default());
                 clear_profile = true;
             }
+            ExecutionMode::Agent { agent, model } => {
+                new_provider = Some(agent.provider_name().to_string());
+                new_model = Some(model.unwrap_or_default());
+                clear_profile = true;
+            }
         }
     } else {
         if let Some(p_str) = raw_provider {
@@ -4047,6 +4052,9 @@ fn handle_ui_bot_config(
             workspace: None,
             model: new_model,
             provider: new_provider,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: thinking_patch,
             paused: None,
             allow_mcp_in_readonly: None,
@@ -4529,6 +4537,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: Some("secretary".into()),
             soul: None,
@@ -5461,6 +5472,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -5601,6 +5615,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -5709,6 +5726,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: None,
             soul: None,
@@ -7284,6 +7304,9 @@ mod tests {
                 workspace: ws,
                 model: None,
                 provider: Some("mock".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: Some("secretary".into()),
                 soul: None,
@@ -7437,6 +7460,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: RouterProfile::ALL.to_vec(),
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             }],
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         })
@@ -7465,6 +7492,9 @@ mod tests {
                 workspace: ws,
                 model: None,
                 provider,
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,

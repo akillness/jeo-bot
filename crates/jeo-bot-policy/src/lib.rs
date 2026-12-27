@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod agent_login;
 pub mod channels;
 pub mod cua_risk;
 pub mod env_filter;
@@ -15,6 +16,7 @@ pub mod skill_lifecycle_fsm;
 pub mod task_fsm;
 pub mod verify;
 
+pub use agent_login::*;
 pub use channels::*;
 pub use cua_risk::*;
 pub use env_filter::*;

@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod cli_agents;
+pub mod orca_bridge;
 pub mod router;
+pub use cli_agents::*;
+pub use orca_bridge::*;
 pub use router::*;
 
 use jeo_bot_policy::{build_bot_child_env, redact_secrets, validate_provider_base_url};
 use jeo_bot_types::{
-    PromptBudgetStats, RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
+    AgentRole, CliAgentKind, PromptBudgetStats, RouterExecutionTrace, RouterProfile,
+    TaskProgressSignal, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +41,18 @@ pub enum ProviderKind {
     Anthropic,
     #[serde(rename = "claude-cli")]
     ClaudeCli,
+    #[serde(rename = "agy-cli")]
+    AgyCli,
+    #[serde(rename = "codex-cli")]
+    CodexCli,
+    #[serde(rename = "jeo-cli")]
+    JeoCli,
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
+    #[serde(rename = "opencode-cli")]
+    OpenCodeCli,
+    #[serde(rename = "pi-cli")]
+    PiCli,
     OpenAi,
     Gemini,
     OpenRouter,
@@ -49,11 +66,42 @@ impl ProviderKind {
             Self::Mock => "mock",
             Self::Anthropic => "anthropic",
             Self::ClaudeCli => "claude-cli",
+            Self::AgyCli => "agy-cli",
+            Self::CodexCli => "codex-cli",
+            Self::JeoCli => "jeo-cli",
+            Self::GeminiCli => "gemini-cli",
+            Self::OpenCodeCli => "opencode-cli",
+            Self::PiCli => "pi-cli",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
             Self::Ollama => "ollama",
             Self::Router => "router",
+        }
+    }
+
+    pub const fn cli_agent(self) -> Option<CliAgentKind> {
+        match self {
+            Self::AgyCli => Some(CliAgentKind::Agy),
+            Self::ClaudeCli => Some(CliAgentKind::Claude),
+            Self::CodexCli => Some(CliAgentKind::Codex),
+            Self::JeoCli => Some(CliAgentKind::Jeo),
+            Self::GeminiCli => Some(CliAgentKind::Gemini),
+            Self::OpenCodeCli => Some(CliAgentKind::OpenCode),
+            Self::PiCli => Some(CliAgentKind::Pi),
+            _ => None,
+        }
+    }
+
+    pub const fn from_cli_agent(kind: CliAgentKind) -> Self {
+        match kind {
+            CliAgentKind::Agy => Self::AgyCli,
+            CliAgentKind::Claude => Self::ClaudeCli,
+            CliAgentKind::Codex => Self::CodexCli,
+            CliAgentKind::Jeo => Self::JeoCli,
+            CliAgentKind::Gemini => Self::GeminiCli,
+            CliAgentKind::OpenCode => Self::OpenCodeCli,
+            CliAgentKind::Pi => Self::PiCli,
         }
     }
 }
@@ -66,6 +114,12 @@ impl FromStr for ProviderKind {
             "mock" | "dry-run" | "offline" => Ok(Self::Mock),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => Ok(Self::ClaudeCli),
+            "agy" | "agy-cli" | "antigravity" => Ok(Self::AgyCli),
+            "codex-cli" | "codex_cli" => Ok(Self::CodexCli),
+            "jeo" | "jeo-cli" | "jeo-code" | "jeo_cli" | "jeo_code" => Ok(Self::JeoCli),
+            "gemini-cli" | "gemini_cli" => Ok(Self::GeminiCli),
+            "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCodeCli),
+            "pi" | "pi-cli" | "pi_cli" => Ok(Self::PiCli),
             "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
@@ -73,7 +127,7 @@ impl FromStr for ProviderKind {
             "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => {
                 let _ = other;
-                Err("unknown provider (expected: mock, anthropic, claude-cli, openai, gemini, openrouter, ollama, router)".to_string())
+                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, router)".to_string())
             }
         }
     }
@@ -166,6 +220,12 @@ pub struct ChatRequest {
     pub router_profile: Option<RouterProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<AgentRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_account: Option<String>,
+    #[serde(default)]
+    pub require_agent_login_even_in_dry_run: bool,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
 }
@@ -270,6 +330,7 @@ pub(crate) fn emit_progress(req: &ChatRequest, signal: TaskProgressSignal) {
 pub struct AiRouter {
     agent: ureq::Agent,
     claude_bin: String,
+    agent_bins: AgentBinaryOverrides,
 }
 
 impl Default for AiRouter {
@@ -285,7 +346,7 @@ const MAX_SWEEP_PID_PROBES: usize = 32;
 /// Filenames embed the owning PID (`prompt-<pid>-<nonce>.txt`) and stale files
 /// from older or exited runs are swept on creation. Removed automatically on
 /// normal return, error, or timeout.
-struct PrivatePromptFile {
+pub(crate) struct PrivatePromptFile {
     path: PathBuf,
 }
 
@@ -303,7 +364,7 @@ fn resolve_prompt_tmp_dir(
 }
 
 impl PrivatePromptFile {
-    fn create(content: &str) -> Result<Self, AiError> {
+    pub(crate) fn create(content: &str) -> Result<Self, AiError> {
         let dir = resolve_prompt_tmp_dir(
             std::env::var_os("JEO_BOT_HOME"),
             std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
@@ -378,7 +439,7 @@ impl PrivatePromptFile {
         Ok(Self { path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -537,15 +598,26 @@ impl AiRouter {
     }
 
     pub fn with_claude_bin_and_timeout(claude_bin: impl Into<String>, timeout_secs: u64) -> Self {
+        let cb = claude_bin.into();
         let clamped = timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(clamped))
             .redirects(0)
             .build();
+        let agent_bins = AgentBinaryOverrides::default().with_bin(CliAgentKind::Claude, cb.clone());
         Self {
             agent,
-            claude_bin: claude_bin.into(),
+            claude_bin: cb,
+            agent_bins,
         }
+    }
+
+    pub fn with_agent_bins(mut self, bins: AgentBinaryOverrides) -> Self {
+        if let Some(cb) = bins.bins.get(&CliAgentKind::Claude) {
+            self.claude_bin = cb.clone();
+        }
+        self.agent_bins = bins;
+        self
     }
 
     pub fn has_any_provider_env() -> bool {
@@ -597,11 +669,45 @@ impl AiRouter {
     }
 
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        if req.require_agent_login_even_in_dry_run {
+            if let Some(kind) = req.provider.and_then(ProviderKind::cli_agent) {
+                let st = AgentLoginManager::new(self.agent_bins.clone())
+                    .probe_single(kind, req.claude_config_dir.as_deref());
+                if !st.logged_in {
+                    return Err(AiError::Cli {
+                        provider: kind.provider_name(),
+                        message: st.remediation.unwrap_or_else(|| {
+                            format!(
+                                "agent '{}' is not logged in; run `jeo-bot auth login {}`",
+                                kind.as_str(),
+                                kind.as_str()
+                            )
+                        }),
+                        retryable: false,
+                    });
+                }
+            }
+        }
         let provider = Self::resolve_provider_checked(req)?;
         match provider {
             ProviderKind::Mock => Ok(self.complete_mock(req)),
             ProviderKind::Anthropic => self.complete_anthropic(req),
             ProviderKind::ClaudeCli => self.complete_claude_cli(req),
+            ProviderKind::AgyCli => {
+                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Agy, req)
+            }
+            ProviderKind::CodexCli => AgentLoginManager::new(self.agent_bins.clone())
+                .execute_chat(CliAgentKind::Codex, req),
+            ProviderKind::JeoCli => {
+                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Jeo, req)
+            }
+            ProviderKind::GeminiCli => AgentLoginManager::new(self.agent_bins.clone())
+                .execute_chat(CliAgentKind::Gemini, req),
+            ProviderKind::OpenCodeCli => AgentLoginManager::new(self.agent_bins.clone())
+                .execute_chat(CliAgentKind::OpenCode, req),
+            ProviderKind::PiCli => {
+                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Pi, req)
+            }
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::OpenRouter => self.complete_openrouter(req),
@@ -1810,12 +1916,12 @@ pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> 
     }
 }
 
-struct CliOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
+pub(crate) struct CliOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
 }
 
 struct ChildGuard {
@@ -1849,7 +1955,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn build_claude_cli_env(
+pub(crate) fn build_claude_cli_env(
     claude_config_dir: Option<&str>,
 ) -> Result<BTreeMap<String, String>, String> {
     let base: BTreeMap<String, String> = std::env::vars().collect();
@@ -1920,7 +2026,7 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     }
 }
 
-fn run_cli_bounded(
+pub(crate) fn run_cli_bounded(
     provider: &'static str,
     bin: &str,
     args: &[String],
@@ -2030,7 +2136,7 @@ fn run_cli_bounded(
     })
 }
 
-fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
+pub(crate) fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
     let trimmed = s.trim_start();
     if !trimmed.starts_with('{') {
         return None;

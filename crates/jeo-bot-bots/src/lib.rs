@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod agent_auth;
+pub use agent_auth::*;
 pub mod channels;
 pub use channels::*;
 pub mod evolve;
@@ -18,8 +20,9 @@ pub use jeo_bot_agent::{
     DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
-    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatMessage,
-    ClaudeCliStatus, ProviderKind, SmartRouterProvider,
+    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, AgentBinaryOverrides,
+    AgentLoginManager, ChatMessage, ClaudeCliStatus, OrcaAccountBridge, ProviderKind,
+    SmartRouterProvider,
 };
 use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 pub use jeo_bot_jev::{
@@ -43,9 +46,10 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
-    AccessMode, BotConfig, ChannelKind, CuaRiskDecision, DeliveryMode, HandoffStatus,
-    MemoryCompactResult, MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState,
-    RouterExecutionTrace, RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun, ThinkingLevel,
+    AccessMode, AgentRole, BotConfig, ChannelKind, CliAgentKind, CuaRiskDecision, DeliveryMode,
+    HandoffStatus, MemoryCompactResult, MemoryEntry, MemoryStats, RoomHandoff, RoomMessage,
+    RoomState, RouterExecutionTrace, RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun,
+    ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -96,6 +100,12 @@ pub struct CreateBotParams {
     pub workspace: PathBuf,
     pub model: Option<String>,
     pub provider: Option<String>,
+    #[serde(default)]
+    pub agent: Option<CliAgentKind>,
+    #[serde(default)]
+    pub role: Option<AgentRole>,
+    #[serde(default)]
+    pub orca_account: Option<String>,
     pub thinking: Option<ThinkingLevel>,
     pub template_id: Option<String>,
     pub soul: Option<String>,
@@ -113,6 +123,9 @@ pub struct EditBotParams {
     pub workspace: Option<PathBuf>,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub agent: Option<CliAgentKind>,
+    pub role: Option<AgentRole>,
+    pub orca_account: Option<String>,
     /// `None` keeps existing value, `Some(None)` clears to inherit global default,
     /// and `Some(Some(level))` saves a per-bot default.
     pub thinking: Option<Option<ThinkingLevel>>,
@@ -128,6 +141,11 @@ pub struct AskOptions {
     pub dry_run: bool,
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
+    pub agent: Option<CliAgentKind>,
+    pub role: Option<AgentRole>,
+    pub workspace_override: Option<PathBuf>,
+    pub confirm_owner: bool,
+    pub require_agent_login_even_in_dry_run: bool,
     pub thinking: Option<ThinkingLevel>,
     pub mock_replies: BTreeMap<String, String>,
     pub claude_config_dir: Option<String>,
@@ -508,14 +526,14 @@ impl BotOrchestrator {
         let soul = params
             .soul
             .unwrap_or_else(|| starter_soul(&template_id, &params.name));
-        let provider = params
-            .provider
-            .map(|p| {
+        let provider = match params.provider {
+            Some(p) => Some(
                 ProviderKind::from_str(&p)
                     .map(|k| k.as_str().to_string())
-                    .map_err(BotsError::InvalidArg)
-            })
-            .transpose()?;
+                    .map_err(BotsError::InvalidArg)?,
+            ),
+            None => params.agent.map(|a| a.provider_name().to_string()),
+        };
         let model = params
             .model
             .map(|m| m.trim().to_string())
@@ -536,6 +554,10 @@ impl BotOrchestrator {
             workspace: params.workspace.to_string_lossy().to_string(),
             model,
             provider,
+            agent: params.agent,
+            role: params.role,
+            orca_account: params.orca_account,
+            coding_workspace: None,
             thinking: params.thinking,
             tools_allow: params.tools_allow,
             skills_allow: params.skills_allow,
@@ -599,6 +621,21 @@ impl BotOrchestrator {
         }
         if let Some(p) = new_provider {
             bot.provider = Some(p);
+        } else if let Some(a) = params.agent {
+            bot.provider = Some(a.provider_name().to_string());
+        }
+        if let Some(a) = params.agent {
+            bot.agent = Some(a);
+        }
+        if let Some(r) = params.role {
+            bot.role = Some(r);
+        }
+        if let Some(acct) = params.orca_account {
+            bot.orca_account = if acct.trim().is_empty() {
+                None
+            } else {
+                Some(acct.trim().to_string())
+            };
         }
         if let Some(th) = params.thinking {
             bot.thinking = th;
@@ -803,13 +840,61 @@ impl BotOrchestrator {
             kg_packed.as_ref(),
             Some(&blocked_skills),
         )?;
+        let effective_role = opts.role.or(bot.role);
+        let explicit_agent = opts.agent.or(bot.agent);
+        if effective_role == Some(AgentRole::Coding) {
+            let ws = opts
+                .workspace_override
+                .clone()
+                .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(&bot.workspace));
+            let res = self.run_coding_agent_task(
+                prompt,
+                &CodingTaskOptions {
+                    agent: explicit_agent,
+                    model: opts.model.clone().or_else(|| bot.model.clone()),
+                    workspace: ws,
+                    bot_slug: Some(bot.slug.clone()),
+                    thinking: opts.thinking.or(bot.thinking),
+                    profile: opts.router_profile,
+                    timeout_secs: opts.timeout_secs,
+                    parent_task_id: None,
+                    dry_run: opts.dry_run,
+                    confirm_owner: opts.confirm_owner,
+                    claude_config_dir: opts.claude_config_dir.clone(),
+                },
+            )?;
+            let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);
+            return Ok(ChatResponse {
+                provider: provider_kind,
+                model: res.plan.model,
+                text: if res.needs_confirm {
+                    res.error
+                        .unwrap_or_else(|| "confirmation required".to_string())
+                } else {
+                    res.output
+                },
+                dry_run: res.dry_run,
+                budget: Some(assembled.stats),
+                router_trace: None,
+                thinking_level: Some(res.plan.thinking),
+                thinking_note: if res.needs_confirm {
+                    Some("needs_confirm".to_string())
+                } else {
+                    None
+                },
+            });
+        }
         let provider = match opts.provider {
             Some(p) => Some(p),
-            None => bot
-                .provider
-                .as_deref()
-                .map(|p| ProviderKind::from_str(p).map_err(BotsError::InvalidArg))
-                .transpose()?,
+            None => match opts.agent {
+                Some(a) => Some(ProviderKind::from_cli_agent(a)),
+                None => bot
+                    .provider
+                    .as_deref()
+                    .map(|p| ProviderKind::from_str(p).map_err(BotsError::InvalidArg))
+                    .transpose()?,
+            },
         };
         let explicit_model = opts
             .model
@@ -830,6 +915,8 @@ impl BotOrchestrator {
         };
         let (resolved_thinking, _thinking_src) =
             self.resolve_thinking_level(opts.thinking, &bot)?;
+        let require_login_in_dry_run =
+            opts.require_agent_login_even_in_dry_run || opts.agent.is_some() || bot.agent.is_some();
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: assembled.system_prompt,
@@ -837,6 +924,9 @@ impl BotOrchestrator {
             model: req_model,
             provider,
             thinking: Some(resolved_thinking),
+            agent_role: effective_role,
+            orca_account: bot.orca_account.clone(),
+            require_agent_login_even_in_dry_run: require_login_in_dry_run,
             dry_run: opts.dry_run,
             mock_replies: opts.mock_replies.clone(),
             claude_config_dir: opts.claude_config_dir.clone(),
@@ -1149,6 +1239,9 @@ impl BotOrchestrator {
                                             model: req_model,
                                             provider,
                                             thinking: Some(resolved_thinking),
+                                            agent_role: bot.role,
+                                            orca_account: bot.orca_account.clone(),
+                                            require_agent_login_even_in_dry_run: false,
                                             dry_run: opts.dry_run,
                                             mock_replies: opts.mock_replies.clone(),
                                             claude_config_dir: opts.claude_config_dir.clone(),
@@ -2105,6 +2198,10 @@ impl BotOrchestrator {
                     workspace: ws_target.to_string_lossy().to_string(),
                     model: None,
                     provider: None,
+                    agent: None,
+                    role: None,
+                    orca_account: None,
+                    coding_workspace: None,
                     thinking: None,
                     tools_allow: None,
                     skills_allow: None,
@@ -2279,6 +2376,9 @@ mod tests {
                 workspace: ws.clone(),
                 model: None,
                 provider: None,
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -2366,6 +2466,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2455,6 +2558,9 @@ mod tests {
             workspace: ws.clone(),
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2540,6 +2646,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2566,6 +2675,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2651,6 +2763,9 @@ mod tests {
                 workspace: ws.clone(),
                 model: None,
                 provider,
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -2741,6 +2856,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2862,6 +2980,9 @@ mod tests {
             workspace: ws.clone(),
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2879,6 +3000,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2948,6 +3072,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: Some("Be concise.".into()),
@@ -3050,6 +3177,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -3214,6 +3344,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -3398,6 +3531,9 @@ mod tests {
                 workspace: ws.clone(),
                 model: None,
                 provider: Some("mock".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: Some("secretary".into()),
                 soul: None,
@@ -3665,6 +3801,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: Some(ThinkingLevel::Low),
             template_id: Some("secretary".into()),
             soul: None,
@@ -3720,6 +3859,10 @@ mod tests {
                 enabled: true,
                 cooldown_secs: 60,
                 profiles: jeo_bot_types::RouterProfile::ALL.to_vec(),
+                agent: None,
+                role: None,
+                orca_account: None,
+                coding_workspace: None,
             }],
             updated_at: now_iso(),
         };
@@ -3838,6 +3981,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -4131,6 +4277,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -4238,6 +4387,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,

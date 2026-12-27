@@ -109,6 +109,13 @@ fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
         mock_replies: ask.mock_replies.clone(),
+        agent: ask.agent,
+        role: ask.role,
+        workspace_override: ask
+            .workspace_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        confirm_owner: ask.confirm_owner,
     }
 }
 
@@ -148,6 +155,13 @@ fn resolve_task_target_and_mode(
                 ask.model = model.clone();
                 ask.router_profile = None;
             }
+            ExecutionMode::Agent { agent, model } => {
+                ask.agent = Some(*agent);
+                ask.provider = Some(jeo_bot_ai::ProviderKind::from_cli_agent(*agent));
+                ask.model = model.clone();
+                ask.router_profile = None;
+                ask.require_agent_login_even_in_dry_run = true;
+            }
         }
     }
 
@@ -178,6 +192,9 @@ fn resolve_task_target_and_mode(
                 .map(|p| p.as_str().to_string())
                 .unwrap_or_else(|_| provider.clone());
             format_pinned_mode(&norm, model.as_deref())
+        }
+        Some(ExecutionMode::Agent { agent, model }) => {
+            ExecutionMode::agent(*agent, model.clone()).to_string()
         }
         Some(ExecutionMode::Auto) | None => match effective_provider {
             Some(jeo_bot_ai::ProviderKind::Router) => {
@@ -460,10 +477,16 @@ impl TaskExecutor {
         let effective_submit_dry_run = ask.dry_run || self.shared.executor_dry_run;
         ask.dry_run = effective_submit_dry_run;
         let execution_options = ask_options_to_persisted(&ask);
+        let is_autonomous_coding = bot.access_mode == jeo_bot_types::AccessMode::Full
+            && bot.role == Some(jeo_bot_types::AgentRole::Coding);
+        let coding_needs_confirm = ask.role.or(bot.role) == Some(jeo_bot_types::AgentRole::Coding)
+            && !ask.confirm_owner
+            && !effective_submit_dry_run
+            && !is_autonomous_coding;
         let confirm_spec = detect_confirmation_requirement(
             &bot,
             trimmed_prompt,
-            opts.require_confirm,
+            opts.require_confirm || coding_needs_confirm,
             effective_submit_dry_run,
         );
         let new_input = NewTaskInput {
@@ -545,6 +568,9 @@ impl TaskExecutor {
                 entry.confirmed = true;
                 entry.require_confirm = false;
                 entry.confirmed_label = choice_label.clone();
+                if choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
+                    entry.ask.confirm_owner = true;
+                }
                 if choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
                     entry.ask.dry_run = true;
                 }
@@ -787,6 +813,14 @@ fn run_claimed_task(
                     .map(PathBuf::from)
                     .collect(),
                 mock_replies: task.execution_options.mock_replies.clone(),
+                agent: task.execution_options.agent,
+                role: task.execution_options.role,
+                workspace_override: task
+                    .execution_options
+                    .workspace_override
+                    .as_deref()
+                    .map(PathBuf::from),
+                confirm_owner: task.execution_options.confirm_owner,
                 ..Default::default()
             };
             if !task.mode.trim().eq_ignore_ascii_case("auto") {
@@ -803,10 +837,20 @@ fn run_claimed_task(
                                 fallback.model = model;
                             }
                         }
+                        ExecutionMode::Agent { agent, model } => {
+                            fallback.agent = Some(agent);
+                            fallback.provider =
+                                Some(jeo_bot_ai::ProviderKind::from_cli_agent(agent));
+                            fallback.model = model;
+                            fallback.require_agent_login_even_in_dry_run = true;
+                        }
                     }
                 }
             }
             let confirmed = task.confirm_choice_index.is_some();
+            if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
+                fallback.confirm_owner = true;
+            }
             if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
                 fallback.dry_run = true;
             }
@@ -1266,6 +1310,9 @@ mod tests {
             workspace: ws,
             model: None,
             provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: Some("secretary".into()),
             soul: None,
@@ -1516,6 +1563,9 @@ mod tests {
             workspace: ws.clone(),
             model: None,
             provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -1649,6 +1699,9 @@ mod tests {
             workspace: ws,
             model: Some("claude-sonnet-4-6".into()),
             provider: Some("anthropic".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -1944,6 +1997,9 @@ mod tests {
                 workspace: ws,
                 model: None,
                 provider: Some("claude-cli".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
                 thinking: None,
                 template_id: None,
                 soul: None,

@@ -4,8 +4,8 @@
 
 use crate::{
     emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin,
-    scrub_key, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN,
-    MAX_CLI_TIMEOUT_SECS,
+    scrub_key, AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest,
+    ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
@@ -17,9 +17,9 @@ use jeo_bot_policy::{
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    CostTier, ProviderRouteEntry, RouteCandidateInfo, RouteDecision, RouterAttemptRecord,
-    RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind,
-    TaskProgressSignal, ThinkingLevel,
+    CliAgentKind, CostTier, ProviderRouteEntry, RouteCandidateInfo, RouteDecision,
+    RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile,
+    RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -82,6 +82,27 @@ fn compute_hop_budget(remaining: Duration, remaining_hops: usize) -> Duration {
 pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> {
     let norm = validate_router_provider_name(provider).ok()?;
     let entry = match norm.as_str() {
+        "agy-cli" => ProviderRouteEntry {
+            provider: "agy-cli".to_string(),
+            model: "gemini-4-neon-high".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 1_000_000,
+            priority: 8,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+                RouterProfile::Fast,
+            ],
+            agent: Some(CliAgentKind::Agy),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
         "claude-cli" => ProviderRouteEntry {
             provider: "claude-cli".to_string(),
             model: "sonnet".to_string(),
@@ -97,6 +118,102 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Coding,
                 RouterProfile::Reasoning,
             ],
+            agent: Some(CliAgentKind::Claude),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
+        "codex-cli" => ProviderRouteEntry {
+            provider: "codex-cli".to_string(),
+            model: "gpt-5.3-codex".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 200_000,
+            priority: 12,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+            agent: Some(CliAgentKind::Codex),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
+        "jeo-cli" => ProviderRouteEntry {
+            provider: "jeo-cli".to_string(),
+            model: "antigravity/gemini-helium-tiered-xhigh".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 200_000,
+            priority: 14,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+            agent: Some(CliAgentKind::Jeo),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
+        "gemini-cli" => ProviderRouteEntry {
+            provider: "gemini-cli".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 1_000_000,
+            priority: 16,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+            agent: Some(CliAgentKind::Gemini),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
+        "opencode-cli" => ProviderRouteEntry {
+            provider: "opencode-cli".to_string(),
+            model: "default".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 200_000,
+            priority: 17,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default, RouterProfile::Coding],
+            agent: Some(CliAgentKind::OpenCode),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
+        },
+        "pi-cli" => ProviderRouteEntry {
+            provider: "pi-cli".to_string(),
+            model: "default".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 128_000,
+            priority: 18,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default, RouterProfile::Coding],
+            agent: Some(CliAgentKind::Pi),
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "anthropic" => ProviderRouteEntry {
             provider: "anthropic".to_string(),
@@ -113,6 +230,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Coding,
                 RouterProfile::Reasoning,
             ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "openai" => ProviderRouteEntry {
             provider: "openai".to_string(),
@@ -130,6 +251,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Cheap,
                 RouterProfile::Coding,
             ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "gemini" => ProviderRouteEntry {
             provider: "gemini".to_string(),
@@ -147,6 +272,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Cheap,
                 RouterProfile::Reasoning,
             ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "openrouter" => ProviderRouteEntry {
             provider: "openrouter".to_string(),
@@ -163,6 +292,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Coding,
                 RouterProfile::Reasoning,
             ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "ollama" => ProviderRouteEntry {
             provider: "ollama".to_string(),
@@ -182,6 +315,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
                 RouterProfile::Cheap,
                 RouterProfile::Local,
             ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         "mock" => ProviderRouteEntry {
             provider: "mock".to_string(),
@@ -194,6 +331,10 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             enabled: true,
             cooldown_secs: 60,
             profiles: RouterProfile::ALL.to_vec(),
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         },
         _ => return None,
     };
@@ -216,6 +357,7 @@ pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
 pub struct SmartRouterProvider {
     home: BotHome,
     claude_bin: String,
+    agent_bins: AgentBinaryOverrides,
     jev_router: Option<Arc<JevRouter>>,
     jev_thinking_cap: Option<ThinkingLevel>,
     last_jev_route_advice: Arc<std::sync::Mutex<Option<jeo_bot_jev::JevRouteModelAdvice>>>,
@@ -227,6 +369,8 @@ pub struct SmartRouterProvider {
     test_claude_logged_in: Option<bool>,
     #[cfg(any(test, feature = "test-loopback"))]
     test_ollama_reachable: Option<bool>,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_agent_logins: Option<BTreeMap<CliAgentKind, bool>>,
 }
 
 impl std::fmt::Debug for SmartRouterProvider {
@@ -245,6 +389,7 @@ impl SmartRouterProvider {
         Self {
             home,
             claude_bin: DEFAULT_CLAUDE_BIN.to_string(),
+            agent_bins: AgentBinaryOverrides::default(),
             jev_router: None,
             jev_thinking_cap: None,
             last_jev_route_advice: Arc::new(std::sync::Mutex::new(None)),
@@ -256,7 +401,23 @@ impl SmartRouterProvider {
             test_claude_logged_in: None,
             #[cfg(any(test, feature = "test-loopback"))]
             test_ollama_reachable: None,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_agent_logins: None,
         }
+    }
+
+    pub fn with_agent_bins(mut self, bins: AgentBinaryOverrides) -> Self {
+        if let Some(cb) = bins.bins.get(&CliAgentKind::Claude) {
+            self.claude_bin = cb.clone();
+        }
+        self.agent_bins = bins;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_agent_logins(mut self, logins: BTreeMap<CliAgentKind, bool>) -> Self {
+        self.test_agent_logins = Some(logins);
+        self
     }
 
     pub fn take_last_jev_route_advice(&self) -> Option<jeo_bot_jev::JevRouteModelAdvice> {
@@ -277,7 +438,12 @@ impl SmartRouterProvider {
     }
 
     pub fn with_claude_bin(mut self, bin: impl Into<String>) -> Self {
-        self.claude_bin = bin.into();
+        let b = bin.into();
+        self.agent_bins = self
+            .agent_bins
+            .clone()
+            .with_bin(CliAgentKind::Claude, b.clone());
+        self.claude_bin = b;
         self
     }
 
@@ -403,6 +569,39 @@ impl SmartRouterProvider {
                     }
                     .to_string(),
                 )
+            }
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+                let kind = CliAgentKind::from_provider_name(&route.provider)
+                    .expect("known cli agent provider");
+                #[cfg(any(test, feature = "test-loopback"))]
+                if let Some(ref forced_map) = self.test_agent_logins {
+                    if let Some(&forced) = forced_map.get(&kind) {
+                        return (
+                            forced,
+                            if forced {
+                                format!("{} logged in (test)", route.provider)
+                            } else {
+                                format!("{} not logged in (test)", route.provider)
+                            },
+                        );
+                    }
+                }
+                let st = AgentLoginManager::new(self.agent_bins.clone())
+                    .probe_single(kind, claude_config_dir);
+                if st.logged_in {
+                    (true, format!("{} logged in", route.provider))
+                } else {
+                    (
+                        false,
+                        st.remediation.unwrap_or_else(|| {
+                            format!(
+                                "{} unavailable or not logged in (run `{}`)",
+                                route.provider,
+                                kind.login_hint()
+                            )
+                        }),
+                    )
+                }
             }
             "ollama" => {
                 let host = route
@@ -819,7 +1018,7 @@ impl SmartRouterProvider {
 
         if candidates.is_empty() {
             return Err(AiError::Router(format!(
-                "no available routes for profile '{}' (strategy '{}')",
+                "no logged-in agents or available routes for profile '{}' (strategy '{}'); run `jeo-bot auth login <agy|claude|codex|jeo>` and `jeo-bot auth sync-router`, or configure a provider API key",
                 decision.profile.as_str(),
                 decision.strategy.as_str()
             )));
@@ -1175,7 +1374,8 @@ impl SmartRouterProvider {
             .timeout(remaining.max(Duration::from_millis(100)))
             .redirects(0)
             .build();
-        let ai = AiRouter::with_claude_bin(&self.claude_bin);
+        let ai =
+            AiRouter::with_claude_bin(&self.claude_bin).with_agent_bins(self.agent_bins.clone());
 
         match route.provider.as_str() {
             "mock" => {
@@ -1185,6 +1385,14 @@ impl SmartRouterProvider {
             }
             "claude-cli" => {
                 req.provider = Some(ProviderKind::ClaudeCli);
+                ai.complete(&req)
+            }
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+                let kind = CliAgentKind::from_provider_name(&route.provider)
+                    .expect("known cli agent provider");
+                req.provider = Some(ProviderKind::from_cli_agent(kind));
+                req.orca_account = route.orca_account.clone();
+                req.agent_role = route.role;
                 ai.complete(&req)
             }
             "anthropic" => {
@@ -1301,15 +1509,16 @@ fn task_affinity_rank(route: &ProviderRouteEntry, task: TaskKind) -> u8 {
             CostTier::High => 3,
         },
         TaskKind::Coding => match route.provider.as_str() {
-            "claude-cli" | "anthropic" => 0,
+            "agy-cli" | "claude-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli"
+            | "pi-cli" | "anthropic" => 0,
             "openai" | "openrouter" => 1,
             "gemini" => 2,
             "ollama" => 3,
             _ => 4,
         },
         TaskKind::Reasoning => match route.provider.as_str() {
-            "anthropic" | "claude-cli" => 0,
-            "gemini" | "openai" | "openrouter" => 1,
+            "agy-cli" | "anthropic" | "claude-cli" | "codex-cli" | "jeo-cli" => 0,
+            "gemini" | "gemini-cli" | "openai" | "openrouter" => 1,
             "ollama" => 2,
             _ => 3,
         },
@@ -1580,6 +1789,10 @@ mod tests {
             enabled: true,
             cooldown_secs: 60,
             profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            coding_workspace: None,
         }
     }
 
@@ -2527,6 +2740,69 @@ mod tests {
             resp.router_trace.unwrap().effective_thinking,
             Some(ThinkingLevel::Auto)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_agent_routes_skip_logged_out_and_fail_actionably_when_none_available() {
+        let (dir, home) = make_temp_home("cli-login-gate");
+        let cfg = RouterConfig {
+            routes: vec![
+                default_route_for_provider("agy-cli").unwrap(),
+                default_route_for_provider("codex-cli").unwrap(),
+                default_route_for_provider("jeo-cli").unwrap(),
+            ],
+            ..Default::default()
+        };
+
+        // Only codex-cli logged in -> selects codex-cli, marks agy-cli & jeo-cli unavailable.
+        let mut logins = BTreeMap::new();
+        logins.insert(CliAgentKind::Agy, false);
+        logins.insert(CliAgentKind::Codex, true);
+        logins.insert(CliAgentKind::Jeo, false);
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_env(BTreeMap::new())
+            .with_test_agent_logins(logins);
+        let (decision, exec) = router
+            .plan_routes(
+                &cfg,
+                "fix this rust bug",
+                Some(RouterProfile::Coding),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_provider.as_deref(), Some("codex-cli"));
+        assert_eq!(exec.len(), 1);
+        assert_eq!(exec[0].provider, "codex-cli");
+        assert!(decision
+            .candidates
+            .iter()
+            .find(|c| c.provider == "agy-cli")
+            .is_some_and(|c| !c.available));
+
+        // Zero logged-in agents -> actionable remediation error (never fake success).
+        let mut none_logged = BTreeMap::new();
+        none_logged.insert(CliAgentKind::Agy, false);
+        none_logged.insert(CliAgentKind::Codex, false);
+        none_logged.insert(CliAgentKind::Jeo, false);
+        let router_none = SmartRouterProvider::new(home)
+            .with_test_env(BTreeMap::new())
+            .with_test_agent_logins(none_logged);
+        let err = router_none
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hello".into(),
+                    dry_run: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("auth login"), "{msg}");
+        assert!(msg.contains("sync-router"), "{msg}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
