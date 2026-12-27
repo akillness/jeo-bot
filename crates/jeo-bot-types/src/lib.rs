@@ -54,6 +54,7 @@ pub enum ThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(alias = "xhigh")]
     Max,
 }
 
@@ -1057,11 +1058,20 @@ impl fmt::Display for ExecutionMode {
         match self {
             Self::Auto => f.write_str("auto"),
             Self::Router { profile } => write!(f, "router:{profile}"),
-            Self::Pinned { provider, model } => {
-                let m = model.as_deref().unwrap_or("default");
-                write!(f, "pinned:{provider}/{m}")
-            }
+            Self::Pinned { provider, model } => match model.as_deref() {
+                Some(m) if !m.trim().is_empty() => write!(f, "pinned:{provider}/{m}"),
+                _ => write!(f, "pinned:{provider}"),
+            },
         }
+    }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
     }
 }
 
@@ -1102,8 +1112,7 @@ pub fn parse_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
             profile: RouterProfile::Default,
         });
     }
-    let trimmed_lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = trimmed_lower.strip_prefix("router:") {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "router:") {
         let prof_str = rest.trim();
         if prof_str.is_empty() {
             return Err("router profile cannot be empty (expected router:<profile>)".into());
@@ -1114,8 +1123,8 @@ pub fn parse_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
         })?;
         return Ok(ExecutionMode::Router { profile });
     }
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("pinned:") {
-        let inner = trimmed[7..].trim();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "pinned:") {
+        let inner = rest.trim();
         if inner.is_empty() {
             return Err("pinned mode requires <provider> or <provider>/<model>".into());
         }
@@ -1244,6 +1253,26 @@ impl FromStr for TaskState {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskExecutionOptions {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mock_replies: BTreeMap<String, String>,
+}
+
+impl TaskExecutionOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: u64,
@@ -1252,6 +1281,10 @@ pub struct TaskRecord {
     pub prompt: String,
     pub state: TaskState,
     pub mode: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "TaskExecutionOptions::is_default")]
+    pub execution_options: TaskExecutionOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1418,7 +1451,22 @@ mod tests {
         let p2 = parse_execution_mode("openai/gpt-4o-mini").expect("short pinned");
         assert_eq!(p2.to_string(), "pinned:openai/gpt-4o-mini");
         let p3 = parse_execution_mode("pinned:ollama").expect("pinned no model");
-        assert_eq!(p3.to_string(), "pinned:ollama/default");
+        assert_eq!(p3.to_string(), "pinned:ollama");
+        assert!(matches!(
+            p3,
+            ExecutionMode::Pinned {
+                ref provider,
+                model: None
+            } if provider == "ollama"
+        ));
+
+        // UTF-8 safe prefix checks must never panic on multi-byte characters.
+        assert!(parse_execution_mode("한국어모델").is_err());
+        assert!(parse_execution_mode("한글/모델").is_err());
+        assert!(parse_execution_mode("pinned:한글").is_err());
+        assert!(parse_execution_mode("pinned:").is_err());
+        assert!(parse_execution_mode("router:").is_err());
+        assert!(parse_execution_mode("가나다라마바사아자차").is_err());
 
         assert!(parse_execution_mode("router/gpt-4o").is_err());
         assert!(parse_execution_mode("pinned:router/gpt-4o").is_err());
@@ -1426,6 +1474,23 @@ mod tests {
         let bad = "sk-ant-api03-SECRETTOKEN1234567890";
         let err = parse_execution_mode(bad).expect_err("must reject");
         assert!(!err.contains("SECRETTOKEN"));
+    }
+
+    #[test]
+    fn thinking_level_serde_accepts_legacy_xhigh_alias() {
+        let lvl: ThinkingLevel = serde_json::from_str("\"xhigh\"").expect("xhigh alias");
+        assert_eq!(lvl, ThinkingLevel::Max);
+        let legacy_bot = r#"{
+            "version": 1,
+            "slug": "legacy",
+            "name": "Legacy",
+            "workspace": "/tmp",
+            "thinking": "xhigh",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let bot: BotConfig = serde_json::from_str(legacy_bot).expect("legacy bot xhigh");
+        assert_eq!(bot.thinking, Some(ThinkingLevel::Max));
     }
 
     #[test]

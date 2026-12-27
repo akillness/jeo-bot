@@ -138,9 +138,13 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ));
     }
     spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+    let saved_str = match app.token_saved_pct {
+        Some(pct) => format!("{pct}%"),
+        None => "—".to_string(),
+    };
     spans.push(Span::raw(format!(
-        "mem:{}L/{}R · saved:{}%",
-        app.memory_core_lines, app.memory_recall_count, app.token_saved_pct
+        "mem:{}L/{}R · saved:{saved_str}",
+        app.memory_core_lines, app.memory_recall_count
     )));
 
     let mut block = Block::default()

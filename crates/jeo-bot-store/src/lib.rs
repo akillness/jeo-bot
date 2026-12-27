@@ -14,8 +14,8 @@ use jeo_bot_policy::{
 use jeo_bot_types::{
     AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryEntry,
     RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig, RouterHealthRow,
-    ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord, TaskRecord, TaskState,
-    ThinkingLevel,
+    ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord, TaskExecutionOptions,
+    TaskRecord, TaskState, ThinkingLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1547,6 +1547,7 @@ impl StateDb {
                         confirm_choice_label TEXT,
                         parent_task_id INTEGER,
                         owner_pid INTEGER,
+                        options_json TEXT,
                         created_at TEXT NOT NULL,
                         started_at TEXT,
                         updated_at TEXT NOT NULL,
@@ -1584,6 +1585,21 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        // Keep SCHEMA_VERSION = 4 backward-compatible: add `options_json` idempotently
+        // to existing v4 DBs without bumping `user_version`.
+        self.with_savepoint("sp_ensure_v4_task_options", |conn| {
+            let has_options_col = {
+                let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                names.iter().any(|n| n == "options_json")
+            };
+            if !has_options_col {
+                conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -3449,6 +3465,7 @@ impl StateDb {
         let prompt = redact_secrets(&input.prompt).text;
         let mode = redact_secrets(mode_trimmed).text;
         let requested_thinking = input.requested_thinking.as_str().to_string();
+        let options_json = encode_redacted_task_options(&input.execution_options)?;
         let parent_i64 = input
             .parent_task_id
             .map(|id| {
@@ -3459,22 +3476,22 @@ impl StateDb {
         let ts = now_iso();
 
         self.with_savepoint("sp_create_task", |conn| {
-            let queued_count: u32 = conn.query_row(
-                "SELECT COUNT(*) FROM tasks WHERE state = 'queued'",
+            let pending_count: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE state IN ('queued', 'needs_confirm')",
                 [],
                 |r| r.get::<_, i64>(0),
             )? as u32;
-            if !can_enqueue(queued_count, MAX_TASK_QUEUE_DEPTH) {
+            if !can_enqueue(pending_count, MAX_TASK_QUEUE_DEPTH) {
                 return Err(StoreError::Conflict(format!(
-                    "task queue depth limit reached ({queued_count}/{MAX_TASK_QUEUE_DEPTH})"
+                    "task queue depth limit reached ({pending_count}/{MAX_TASK_QUEUE_DEPTH})"
                 )));
             }
             conn.execute(
                 "INSERT INTO tasks(
                     bot_slug, title, prompt, state, mode,
                     requested_thinking, stage, confirm_options_json,
-                    parent_task_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, 'queued', '[]', ?6, ?7, ?7)",
+                    parent_task_id, options_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, 'queued', '[]', ?6, ?7, ?8, ?8)",
                 params![
                     input.bot_slug,
                     title,
@@ -3482,6 +3499,7 @@ impl StateDb {
                     mode,
                     requested_thinking,
                     parent_i64,
+                    options_json,
                     ts
                 ],
             )?;
@@ -3499,6 +3517,89 @@ impl StateDb {
             fetch_task_in_conn(conn, task_id)?
                 .ok_or_else(|| StoreError::TaskNotFound(task_id.max(0) as u64))
         })
+    }
+
+    /// Atomically claim the next queued task AND acquire its `bot_leases` row
+    /// (plus in-process lease map entry) inside the same `BEGIN IMMEDIATE` transaction
+    /// so a concurrent startup recovery pass can never false-fail a just-claimed task.
+    pub fn claim_next_queued_task_with_lease(
+        &self,
+        owner_pid: u32,
+        lease_ttl_ms: i64,
+    ) -> Result<Option<TaskRecord>, StoreError> {
+        let ts = now_iso();
+        let expires_at = now_ms().saturating_add(lease_ttl_ms.max(1_000));
+        let me = std::thread::current().id();
+        let mut inserted_lease: Option<String> = None;
+        let res = self.with_savepoint("sp_claim_next_task_leased", |conn| {
+            let running_count: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE state = 'running'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u32;
+            if available_task_slots(MAX_CONCURRENT_TASKS, running_count) == 0 {
+                return Ok(None);
+            }
+            if !can_transition(TaskState::Queued, TaskState::Running) {
+                return Ok(None);
+            }
+            let next_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(task_id) = next_id else {
+                return Ok(None);
+            };
+            let lease_key = format!("task-run:{task_id}");
+            let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
+            if held.contains_key(&lease_key) {
+                return Ok(None);
+            }
+            let changed = conn.execute(
+                "UPDATE tasks
+                 SET state = 'running', stage = 'running', owner_pid = ?1,
+                     started_at = COALESCE(started_at, ?2), updated_at = ?2
+                 WHERE id = ?3 AND state = 'queued'",
+                params![owner_pid as i64, ts, task_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.execute(
+                "INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(lease_key) DO UPDATE SET owner_pid = excluded.owner_pid, expires_at = excluded.expires_at",
+                params![lease_key, owner_pid as i64, expires_at],
+            )?;
+            insert_task_event_in_conn(
+                conn,
+                task_id,
+                "started",
+                Some("running"),
+                "Task claimed for execution",
+                None,
+                &ts,
+            )?;
+            let fetched = fetch_task_in_conn(conn, task_id)?;
+            if fetched.is_some() {
+                held.insert(lease_key.clone(), me);
+                inserted_lease = Some(lease_key);
+            }
+            Ok(fetched)
+        });
+        if res.is_err() {
+            if let Some(key) = inserted_lease {
+                if let Ok(mut held) = in_proc_leases().lock() {
+                    if held.get(&key).copied() == Some(me) {
+                        held.remove(&key);
+                    }
+                }
+            }
+        }
+        res
     }
 
     pub fn claim_next_queued_task(&self, owner_pid: u32) -> Result<Option<TaskRecord>, StoreError> {
@@ -3793,6 +3894,7 @@ impl StateDb {
         let prompt = redact_secrets(&input.prompt).text;
         let mode = redact_secrets(mode_trimmed).text;
         let requested_thinking = input.requested_thinking.as_str().to_string();
+        let exec_options_json = encode_redacted_task_options(&input.execution_options)?;
         let safe_question = redact_secrets(question).text;
         let safe_options: Vec<String> = options.iter().map(|o| redact_secrets(o).text).collect();
         let options_json = serde_json::to_string(&safe_options)?;
@@ -3806,22 +3908,22 @@ impl StateDb {
         let ts = now_iso();
 
         self.with_savepoint("sp_create_task_confirm", |conn| {
-            let queued_count: u32 = conn.query_row(
-                "SELECT COUNT(*) FROM tasks WHERE state = 'queued'",
+            let pending_count: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE state IN ('queued', 'needs_confirm')",
                 [],
                 |r| r.get::<_, i64>(0),
             )? as u32;
-            if !can_enqueue(queued_count, MAX_TASK_QUEUE_DEPTH) {
+            if !can_enqueue(pending_count, MAX_TASK_QUEUE_DEPTH) {
                 return Err(StoreError::Conflict(format!(
-                    "task queue depth limit reached ({queued_count}/{MAX_TASK_QUEUE_DEPTH})"
+                    "task queue depth limit reached ({pending_count}/{MAX_TASK_QUEUE_DEPTH})"
                 )));
             }
             conn.execute(
                 "INSERT INTO tasks(
                     bot_slug, title, prompt, state, mode,
                     requested_thinking, stage, confirm_question, confirm_options_json,
-                    parent_task_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, 'needs_confirm', ?4, ?5, 'awaiting_confirm', ?6, ?7, ?8, ?9, ?9)",
+                    parent_task_id, options_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'needs_confirm', ?4, ?5, 'awaiting_confirm', ?6, ?7, ?8, ?9, ?10, ?10)",
                 params![
                     input.bot_slug,
                     title,
@@ -3831,6 +3933,7 @@ impl StateDb {
                     safe_question,
                     options_json,
                     parent_i64,
+                    exec_options_json,
                     ts
                 ],
             )?;
@@ -3934,6 +4037,16 @@ impl StateDb {
                 return Err(StoreError::Conflict(format!(
                     "task {task_id} cannot transition from '{}' to 'queued'",
                     current.state.as_str()
+                )));
+            }
+            let queued_count: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE state = 'queued'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u32;
+            if !can_enqueue(queued_count, MAX_TASK_QUEUE_DEPTH) {
+                return Err(StoreError::Conflict(format!(
+                    "task queue depth limit reached ({queued_count}/{MAX_TASK_QUEUE_DEPTH})"
                 )));
             }
             let changed = conn.execute(
@@ -4281,7 +4394,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at
+                            updated_at, finished_at, options_json
                      FROM tasks
                      WHERE bot_slug = ?1 AND state = ?2
                      ORDER BY created_at DESC, id DESC
@@ -4297,7 +4410,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at
+                            updated_at, finished_at, options_json
                      FROM tasks
                      WHERE bot_slug = ?1
                      ORDER BY created_at DESC, id DESC
@@ -4313,7 +4426,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at
+                            updated_at, finished_at, options_json
                      FROM tasks
                      WHERE state = ?1
                      ORDER BY created_at DESC, id DESC
@@ -4329,7 +4442,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at
+                            updated_at, finished_at, options_json
                      FROM tasks
                      ORDER BY created_at DESC, id DESC
                      LIMIT ?1",
@@ -4416,6 +4529,16 @@ pub struct NewTaskInput {
     pub mode: String,
     pub requested_thinking: ThinkingLevel,
     pub parent_task_id: Option<u64>,
+    pub execution_options: TaskExecutionOptions,
+}
+
+fn encode_redacted_task_options(opts: &TaskExecutionOptions) -> Result<Option<String>, StoreError> {
+    if opts.is_default() {
+        return Ok(None);
+    }
+    let val = serde_json::to_value(opts)?;
+    let redacted = redact_json_value(&val);
+    Ok(Some(serde_json::to_string(&redacted)?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4453,7 +4576,7 @@ fn fetch_task_in_conn(conn: &Connection, task_id: i64) -> Result<Option<TaskReco
                     route_summary, fallback_count, latency_ms, result_text, error_text,
                     confirm_question, confirm_options_json, confirm_choice_index,
                     confirm_choice_label, parent_task_id, created_at, started_at,
-                    updated_at, finished_at
+                    updated_at, finished_at, options_json
              FROM tasks WHERE id = ?1",
             params![task_id],
             map_task_row,
@@ -4498,8 +4621,13 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
     let options_json: String = r.get(18)?;
     let choice_index: Option<i64> = r.get(19)?;
     let parent_task_id: Option<i64> = r.get(21)?;
+    let exec_opts_json: Option<String> = r.get(26)?;
 
     let confirm_options: Vec<String> = serde_json::from_str(&options_json).unwrap_or_default();
+    let execution_options: TaskExecutionOptions = exec_opts_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     Ok(TaskRecord {
         id: id.max(0) as u64,
         bot_slug: r.get(1)?,
@@ -4507,6 +4635,8 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         prompt: r.get(3)?,
         state: TaskState::from_str(&state_str).unwrap_or(TaskState::Failed),
         mode: r.get(5)?,
+        dry_run: execution_options.dry_run,
+        execution_options,
         provider: r.get(6)?,
         model: r.get(7)?,
         requested_thinking: ThinkingLevel::from_str(&req_thinking_str)
@@ -5401,6 +5531,7 @@ mod tests {
                     mode: "router:default".into(),
                     requested_thinking: ThinkingLevel::Auto,
                     parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
                 })
                 .unwrap();
             assert_eq!(t.state, TaskState::Queued);
@@ -5412,6 +5543,7 @@ mod tests {
             mode: "router:default".into(),
             requested_thinking: ThinkingLevel::Auto,
             parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
         });
         assert!(matches!(overflow, Err(StoreError::Conflict(_))));
 
@@ -5446,6 +5578,7 @@ mod tests {
                 mode: "router:default".into(),
                 requested_thinking: ThinkingLevel::Low,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
         let claimed = db.claim_task_running(task.id, 42).unwrap().unwrap();
@@ -5506,6 +5639,7 @@ mod tests {
                 mode: "router:coding".into(),
                 requested_thinking: ThinkingLevel::Medium,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
         db.claim_task_running(task.id, 77).unwrap().unwrap();
@@ -5567,6 +5701,7 @@ mod tests {
                 mode: "router:default".into(),
                 requested_thinking: ThinkingLevel::Auto,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap()
         };
@@ -5685,6 +5820,7 @@ mod tests {
                 mode: "router:default".into(),
                 requested_thinking: ThinkingLevel::High,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
         assert!(!task.title.contains("SUPERSECRETKEY1234567890"));
@@ -5773,6 +5909,7 @@ mod tests {
                 mode: "router:fast".into(),
                 requested_thinking: ThinkingLevel::Auto,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
         assert_eq!(db.list_tasks(Some("other"), None, 10).unwrap().len(), 1);
@@ -5780,5 +5917,216 @@ mod tests {
         assert!(db.get_task(task.id).unwrap().is_none());
         assert!(db.list_task_events(task.id, 0, 100).unwrap().is_empty());
         assert!(db.get_task(t2.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn v4_backward_compat_options_json_and_secret_redaction() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-v4-opts-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('queued','running','needs_confirm','done','failed','cancelled')),
+                mode TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                requested_thinking TEXT NOT NULL DEFAULT 'auto',
+                effective_thinking TEXT,
+                thinking_note TEXT,
+                stage TEXT NOT NULL DEFAULT 'queued',
+                route_summary TEXT,
+                fallback_count INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER,
+                result_text TEXT,
+                error_text TEXT,
+                confirm_question TEXT,
+                confirm_options_json TEXT NOT NULL DEFAULT '[]',
+                confirm_choice_index INTEGER,
+                confirm_choice_label TEXT,
+                parent_task_id INTEGER,
+                owner_pid INTEGER,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                event_kind TEXT NOT NULL,
+                stage TEXT,
+                message TEXT NOT NULL,
+                payload_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE bot_leases (
+                lease_key TEXT PRIMARY KEY,
+                owner_pid INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = StateDb::open(&db_path).unwrap();
+        let user_ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, 4);
+
+        let mut mocks = BTreeMap::new();
+        mocks.insert(
+            "ops".into(),
+            "api_key: sk-ant-api03-SECRETINOPTIONS123456789".into(),
+        );
+        let opts = TaskExecutionOptions {
+            dry_run: true,
+            timeout_secs: Some(45),
+            claude_config_dir: Some("/tmp/cfg".into()),
+            skills_dirs: vec!["/tmp/skills".into()],
+            mock_replies: mocks,
+        };
+        let created = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "dry task".into(),
+                prompt: "hello".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: opts,
+            })
+            .unwrap();
+        assert!(created.dry_run);
+        assert_eq!(created.execution_options.timeout_secs, Some(45));
+        let dump = serde_json::to_string(&created.execution_options).unwrap();
+        assert!(!dump.contains("SECRETINOPTIONS123456789"));
+
+        let fetched = db.get_task(created.id).unwrap().unwrap();
+        assert!(fetched.dry_run);
+        assert_eq!(fetched.execution_options.skills_dirs, vec!["/tmp/skills"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_next_queued_task_with_lease_prevents_false_recovery() {
+        let db = StateDb::open_in_memory().unwrap();
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "leased".into(),
+                prompt: "work".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            })
+            .unwrap();
+        let claimed = db
+            .claim_next_queued_task_with_lease(4242, 30_000)
+            .unwrap()
+            .expect("should claim");
+        assert_eq!(claimed.id, task.id);
+        assert_eq!(claimed.state, TaskState::Running);
+        let lease_key = format!("task-run:{}", task.id);
+        assert!(StateDb::is_lease_held_in_proc(&lease_key));
+
+        // Both same-PID and other-PID startup recovery must skip the freshly claimed task.
+        let rec_self = db.recover_stale_running_tasks(4242, 120).unwrap();
+        assert!(rec_self.is_empty());
+        let rec_other = db.recover_stale_running_tasks(9999, 120).unwrap();
+        assert!(rec_other.is_empty());
+
+        db.release_lease(&lease_key).unwrap();
+        assert!(!StateDb::is_lease_held_in_proc(&lease_key));
+    }
+
+    #[test]
+    fn queue_depth_limit_counts_needs_confirm_and_checks_confirm() {
+        let db = StateDb::open_in_memory().unwrap();
+        for i in 0..MAX_TASK_QUEUE_DEPTH {
+            let t = db
+                .create_task_needing_confirm(
+                    NewTaskInput {
+                        bot_slug: "ops".into(),
+                        title: format!("confirm {i}"),
+                        prompt: "risky".into(),
+                        mode: "auto".into(),
+                        requested_thinking: ThinkingLevel::Auto,
+                        parent_task_id: None,
+                        execution_options: TaskExecutionOptions::default(),
+                    },
+                    "Proceed?",
+                    &["Yes".into(), "No".into()],
+                )
+                .unwrap();
+            assert_eq!(t.state, TaskState::NeedsConfirm);
+        }
+        // 65th submission (queued OR needs_confirm) must be rejected.
+        let err_q = db.create_task(NewTaskInput {
+            bot_slug: "ops".into(),
+            title: "overflow q".into(),
+            prompt: "hi".into(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
+        });
+        assert!(matches!(err_q, Err(StoreError::Conflict(_))));
+        let err_c = db.create_task_needing_confirm(
+            NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "overflow c".into(),
+                prompt: "hi".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            },
+            "Proceed?",
+            &["Yes".into()],
+        );
+        assert!(matches!(err_c, Err(StoreError::Conflict(_))));
+
+        // Confirming when 64 tasks are already queued must also be rejected.
+        let db2 = StateDb::open_in_memory().unwrap();
+        let waiting = db2
+            .create_task_needing_confirm(
+                NewTaskInput {
+                    bot_slug: "ops".into(),
+                    title: "waiting".into(),
+                    prompt: "risky".into(),
+                    mode: "auto".into(),
+                    requested_thinking: ThinkingLevel::Auto,
+                    parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
+                },
+                "Proceed?",
+                &["Yes".into(), "Cancel".into()],
+            )
+            .unwrap();
+        for i in 0..MAX_TASK_QUEUE_DEPTH {
+            db2.conn
+                .execute(
+                    "INSERT INTO tasks(bot_slug, title, prompt, state, mode, requested_thinking, stage, confirm_options_json, created_at, updated_at)
+                     VALUES ('ops', ?1, 'p', 'queued', 'auto', 'auto', 'queued', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![format!("q-{i}")],
+                )
+                .unwrap();
+        }
+        let confirm_err = db2.confirm_task_with_cancel_label(waiting.id, 0, Some("Cancel"));
+        assert!(matches!(confirm_err, Err(StoreError::Conflict(_))));
+        // Cancelling a needs_confirm task while queue is full must still succeed.
+        let cancelled = db2
+            .confirm_task_with_cancel_label(waiting.id, 1, Some("Cancel"))
+            .unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled);
     }
 }

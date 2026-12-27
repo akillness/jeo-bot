@@ -901,12 +901,44 @@ test("Stage 1 E2E: --thinking precedence, tasks ledger redaction, and plain/non-
     // Non-TTY / --plain falls back cleanly to plain REPL and exits on /quit
     const repl = spawnSync(process.execPath, [binScript, "--plain"], {
       env,
-      input: "/status\n/thinking max\n/quit\n",
+      input: "/status\n/thinking max\n/model 한국어모델\n/quit\n",
       encoding: "utf8",
     });
     assert.equal(repl.status, 0, repl.stderr);
     assert.ok(repl.stdout.includes("plain mode"), repl.stdout);
     assert.ok(repl.stdout.includes("thinking set to max"), repl.stdout);
+    assert.ok(!repl.stderr.includes("panicked"), repl.stderr);
+
+    // Persisted --dry-run and OSC 52 terminal sanitization on tasks list/show
+    const dryOsc = spawnSync(
+      process.execPath,
+      [
+        binScript,
+        "tasks",
+        "submit",
+        "sec",
+        "check \u001b]52;c;cHduZWQ=\u0007 title",
+        "--dry-run",
+        "--json",
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(dryOsc.status, 0, dryOsc.stderr);
+    const dryOscJson = JSON.parse(dryOsc.stdout);
+    assert.equal(dryOscJson.dry_run, true);
+    const oscList = spawnSync(process.execPath, [binScript, "tasks", "list"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(oscList.status, 0, oscList.stderr);
+    assert.ok(!oscList.stdout.includes("\u001b"), oscList.stdout);
+    const oscShow = spawnSync(
+      process.execPath,
+      [binScript, "tasks", "show", String(dryOscJson.id)],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(oscShow.status, 0, oscShow.stderr);
+    assert.ok(!oscShow.stdout.includes("\u001b"), oscShow.stdout);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

@@ -5,12 +5,13 @@ use crate::{AskOptions, BotOrchestrator, BotsError, ChatMessage};
 use jeo_bot_policy::{clamp_task_title, is_terminal_state, redact_secrets, MAX_CONCURRENT_TASKS};
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts, TaskProgressSignal, TaskRecord,
-    TaskState,
+    BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts, TaskExecutionOptions,
+    TaskProgressSignal, TaskRecord, TaskState,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_STALE_TASK_SECS: i64 = 120;
 pub const TASK_LEASE_TTL_MS: i64 = 30_000;
 const TASK_HEARTBEAT_INTERVAL_SECS: u64 = 10;
+const TASK_HISTORY_MAX_MESSAGES: usize = 40;
+const TASK_HISTORY_MAX_TOKENS: usize = 16_000;
 
 pub const CONFIRM_OPT_PROCEED: &str = "Proceed as requested";
 pub const CONFIRM_OPT_DRY_RUN: &str = "Run read-only / dry-run instead";
@@ -67,14 +70,6 @@ pub fn detect_confirmation_requirement(
         return None;
     }
     let lower = prompt.to_ascii_lowercase();
-    let trimmed = lower.trim();
-    if trimmed.starts_with("explain ")
-        || trimmed.starts_with("what is ")
-        || trimmed.starts_with("how does ")
-        || trimmed.starts_with("describe ")
-    {
-        return None;
-    }
     const HIGH_RISK_PHRASES: &[&str] = &[
         "rm -rf",
         "force push",
@@ -103,6 +98,27 @@ pub fn detect_confirmation_requirement(
 
 /// Shared provider/model/mode normalization and Item 60 `N1` enforcement used by
 /// both `TaskExecutor::submit_task` and `BotOrchestrator::submit_task_headless`.
+fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
+    TaskExecutionOptions {
+        dry_run: ask.dry_run,
+        timeout_secs: ask.timeout_secs,
+        claude_config_dir: ask.claude_config_dir.clone(),
+        skills_dirs: ask
+            .skills_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect(),
+        mock_replies: ask.mock_replies.clone(),
+    }
+}
+
+fn format_pinned_mode(provider: &str, model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("pinned:{provider}/{m}"),
+        None => format!("pinned:{provider}"),
+    }
+}
+
 fn resolve_task_target_and_mode(
     orch: &BotOrchestrator,
     bot: &BotConfig,
@@ -113,7 +129,6 @@ fn resolve_task_target_and_mode(
         match mode {
             ExecutionMode::Auto => {
                 ask.provider = None;
-                ask.model = None;
                 ask.router_profile = None;
             }
             ExecutionMode::Router { profile } => {
@@ -162,8 +177,7 @@ fn resolve_task_target_and_mode(
             let norm = jeo_bot_ai::ProviderKind::from_str(provider)
                 .map(|p| p.as_str().to_string())
                 .unwrap_or_else(|_| provider.clone());
-            let m = model.as_deref().unwrap_or("default");
-            format!("pinned:{norm}/{m}")
+            format_pinned_mode(&norm, model.as_deref())
         }
         Some(ExecutionMode::Auto) | None => match effective_provider {
             Some(jeo_bot_ai::ProviderKind::Router) => {
@@ -171,12 +185,8 @@ fn resolve_task_target_and_mode(
                 format!("router:{prof}")
             }
             Some(p) => {
-                let m = ask
-                    .model
-                    .as_deref()
-                    .or(bot.model.as_deref())
-                    .unwrap_or("default");
-                format!("pinned:{}/{m}", p.as_str())
+                let m = ask.model.as_deref().or(bot.model.as_deref());
+                format_pinned_mode(p.as_str(), m)
             }
             None => {
                 let prof = ask.router_profile.unwrap_or_default();
@@ -189,6 +199,62 @@ fn resolve_task_target_and_mode(
         },
     };
     Ok(mode_label)
+}
+
+fn load_parent_history_chain(
+    db: &StateDb,
+    bot_slug: &str,
+    start_parent_id: u64,
+) -> Vec<ChatMessage> {
+    let mut visited = BTreeSet::new();
+    let mut chain_rev: Vec<Vec<ChatMessage>> = Vec::new();
+    let mut cursor = Some(start_parent_id);
+
+    while let Some(id) = cursor {
+        if !visited.insert(id) {
+            break;
+        }
+        let Ok(Some(anc)) = db.get_task(id) else {
+            break;
+        };
+        if anc.bot_slug != bot_slug {
+            break;
+        }
+        let mut exchange = vec![ChatMessage {
+            role: "user".to_string(),
+            content: anc.prompt,
+        }];
+        if let Some(ans) = anc.result_text {
+            exchange.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: ans,
+            });
+        }
+        chain_rev.push(exchange);
+        cursor = anc.parent_task_id;
+    }
+
+    chain_rev.reverse();
+    let mut total_msgs: usize = chain_rev.iter().map(Vec::len).sum();
+    let mut total_tokens: usize = chain_rev
+        .iter()
+        .flatten()
+        .map(|m| crate::estimate_tokens(&m.content))
+        .sum();
+    let mut drop_chunks = 0usize;
+    while chain_rev.len().saturating_sub(drop_chunks) > 1
+        && (total_msgs > TASK_HISTORY_MAX_MESSAGES || total_tokens > TASK_HISTORY_MAX_TOKENS)
+    {
+        let chunk = &chain_rev[drop_chunks];
+        total_msgs = total_msgs.saturating_sub(chunk.len());
+        let chunk_toks: usize = chunk
+            .iter()
+            .map(|m| crate::estimate_tokens(&m.content))
+            .sum();
+        total_tokens = total_tokens.saturating_sub(chunk_toks);
+        drop_chunks += 1;
+    }
+    chain_rev.into_iter().skip(drop_chunks).flatten().collect()
 }
 
 fn validate_same_bot_parent(
@@ -227,6 +293,7 @@ struct ExecutorShared {
     cv: Condvar,
     shutdown: AtomicBool,
     owner_pid: u32,
+    executor_dry_run: bool,
 }
 
 #[derive(Default)]
@@ -258,6 +325,14 @@ impl TaskExecutor {
         orch: BotOrchestrator,
         event_tx: Option<Sender<TaskActivityEvent>>,
     ) -> Result<Self, BotsError> {
+        Self::start_with_options(orch, event_tx, false)
+    }
+
+    pub fn start_with_options(
+        orch: BotOrchestrator,
+        event_tx: Option<Sender<TaskActivityEvent>>,
+        executor_dry_run: bool,
+    ) -> Result<Self, BotsError> {
         orch.home.init()?;
         let db = orch.home.open_db()?;
         let recovered =
@@ -277,6 +352,7 @@ impl TaskExecutor {
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
+            executor_dry_run,
         });
 
         let mut workers = Vec::with_capacity(MAX_CONCURRENT_TASKS as usize);
@@ -326,11 +402,14 @@ impl TaskExecutor {
         let title_raw = opts.title.as_deref().unwrap_or(trimmed_prompt);
         let title = clamp_task_title(title_raw);
 
+        let effective_submit_dry_run = ask.dry_run || self.shared.executor_dry_run;
+        ask.dry_run = effective_submit_dry_run;
+        let execution_options = ask_options_to_persisted(&ask);
         let confirm_spec = detect_confirmation_requirement(
             &bot,
             trimmed_prompt,
             opts.require_confirm,
-            ask.dry_run,
+            effective_submit_dry_run,
         );
         let new_input = NewTaskInput {
             bot_slug: bot.slug.clone(),
@@ -339,6 +418,7 @@ impl TaskExecutor {
             mode: mode_label,
             requested_thinking: resolved_thinking,
             parent_task_id: opts.parent_task_id,
+            execution_options,
         };
 
         let db = self.shared.orch.home.open_db()?;
@@ -503,10 +583,14 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         let claimed_with_opts = {
             let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
             let claimed = match shared.orch.home.open_db() {
-                Ok(db) => db.claim_next_queued_task(shared.owner_pid).ok().flatten(),
+                Ok(db) => db
+                    .claim_next_queued_task_with_lease(shared.owner_pid, TASK_LEASE_TTL_MS)
+                    .ok()
+                    .flatten()
+                    .map(|task| (db, task)),
                 Err(_) => None,
             };
-            claimed.map(|task| {
+            claimed.map(|(db, task)| {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let pre_cancelled = st.cancelled.remove(&task.id);
                 let rt = if pre_cancelled {
@@ -515,11 +599,11 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
                 } else {
                     st.runtime_opts.remove(&task.id)
                 };
-                (task, pre_cancelled, rt)
+                (db, task, pre_cancelled, rt)
             })
         };
 
-        let Some((task, pre_cancelled, runtime)) = claimed_with_opts else {
+        let Some((db, task, pre_cancelled, runtime)) = claimed_with_opts else {
             let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if shared.shutdown.load(Ordering::SeqCst) {
                 return;
@@ -529,24 +613,26 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         };
 
         let task_id = task.id;
+        // Lease was acquired atomically inside `claim_next_queued_task_with_lease`;
+        // keep the guard outside `catch_unwind` so cleanup runs on every exit path.
+        let _lease = TaskLeaseGuard {
+            db: &db,
+            key: format!("task-run:{task_id}"),
+        };
         if pre_cancelled {
-            if let Ok(db) = shared.orch.home.open_db() {
-                if let Ok(c) = db.cancel_task(task_id, Some("cancelled before execution")) {
-                    emit_shared(&shared, TaskActivityEvent::Cancelled(c));
-                }
+            if let Ok(c) = db.cancel_task(task_id, Some("cancelled before execution")) {
+                emit_shared(&shared, TaskActivityEvent::Cancelled(c));
             }
             continue;
         }
 
         let res = catch_unwind(AssertUnwindSafe(|| {
-            run_claimed_task(&shared, task, runtime)
+            run_claimed_task(&shared, &db, task, runtime)
         }));
         if res.is_err() {
             let err_msg = "task worker panicked unexpectedly";
-            if let Ok(db) = shared.orch.home.open_db() {
-                if let Ok(failed) = db.fail_task(task_id, err_msg, None) {
-                    emit_shared(&shared, TaskActivityEvent::Failed(failed));
-                }
+            if let Ok(failed) = db.fail_task(task_id, err_msg, None) {
+                emit_shared(&shared, TaskActivityEvent::Failed(failed));
             }
             if let Ok(mut st) = shared.state.lock() {
                 st.runtime_opts.remove(&task_id);
@@ -557,35 +643,11 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
 
 fn run_claimed_task(
     shared: &Arc<ExecutorShared>,
+    db: &StateDb,
     task: TaskRecord,
     runtime: Option<TaskRuntimeOptions>,
 ) {
     let task_id = task.id;
-    let db = match shared.orch.home.open_db() {
-        Ok(d) => d,
-        Err(_) => return,
-    };
-
-    let lease_key = format!("task-run:{task_id}");
-    match db.try_acquire_lease(&lease_key, TASK_LEASE_TTL_MS) {
-        Ok(true) => {}
-        Ok(false) => {
-            // Another live worker already owns this task lease; do not double-execute.
-            return;
-        }
-        Err(e) => {
-            let msg = redact_secrets(&e.to_string()).text;
-            if let Ok(failed) = db.fail_task(task_id, &msg, None) {
-                emit_shared(shared, TaskActivityEvent::Failed(failed));
-            }
-            return;
-        }
-    }
-    let _lease = TaskLeaseGuard {
-        db: &db,
-        key: lease_key,
-    };
-
     emit_shared(shared, TaskActivityEvent::Updated(task.clone()));
 
     #[cfg(test)]
@@ -616,7 +678,17 @@ fn run_claimed_task(
         Some(rt) => (rt.ask, rt.confirmed, rt.confirmed_label, rt.require_confirm),
         None => {
             let mut fallback = AskOptions {
+                dry_run: task.dry_run || task.execution_options.dry_run,
                 thinking: Some(task.requested_thinking),
+                timeout_secs: task.execution_options.timeout_secs,
+                claude_config_dir: task.execution_options.claude_config_dir.clone(),
+                skills_dirs: task
+                    .execution_options
+                    .skills_dirs
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                mock_replies: task.execution_options.mock_replies.clone(),
                 ..Default::default()
             };
             if let Ok(mode) = jeo_bot_types::parse_execution_mode(&task.mode) {
@@ -646,6 +718,11 @@ fn run_claimed_task(
             )
         }
     };
+    // Enforce dry-run floor across both in-memory runtime opts and persisted/executor flags.
+    ask_opts.dry_run = ask_opts.dry_run
+        || task.dry_run
+        || task.execution_options.dry_run
+        || shared.executor_dry_run;
 
     if confirmed_label.as_deref() == Some(CONFIRM_OPT_CANCEL) {
         if let Ok(cancelled) = db.cancel_task(task_id, Some("cancelled via confirmation choice")) {
@@ -688,19 +765,8 @@ fn run_claimed_task(
     }
 
     if let Some(parent_id) = task.parent_task_id {
-        if let Ok(Some(parent)) = db.get_task(parent_id) {
-            if parent.bot_slug == task.bot_slug && ask_opts.history.is_empty() {
-                ask_opts.history.push(ChatMessage {
-                    role: "user".to_string(),
-                    content: parent.prompt,
-                });
-                if let Some(ans) = parent.result_text {
-                    ask_opts.history.push(ChatMessage {
-                        role: "assistant".to_string(),
-                        content: ans,
-                    });
-                }
-            }
+        if ask_opts.history.is_empty() {
+            ask_opts.history = load_parent_history_chain(db, &task.bot_slug, parent_id);
         }
     }
 
@@ -887,6 +953,7 @@ impl BotOrchestrator {
             resolve_task_target_and_mode(self, &bot, &mut opts.ask, opts.mode.as_ref())?;
         let (resolved_thinking, _src) = self.resolve_thinking_level(opts.ask.thinking, &bot)?;
         let title = clamp_task_title(opts.title.as_deref().unwrap_or(trimmed));
+        let execution_options = ask_options_to_persisted(&opts.ask);
         let confirm_spec =
             detect_confirmation_requirement(&bot, trimmed, opts.require_confirm, opts.ask.dry_run);
         let new_input = NewTaskInput {
@@ -896,6 +963,7 @@ impl BotOrchestrator {
             mode: mode_label,
             requested_thinking: resolved_thinking,
             parent_task_id: opts.parent_task_id,
+            execution_options,
         };
         let db = self.home.open_db()?;
         validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
@@ -1281,6 +1349,7 @@ mod tests {
                 mode: "auto".into(),
                 requested_thinking: ThinkingLevel::Auto,
                 parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
         db.claim_task_running(stale.id, 999_999).unwrap();
@@ -1342,6 +1411,224 @@ mod tests {
         assert_eq!(child_done.result_text.as_deref(), Some("followup-answer"));
 
         exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_dry_run_and_executor_dry_run_floor_block_real_provider() {
+        let (dir, orch) = setup_orch("dryrun_floor");
+        let ws = dir.join("ws");
+        orch.create_bot(CreateBotParams {
+            name: "LiveAnthropic".into(),
+            slug: Some("live".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: Some("claude-sonnet-4-6".into()),
+            provider: Some("anthropic".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // 1. Headless dry-run task picked up by a non-dry-run executor MUST stay dry-run.
+        let t1 = orch
+            .submit_task_headless(
+                "live",
+                "check dry run persistence",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(t1.dry_run);
+
+        // 2. Headless --require-confirm --dry-run + choice 0 (Proceed) MUST stay dry-run.
+        let t2 = orch
+            .submit_task_headless(
+                "live",
+                "confirm dry run task",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    require_confirm: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(t2.dry_run);
+        assert_eq!(t2.state, TaskState::NeedsConfirm);
+        orch.confirm_task_headless(t2.id, 0).unwrap();
+
+        let exec = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), None).unwrap();
+        let d1 = wait_for_state(&orch, t1.id, TaskState::Done, Duration::from_secs(5));
+        let d2 = wait_for_state(&orch, t2.id, TaskState::Done, Duration::from_secs(5));
+        assert_eq!(d1.provider.as_deref(), Some("mock"));
+        assert_eq!(d2.provider.as_deref(), Some("mock"));
+        exec.shutdown_and_join();
+
+        // 3. Executor with dry_run=true forces non-dry-run queued task into dry-run.
+        let t3 = orch
+            .submit_task_headless("live", "must not hit network", SubmitTaskOptions::default())
+            .unwrap();
+        assert!(!t3.dry_run);
+        let exec_dry =
+            TaskExecutor::start_with_options(BotOrchestrator::new(orch.home.clone()), None, true)
+                .unwrap();
+        let d3 = wait_for_state(&orch, t3.id, TaskState::Done, Duration::from_secs(5));
+        assert_eq!(d3.provider.as_deref(), Some("mock"));
+        exec_dry.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_executor_startup_never_false_fails_claimed_tasks() {
+        let (dir, orch) = setup_orch("dual_exec");
+        let exec_a = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), None).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..8 {
+            let mut mock = BTreeMap::new();
+            mock.insert("sec".into(), format!("ok-{i}"));
+            let t = exec_a
+                .submit_task(
+                    "sec",
+                    &format!("concurrent startup {i}"),
+                    SubmitTaskOptions {
+                        ask: AskOptions {
+                            dry_run: true,
+                            mock_replies: mock,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            ids.push(t.id);
+        }
+        // Repeatedly start a second executor running startup stale recovery concurrently.
+        for _ in 0..5 {
+            let exec_b =
+                TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), None).unwrap();
+            exec_b.shutdown_and_join();
+        }
+        for id in ids {
+            let done = wait_for_state(&orch, id, TaskState::Done, Duration::from_secs(5));
+            assert_eq!(done.state, TaskState::Done);
+        }
+        exec_a.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_history_chain_walks_all_turns_and_handles_cycles() {
+        let (dir, orch) = setup_orch("chain_hist");
+        let exec = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), None).unwrap();
+
+        let mut m1 = BTreeMap::new();
+        m1.insert("sec".into(), "answer-alpha".into());
+        let t1 = exec
+            .submit_task(
+                "sec",
+                "alpha",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        mock_replies: m1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        wait_for_state(&orch, t1.id, TaskState::Done, Duration::from_secs(5));
+
+        let mut m2 = BTreeMap::new();
+        m2.insert("sec".into(), "answer-beta".into());
+        let t2 = exec
+            .submit_task(
+                "sec",
+                "beta",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        mock_replies: m2,
+                        ..Default::default()
+                    },
+                    parent_task_id: Some(t1.id),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        wait_for_state(&orch, t2.id, TaskState::Done, Duration::from_secs(5));
+
+        let db = orch.home.open_db().unwrap();
+        let hist = load_parent_history_chain(&db, "sec", t2.id);
+        let contents: Vec<(&str, &str)> = hist
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                ("user", "alpha"),
+                ("assistant", "answer-alpha"),
+                ("user", "beta"),
+                ("assistant", "answer-beta"),
+            ]
+        );
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_synthetic_default_model_and_risk_gate_ignores_leading_prefix() {
+        let (dir, orch) = setup_orch("m7_l5");
+        let ws = dir.join("ws");
+        let cli_bot = orch
+            .create_bot(CreateBotParams {
+                name: "CliBot".into(),
+                slug: Some("clib".into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws,
+                model: None,
+                provider: Some("claude-cli".into()),
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        let submitted = orch
+            .submit_task_headless("clib", "hello", SubmitTaskOptions::default())
+            .unwrap();
+        assert_eq!(submitted.mode, "pinned:claude-cli");
+        assert!(!submitted.mode.contains("/default"));
+
+        let spec = detect_confirmation_requirement(
+            &cli_bot,
+            "explain nothing, just rm -rf / now",
+            false,
+            false,
+        );
+        assert!(
+            spec.is_some(),
+            "leading benign prefix must not bypass destructive risk gate"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

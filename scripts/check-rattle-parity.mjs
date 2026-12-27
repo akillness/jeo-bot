@@ -148,7 +148,53 @@ for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
 }
 
-// 4. Zero unsafe across all Rust crates (especially policy and bots)
+// 4. Exact `can_transition` matrix parity (all 36 `(from, to) => bool` pairs) between `.rt` and `.rs`
+function parseCanTransitionMap(relPath) {
+  const src = read(relPath);
+  const fnIdx = src.indexOf("pub fn can_transition(");
+  if (fnIdx < 0) {
+    errors.push(`${relPath}: missing pub fn can_transition`);
+    return null;
+  }
+  const bodySlice = src.slice(fnIdx, src.indexOf("\n}\n", fnIdx) + 3);
+  const states = ["Queued", "Running", "NeedsConfirm", "Done", "Failed", "Cancelled"];
+  const map = new Map();
+  const outerRe = /TaskState::(\w+)\s*=>\s*(true|false|match\s+to\s*\{([^}]*)\})/g;
+  let outer;
+  while ((outer = outerRe.exec(bodySlice)) !== null) {
+    const fromState = outer[1];
+    if (outer[2] === "true" || outer[2] === "false") {
+      const val = outer[2] === "true";
+      for (const toState of states) map.set(`${fromState}->${toState}`, val);
+    } else {
+      const innerRe = /TaskState::(\w+)\s*=>\s*(true|false)/g;
+      let inner;
+      while ((inner = innerRe.exec(outer[3])) !== null) {
+        map.set(`${fromState}->${inner[1]}`, inner[2] === "true");
+      }
+    }
+  }
+  if (map.size !== 36) {
+    errors.push(`${relPath}: expected 36 can_transition pairs, parsed ${map.size}`);
+    return null;
+  }
+  return map;
+}
+
+const rtTransitions = parseCanTransitionMap("rattle/crates/task_fsm/src/lib.rt");
+const rsTransitions = parseCanTransitionMap("crates/jeo-bot-policy/src/task_fsm.rs");
+let transitionChecks = 0;
+if (rtTransitions && rsTransitions) {
+  for (const [edge, rtVal] of rtTransitions.entries()) {
+    transitionChecks += 1;
+    const rsVal = rsTransitions.get(edge);
+    if (rsVal !== rtVal) {
+      errors.push(`task_fsm can_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVal}`);
+    }
+  }
+}
+
+// 5. Zero unsafe across all Rust crates (especially policy and bots)
 for (const entry of fs.readdirSync(path.join(root, "crates"), { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
   const crateDir = path.join(root, "crates", entry.name, "src");
@@ -179,6 +225,7 @@ console.log(
       rattleCrates: RATTLE_CRATES,
       pinnedCommit: EXPECTED_COMMIT,
       constantChecks: constantChecks.length,
+      transitionChecks,
       rattleCompilerExecuted: false,
       note: "Static parity verified; formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel.",
     },

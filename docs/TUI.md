@@ -39,14 +39,16 @@ Precedence (highest to lowest):
 
 | Provider | Mapping |
 |---|---|
-| `claude-cli` | `low`/`medium`/`high`/`max` → `--effort <level>` (auto-degrades with `thinking_note` if unsupported); `off`/`auto` omit `--effort`. |
-| `anthropic` | `low=1024`, `medium=4096`, `high=10240`, `max=24576` (`thinking.budget_tokens < max_tokens`, omits `temperature`, skips `thinking`/`redacted_thinking` blocks). |
-| `openai` | Reasoning models (`o1`, `o3`, `o4`, `gpt-5` excl. `gpt-5-chat`, `codex-*`): `reasoning_effort` (`max` clamped → `high` with note), uses `max_completion_tokens`, omits `temperature`. Standard models omit `reasoning_effort` with note. |
+| `claude-cli` | `low`/`medium`/`high`/`max` → `--effort <level>` (if `--effort` is rejected by CLI, retries without it and reports effective `auto` with `thinking_note`); `off` omits `--effort` and reports effective `auto` with `thinking_note` (`claude-cli` cannot disable thinking); `auto` omits `--effort`. |
+| `anthropic` | `auto` omits both `thinking` and `output_config`; `off` omits `thinking`; explicit `low`/`medium`/`high`/`max` sends adaptive thinking (`thinking: { type: "adaptive" }` + `output_config: { effort }`) on current Claude models (4.6+, Opus 4.7+, Sonnet 5+, etc.), reserving legacy `budget_tokens` (`1024`/`4096`/`10240`/`24576`, `< max_tokens`) only for explicitly older Claude 3.7 / 4.0–4.5 models. |
+| `openai` | Reasoning models (`o1`, `o3`, `o4`, `gpt-5` excl. `gpt-5-chat`, `codex-*`): `reasoning_effort` (`max` clamped → `high` with note), uses `max_completion_tokens`, omits `temperature`; `off` omits `reasoning_effort` and reports effective `auto` with note. Standard models omit `reasoning_effort` and report effective `off` with note when `low..max` is requested. |
 | `gemini` | `generationConfig.thinkingConfig.thinkingBudget` (`off=0`, `low=1024`, `medium=4096`, `high=8192`, `max=24576`, skips `thought: true` parts). |
-| `ollama` | `off` → `think: false`; `low..max` → `think: true`; `auto` omitted. |
-| `router` (`auto`) | `cheap`/`fast` → `low`; `balanced` → `medium`; `coding`/`reasoning` → `high`. |
+| `ollama` | Calls `/v1/chat/completions`, which does not support Ollama's native `/api/chat` `think` toggle; `think` is omitted and effective `auto` is reported (with `thinking_note` when non-`auto` is requested). |
+| `router` (`auto`) | Keeps `anthropic` routes on `auto` (no forced `thinking` payload on current models); non-Anthropic routes map `cheap`/`fast` → `low`; `balanced` → `medium`; `coding`/`reasoning` → `high`. |
 
 ## Headless Parity & Plain Fallback
+
+> **Queue execution model**: Headless `jeo-bot tasks submit` enqueues tasks into SQLite v4 (`tasks` / `task_events`) without executing them in the submit process. Queued tasks are claimed and executed when `jeo-bot` / `jeo-bot tui` (or another process running `TaskExecutor`) is active. Persisted `--dry-run` flags and options remain enforced regardless of the executor's default mode.
 
 ```bash
 jeo-bot --plain

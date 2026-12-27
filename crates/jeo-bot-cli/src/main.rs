@@ -1593,7 +1593,11 @@ fn compute_mode_and_thinking(
                     profile: opts.router_profile.unwrap_or_default(),
                 },
                 Some(p) => {
-                    ExecutionMode::pinned(p.as_str(), bot.as_ref().and_then(|b| b.model.clone()))
+                    let m = opts
+                        .model
+                        .clone()
+                        .or_else(|| bot.as_ref().and_then(|b| b.model.clone()));
+                    ExecutionMode::pinned(p.as_str(), m)
                 }
                 None if has_router => ExecutionMode::Router {
                     profile: opts.router_profile.unwrap_or_default(),
@@ -1666,7 +1670,7 @@ fn build_model_choices(orch: &BotOrchestrator) -> Vec<tui::ModelPickerItem> {
     }
     for (prov, model, detail) in [
         ("claude-cli", "sonnet", "local Claude CLI"),
-        ("anthropic", "claude-sonnet-4-20250514", "Anthropic API"),
+        ("anthropic", "claude-sonnet-4-6", "Anthropic API"),
         ("openai", "gpt-4o-mini", "OpenAI standard"),
         ("openai", "o3-mini", "OpenAI reasoning"),
         ("gemini", "gemini-2.5-flash", "Google Gemini"),
@@ -1685,7 +1689,7 @@ fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     if let Ok(stats) = orch.memory_stats(&app.active_bot) {
         app.memory_core_lines = stats.core_lines;
         app.memory_recall_count = stats.recall_entries;
-        app.token_saved_pct = if stats.recall_entries > 0 { 65 } else { 0 };
+        app.token_saved_pct = None;
     }
 }
 
@@ -1709,6 +1713,16 @@ fn run_tui_session(
 
     let (mode, thinking, thinking_src) =
         compute_mode_and_thinking(orch, &active_bot, &default_opts);
+    if matches!(mode, ExecutionMode::Router { .. })
+        && default_opts
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+    {
+        return Err(
+            "--model cannot be combined with router mode; use --profile <default|fast|coding|reasoning|cheap|local> or pin a provider with --provider <name>".to_string(),
+        );
+    }
     let mut app = tui::TuiApp::new(
         active_bot.clone(),
         default_opts.dry_run,
@@ -1731,8 +1745,12 @@ fn run_tui_session(
     }
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<TaskActivityEvent>();
-    let exec = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), Some(ev_tx))
-        .map_err(|e| e.to_string())?;
+    let exec = TaskExecutor::start_with_options(
+        BotOrchestrator::new(orch.home.clone()),
+        Some(ev_tx),
+        default_opts.dry_run,
+    )
+    .map_err(|e| e.to_string())?;
     if let Ok(existing) = exec.list_tasks(None, None, 50) {
         app.replace_tasks(existing);
     }
@@ -1921,6 +1939,11 @@ fn run_tui_session(
             Ok(())
         }
     });
+    if let Ok(c) = exec.counts() {
+        if c.running > 0 {
+            eprintln!("Waiting for {} in-flight task(s) to finish...", c.running);
+        }
+    }
     exec.shutdown_and_join();
     res
 }
@@ -1976,10 +1999,10 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} {}",
                         t.id,
                         t.state.short_pill(),
-                        t.bot_slug,
+                        tui::render::sanitize_terminal_text(&t.bot_slug),
                         think,
                         t.fallback_count,
-                        t.title
+                        tui::render::sanitize_terminal_text(&t.title)
                     );
                 }
             }
@@ -2018,34 +2041,46 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "#{} [{}] @{} {}",
                     task.id,
                     task.state.short_pill(),
-                    task.bot_slug,
-                    task.title
+                    tui::render::sanitize_terminal_text(&task.bot_slug),
+                    tui::render::sanitize_terminal_text(&task.title)
                 );
-                println!("  Mode:     {}", task.mode);
+                println!(
+                    "  Mode:     {}",
+                    tui::render::sanitize_terminal_text(&task.mode)
+                );
                 println!(
                     "  Thinking: requested={} effective={}",
                     task.requested_thinking,
                     task.effective_thinking.map(|t| t.as_str()).unwrap_or("-")
                 );
                 if let Some(ref note) = task.thinking_note {
-                    println!("  Note:     {note}");
+                    println!("  Note:     {}", tui::render::sanitize_terminal_text(note));
                 }
                 if let Some(ref q) = task.confirm_question {
-                    println!("  Confirm:  {q}");
+                    println!("  Confirm:  {}", tui::render::sanitize_terminal_text(q));
                     for (idx, opt) in task.confirm_options.iter().enumerate() {
-                        println!("    {}. {opt}", idx + 1);
+                        println!(
+                            "    {}. {}",
+                            idx + 1,
+                            tui::render::sanitize_terminal_text(opt)
+                        );
                     }
                 }
                 if let Some(ref text) = task.result_text {
-                    println!("\n{text}");
+                    println!("\n{}", tui::render::sanitize_terminal_text(text));
                 }
                 if let Some(ref err) = task.error_text {
-                    println!("\nerror: {err}");
+                    println!("\nerror: {}", tui::render::sanitize_terminal_text(err));
                 }
                 if !events.is_empty() {
                     println!("\nEvents:");
                     for ev in events {
-                        println!("  [{}] {}: {}", ev.id, ev.event_kind, ev.message);
+                        println!(
+                            "  [{}] {}: {}",
+                            ev.id,
+                            tui::render::sanitize_terminal_text(&ev.event_kind),
+                            tui::render::sanitize_terminal_text(&ev.message)
+                        );
                     }
                 }
             }
@@ -2264,12 +2299,12 @@ fn run_repl(
                             Ok(ExecutionMode::Pinned { provider, model }) => {
                                 match ProviderKind::from_str(&provider) {
                                     Ok(p) => {
-                                        let m_disp =
-                                            model.as_deref().unwrap_or("default").to_string();
+                                        let mode_disp =
+                                            ExecutionMode::pinned(p.as_str(), model.clone());
                                         default_opts.provider = Some(p);
                                         default_opts.model = model;
                                         default_opts.router_profile = None;
-                                        println!("  mode set to pinned:{}/{m_disp}", p.as_str());
+                                        println!("  mode set to {mode_disp}");
                                     }
                                     Err(e) => println!("error: {e}"),
                                 }
@@ -2334,8 +2369,8 @@ fn run_repl(
                             "  #{} [{}] @{} {}",
                             t.id,
                             t.state.short_pill(),
-                            t.bot_slug,
-                            t.title
+                            tui::render::sanitize_terminal_text(&t.bot_slug),
+                            tui::render::sanitize_terminal_text(&t.title)
                         );
                     }
                 }
@@ -3823,6 +3858,57 @@ mod tests {
             "{text}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_mode_honors_model_override_without_provider_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-m5-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "AnthropicBot".into(),
+            slug: Some("ant".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: Some("claude-sonnet-4-6".into()),
+            provider: Some("anthropic".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let opts = AskOptions {
+            provider: None,
+            model: Some("claude-opus-4-6".into()),
+            ..Default::default()
+        };
+        let (mode, _, _) = compute_mode_and_thinking(&orch, "ant", &opts);
+        assert_eq!(
+            mode,
+            ExecutionMode::Pinned {
+                provider: "anthropic".into(),
+                model: Some("claude-opus-4-6".into()),
+            }
+        );
+
+        let clean = tui::render::sanitize_terminal_text(
+            "ok \x1b]52;c;cHduZWQ=\x07\x1b]52;c;cHduZWQ=\x1b\\\x1b[31m한글\x1b[0m",
+        );
+        assert!(!clean.contains('\x1b'));
+        assert!(clean.contains("한글"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

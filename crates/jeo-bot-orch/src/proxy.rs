@@ -351,7 +351,44 @@ fn parse_optional_thinking(raw: Option<&Value>) -> Result<Option<ThinkingLevel>,
     let s = val
         .as_str()
         .ok_or_else(|| "'reasoning_effort' must be a string".to_string())?;
-    ThinkingLevel::from_str(s).map(Some)
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(Some(ThinkingLevel::Off)),
+        "minimal" => Ok(Some(ThinkingLevel::Low)),
+        "xhigh" => Ok(Some(ThinkingLevel::Max)),
+        _ => ThinkingLevel::from_str(s).map(Some),
+    }
+}
+
+fn parse_anthropic_thinking(parsed: &Value) -> Result<Option<ThinkingLevel>, String> {
+    let output_effort = parsed.get("output_config").and_then(|o| o.get("effort"));
+    match parsed.get("thinking") {
+        None | Some(Value::Null) => parse_optional_thinking(output_effort),
+        Some(obj) => {
+            let kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            match kind.as_deref() {
+                Some("disabled") => Ok(Some(ThinkingLevel::Off)),
+                Some("adaptive") => match parse_optional_thinking(output_effort)? {
+                    Some(lvl) => Ok(Some(lvl)),
+                    None => Ok(Some(ThinkingLevel::Medium)),
+                },
+                Some("enabled") => {
+                    let budget = obj.get("budget_tokens").and_then(Value::as_u64);
+                    let lvl = match budget {
+                        Some(b) if b <= 2048 => ThinkingLevel::Low,
+                        Some(b) if b <= 6144 => ThinkingLevel::Medium,
+                        Some(b) if b <= 16384 => ThinkingLevel::High,
+                        Some(_) => ThinkingLevel::Max,
+                        None => ThinkingLevel::Medium,
+                    };
+                    Ok(Some(lvl))
+                }
+                _ => Err("invalid 'thinking.type' (expected: enabled, adaptive, disabled)".into()),
+            }
+        }
+    }
 }
 
 fn estimate_prompt_tokens(system_prompt: &str, messages: &[ChatMessage]) -> usize {
@@ -1015,6 +1052,23 @@ fn handle_anthropic_messages(
             );
         }
     };
+    let thinking = match parse_anthropic_thinking(&parsed) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+                &[],
+            );
+        }
+    };
     let want_stream = parsed
         .get("stream")
         .and_then(Value::as_bool)
@@ -1037,7 +1091,7 @@ fn handle_anthropic_messages(
             messages,
             max_tokens,
             temperature,
-            thinking: None,
+            thinking,
         },
     ) {
         Ok(r) => r,
@@ -2359,5 +2413,49 @@ mod tests {
         let _ = srv.join();
         let _ = h_ok.join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_reasoning_effort_aliases_and_anthropic_thinking_fields() {
+        assert_eq!(
+            parse_optional_thinking(Some(&json!("none"))).unwrap(),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            parse_optional_thinking(Some(&json!("minimal"))).unwrap(),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            parse_optional_thinking(Some(&json!("xhigh"))).unwrap(),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({ "thinking": { "type": "disabled" } })).unwrap(),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "high" }
+            }))
+            .unwrap(),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({
+                "thinking": { "type": "adaptive" }
+            }))
+            .unwrap(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({
+                "thinking": { "type": "enabled", "budget_tokens": 10240 }
+            }))
+            .unwrap(),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(parse_anthropic_thinking(&json!({})).unwrap(), None);
+        assert!(parse_anthropic_thinking(&json!({ "thinking": { "type": "bogus" } })).is_err());
     }
 }

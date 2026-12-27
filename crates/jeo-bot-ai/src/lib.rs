@@ -206,6 +206,32 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
     name.starts_with("codex-") || name == "codex-mini"
 }
 
+/// Returns `true` only for explicitly older Anthropic Claude models (3.7 and 4.0–4.5)
+/// that accept legacy `thinking: { type: "enabled", budget_tokens }`.
+/// Current models (4.6+, Opus 4.7+, Sonnet 5+, Haiku 5.5+, Fable 5+, etc.) use
+/// adaptive thinking with `output_config: { effort }`.
+pub fn is_legacy_anthropic_budget_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("claude-3-7-")
+        || m.starts_with("claude-3.7-")
+        || m.starts_with("claude-sonnet-4-2025")
+        || m.starts_with("claude-opus-4-2025")
+        || m.starts_with("claude-sonnet-4-0")
+        || m.starts_with("claude-sonnet-4.0")
+        || m.starts_with("claude-opus-4-0")
+        || m.starts_with("claude-opus-4.0")
+        || m.starts_with("claude-opus-4-1")
+        || m.starts_with("claude-opus-4.1")
+        || m.starts_with("claude-sonnet-4-5")
+        || m.starts_with("claude-sonnet-4.5")
+        || m.starts_with("claude-opus-4-5")
+        || m.starts_with("claude-opus-4.5")
+        || m.starts_with("claude-haiku-4-5")
+        || m.starts_with("claude-haiku-4.5")
+        || m == "claude-sonnet-4"
+        || m == "claude-opus-4"
+}
+
 pub(crate) fn emit_progress(req: &ChatRequest, signal: TaskProgressSignal) {
     if let Some(ref tx) = req.progress_tx {
         let _ = tx.send(signal);
@@ -611,7 +637,7 @@ impl AiRouter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
+            .unwrap_or_else(|| "claude-sonnet-4-6".to_string());
         emit_progress(
             req,
             TaskProgressSignal::Stage {
@@ -620,40 +646,58 @@ impl AiRouter {
             },
         );
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
-        let desired_budget: Option<u32> = match requested_thinking {
-            ThinkingLevel::Low => Some(1024),
-            ThinkingLevel::Medium => Some(4096),
-            ThinkingLevel::High => Some(10240),
-            ThinkingLevel::Max => Some(24576),
-            ThinkingLevel::Off | ThinkingLevel::Auto => None,
-        };
+        let use_legacy_budget = is_legacy_anthropic_budget_model(&model);
         let mut effective_thinking = requested_thinking;
         let mut thinking_note: Option<String> = None;
         let mut active_budget: Option<u32> = None;
-        let max_tokens = match (desired_budget, req.max_tokens) {
-            (Some(desired), None) => {
-                active_budget = Some(desired);
-                desired.saturating_add(4096)
-            }
-            (Some(_), Some(mt)) if mt <= 1024 => {
-                effective_thinking = ThinkingLevel::Off;
-                thinking_note = Some(format!(
-                    "disabled anthropic thinking: max_tokens ({mt}) must exceed 1024"
-                ));
-                mt
-            }
-            (Some(desired), Some(mt)) => {
-                let clamped = desired.min(mt - 1);
-                if clamped < desired {
-                    thinking_note = Some(format!(
-                        "clamped anthropic thinking budget {desired} -> {clamped} for max_tokens {mt}"
-                    ));
+        let mut use_adaptive_effort: Option<&'static str> = None;
+
+        let max_tokens = match requested_thinking {
+            ThinkingLevel::Auto | ThinkingLevel::Off => req.max_tokens.unwrap_or(1024),
+            ThinkingLevel::Low
+            | ThinkingLevel::Medium
+            | ThinkingLevel::High
+            | ThinkingLevel::Max
+                if use_legacy_budget =>
+            {
+                let desired = match requested_thinking {
+                    ThinkingLevel::Low => 1024u32,
+                    ThinkingLevel::Medium => 4096,
+                    ThinkingLevel::High => 10240,
+                    ThinkingLevel::Max => 24576,
+                    ThinkingLevel::Off | ThinkingLevel::Auto => unreachable!(),
+                };
+                match req.max_tokens {
+                    None => {
+                        active_budget = Some(desired);
+                        desired.saturating_add(4096)
+                    }
+                    Some(mt) if mt <= 1024 => {
+                        effective_thinking = ThinkingLevel::Off;
+                        thinking_note = Some(format!(
+                            "disabled anthropic thinking: max_tokens ({mt}) must exceed 1024"
+                        ));
+                        mt
+                    }
+                    Some(mt) => {
+                        let clamped = desired.min(mt - 1);
+                        if clamped < desired {
+                            thinking_note = Some(format!(
+                                "clamped anthropic thinking budget {desired} -> {clamped} for max_tokens {mt}"
+                            ));
+                        }
+                        active_budget = Some(clamped);
+                        mt
+                    }
                 }
-                active_budget = Some(clamped);
-                mt
             }
-            (None, Some(mt)) => mt,
-            (None, None) => 1024,
+            ThinkingLevel::Low
+            | ThinkingLevel::Medium
+            | ThinkingLevel::High
+            | ThinkingLevel::Max => {
+                use_adaptive_effort = Some(requested_thinking.as_str());
+                req.max_tokens.unwrap_or(8192)
+            }
         };
         let messages_json = build_anthropic_messages(req);
         let mut body = json!({
@@ -668,6 +712,13 @@ impl AiRouter {
             body["thinking"] = json!({
                 "type": "enabled",
                 "budget_tokens": budget,
+            });
+        } else if let Some(effort) = use_adaptive_effort {
+            body["thinking"] = json!({
+                "type": "adaptive",
+            });
+            body["output_config"] = json!({
+                "effort": effort,
             });
         } else if let Some(temp) = req.temperature {
             if temp.is_finite() {
@@ -768,8 +819,19 @@ impl AiRouter {
             requested_thinking,
             ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Max
         );
-        let thinking_level = Some(requested_thinking);
-        let mut thinking_note: Option<String> = None;
+        let mut thinking_level = if requested_thinking == ThinkingLevel::Off {
+            Some(ThinkingLevel::Auto)
+        } else {
+            Some(requested_thinking)
+        };
+        let mut thinking_note: Option<String> = if requested_thinking == ThinkingLevel::Off {
+            Some(
+                "claude-cli cannot disable thinking via --effort; using CLI default (auto)"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
 
         let mut use_safe_mode = true;
         let mut use_setting_sources = true;
@@ -840,10 +902,11 @@ impl AiRouter {
                     || stderr_lower.contains("invalid option"))
             {
                 use_effort = false;
-                thinking_note = Some(
-                    "claude-cli does not support --effort; degraded without effort flag"
-                        .to_string(),
-                );
+                thinking_level = Some(ThinkingLevel::Auto);
+                thinking_note = Some(format!(
+                    "claude-cli rejected --effort {}; retried without --effort (effective: auto)",
+                    requested_thinking.as_str()
+                ));
                 changed = true;
             }
             if !changed {
@@ -1028,7 +1091,14 @@ impl AiRouter {
                     effective_thinking = ThinkingLevel::High;
                     thinking_note = Some("clamped thinking max -> high for openai".to_string());
                 }
-                ThinkingLevel::Off | ThinkingLevel::Auto => {}
+                ThinkingLevel::Off => {
+                    effective_thinking = ThinkingLevel::Auto;
+                    thinking_note = Some(
+                        "OpenAI reasoning model cannot disable reasoning; using model default (auto)"
+                            .to_string(),
+                    );
+                }
+                ThinkingLevel::Auto => {}
             }
         } else {
             if let Some(max_tok) = req.max_tokens {
@@ -1046,8 +1116,10 @@ impl AiRouter {
                     | ThinkingLevel::High
                     | ThinkingLevel::Max
             ) {
-                thinking_note =
-                    Some("reasoning_effort omitted on standard openai model".to_string());
+                effective_thinking = ThinkingLevel::Off;
+                thinking_note = Some(format!(
+                    "model '{model}' does not support reasoning_effort; omitted (effective: off)"
+                ));
             }
         }
         let resp = agent
@@ -1323,14 +1395,17 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        match requested_thinking {
-            ThinkingLevel::Off => body["think"] = json!(false),
-            ThinkingLevel::Low
-            | ThinkingLevel::Medium
-            | ThinkingLevel::High
-            | ThinkingLevel::Max => body["think"] = json!(true),
-            ThinkingLevel::Auto => {}
-        }
+        let (effective_thinking, thinking_note) = if requested_thinking == ThinkingLevel::Auto {
+            (ThinkingLevel::Auto, None)
+        } else {
+            (
+                ThinkingLevel::Auto,
+                Some(format!(
+                    "Ollama /v1/chat/completions does not support native thinking toggle (requested '{}'; effective: auto)",
+                    requested_thinking.as_str()
+                )),
+            )
+        };
         let resp = agent
             .post(&url)
             .set("content-type", "application/json")
@@ -1354,8 +1429,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
-            thinking_level: Some(requested_thinking),
-            thinking_note: None,
+            thinking_level: Some(effective_thinking),
+            thinking_note,
         })
     }
 }
@@ -2709,7 +2784,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         ));
         let _ = h.join();
 
-        // Max with max_tokens=2048 -> clamped to 2047 with note, no temperature
+        // Max on default current model (claude-sonnet-4-6) uses adaptive thinking + output_config.effort
         let (url2, cap2, h2) = spawn_capture_http(body_resp.clone());
         let resp2 = router
             .complete_anthropic_with_target(
@@ -2727,20 +2802,48 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             )
             .unwrap();
         let sent2 = cap2.lock().unwrap().clone().unwrap();
-        assert_eq!(sent2["thinking"]["budget_tokens"], 2047);
+        assert_eq!(sent2["model"], "claude-sonnet-4-6");
+        assert_eq!(sent2["thinking"]["type"], "adaptive");
+        assert_eq!(sent2["output_config"]["effort"], "max");
+        assert!(sent2["thinking"].get("budget_tokens").is_none());
         assert_eq!(sent2["max_tokens"], 2048);
         assert!(sent2.get("temperature").is_none());
-        assert!(resp2.thinking_note.as_deref().unwrap().contains("clamped"));
+        assert_eq!(resp2.thinking_level, Some(ThinkingLevel::Max));
         let _ = h2.join();
 
-        // Low with max_tokens=1024 -> thinking disabled, effective Off, temperature kept
-        let (url3, cap3, h3) = spawn_capture_http(body_resp);
+        // Auto on current Opus 4.7 omits both thinking and output_config
+        let (url_auto, cap_auto, h_auto) = spawn_capture_http(body_resp.clone());
+        let resp_auto = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hello".into(),
+                    model: Some("claude-opus-4-7".into()),
+                    temperature: Some(0.4),
+                    thinking: Some(ThinkingLevel::Auto),
+                    ..Default::default()
+                },
+                &url_auto,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent_auto = cap_auto.lock().unwrap().clone().unwrap();
+        assert!(sent_auto.get("thinking").is_none());
+        assert!(sent_auto.get("output_config").is_none());
+        assert_eq!(sent_auto["temperature"], 0.4);
+        assert_eq!(resp_auto.thinking_level, Some(ThinkingLevel::Auto));
+        let _ = h_auto.join();
+
+        // Low on legacy Claude 3.7 with max_tokens=1024 -> disabled, effective Off, temperature kept
+        let (url3, cap3, h3) = spawn_capture_http(body_resp.clone());
         let resp3 = router
             .complete_anthropic_with_target(
                 &router.agent,
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
+                    model: Some("claude-3-7-sonnet-20250219".into()),
                     max_tokens: Some(1024),
                     temperature: Some(0.2),
                     thinking: Some(ThinkingLevel::Low),
@@ -2756,6 +2859,53 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         assert_eq!(resp3.thinking_level, Some(ThinkingLevel::Off));
         assert!(resp3.thinking_note.is_some());
         let _ = h3.join();
+
+        // Legacy Claude 4.5 Max with max_tokens=2048 -> clamped budget_tokens 2047
+        let (url4, cap4, h4) = spawn_capture_http(body_resp.clone());
+        let resp4 = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "think".into(),
+                    model: Some("claude-sonnet-4-5-20250929".into()),
+                    max_tokens: Some(2048),
+                    thinking: Some(ThinkingLevel::Max),
+                    ..Default::default()
+                },
+                &url4,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent4 = cap4.lock().unwrap().clone().unwrap();
+        assert_eq!(sent4["thinking"]["type"], "enabled");
+        assert_eq!(sent4["thinking"]["budget_tokens"], 2047);
+        assert!(sent4.get("output_config").is_none());
+        assert!(resp4.thinking_note.as_deref().unwrap().contains("clamped"));
+        let _ = h4.join();
+
+        // Explicit High on claude-sonnet-5 uses adaptive thinking + output_config.effort
+        let (url5, cap5, h5) = spawn_capture_http(body_resp);
+        let resp5 = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "think".into(),
+                    model: Some("claude-sonnet-5".into()),
+                    thinking: Some(ThinkingLevel::High),
+                    ..Default::default()
+                },
+                &url5,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent5 = cap5.lock().unwrap().clone().unwrap();
+        assert_eq!(sent5["thinking"]["type"], "adaptive");
+        assert_eq!(sent5["output_config"]["effort"], "high");
+        assert!(sent5["thinking"].get("budget_tokens").is_none());
+        assert_eq!(resp5.thinking_level, Some(ThinkingLevel::High));
+        let _ = h5.join();
     }
 
     #[test]
@@ -2793,7 +2943,33 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         );
         let _ = h.join();
 
-        // Standard model with High -> reasoning_effort omitted, max_tokens + temperature kept, note set
+        // Reasoning model with Off -> reasoning_effort omitted, honest Auto + note
+        let (url_off, cap_off, h_off) = spawn_capture_http(ok.clone());
+        let resp_off = router
+            .complete_openai_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "solve".into(),
+                    model: Some("o3-mini".into()),
+                    thinking: Some(ThinkingLevel::Off),
+                    ..Default::default()
+                },
+                &url_off,
+                "sk-openai-test-key",
+            )
+            .unwrap();
+        let sent_off = cap_off.lock().unwrap().clone().unwrap();
+        assert!(sent_off.get("reasoning_effort").is_none());
+        assert_eq!(resp_off.thinking_level, Some(ThinkingLevel::Auto));
+        assert!(resp_off
+            .thinking_note
+            .as_deref()
+            .unwrap()
+            .contains("cannot disable reasoning"));
+        let _ = h_off.join();
+
+        // Standard model with High -> reasoning_effort omitted, max_tokens + temperature kept, honest Off + note
         let (url2, cap2, h2) = spawn_capture_http(ok);
         let resp2 = router
             .complete_openai_with_target(
@@ -2815,9 +2991,10 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         assert!(sent2.get("reasoning_effort").is_none());
         assert_eq!(sent2["max_tokens"], 512);
         assert_eq!(sent2["temperature"], 0.3);
+        assert_eq!(resp2.thinking_level, Some(ThinkingLevel::Off));
         assert_eq!(
             resp2.thinking_note.as_deref(),
-            Some("reasoning_effort omitted on standard openai model")
+            Some("model 'gpt-4o-mini' does not support reasoning_effort; omitted (effective: off)")
         );
         let _ = h2.join();
     }
@@ -2880,17 +3057,10 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
     }
 
     #[test]
-    fn ollama_think_flag_mapping() {
+    fn ollama_v1_omits_unsupported_think_field_and_reports_honestly() {
         let router = AiRouter::new();
         let ok = json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string();
-        for (lvl, expected) in [
-            (ThinkingLevel::Off, Some(false)),
-            (ThinkingLevel::Low, Some(true)),
-            (ThinkingLevel::Medium, Some(true)),
-            (ThinkingLevel::High, Some(true)),
-            (ThinkingLevel::Max, Some(true)),
-            (ThinkingLevel::Auto, None),
-        ] {
+        for lvl in ThinkingLevel::ALL {
             let (url, cap, h) = spawn_capture_http(ok.clone());
             let resp = router
                 .complete_ollama_with_target(
@@ -2905,8 +3075,20 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                 )
                 .unwrap();
             let sent = cap.lock().unwrap().clone().unwrap();
-            assert_eq!(sent.get("think").and_then(|v| v.as_bool()), expected);
-            assert_eq!(resp.thinking_level, Some(lvl));
+            assert!(
+                sent.get("think").is_none(),
+                "Ollama /v1/chat/completions must not send unsupported think field"
+            );
+            assert_eq!(resp.thinking_level, Some(ThinkingLevel::Auto));
+            if lvl == ThinkingLevel::Auto {
+                assert!(resp.thinking_note.is_none());
+            } else {
+                assert!(resp
+                    .thinking_note
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("does not support native thinking toggle"));
+            }
             let _ = h.join();
         }
     }
@@ -2963,7 +3145,12 @@ printf '{"is_error":false,"result":"ARGS=%s"}\n' "$*"
             })
             .unwrap();
         assert!(!resp_off.text.contains("--effort"), "{}", resp_off.text);
-        assert_eq!(resp_off.thinking_level, Some(ThinkingLevel::Off));
+        assert_eq!(resp_off.thinking_level, Some(ThinkingLevel::Auto));
+        assert!(resp_off
+            .thinking_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot disable thinking"));
 
         // Degradation retry when --effort is unrecognized
         let stub_old = dir.join("claude-old");
@@ -3000,9 +3187,10 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             })
             .unwrap();
         assert_eq!(resp_deg.text, "DEGRADED_OK");
+        assert_eq!(resp_deg.thinking_level, Some(ThinkingLevel::Auto));
         assert_eq!(
             resp_deg.thinking_note.as_deref(),
-            Some("claude-cli does not support --effort; degraded without effort flag")
+            Some("claude-cli rejected --effort max; retried without --effort (effective: auto)")
         );
 
         let _ = fs::remove_dir_all(&dir);

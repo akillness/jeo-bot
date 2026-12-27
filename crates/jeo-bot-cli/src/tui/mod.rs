@@ -133,7 +133,8 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use jeo_bot_types::{
-        ExecutionMode, RouterProfile, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+        ExecutionMode, RouterProfile, TaskEventRecord, TaskExecutionOptions, TaskRecord, TaskState,
+        ThinkingLevel,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -147,6 +148,8 @@ mod tests {
             prompt: format!("Prompt for {title}"),
             state,
             mode: "router:default".to_string(),
+            dry_run: false,
+            execution_options: TaskExecutionOptions::default(),
             provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-4".to_string()),
             requested_thinking: ThinkingLevel::Auto,
@@ -217,7 +220,7 @@ mod tests {
         );
         app.memory_core_lines = 42;
         app.memory_recall_count = 7;
-        app.token_saved_pct = 68;
+        app.token_saved_pct = None;
         app.apply_event(TaskActivityEvent::Submitted(sample_task(
             1,
             "Build parser",
@@ -235,14 +238,16 @@ mod tests {
         assert!(router_screen.contains("router:coding"));
         assert!(router_screen.contains("think:medium"));
         assert!(router_screen.contains("RUN:1 · CONFIRM:0 · DONE:1"));
-        assert!(router_screen.contains("mem:42L/7R · saved:68%"));
+        assert!(router_screen.contains("mem:42L/7R · saved:—"));
 
+        app.token_saved_pct = Some(68);
         app.mode = ExecutionMode::Pinned {
             provider: "openai".to_string(),
             model: Some("gpt-4o".to_string()),
         };
         let pinned_screen = render_to_string(&app, 120, 30);
         assert!(pinned_screen.contains("pinned:openai/gpt-4o"));
+        assert!(pinned_screen.contains("mem:42L/7R · saved:68%"));
     }
 
     #[test]

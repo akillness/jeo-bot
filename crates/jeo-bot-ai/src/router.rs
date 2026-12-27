@@ -98,7 +98,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
         },
         "anthropic" => ProviderRouteEntry {
             provider: "anthropic".to_string(),
-            model: "claude-sonnet-4-20250514".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
             base_url: None,
             cost_tier: CostTier::High,
@@ -672,7 +672,12 @@ impl SmartRouterProvider {
             req.claude_config_dir.as_deref(),
         )?;
 
-        let effective_thinking = match req.thinking {
+        let requested_is_auto = match req.thinking {
+            Some(ThinkingLevel::Auto) => true,
+            Some(_) => false,
+            None => cfg.default_thinking == ThinkingLevel::Auto,
+        };
+        let resolved_thinking = match req.thinking {
             Some(ThinkingLevel::Auto) => {
                 resolve_auto_thinking(decision.profile, decision.task_kind)
             }
@@ -680,16 +685,19 @@ impl SmartRouterProvider {
             None if cfg.default_thinking != ThinkingLevel::Auto => cfg.default_thinking,
             None => resolve_auto_thinking(decision.profile, decision.task_kind),
         };
-
-        if let Some(selected) = candidates.first() {
-            if !req.dry_run {
-                let _ = selected;
+        let candidate_thinking = |provider: &str| {
+            if requested_is_auto && provider.eq_ignore_ascii_case("anthropic") {
+                ThinkingLevel::Auto
+            } else {
+                resolved_thinking
             }
-        }
+        };
+
         if req.dry_run {
             let selected = candidates.first().ok_or_else(|| {
                 AiError::Router("no enabled routes available for dry-run".to_string())
             })?;
+            let effective_thinking = candidate_thinking(&selected.provider);
             let preview: String = req.user_prompt.trim().chars().take(120).collect();
             let text = if let Some(custom) = req.mock_replies.get(&req.bot_slug) {
                 custom.clone()
@@ -748,9 +756,6 @@ impl SmartRouterProvider {
         let overall_start = Instant::now();
         let deadline = overall_start + Duration::from_secs(total_timeout_secs);
 
-        let mut route_req = req.clone();
-        route_req.thinking = Some(effective_thinking);
-
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
         let mut hop_count = 0usize;
@@ -768,6 +773,9 @@ impl SmartRouterProvider {
             let remaining_hops = (max_hops - hop_count).min(candidates.len() - idx);
             let hop_budget = compute_hop_budget(remaining, remaining_hops);
             let route = &candidates[idx];
+            let effective_thinking = candidate_thinking(&route.provider);
+            let mut route_req = req.clone();
+            route_req.thinking = Some(effective_thinking);
             hop_count += 1;
             let attempt_start = Instant::now();
             emit_progress(
@@ -930,6 +938,7 @@ impl SmartRouterProvider {
             let last_attempt = attempts.last();
             let p = last_attempt.map(|a| a.provider.as_str()).unwrap_or("none");
             let m = last_attempt.map(|a| a.model.as_str()).unwrap_or("none");
+            let audit_thinking = candidate_thinking(p);
             let _ = db.append_router_audit_with_thinking(
                 decision.profile.as_str(),
                 p,
@@ -937,7 +946,7 @@ impl SmartRouterProvider {
                 hop_count.saturating_sub(1) as u32,
                 "error",
                 total_lat,
-                Some(effective_thinking.as_str()),
+                Some(audit_thinking.as_str()),
             );
         }
         Err(last_err
@@ -990,7 +999,11 @@ impl SmartRouterProvider {
             .unwrap_or(ThinkingLevel::Auto);
         let requested_thinking = req.thinking.unwrap_or(configured_default_thinking);
         let effective_thinking = if requested_thinking == ThinkingLevel::Auto {
-            resolve_auto_thinking(profile, task_kind)
+            if route.provider.eq_ignore_ascii_case("anthropic") {
+                ThinkingLevel::Auto
+            } else {
+                resolve_auto_thinking(profile, task_kind)
+            }
         } else {
             requested_thinking
         };
@@ -2395,6 +2408,51 @@ mod tests {
 
         let _ = h1.join();
         let _ = h2.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_auto_keeps_anthropic_auto_and_updates_default_model() {
+        let def = default_route_for_provider("anthropic").expect("anthropic default route");
+        assert_eq!(def.model, "claude-sonnet-4-6");
+
+        let (dir, home) = make_temp_home("auto_anthropic");
+        let mut env = BTreeMap::new();
+        env.insert("ANTHROPIC_API_KEY".into(), "test-ant-key".into());
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            default_profile: RouterProfile::Coding,
+            default_thinking: ThinkingLevel::Auto,
+            routes: vec![make_route(
+                "anthropic",
+                "claude-opus-4-7",
+                None,
+                10,
+                CostTier::High,
+                200_000,
+            )],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_test_env(env)
+            .with_test_probes(Some(false), Some(false));
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "refactor this rust function".into(),
+                    dry_run: true,
+                    thinking: Some(ThinkingLevel::Auto),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.thinking_level, Some(ThinkingLevel::Auto));
+        assert_eq!(
+            resp.router_trace.unwrap().effective_thinking,
+            Some(ThinkingLevel::Auto)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
