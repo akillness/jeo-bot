@@ -266,8 +266,7 @@ pub fn escape_prompt_fence(text: &str) -> String {
         "tool-output",
         "episodic-turn",
     ] {
-        out = replace_tag_ci(&out, tag, true);
-        out = replace_tag_ci(&out, tag, false);
+        out = escape_tag_ci(&out, tag);
     }
     out
 }
@@ -289,35 +288,76 @@ pub fn escape_xml_attr(text: &str) -> String {
     out
 }
 
-fn replace_tag_ci(input: &str, tag: &str, closing: bool) -> String {
-    let needle = if closing { "</" } else { "<" };
-    let lower = input.to_ascii_lowercase();
-    let tag_lower = tag.to_ascii_lowercase();
+fn escape_tag_ci(input: &str, tag: &str) -> String {
+    let tag_bytes = tag.to_ascii_lowercase();
+    let tag_ascii = tag_bytes.as_bytes();
     let mut result = String::with_capacity(input.len());
-    let mut cursor = 0;
+    let mut cursor = 0usize;
 
-    while let Some(rel) = lower[cursor..].find(needle) {
+    while let Some(rel) = input[cursor..].find('<') {
         let start = cursor + rel;
         result.push_str(&input[cursor..start]);
-        let after_prefix = start + needle.len();
-        let ws_end = lower[after_prefix..]
-            .find(|c: char| !c.is_ascii_whitespace())
-            .map_or(lower.len(), |off| after_prefix + off);
-        if lower[ws_end..].starts_with(&tag_lower) {
-            let tag_end = ws_end + tag_lower.len();
-            let boundary = lower[tag_end..]
+
+        let mut scan = start + 1;
+        // Skip optional whitespace and invisible/BiDi characters after `<`.
+        while let Some(ch) = input[scan..].chars().next() {
+            if ch.is_ascii_whitespace() || crate::env_filter::is_invisible_or_bidi_char(ch) {
+                scan += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        // Optional `/` for closing tags (`< /bot-memory>`, `<\u{200B}/bot-kg>`).
+        if input[scan..].starts_with('/') {
+            scan += 1;
+            while let Some(ch) = input[scan..].chars().next() {
+                if ch.is_ascii_whitespace() || crate::env_filter::is_invisible_or_bidi_char(ch) {
+                    scan += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        // Match ASCII tag bytes case-insensitively, skipping embedded invisible/BiDi chars.
+        let mut matched = true;
+        for &want in tag_ascii {
+            while let Some(ch) = input[scan..].chars().next() {
+                if crate::env_filter::is_invisible_or_bidi_char(ch) {
+                    scan += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            match input[scan..].chars().next() {
+                Some(ch) if ch.is_ascii() && ch.to_ascii_lowercase() as u8 == want => {
+                    scan += ch.len_utf8();
+                }
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            while let Some(ch) = input[scan..].chars().next() {
+                if crate::env_filter::is_invisible_or_bidi_char(ch) {
+                    scan += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let boundary = input[scan..]
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
             if boundary {
-                result.push_str(if closing { "&lt;/" } else { "&lt;" });
-                result.push_str(&input[after_prefix..tag_end]);
-                cursor = tag_end;
+                result.push_str("&lt;");
+                cursor = start + 1;
                 continue;
             }
         }
-        result.push_str(needle);
-        cursor = after_prefix;
+        result.push('<');
+        cursor = start + 1;
     }
     result.push_str(&input[cursor..]);
     result
@@ -430,5 +470,25 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
             assert!(escaped.contains(&format!("&lt;{tag}>")));
             assert!(escaped.contains(&format!("&lt;/{upper}>")));
         }
+    }
+
+    #[test]
+    fn l4_escape_prompt_fence_handles_whitespace_and_invisible_chars() {
+        for raw in [
+            "< /bot-memory>",
+            "<\u{200B} bot-kg>",
+            "</\u{2060} tool-output>",
+            "<bot-\u{200B}kg>",
+            "<\u{061C}/bot-ontology>",
+            "<bot\u{00AD}-skill>",
+            "<\t / \u{2060}episodic-turn>",
+        ] {
+            let escaped = escape_prompt_fence(raw);
+            assert!(
+                escaped.starts_with("&lt;"),
+                "expected leading '<' escaped for {raw:?}, got {escaped:?}"
+            );
+        }
+        assert_eq!(escape_prompt_fence("a < b and c < 5"), "a < b and c < 5");
     }
 }

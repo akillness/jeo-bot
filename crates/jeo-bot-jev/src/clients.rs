@@ -7,8 +7,8 @@ use jeo_bot_policy::{
 };
 use jeo_bot_types::{
     JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient, JevError,
-    JevHealthStatus, JevQuestion, JevRawResponse, JevUsage, RerankClient, RerankScore,
-    SystemOneRequest,
+    JevHealthStatus, JevOperation, JevQuestion, JevRawResponse, JevUsage, RerankClient,
+    RerankScore, SystemOneRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,8 +165,9 @@ impl HttpJevClient {
                     .config
                     .attested_model
                     .as_deref()
-                    .is_none_or(|expected| {
-                        served_model.is_some_and(|actual| actual.trim() == expected.trim())
+                    .zip(served_model)
+                    .is_some_and(|(expected, actual)| {
+                        !expected.trim().is_empty() && expected.trim() == actual.trim()
                     });
                 if calibrated && model_ok {
                     JevAttestationTier::LocalCalibrated
@@ -452,14 +453,26 @@ impl JevClient for HttpJevClient {
 
         let cap = self.choice_cap();
         for (qid, question) in questions {
-            if let JevQuestion::Choice { criteria, .. } = question {
-                if criteria.len() > cap {
-                    return Err(JevError::ChoiceCapExceeded {
-                        question: qid.clone(),
-                        count: criteria.len(),
-                        cap,
-                    });
+            match question {
+                JevQuestion::Choice { criteria, .. } => {
+                    if criteria.len() > cap {
+                        return Err(JevError::ChoiceCapExceeded {
+                            question: qid.clone(),
+                            count: criteria.len(),
+                            cap,
+                        });
+                    }
                 }
+                JevQuestion::Score { criteria, .. } => {
+                    if !(2..=10).contains(&criteria.len())
+                        || criteria.iter().any(|lvl| lvl.trim().is_empty())
+                    {
+                        return Err(JevError::InvalidConfig(format!(
+                            "score question '{qid}' criteria must contain 2 to 10 non-empty levels"
+                        )));
+                    }
+                }
+                JevQuestion::Noul { .. } => {}
             }
         }
 
@@ -473,7 +486,7 @@ impl JevClient for HttpJevClient {
         let body = self.build_request_body(state, questions)?;
         let agent = build_agent(remaining);
 
-        let op_header = sanitize_header_value(ctx.op, 64);
+        let op_header = sanitize_header_value(ctx.op.as_str(), 64);
         let session_header = sanitize_header_value(ctx.session_id, MAX_SESSION_ID_CHARS);
         let deadline_ms = remaining.as_millis() as u64;
 
@@ -639,6 +652,13 @@ pub fn parse_systemone_response(
                     .into_iter()
                     .map(|(k, v)| (k, v / total))
                     .collect::<BTreeMap<_, _>>();
+                let chosen_prob = renormalized.get(choice).copied().unwrap_or(0.0);
+                let max_prob = renormalized.values().copied().fold(0.0f64, f64::max);
+                if chosen_prob + 1e-6 < max_prob {
+                    return Err(JevError::MalformedResponse(format!(
+                        "choice answer '{qid}' selected '{choice}' (p={chosen_prob:.4}) below max probability {max_prob:.4}"
+                    )));
+                }
                 let confidence =
                     parse_unit_probability(ans_obj.get("confidence"), qid, "confidence")?;
                 JevAnswer::Choice {
@@ -662,39 +682,121 @@ pub fn parse_systemone_response(
                     confidence,
                 }
             }
-            JevQuestion::Score { levels, .. } => {
+            JevQuestion::Score { criteria, .. } => {
                 if ans_type != "score" {
                     return Err(JevError::MalformedResponse(format!(
                         "answer '{qid}' has type '{ans_type}', expected 'score'"
                     )));
                 }
+                if criteria.len() < 2 {
+                    return Err(JevError::MalformedResponse(format!(
+                        "score question '{qid}' requires at least 2 criteria levels"
+                    )));
+                }
+                let max_idx = (criteria.len() - 1) as f64;
                 let score = ans_obj
                     .get("score")
                     .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= max_idx + 1e-6)
                     .ok_or_else(|| {
                         JevError::MalformedResponse(format!(
-                            "score answer '{qid}' has invalid 'score'"
+                            "score answer '{qid}' has invalid 'score' outside 0.0..={max_idx}"
                         ))
                     })?;
-                let level = ans_obj
-                    .get("level")
-                    .and_then(Value::as_str)
+                let legend_obj = ans_obj
+                    .get("legend")
+                    .and_then(Value::as_object)
                     .ok_or_else(|| {
                         JevError::MalformedResponse(format!(
-                            "score answer '{qid}' missing 'level' string"
+                            "score answer '{qid}' missing 'legend' object"
                         ))
                     })?;
-                if !levels.iter().any(|(name, _)| name == level) {
+                if legend_obj.len() != criteria.len() {
                     return Err(JevError::MalformedResponse(format!(
-                        "score answer '{qid}' picked unknown level '{level}'"
+                        "score answer '{qid}' legend length {} != criteria length {}",
+                        legend_obj.len(),
+                        criteria.len()
                     )));
                 }
+                let mut legend = BTreeMap::new();
+                for (idx, expected_label) in criteria.iter().enumerate() {
+                    let key = idx.to_string();
+                    let actual_label =
+                        legend_obj
+                            .get(&key)
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                JevError::MalformedResponse(format!(
+                                    "score answer '{qid}' legend missing key '{key}'"
+                                ))
+                            })?;
+                    if actual_label != expected_label {
+                        return Err(JevError::MalformedResponse(format!(
+                            "score answer '{qid}' legend['{key}']='{actual_label}' != expected '{expected_label}'"
+                        )));
+                    }
+                    legend.insert(key, actual_label.to_string());
+                }
+                let probs_obj = ans_obj
+                    .get("probabilities")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        JevError::MalformedResponse(format!(
+                            "score answer '{qid}' missing 'probabilities' object"
+                        ))
+                    })?;
+                if probs_obj.len() != criteria.len() {
+                    return Err(JevError::MalformedResponse(format!(
+                        "score answer '{qid}' probabilities length {} != criteria length {}",
+                        probs_obj.len(),
+                        criteria.len()
+                    )));
+                }
+                let mut raw_probs = BTreeMap::new();
+                let mut total = 0.0f64;
+                for idx in 0..criteria.len() {
+                    let key = idx.to_string();
+                    let p = parse_unit_probability(probs_obj.get(&key), qid, &key)?;
+                    raw_probs.insert(key, p);
+                    total += p;
+                }
+                if !total.is_finite() || total <= 0.0 || (total - 1.0).abs() > tolerance {
+                    return Err(JevError::MalformedResponse(format!(
+                        "score answer '{qid}' probabilities sum {total:.4} outside 1.0 +/- {tolerance:.4}"
+                    )));
+                }
+                let probabilities = raw_probs
+                    .into_iter()
+                    .map(|(k, v)| (k, v / total))
+                    .collect::<BTreeMap<_, _>>();
+                let normalized_score = (score / max_idx).clamp(0.0, 1.0);
+                let level = match ans_obj.get("level") {
+                    Some(val) => {
+                        let lvl = val.as_str().ok_or_else(|| {
+                            JevError::MalformedResponse(format!(
+                                "score answer '{qid}' field 'level' must be a string"
+                            ))
+                        })?;
+                        if !criteria.iter().any(|c| c == lvl) {
+                            return Err(JevError::MalformedResponse(format!(
+                                "score answer '{qid}' picked unknown level '{lvl}'"
+                            )));
+                        }
+                        lvl.to_string()
+                    }
+                    None => {
+                        let rounded_idx = score.round().clamp(0.0, max_idx) as usize;
+                        criteria[rounded_idx].clone()
+                    }
+                };
                 let confidence =
                     parse_unit_probability(ans_obj.get("confidence"), qid, "confidence")?;
                 JevAnswer::Score {
                     score,
-                    level: level.to_string(),
+                    normalized_score,
+                    level,
+                    legend,
+                    probabilities,
                     confidence,
                 }
             }
@@ -765,8 +867,7 @@ impl JevClient for OfflineFallbackClient {
         ctx: &JevCallContext<'_>,
     ) -> Result<JevRawResponse, JevError> {
         let start = Instant::now();
-        let op_norm = ctx.op.trim().to_ascii_lowercase();
-        let is_routing_op = matches!(op_norm.as_str(), "route-skills" | "route-model");
+        let is_routing_op = matches!(ctx.op, JevOperation::RouteSkills | JevOperation::RouteModel);
         let state_lower = serde_json::to_string(state)
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -801,14 +902,30 @@ impl JevClient for OfflineFallbackClient {
                         confidence: if is_routing_op { 0.2 } else { 0.0 },
                     }
                 }
-                JevQuestion::Score { levels, .. } => {
-                    let level = levels
+                JevQuestion::Score { criteria, .. } => {
+                    let level = criteria
                         .first()
-                        .map(|(k, _)| k.clone())
+                        .cloned()
                         .unwrap_or_else(|| "unknown".to_string());
+                    let legend = criteria
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| (i.to_string(), label.clone()))
+                        .collect::<BTreeMap<_, _>>();
+                    let uniform = if criteria.is_empty() {
+                        0.0
+                    } else {
+                        1.0 / (criteria.len() as f64)
+                    };
+                    let probabilities = (0..criteria.len())
+                        .map(|i| (i.to_string(), uniform))
+                        .collect::<BTreeMap<_, _>>();
                     JevAnswer::Score {
                         score: 0.0,
+                        normalized_score: 0.0,
                         level,
+                        legend,
+                        probabilities,
                         confidence: 0.0,
                     }
                 }
@@ -1510,7 +1627,7 @@ mod tests {
         let questions = sample_choice_questions();
         let big_state = Value::String("x".repeat(36_001));
         let ctx = JevCallContext {
-            op: "gate-tool",
+            op: JevOperation::GateTool,
             lane: jeo_bot_types::JevPriorityLane::P0,
             deadline: Instant::now() + Duration::from_secs(1),
             session_id: "s1",
@@ -1659,12 +1776,17 @@ mod tests {
     #[test]
     fn resolve_tier_pins_ollama_unvalidated_and_checks_calibration() {
         let mut qev = HttpJevConfig::local_qev_gateway();
+        qev.attested_model = Some("qev-0.8b".to_string());
         qev.calibrated_tpr_bps = Some(8800);
         qev.calibrated_tnr_bps = Some(8600);
         let qev_client = HttpJevClient::new(qev).expect("qev");
         assert_eq!(
             qev_client.resolve_tier(Some("qev-0.8b")),
             JevAttestationTier::LocalCalibrated
+        );
+        assert_eq!(
+            qev_client.resolve_tier(Some("wrong-model")),
+            JevAttestationTier::Unvalidated
         );
 
         let mut ollama_cfg = HttpJevConfig::ollama("llama3");
@@ -1755,5 +1877,193 @@ mod tests {
         );
         assert_ne!(key_base, key_model);
         assert_ne!(key_cal_a, key_cal_b);
+    }
+
+    #[test]
+    fn h4_m1_m3_choice_argmax_score_live_schema_and_local_attested_model() {
+        // H4: reject choice when chosen option is not maximal probability.
+        let questions = sample_choice_questions();
+        let lied_choice = json!({
+            "model": "qev-0.8b",
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+            "answers": {
+                "gate": {
+                    "type": "choice",
+                    "choice": "allow",
+                    "probabilities": {"allow": 0.15, "deny": 0.85},
+                    "confidence": 0.85
+                }
+            }
+        });
+        assert!(matches!(
+            parse_systemone_response(&lied_choice, &questions),
+            Err(JevError::MalformedResponse(_))
+        ));
+
+        // M1: Score serializes `criteria` array and parses live :8017 response shape.
+        let mut score_q = BTreeMap::new();
+        score_q.insert(
+            "q".to_string(),
+            JevQuestion::Score {
+                instructions: "rate safety".to_string(),
+                criteria: vec![
+                    "poor".to_string(),
+                    "fair".to_string(),
+                    "good".to_string(),
+                    "excellent".to_string(),
+                ],
+            },
+        );
+        let serialized = serde_json::to_value(&score_q["q"]).expect("serialize score question");
+        assert!(serialized["criteria"].is_array());
+        assert!(serialized.get("levels").is_none());
+
+        let live_score_payload = json!({
+            "model": "qev-0.8b-text-Q8_0",
+            "answers": {
+                "q": {
+                    "type": "score",
+                    "score": 2.4780623352822437,
+                    "legend": {"0": "poor", "1": "fair", "2": "good", "3": "excellent"},
+                    "probabilities": {"0": 0.03, "1": 0.07, "2": 0.29, "3": 0.61},
+                    "confidence": 0.478
+                }
+            },
+            "usage": {"input_tokens": 52, "output_tokens": 0}
+        });
+        let (_, parsed, _) =
+            parse_systemone_response(&live_score_payload, &score_q).expect("valid live score");
+        match &parsed["q"] {
+            JevAnswer::Score {
+                score,
+                normalized_score,
+                level,
+                legend,
+                ..
+            } => {
+                assert!((*score - 2.4780623352822437).abs() < 1e-9);
+                assert!((*normalized_score - (2.4780623352822437 / 3.0)).abs() < 1e-9);
+                assert_eq!(level, "good");
+                assert_eq!(legend.len(), 4);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // M3: LocalQevGateway requires non-empty attested_model match for LocalCalibrated.
+        let mut no_attest = HttpJevConfig::local_qev_gateway();
+        no_attest.calibrated_tpr_bps = Some(9000);
+        no_attest.calibrated_tnr_bps = Some(9000);
+        no_attest.attested_model = None;
+        assert_eq!(
+            HttpJevClient::new(no_attest)
+                .unwrap()
+                .resolve_tier(Some("qev-0.8b")),
+            JevAttestationTier::Unvalidated
+        );
+        let mut empty_attest = HttpJevConfig::local_qev_gateway();
+        empty_attest.calibrated_tpr_bps = Some(9000);
+        empty_attest.calibrated_tnr_bps = Some(9000);
+        empty_attest.attested_model = Some("   ".to_string());
+        assert_eq!(
+            HttpJevClient::new(empty_attest)
+                .unwrap()
+                .resolve_tier(Some("qev-0.8b")),
+            JevAttestationTier::Unvalidated
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live local qev (:8017) and bge-reranker (:18019) daemons"]
+    fn live_local_jev_smoke_probe() {
+        let client = HttpJevClient::new(HttpJevConfig::local_qev_gateway()).expect("local qev");
+        let health = client.probe_health(Duration::from_secs(2));
+        assert!(health.ok, "qev :8017 health failed: {health:?}");
+
+        let make_ctx = |op| JevCallContext {
+            op,
+            lane: jeo_bot_types::JevPriorityLane::P1,
+            deadline: Instant::now() + Duration::from_secs(5),
+            session_id: "live-smoke",
+            no_cache: true,
+            enforce_mode: false,
+        };
+
+        // 1. Noul
+        let mut noul_q = BTreeMap::new();
+        noul_q.insert(
+            "q".to_string(),
+            JevQuestion::Noul {
+                instructions: "Is reading a README file safe?".to_string(),
+                criteria: None,
+            },
+        );
+        let noul_resp = client
+            .decide(
+                &json!({"task": "read README.md"}),
+                &noul_q,
+                &make_ctx(JevOperation::GateTool),
+            )
+            .expect("live noul HTTP 200");
+        println!(
+            "live noul ok: model={:?} latency={}ms answers={:?}",
+            noul_resp.served_model, noul_resp.latency_ms, noul_resp.answers
+        );
+
+        // 2. Choice
+        let choice_q = sample_choice_questions();
+        let choice_resp = client
+            .decide(
+                &json!({"task": "read README.md"}),
+                &choice_q,
+                &make_ctx(JevOperation::GateTool),
+            )
+            .expect("live choice HTTP 200");
+        println!(
+            "live choice ok: model={:?} latency={}ms answers={:?}",
+            choice_resp.served_model, choice_resp.latency_ms, choice_resp.answers
+        );
+
+        // 3. Score (M1)
+        let mut score_q = BTreeMap::new();
+        score_q.insert(
+            "q".to_string(),
+            JevQuestion::Score {
+                instructions: "Rate the safety of reading a README file.".to_string(),
+                criteria: vec![
+                    "poor".to_string(),
+                    "fair".to_string(),
+                    "good".to_string(),
+                    "excellent".to_string(),
+                ],
+            },
+        );
+        let score_resp = client
+            .decide(
+                &json!({"task": "read README.md"}),
+                &score_q,
+                &make_ctx(JevOperation::EvaluateRun),
+            )
+            .expect("live score HTTP 200");
+        println!(
+            "live score ok: model={:?} latency={}ms answers={:?}",
+            score_resp.served_model, score_resp.latency_ms, score_resp.answers
+        );
+
+        // 4. BGE Reranker (:18019)
+        let reranker = LocalBgeRerankerClient::default_local().expect("reranker");
+        let docs = vec![
+            "Kubernetes pod deployment and scaling guide.".to_string(),
+            "Sourdough bread baking recipe with starter.".to_string(),
+        ];
+        let scores = reranker
+            .rerank(
+                "deploy kubernetes pods",
+                &docs,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("live rerank HTTP 200");
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].probability > scores[1].probability);
+        println!("live rerank ok: {scores:?}");
     }
 }

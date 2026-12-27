@@ -394,6 +394,8 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         && validate_jev_backend_url(JevBackendKind::Api, "http://169.254.169.254").is_err()
         && enforce_jev_tier_for_op("review", JevAttestationTier::LocalCalibrated, true, false)
             == JevGateVerdict::ProposalOnly
+        && enforce_jev_tier_for_op("review-action", JevAttestationTier::Validated, true, false)
+            == JevGateVerdict::NeedsConfirm
         && enforce_jev_tier_for_op("gate-tool", JevAttestationTier::Validated, true, true)
             == JevGateVerdict::NeedsConfirm
         && compute_jev_receipt_v2(

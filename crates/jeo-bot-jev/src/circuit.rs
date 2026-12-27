@@ -138,13 +138,21 @@ impl CircuitBreaker {
         }
     }
 
-    /// HTTP 400 / pre-I/O state-too-large errors are caller-budget issues, never backend outages:
-    /// they must not increment `consecutive_failures` or trip the breaker.
-    pub fn record_state_too_large(&self) {
+    /// Caller/validation errors (HTTP 400, state-too-large, choice cap, invalid config,
+    /// SSRF rejection, or tiny caller-supplied deadline) are never backend outages:
+    /// release any claimed half-open probe without incrementing `consecutive_failures`
+    /// or tripping the breaker.
+    pub fn record_non_tripping_error(&self) {
         let mut state = lock_unpoison(&self.state);
         if state.half_open_in_flight {
             state.half_open_in_flight = false;
         }
+    }
+
+    /// HTTP 400 / pre-I/O state-too-large errors are caller-budget issues, never backend outages:
+    /// they must not increment `consecutive_failures` or trip the breaker.
+    pub fn record_state_too_large(&self) {
+        self.record_non_tripping_error();
     }
 
     pub fn snapshot_at(&self, now: Instant) -> (CircuitState, u32, usize) {

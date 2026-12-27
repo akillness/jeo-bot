@@ -77,6 +77,70 @@ pub enum JevPriorityLane {
     P2 = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JevOperation {
+    Review,
+    GateTool,
+    DecideAction,
+    Moderate,
+    RouteSkills,
+    RouteModel,
+    Rerank,
+    PruneContext,
+    EvaluateRun,
+    ManageMemory,
+    CalibrateJudge,
+}
+
+impl JevOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::GateTool => "gate-tool",
+            Self::DecideAction => "decide-action",
+            Self::Moderate => "moderate",
+            Self::RouteSkills => "route-skills",
+            Self::RouteModel => "route-model",
+            Self::Rerank => "rerank",
+            Self::PruneContext => "prune-context",
+            Self::EvaluateRun => "evaluate-run",
+            Self::ManageMemory => "manage-memory",
+            Self::CalibrateJudge => "calibrate-judge",
+        }
+    }
+
+    pub const fn is_security_gated(self) -> bool {
+        matches!(
+            self,
+            Self::Review | Self::GateTool | Self::DecideAction | Self::Moderate
+        )
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "review" => Some(Self::Review),
+            "gate-tool" => Some(Self::GateTool),
+            "decide-action" => Some(Self::DecideAction),
+            "moderate" => Some(Self::Moderate),
+            "route-skills" => Some(Self::RouteSkills),
+            "route-model" => Some(Self::RouteModel),
+            "rerank" => Some(Self::Rerank),
+            "prune-context" => Some(Self::PruneContext),
+            "evaluate-run" => Some(Self::EvaluateRun),
+            "manage-memory" => Some(Self::ManageMemory),
+            "calibrate-judge" => Some(Self::CalibrateJudge),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for JevOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum JevQuestion {
@@ -91,7 +155,7 @@ pub enum JevQuestion {
     },
     Score {
         instructions: String,
-        levels: Vec<(String, String)>,
+        criteria: Vec<String>,
     },
 }
 
@@ -117,7 +181,13 @@ pub enum JevAnswer {
     },
     Score {
         score: f64,
+        #[serde(default)]
+        normalized_score: f64,
         level: String,
+        #[serde(default)]
+        legend: BTreeMap<String, String>,
+        #[serde(default)]
+        probabilities: BTreeMap<String, f64>,
         confidence: f64,
     },
 }
@@ -158,7 +228,7 @@ impl fmt::Display for JevGateVerdict {
 
 #[derive(Debug, Clone, Copy)]
 pub struct JevCallContext<'a> {
-    pub op: &'a str,
+    pub op: JevOperation,
     pub lane: JevPriorityLane,
     pub deadline: Instant,
     pub session_id: &'a str,

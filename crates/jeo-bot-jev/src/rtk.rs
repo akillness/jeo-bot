@@ -165,6 +165,11 @@ fn combine_streams(stdout: &str, stderr: &str) -> String {
 fn is_error_anchor(line: &str) -> bool {
     const ANCHORS: &[&str] = &[
         "error[",
+        "error:",
+        "Error:",
+        "ERROR:",
+        "fatal:",
+        "FATAL:",
         "warning[",
         "--> ",
         "panicked at",
@@ -295,33 +300,66 @@ fn fold_cr_overwrites(line: &str) -> &str {
 }
 
 fn strip_ansi_sequences(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
             continue;
         }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for seq_ch in chars.by_ref() {
-                    if ('@'..='~').contains(&seq_ch) {
+        match bytes.get(i + 1).copied() {
+            Some(b'[') => {
+                // Only strip a CSI sequence when cleanly terminated within 64 bytes.
+                let limit = (i + 2 + 64).min(bytes.len());
+                let mut j = i + 2;
+                while j < limit && (0x20..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < limit && (0x40..=0x7E).contains(&bytes[j]) {
+                    i = j + 1;
+                    continue;
+                }
+                out.push('\x1b');
+                i += 1;
+            }
+            Some(b']') => {
+                // Only strip an OSC sequence when terminated by BEL (\x07) or ST (\x1b\\)
+                // on the same line within 256 bytes; never swallow subsequent payload.
+                let limit = (i + 2 + 256).min(bytes.len());
+                let mut j = i + 2;
+                let mut consumed_end = None;
+                while j < limit {
+                    let b = bytes[j];
+                    if b == b'\n' || b == b'\r' {
                         break;
                     }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                let mut prev = '\0';
-                for seq_ch in chars.by_ref() {
-                    if seq_ch == '\x07' || (prev == '\x1b' && seq_ch == '\\') {
+                    if b == 0x07 {
+                        consumed_end = Some(j + 1);
                         break;
                     }
-                    prev = seq_ch;
+                    if b == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        consumed_end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
                 }
+                if let Some(end) = consumed_end {
+                    i = end;
+                    continue;
+                }
+                out.push('\x1b');
+                i += 1;
             }
-            _ => {}
+            _ => {
+                out.push('\x1b');
+                i += 1;
+            }
         }
     }
     out
@@ -508,5 +546,48 @@ mod tests {
         assert_eq!(out_nw.text, unshrinkable);
         assert_eq!(out_nw.omitted_bytes, 0);
         assert_eq!(out_nw.recall_sha256, None);
+    }
+
+    #[test]
+    fn m9_preserves_generic_error_fatal_lines_and_unterminated_osc_in_lossless() {
+        let comp = compressor();
+        let mut lines = Vec::new();
+        for i in 0..160 {
+            lines.push(format!("step-{i} building object file {i}.o ok"));
+        }
+        lines[70] = "main.c:10:5: error: undeclared identifier".to_string();
+        lines[100] = "Error: Cannot find module './missing'".to_string();
+        lines[130] = "fatal: not a git repository".to_string();
+
+        let out = comp.compress(&RawCommandOutput {
+            command: "build".into(),
+            args: vec![],
+            stdout: lines.join("\n"),
+            stderr: String::new(),
+            exit_code: Some(1),
+            timed_out: false,
+            raw: false,
+        });
+        assert!(out.text.contains("main.c:10:5: error:"));
+        assert!(out.text.contains("Error: Cannot find module './missing'"));
+        assert!(out.text.contains("fatal: not a git repository"));
+        assert!(out.compressed_bytes < out.original_bytes);
+
+        let lossless =
+            OutputCompressor::new(CompressionMode::LosslessOnly).with_env_overrides(None, None);
+        let unterminated = format!(
+            "\x1b]0;window-title-without-bel\nimportant payload kept intact {}",
+            "x".repeat(600)
+        );
+        let lout = lossless.compress(&RawCommandOutput {
+            command: "cat".into(),
+            args: vec![],
+            stdout: unterminated,
+            stderr: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+            raw: false,
+        });
+        assert!(lout.text.contains("important payload kept intact"));
     }
 }

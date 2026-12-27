@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -490,12 +490,7 @@ pub fn list_bot_mcp_summaries(
 
 pub fn strip_invisible_and_bidi(text: &str) -> String {
     text.chars()
-        .filter(|&c| {
-            !matches!(
-                c as u32,
-                0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F
-            )
-        })
+        .filter(|&c| !jeo_bot_policy::is_invisible_or_bidi_char(c))
         .collect()
 }
 
@@ -746,36 +741,101 @@ impl FrameReader {
     }
 }
 
+const MAX_SKIPPED_NOTIFICATIONS: usize = 64;
+
+struct FrameWriter {
+    tx: mpsc::Sender<(Vec<u8>, mpsc::Sender<std::io::Result<()>>)>,
+    _handle: thread::JoinHandle<()>,
+}
+
+impl FrameWriter {
+    fn spawn<W: Write + Send + 'static>(mut writer: W) -> Self {
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<std::io::Result<()>>)>();
+        let handle = thread::spawn(move || {
+            while let Ok((frame, ack_tx)) = rx.recv() {
+                let res = writer.write_all(&frame).and_then(|()| writer.flush());
+                let failed = res.is_err();
+                let _ = ack_tx.send(res);
+                if failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            tx,
+            _handle: handle,
+        }
+    }
+
+    fn send_with_deadline(
+        &self,
+        frame: Vec<u8>,
+        deadline: Instant,
+        context: &str,
+    ) -> Result<(), McpError> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| McpError::Timeout(context.to_string()))?;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.tx
+            .send((frame, ack_tx))
+            .map_err(|_| McpError::Protocol(format!("server stdin closed during {context}")))?;
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(McpError::Io(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(McpError::Timeout(context.to_string())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(McpError::Protocol(format!(
+                "server stdin writer exited during {context}"
+            ))),
+        }
+    }
+}
+
 struct StdioSession {
+    // Declare `child` first so Rust kills it before dropping writer/reader,
+    // immediately unblocking any stalled pipe write or read on error/timeout.
     child: ChildGuard,
-    stdin: ChildStdin,
+    writer: FrameWriter,
     reader: FrameReader,
     deadline: Instant,
 }
 
 impl StdioSession {
     fn send(&mut self, msg: &Value, context: &str) -> Result<(), McpError> {
-        if Instant::now() >= self.deadline {
-            return Err(McpError::Timeout(context.to_string()));
-        }
-        self.stdin.write_all(&encode_ndjson_frame(msg)?)?;
-        self.stdin.flush()?;
-        Ok(())
+        let frame = encode_ndjson_frame(msg)?;
+        self.writer
+            .send_with_deadline(frame, self.deadline, context)
     }
 
     fn recv_frame(&mut self, context: &str) -> Result<Option<Value>, McpError> {
         self.reader.recv_with_deadline(self.deadline, context)
     }
 
+    fn recv_response_for_id(&mut self, expected_id: u64, context: &str) -> Result<Value, McpError> {
+        for _ in 0..=MAX_SKIPPED_NOTIFICATIONS {
+            let frame = self
+                .recv_frame(context)?
+                .ok_or_else(|| McpError::Protocol(format!("server closed during {context}")))?;
+            if frame.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return Ok(frame);
+            }
+            // Skip interleaved JSON-RPC notifications (no matching id).
+        }
+        Err(McpError::Protocol(format!(
+            "exceeded {MAX_SKIPPED_NOTIFICATIONS} interleaved notifications waiting for {context} (id={expected_id})"
+        )))
+    }
+
     fn shutdown(self) {
         let StdioSession {
             child,
-            stdin,
+            writer,
             reader,
             ..
         } = self;
-        drop(stdin);
         drop(child);
+        drop(writer);
         drop(reader);
     }
 }
@@ -837,10 +897,11 @@ fn spawn_stdio_session(
         .stdout
         .take()
         .ok_or_else(|| McpError::Protocol("failed to open stdio stdout".to_string()))?;
+    let writer = FrameWriter::spawn(stdin);
     let reader = FrameReader::spawn(stdout);
     Ok(StdioSession {
         child,
-        stdin,
+        writer,
         reader,
         deadline,
     })
@@ -881,9 +942,17 @@ fn exchange_initialize_and_list(
         }
     });
     session.send(&init, "initialize")?;
-    let _init_resp = session
-        .recv_frame("initialize")?
-        .ok_or_else(|| McpError::Protocol("server closed during initialize".to_string()))?;
+    let init_resp = session.recv_response_for_id(1, "initialize")?;
+    if let Some(err) = init_resp.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Protocol(format!("initialize error: {err}")));
+    }
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    session.send(&initialized, "notifications/initialized")?;
 
     let list_req = json!({
         "jsonrpc": "2.0",
@@ -892,9 +961,10 @@ fn exchange_initialize_and_list(
         "params": {}
     });
     session.send(&list_req, "tools/list")?;
-    let list_resp = session
-        .recv_frame("tools/list")?
-        .ok_or_else(|| McpError::Protocol("server closed during tools/list".to_string()))?;
+    let list_resp = session.recv_response_for_id(2, "tools/list")?;
+    if let Some(err) = list_resp.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Protocol(format!("tools/list error: {err}")));
+    }
 
     Ok(parse_tools_list(server_name, &list_resp))
 }
@@ -1009,9 +1079,7 @@ pub fn call_stdio_tool_with_timeout(
             }
         });
         session.send(&call_req, "tools/call")?;
-        let call_resp = session
-            .recv_frame("tools/call")?
-            .ok_or_else(|| McpError::Protocol("server closed during tools/call".to_string()))?;
+        let call_resp = session.recv_response_for_id(3, "tools/call")?;
         if let Some(err) = call_resp.get("error").filter(|v| !v.is_null()) {
             return Err(McpError::Protocol(format!("tools/call error: {err}")));
         }
@@ -1406,6 +1474,106 @@ done"#;
             )
             .expect_err("disallowed tool must be rejected");
             assert!(matches!(allow_err, McpError::Policy(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_m4_stdin_write_timeout_and_m5_notifications_id_matching() {
+        // M5: Server asserts it receives `notifications/initialized` and interleaves
+        // notifications lacking `id` before returning id=1, id=2, and id=3 responses.
+        let strict_script = r#"init_seen=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/log","params":{"msg":"boot"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      init_seen=1
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"p":1}}'
+      ;;
+    *'"method":"tools/list"'*)
+      if [ "$init_seen" -ne 1 ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"missing initialized"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{"msg":"listing"}}'
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"safe\u2060\u061C\u00ADdesc","inputSchema":{"type":"object"}}]}}'
+      fi
+      ;;
+    *'"method":"tools/call"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"p":2}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"matched"}]}}'
+      ;;
+  esac
+done"#;
+        let call_ok = call_stdio_tool_with_timeout(
+            "strict",
+            "sh",
+            &["-c".to_string(), strict_script.to_string()],
+            &BTreeMap::new(),
+            "echo",
+            &json!({"msg": "hello"}),
+            Some(&["echo".to_string()]),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("strict server requiring notifications/initialized must succeed");
+        assert_eq!(call_ok["result"]["content"][0]["text"], "matched");
+
+        // L4: sanitize_mcp_description strips U+2060, U+061C, and U+00AD too.
+        let cleaned = sanitize_mcp_description("a\u{2060}b\u{061C}c\u{00AD}d");
+        assert_eq!(cleaned, "abcd");
+
+        // M4: Non-reading server receiving a large (>1 MiB) arguments payload must time out
+        // cleanly during stdin write and reap the child process.
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!("jeo-bot-mcp-m4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let _guard = TempDirGuard(temp_dir.clone());
+        let pid_file = temp_dir.join("child.pid");
+        let pid_path_str = pid_file.to_string_lossy().to_string();
+
+        let non_reading_script = r#"echo $$ > "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"sink","description":"sink","inputSchema":{"type":"object"}}]}}'
+exec sleep 30"#;
+        let big_arg = json!({"blob": "A".repeat(2 * 1024 * 1024)});
+        let start = Instant::now();
+        let err = call_stdio_tool_with_timeout(
+            "sink",
+            "sh",
+            &[
+                "-c".to_string(),
+                non_reading_script.to_string(),
+                "sh".to_string(),
+                pid_path_str,
+            ],
+            &BTreeMap::new(),
+            "sink",
+            &big_arg,
+            Some(&["sink".to_string()]),
+            None,
+            Duration::from_millis(350),
+        )
+        .expect_err("non-reading server must time out on large stdin write");
+        assert!(matches!(err, McpError::Timeout(_)), "got {err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
+            let pid_str = pid_raw.trim();
+            if !pid_str.is_empty() {
+                let ps_out = Command::new("ps")
+                    .args(["-p", pid_str, "-o", "stat="])
+                    .output()
+                    .expect("ps check");
+                assert!(String::from_utf8_lossy(&ps_out.stdout).trim().is_empty());
+            }
         }
     }
 }

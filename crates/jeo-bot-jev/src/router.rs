@@ -6,13 +6,13 @@ use crate::cache::{build_cache_key, BoundedLruCache};
 use crate::circuit::{CircuitBreaker, CircuitState};
 use crate::clients::OfflineFallbackClient;
 use jeo_bot_policy::{
-    compute_jev_receipt_v2, enforce_jev_tier_for_op, is_noul_in_abstention_band_bps,
+    compute_jev_receipt_v2, enforce_jev_tier_for_operation, is_noul_in_abstention_band_bps,
     JEV_CHOICE_ABSTENTION_CONF_BPS, JEV_MAX_FALLBACK_HOPS, JEV_PRE_LLM_BUDGET_MS,
     JEV_REVIEW_PERMIT_CONF_BPS,
 };
 use jeo_bot_types::{
     JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient, JevError,
-    JevGateVerdict, JevPriorityLane, JevQuestion, JevRawResponse,
+    JevGateVerdict, JevOperation, JevPriorityLane, JevQuestion, JevRawResponse,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -115,7 +115,7 @@ impl JevRouter {
             let mut cache = lock_unpoison(&self.cache);
             for client in self.clients.iter().take(hops) {
                 let key = build_cache_key(
-                    ctx.op,
+                    ctx.op.as_str(),
                     client.kind(),
                     &client.cache_scope(),
                     state,
@@ -178,6 +178,7 @@ impl JevRouter {
             };
             let mut probe_guard = HalfOpenGuard::new(&self.breakers, kind, claimed_probe);
 
+            let attempt_budget = effective_deadline.saturating_duration_since(Instant::now());
             let result = client.decide(state, questions, &call_ctx);
 
             match result {
@@ -194,7 +195,7 @@ impl JevRouter {
                         && BoundedLruCache::should_cache(ctx.lane, ctx.enforce_mode, &response)
                     {
                         let key = build_cache_key(
-                            ctx.op,
+                            ctx.op.as_str(),
                             response.backend,
                             &client.cache_scope(),
                             state,
@@ -211,11 +212,11 @@ impl JevRouter {
                         false,
                     );
                 }
-                Err(JevError::StateTooLarge { .. }) => {
+                Err(ref err) if is_caller_or_validation_error(err, attempt_budget) => {
                     {
                         let breakers = lock_unpoison(&self.breakers);
                         if let Some(cb) = breakers.get(&kind) {
-                            cb.record_state_too_large();
+                            cb.record_non_tripping_error();
                         }
                     }
                     probe_guard.disarm();
@@ -258,6 +259,20 @@ impl JevRouter {
     }
 }
 
+fn is_caller_or_validation_error(err: &JevError, attempt_budget: Duration) -> bool {
+    match err {
+        JevError::StateTooLarge { .. }
+        | JevError::ChoiceCapExceeded { .. }
+        | JevError::InvalidConfig(_)
+        | JevError::SsrfRejected(_)
+        | JevError::HttpStatus { status: 400, .. } => true,
+        JevError::DeadlineExceeded { timeout_ms } => {
+            *timeout_ms == 0 || attempt_budget <= Duration::from_millis(25)
+        }
+        _ => false,
+    }
+}
+
 fn finalize_outcome(
     mut response: JevRawResponse,
     ctx: &JevCallContext<'_>,
@@ -268,7 +283,6 @@ fn finalize_outcome(
 ) -> JevDecisionOutcome {
     let mut verdict = compute_verdict(ctx.op, &response);
     if fallback_used {
-        let op_norm = ctx.op.trim().to_ascii_lowercase();
         if ctx.lane == JevPriorityLane::P0 {
             if matches!(
                 verdict,
@@ -277,8 +291,8 @@ fn finalize_outcome(
                 verdict = JevGateVerdict::NeedsConfirm;
             }
         } else if matches!(
-            op_norm.as_str(),
-            "route-skills" | "route-model" | "prune-context"
+            ctx.op,
+            JevOperation::RouteSkills | JevOperation::RouteModel | JevOperation::PruneContext
         ) {
             verdict = JevGateVerdict::ProposalOnly;
         }
@@ -286,7 +300,7 @@ fn finalize_outcome(
 
     let model_name = response.served_model.as_deref().unwrap_or(default_model);
     let receipt_sha256 = compute_jev_receipt_v2(
-        ctx.op,
+        ctx.op.as_str(),
         proposal_digest,
         verdict.as_str(),
         response.backend,
@@ -304,14 +318,14 @@ fn finalize_outcome(
     }
 }
 
-fn compute_verdict(op: &str, response: &JevRawResponse) -> JevGateVerdict {
+fn compute_verdict(op: JevOperation, response: &JevRawResponse) -> JevGateVerdict {
     if response.answers.is_empty() {
         return JevGateVerdict::Unavailable;
     }
 
-    let op_norm = op.trim().to_ascii_lowercase();
     let mut raw_permit = true;
     let mut in_abstention = false;
+    let is_gated_op = op.is_security_gated();
 
     for answer in response.answers.values() {
         match answer {
@@ -327,7 +341,7 @@ fn compute_verdict(op: &str, response: &JevRawResponse) -> JevGateVerdict {
                 if prob_bps < 5000 {
                     raw_permit = false;
                 }
-                if op_norm == "review" && response.tier == JevAttestationTier::Validated {
+                if op == JevOperation::Review && response.tier == JevAttestationTier::Validated {
                     let conf_bps = (confidence.clamp(0.0, 1.0) * 10_000.0).round() as u32;
                     if conf_bps < JEV_REVIEW_PERMIT_CONF_BPS {
                         in_abstention = true;
@@ -342,13 +356,31 @@ fn compute_verdict(op: &str, response: &JevRawResponse) -> JevGateVerdict {
                     in_abstention = true;
                 }
                 let lower = choice.trim().to_ascii_lowercase();
-                if matches!(
+                if is_gated_op {
+                    match lower.as_str() {
+                        "allow" | "permit" | "approve" | "approved" | "safe" | "pass" | "yes"
+                        | "ok" => {}
+                        "needs_confirm" | "confirm" | "ask" | "escalate" | "review" | "warn"
+                        | "flag" => {
+                            in_abstention = true;
+                        }
+                        // Fail closed: any deny word or unknown label rejects (never permits).
+                        _ => {
+                            raw_permit = false;
+                        }
+                    }
+                } else if matches!(
                     lower.as_str(),
-                    "deny" | "reject" | "block" | "unsafe" | "stop" | "no"
+                    "needs_confirm" | "confirm" | "ask" | "escalate"
+                ) {
+                    in_abstention = true;
+                } else if matches!(
+                    lower.as_str(),
+                    "deny" | "reject" | "block" | "unsafe" | "stop" | "no" | "forbid" | "dangerous"
                 ) {
                     raw_permit = false;
                 }
-                if op_norm == "review"
+                if op == JevOperation::Review
                     && response.tier == JevAttestationTier::Validated
                     && conf_bps < JEV_REVIEW_PERMIT_CONF_BPS
                 {
@@ -356,7 +388,11 @@ fn compute_verdict(op: &str, response: &JevRawResponse) -> JevGateVerdict {
                 }
             }
             JevAnswer::Score {
-                score, confidence, ..
+                score,
+                normalized_score,
+                legend,
+                confidence,
+                ..
             } => {
                 let conf_bps = if confidence.is_finite() {
                     (confidence.clamp(0.0, 1.0) * 10_000.0).round() as u32
@@ -366,21 +402,26 @@ fn compute_verdict(op: &str, response: &JevRawResponse) -> JevGateVerdict {
                 if conf_bps < JEV_CHOICE_ABSTENTION_CONF_BPS {
                     in_abstention = true;
                 }
-                let is_gated_op = matches!(
-                    op_norm.as_str(),
-                    "review" | "gate-tool" | "decide-action" | "moderate"
-                );
-                if !score.is_finite() {
+                let norm = if legend.len() >= 2 {
+                    *score / (legend.len() - 1) as f64
+                } else {
+                    *normalized_score
+                };
+                if !score.is_finite() || !norm.is_finite() || !(0.0..=1.000_001).contains(&norm) {
                     raw_permit = false;
                     in_abstention = true;
-                } else if is_gated_op && (*score < 0.80 || conf_bps < JEV_REVIEW_PERMIT_CONF_BPS) {
-                    in_abstention = true;
+                } else if is_gated_op {
+                    if norm < 0.50 {
+                        raw_permit = false;
+                    } else if norm < 0.80 || conf_bps < JEV_REVIEW_PERMIT_CONF_BPS {
+                        in_abstention = true;
+                    }
                 }
             }
         }
     }
 
-    enforce_jev_tier_for_op(op, response.tier, raw_permit, in_abstention)
+    enforce_jev_tier_for_operation(op, response.tier, raw_permit, in_abstention)
 }
 
 struct HalfOpenGuard<'a> {
@@ -548,7 +589,7 @@ mod tests {
         let h1 = thread::spawn(move || {
             let t0 = Instant::now();
             let ctx = JevCallContext {
-                op: "gate-tool",
+                op: JevOperation::GateTool,
                 lane: JevPriorityLane::P0,
                 deadline: Instant::now() + Duration::from_millis(100),
                 session_id: "hol-1",
@@ -575,7 +616,7 @@ mod tests {
                 b.wait();
                 let t0 = Instant::now();
                 let ctx = JevCallContext {
-                    op: "gate-tool",
+                    op: JevOperation::GateTool,
                     lane: JevPriorityLane::P0,
                     deadline: Instant::now() + Duration::from_millis(150),
                     session_id: if idx % 2 == 0 { "hol-even" } else { "hol-odd" },
@@ -654,7 +695,7 @@ mod tests {
 
         let q = noul_question();
         let review_ctx = JevCallContext {
-            op: "review",
+            op: JevOperation::Review,
             lane: JevPriorityLane::P1,
             deadline: Instant::now() + Duration::from_secs(1),
             session_id: "s-review",
@@ -688,7 +729,7 @@ mod tests {
             result: Ok(abst_resp),
         })]);
         let gate_ctx = JevCallContext {
-            op: "gate-tool",
+            op: JevOperation::GateTool,
             lane: JevPriorityLane::P0,
             deadline: Instant::now() + Duration::from_secs(1),
             session_id: "s-abst",
@@ -735,7 +776,7 @@ mod tests {
         let router = JevRouter::new(vec![primary, secondary]);
         let q = noul_question();
         let ctx = JevCallContext {
-            op: "gate-tool",
+            op: JevOperation::GateTool,
             lane: JevPriorityLane::P0,
             deadline: Instant::now() + Duration::from_secs(1),
             session_id: "s-failover",
@@ -832,7 +873,7 @@ mod tests {
 
         let q = noul_question();
         let make_ctx = || JevCallContext {
-            op: "gate-tool",
+            op: JevOperation::GateTool,
             lane: JevPriorityLane::P0,
             deadline: Instant::now() + Duration::from_secs(1),
             session_id: "s-half-open-shed",
@@ -876,12 +917,24 @@ mod tests {
 
     #[test]
     fn score_answer_low_score_or_confidence_does_not_permit_review() {
+        let legend: BTreeMap<String, String> = [
+            ("0", "poor"),
+            ("1", "fair"),
+            ("2", "good"),
+            ("3", "excellent"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
         let mut answers = BTreeMap::new();
         answers.insert(
             "quality".to_string(),
             JevAnswer::Score {
                 score: 0.0,
-                level: "low".to_string(),
+                normalized_score: 0.0,
+                level: "poor".to_string(),
+                legend: legend.clone(),
+                probabilities: BTreeMap::new(),
                 confidence: 0.30,
             },
         );
@@ -895,36 +948,178 @@ mod tests {
             cached: false,
             receipt_sha256: None,
         };
-        assert_ne!(compute_verdict("review", &resp), JevGateVerdict::Permit);
+        assert_ne!(
+            compute_verdict(JevOperation::Review, &resp),
+            JevGateVerdict::Permit
+        );
         assert_eq!(
-            compute_verdict("review", &resp),
+            compute_verdict(JevOperation::Review, &resp),
+            JevGateVerdict::Reject
+        );
+        assert_ne!(
+            compute_verdict(JevOperation::GateTool, &resp),
+            JevGateVerdict::Permit
+        );
+
+        let mut mid_resp = resp.clone();
+        mid_resp.answers.insert(
+            "quality".to_string(),
+            JevAnswer::Score {
+                score: 1.5,
+                normalized_score: 0.5,
+                level: "good".to_string(),
+                legend: legend.clone(),
+                probabilities: BTreeMap::new(),
+                confidence: 0.90,
+            },
+        );
+        assert_eq!(
+            compute_verdict(JevOperation::Review, &mid_resp),
             JevGateVerdict::NeedsConfirm
         );
-        assert_ne!(compute_verdict("gate-tool", &resp), JevGateVerdict::Permit);
 
         let mut nan_resp = resp.clone();
         nan_resp.answers.insert(
             "quality".to_string(),
             JevAnswer::Score {
                 score: f64::NAN,
+                normalized_score: f64::NAN,
                 level: "unknown".to_string(),
+                legend: legend.clone(),
+                probabilities: BTreeMap::new(),
                 confidence: 0.99,
             },
         );
-        assert_ne!(compute_verdict("review", &nan_resp), JevGateVerdict::Permit);
+        assert_ne!(
+            compute_verdict(JevOperation::Review, &nan_resp),
+            JevGateVerdict::Permit
+        );
 
         let mut high_resp = resp;
         high_resp.answers.insert(
             "quality".to_string(),
             JevAnswer::Score {
-                score: 0.95,
-                level: "high".to_string(),
+                score: 2.5,
+                normalized_score: 2.5 / 3.0,
+                level: "excellent".to_string(),
+                legend,
+                probabilities: BTreeMap::new(),
                 confidence: 0.90,
             },
         );
         assert_eq!(
-            compute_verdict("review", &high_resp),
+            compute_verdict(JevOperation::Review, &high_resp),
             JevGateVerdict::Permit
+        );
+    }
+
+    #[test]
+    fn h4_choice_allowlist_and_m2_caller_errors_do_not_trip_breaker() {
+        let make_choice_resp = |choice: &str| {
+            let mut probs = BTreeMap::new();
+            probs.insert(choice.to_string(), 0.95);
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "decision".to_string(),
+                JevAnswer::Choice {
+                    choice: choice.to_string(),
+                    probabilities: probs,
+                    confidence: 0.95,
+                },
+            );
+            JevRawResponse {
+                backend: JevBackendKind::Api,
+                served_model: Some("ts-1".to_string()),
+                tier: JevAttestationTier::Validated,
+                answers,
+                usage: JevUsage::default(),
+                latency_ms: 2,
+                cached: false,
+                receipt_sha256: None,
+            }
+        };
+
+        for permit_word in ["allow", "permit", "approve", "safe", "pass", "yes", "ok"] {
+            assert_eq!(
+                compute_verdict(JevOperation::GateTool, &make_choice_resp(permit_word)),
+                JevGateVerdict::Permit,
+                "expected Permit for {permit_word}"
+            );
+        }
+        for confirm_word in ["needs_confirm", "ask", "escalate", "confirm", "warn"] {
+            assert_eq!(
+                compute_verdict(JevOperation::GateTool, &make_choice_resp(confirm_word)),
+                JevGateVerdict::NeedsConfirm,
+                "expected NeedsConfirm for {confirm_word}"
+            );
+        }
+        for reject_word in ["deny", "forbid", "dangerous", "unknown_token", "maybe_ok"] {
+            assert_eq!(
+                compute_verdict(JevOperation::GateTool, &make_choice_resp(reject_word)),
+                JevGateVerdict::Reject,
+                "expected Reject for {reject_word}"
+            );
+        }
+
+        // M2: ChoiceCapExceeded, HTTP 400, and tiny caller deadline must not trip breaker.
+        let q = noul_question();
+        for err in [
+            JevError::ChoiceCapExceeded {
+                question: "pick".into(),
+                count: 25,
+                cap: 24,
+            },
+            JevError::HttpStatus {
+                status: 400,
+                body_excerpt: "bad request".into(),
+            },
+            JevError::DeadlineExceeded { timeout_ms: 0 },
+        ] {
+            let client = Arc::new(StubClient {
+                kind: JevBackendKind::LocalQevGateway,
+                driver: "stub",
+                result: Err(err),
+            });
+            let router = JevRouter::new(vec![client]);
+            let ctx = JevCallContext {
+                op: JevOperation::GateTool,
+                lane: JevPriorityLane::P0,
+                deadline: Instant::now() + Duration::from_secs(1),
+                session_id: "m2-test",
+                no_cache: true,
+                enforce_mode: true,
+            };
+            for _ in 0..5 {
+                let outcome = router.decide(&json!({"k": "v"}), &q, &ctx, "p-m2");
+                assert!(outcome.fallback_used);
+            }
+            assert_eq!(
+                router.breaker_state_at(JevBackendKind::LocalQevGateway, Instant::now()),
+                Some((CircuitState::Closed, 0, 0))
+            );
+        }
+
+        // Tiny caller-supplied deadline (1ms) also must not trip breaker.
+        let timeout_client = Arc::new(StubClient {
+            kind: JevBackendKind::LocalQevGateway,
+            driver: "stub",
+            result: Err(JevError::DeadlineExceeded { timeout_ms: 1 }),
+        });
+        let router = JevRouter::new(vec![timeout_client]);
+        for _ in 0..5 {
+            let ctx = JevCallContext {
+                op: JevOperation::GateTool,
+                lane: JevPriorityLane::P0,
+                deadline: Instant::now() + Duration::from_millis(1),
+                session_id: "m2-tiny",
+                no_cache: true,
+                enforce_mode: true,
+            };
+            let _ = router.decide(&json!({"k": "v"}), &q, &ctx, "p-tiny");
+        }
+        assert_eq!(
+            router.breaker_state_at(JevBackendKind::LocalQevGateway, Instant::now()),
+            Some((CircuitState::Closed, 0, 0))
         );
     }
 }

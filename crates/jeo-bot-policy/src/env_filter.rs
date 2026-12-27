@@ -419,6 +419,91 @@ fn scrub_card_pan(line: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Returns `true` for invisible formatting, BiDi override/isolate, soft-hyphen,
+/// word-joiner, zero-width, BOM, and Unicode Tag characters.
+pub fn is_invisible_or_bidi_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x061C
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060
+            | 0x2066..=0x2069
+            | 0xFEFF
+            | 0xE0000..=0xE007F
+    )
+}
+
+/// Two-pass single-line redaction for persisted memory rows, tags, and `MEMORY.md`:
+/// pre-join dangling auth/secret header lines (outside PEM blocks), redact,
+/// collapse whitespace, and redact again so multi-line or spaced secrets/PII
+/// (e.g. `password:\nsecret`, `Authorization: Bearer\n<tok>`, `010 1234\n5678`)
+/// are always scrubbed while preserving multi-line PEM block detection on pass 1.
+pub fn redact_and_collapse_single_line(input: &str) -> String {
+    let mut joined_lines: Vec<String> = Vec::new();
+    let mut in_pem = false;
+    let mut pending_join = false;
+
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_pem {
+            joined_lines.push(line.to_string());
+            if is_pem_end(line) {
+                in_pem = false;
+            }
+            pending_join = false;
+            continue;
+        }
+        if is_pem_begin(line) {
+            in_pem = !is_pem_end(line);
+            joined_lines.push(line.to_string());
+            pending_join = false;
+            continue;
+        }
+        let trimmed = line.trim();
+        if pending_join {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(prev) = joined_lines.last_mut() {
+                prev.push(' ');
+                prev.push_str(trimmed);
+            }
+            pending_join = false;
+            continue;
+        }
+        joined_lines.push(line.to_string());
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            let ends_auth_scheme = lower == "bearer"
+                || lower == "basic"
+                || lower.ends_with(" bearer")
+                || lower.ends_with(":bearer")
+                || lower.ends_with("=bearer")
+                || lower.ends_with(" basic")
+                || lower.ends_with(":basic")
+                || lower.ends_with("=basic");
+            let ends_secret_label = lower.ends_with("authorization:")
+                || lower.ends_with("authorization=")
+                || lower.ends_with("password:")
+                || lower.ends_with("password=")
+                || lower.ends_with("secret:")
+                || lower.ends_with("secret=")
+                || lower.ends_with("token:")
+                || lower.ends_with("token=")
+                || lower.ends_with("key:")
+                || lower.ends_with("key=");
+            pending_join = ends_auth_scheme || ends_secret_label;
+        }
+    }
+
+    let prepared = joined_lines.join("\n");
+    let pass1 = redact_secrets_and_pii(&prepared).text;
+    let collapsed = pass1.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact_secrets_and_pii(&collapsed).text
+}
+
 fn scrub_phone(line: &str) -> (String, usize) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -427,11 +512,11 @@ fn scrub_phone(line: &str) -> (String, usize) {
     while i < bytes.len() {
         let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if prev_ok {
-            // Korean mobile: 010-XXXX-XXXX, 010 XXXX XXXX, or 010XXXXXXXX
+            // Korean mobile: 010-XXXX-XXXX, 010[ +]XXXX[ +]XXXX, or 010XXXXXXXX
             if bytes[i..].starts_with(b"010") {
                 if i + 13 <= bytes.len()
-                    && (bytes[i + 3] == b'-' || bytes[i + 3] == b' ')
-                    && bytes[i + 8] == bytes[i + 3]
+                    && bytes[i + 3] == b'-'
+                    && bytes[i + 8] == b'-'
                     && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
                     && bytes[i + 9..i + 13].iter().all(u8::is_ascii_digit)
                     && (i + 13 == bytes.len() || !bytes[i + 13].is_ascii_alphanumeric())
@@ -440,6 +525,29 @@ fn scrub_phone(line: &str) -> (String, usize) {
                     count += 1;
                     i += 13;
                     continue;
+                }
+                if i + 3 < bytes.len() && bytes[i + 3] == b' ' {
+                    let mut p = i + 3;
+                    while p < bytes.len() && bytes[p] == b' ' {
+                        p += 1;
+                    }
+                    if p + 4 <= bytes.len() && bytes[p..p + 4].iter().all(u8::is_ascii_digit) {
+                        let mid_start = p + 4;
+                        let mut q = mid_start;
+                        while q < bytes.len() && bytes[q] == b' ' {
+                            q += 1;
+                        }
+                        if q > mid_start
+                            && q + 4 <= bytes.len()
+                            && bytes[q..q + 4].iter().all(u8::is_ascii_digit)
+                            && (q + 4 == bytes.len() || !bytes[q + 4].is_ascii_alphanumeric())
+                        {
+                            out.push_str("[REDACTED_PHONE]");
+                            count += 1;
+                            i = q + 4;
+                            continue;
+                        }
+                    }
                 }
                 if i + 11 <= bytes.len()
                     && bytes[i + 3..i + 11].iter().all(u8::is_ascii_digit)
@@ -902,10 +1010,11 @@ fn has_secret_assignment(lower: &str) -> bool {
         while let Some(rel) = normalized[cursor..].find(key) {
             let start = cursor + rel;
             let end = start + key.len();
-            let prev_ok = start == 0 || {
-                let prev = normalized.as_bytes()[start - 1];
-                !prev.is_ascii_alphanumeric()
-            };
+            let prev_ok = start == 0
+                || normalized[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
             if !prev_ok {
                 cursor = end;
                 continue;
@@ -936,8 +1045,10 @@ fn has_secret_assignment(lower: &str) -> bool {
             let sep_pos = cursor + rel;
             let lhs = normalized[..sep_pos].trim_end_matches([' ', '\t', '"', '\'']);
             let ident_start = lhs
-                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .map_or(0, |idx| idx + 1);
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
             let ident = &lhs[ident_start..];
             if !ident.is_empty()
                 && !SAFE_GENERIC_KEYS.contains(&ident)
@@ -1044,17 +1155,11 @@ pub fn scan_risk_findings(text: &str) -> Vec<RiskFinding> {
     let mut findings = Vec::new();
     let lower = text.to_ascii_lowercase();
 
-    for line in lower.lines() {
-        if (line.contains("curl ") || line.contains("wget "))
-            && line.contains('|')
-            && (line.contains(" sh") || line.contains(" bash") || line.contains(" zsh"))
-        {
-            findings.push(RiskFinding {
-                kind: "pipe-to-shell".to_string(),
-                detail: "download piped directly into a shell".to_string(),
-            });
-            break;
-        }
+    if crate::skill_lifecycle_fsm::has_remote_shell_exec_pattern(&lower) {
+        findings.push(RiskFinding {
+            kind: "pipe-to-shell".to_string(),
+            detail: "download piped or substituted into a shell".to_string(),
+        });
     }
     if lower.contains("sudo ") {
         findings.push(RiskFinding {
@@ -1070,12 +1175,7 @@ pub fn scan_risk_findings(text: &str) -> Vec<RiskFinding> {
             detail: "curl uploads a local file body".to_string(),
         });
     }
-    if text.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F
-        )
-    }) {
+    if text.chars().any(is_invisible_or_bidi_char) {
         findings.push(RiskFinding {
             kind: "invisible-unicode".to_string(),
             detail: "contains invisible bidirectional or zero-width unicode characters".to_string(),
@@ -1523,5 +1623,68 @@ https://example.com/cb#access_token=xyz
         let email_period = redact_secrets_and_pii("Send to bob@example.com.");
         assert_eq!(email_period.text, "Send to [REDACTED_EMAIL].");
         assert_eq!(email_period.redacted_pii, 1);
+    }
+
+    #[test]
+    fn h1_utf8_boundaries_around_colons_and_equals_never_panic() {
+        let inputs = [
+            "access token 한도: 100",
+            "내 password는 이것=abc",
+            "API token 발급 방법: 예시입니다",
+            "🔥api_key=supersecretvalue123",
+            "내my_secret_token=supersecretvalue123",
+            "中文密钥secret_key:supersecret999",
+            "토큰:값 그리고 키=값",
+            "🎯password: hunter2secret",
+        ];
+        for sample in inputs {
+            let out = redact_secrets_and_pii(sample);
+            let _ = out.text;
+        }
+        assert!(redact_secrets_and_pii("🔥api_key=supersecretvalue123")
+            .text
+            .contains(REDACTED_LINE_MARKER));
+        assert!(redact_secrets_and_pii("🎯password: hunter2secret")
+            .text
+            .contains(REDACTED_LINE_MARKER));
+    }
+
+    #[test]
+    fn h3_two_pass_redaction_and_l4_invisible_chars() {
+        assert!(
+            !redact_and_collapse_single_line("password:\nhunter2secret").contains("hunter2secret")
+        );
+        assert!(
+            !redact_and_collapse_single_line("Authorization: Bearer\nabcdefghijklmnop123456")
+                .contains("abcdefghijklmnop123456")
+        );
+        assert!(!redact_and_collapse_single_line(
+            "Authorization: Bearer\n\nabcdefghijklmnop123456"
+        )
+        .contains("abcdefghijklmnop123456"));
+        assert_eq!(
+            redact_and_collapse_single_line("call 010 1234\n5678"),
+            "call [REDACTED_PHONE]"
+        );
+        assert_eq!(
+            redact_and_collapse_single_line("call 010  1234  5678"),
+            "call [REDACTED_PHONE]"
+        );
+        let pem = "keep\n-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhki\n-----END PRIVATE KEY-----\nafter";
+        let pem_out = redact_and_collapse_single_line(pem);
+        assert!(!pem_out.contains("MIIBVQIBADANBgkqhki"));
+        assert!(pem_out.contains(REDACTED_LINE_MARKER));
+        assert!(pem_out.contains("after"));
+
+        for ch in ['\u{2060}', '\u{061C}', '\u{00AD}'] {
+            let s = format!("clean{ch}text");
+            assert!(
+                scan_risk_findings(&s)
+                    .iter()
+                    .any(|f| f.kind == "invisible-unicode"),
+                "expected invisible-unicode for U+{:04X}",
+                ch as u32
+            );
+        }
     }
 }

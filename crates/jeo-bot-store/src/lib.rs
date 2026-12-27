@@ -4,13 +4,14 @@ use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_transition, check_transition,
     clamp_fallback_hops, clamp_max_hops, clamp_max_turns, clamp_task_title, compute_stop_cutoff,
-    decide_handoff, hex_encode, is_never_read_import_path, is_seq_fenced, is_terminal_state,
-    is_valid_confirm_choice, lint_skill_content, redact_secrets, redact_secrets_and_pii,
-    scan_risk_findings, sha256_hex, should_trip_circuit_breaker, validate_bot_name,
-    validate_bot_slug, validate_channel_id, validate_channel_name, validate_env_var_name,
-    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
-    PolicyGateError, RouterPolicyError, TransitionDecision, MAX_CONCURRENT_TASKS,
-    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
+    decide_handoff, has_binary_magic_bytes, hex_encode, is_never_read_import_path, is_seq_fenced,
+    is_terminal_state, is_valid_confirm_choice, lint_skill_content_with_warnings,
+    redact_and_collapse_single_line, redact_secrets, redact_secrets_and_pii, scan_risk_findings,
+    sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
+    validate_channel_id, validate_channel_name, validate_env_var_name, validate_router_config,
+    validate_workspace_path, ChannelPolicyError, HandoffDecision, PolicyGateError,
+    RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS,
+    MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryEntry,
@@ -567,8 +568,7 @@ impl BotHome {
             .chars()
             .filter(|c| !matches!(c, '\n' | '\r' | ']' | '['))
             .collect();
-        let clean_raw = redact_secrets_and_pii(content).text;
-        let clean = clean_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean = redact_and_collapse_single_line(content);
         let date = Utc::now().format("%Y-%m-%d");
         let line = format!("- [{date} src={clean_source}] {clean}");
         let mut lines: Vec<String> = existing
@@ -819,8 +819,20 @@ impl BotHome {
         extra_dirs: &[PathBuf],
         skills_allow: Option<&[String]>,
     ) -> Result<Vec<SkillDocument>, StoreError> {
+        let (docs, _skipped) =
+            self.list_skill_documents_with_report(slug, extra_dirs, skills_allow)?;
+        Ok(docs)
+    }
+
+    pub fn list_skill_documents_with_report(
+        &self,
+        slug: &str,
+        extra_dirs: &[PathBuf],
+        skills_allow: Option<&[String]>,
+    ) -> Result<(Vec<SkillDocument>, Vec<SkippedSkill>), StoreError> {
         validate_bot_slug(slug)?;
         let mut by_name: BTreeMap<String, SkillDocument> = BTreeMap::new();
+        let mut skipped: Vec<SkippedSkill> = Vec::new();
         let forbidden = self.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
 
@@ -830,15 +842,20 @@ impl BotHome {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("warning: skipping skills dir '{}': {err}", dir.display());
+                    skipped.push(SkippedSkill {
+                        name: dir.display().to_string(),
+                        reason: err.to_string(),
+                    });
                     continue;
                 }
             };
-            let docs = scan_skills_dir_with_priority(
+            let (docs, mut dir_skipped) = scan_skills_dir_with_priority_report(
                 &canonical,
                 true,
                 MAX_EXTERNAL_SKILLS_SCAN,
                 skills_allow,
             );
+            skipped.append(&mut dir_skipped);
             for doc in docs {
                 by_name.entry(doc.name.clone()).or_insert(doc);
             }
@@ -851,18 +868,20 @@ impl BotHome {
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(true);
             if !local_is_symlink {
-                for doc in scan_skills_dir_with_priority(
+                let (docs, mut dir_skipped) = scan_skills_dir_with_priority_report(
                     &local_dir,
                     false,
                     MAX_LOCAL_SKILLS_SCAN,
                     skills_allow,
-                ) {
+                );
+                skipped.append(&mut dir_skipped);
+                for doc in docs {
                     by_name.insert(doc.name.clone(), doc);
                 }
             }
         }
 
-        Ok(by_name.into_values().collect())
+        Ok((by_name.into_values().collect(), skipped))
     }
 
     pub fn list_skill_files(&self, slug: &str) -> Result<Vec<(String, String)>, StoreError> {
@@ -937,35 +956,71 @@ fn text_token_weight(s: &str) -> usize {
         .sum()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedSkill {
+    pub name: String,
+    pub reason: String,
+}
+
+fn record_skipped(skipped: &mut Vec<SkippedSkill>, name: &str, reason: impl Into<String>) {
+    let reason = reason.into();
+    eprintln!("jeo-bot: skipped skill '{name}': {reason}");
+    skipped.push(SkippedSkill {
+        name: name.to_string(),
+        reason,
+    });
+}
+
 fn read_regular_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
-    let pre_meta = fs::symlink_metadata(path).ok()?;
-    if pre_meta.file_type().is_symlink()
-        || !pre_meta.file_type().is_file()
-        || pre_meta.len() > max_bytes
-    {
-        return None;
+    read_regular_bounded_text_checked(path, max_bytes)
+        .ok()
+        .flatten()
+}
+
+fn read_regular_bounded_text_checked(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat failed: {e}")),
+    };
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+        return Err("symlink or non-regular file".to_string());
     }
-    let file = fs::File::open(path).ok()?;
-    let open_meta = file.metadata().ok()?;
-    if !open_meta.file_type().is_file() || open_meta.len() > max_bytes {
-        return None;
+    if pre_meta.len() > max_bytes {
+        return Err(format!("exceeds {max_bytes}-byte cap"));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let open_meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    if !open_meta.file_type().is_file() {
+        return Err("non-regular file after open".to_string());
+    }
+    if open_meta.len() > max_bytes {
+        return Err(format!("exceeds {max_bytes}-byte cap"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if pre_meta.dev() != open_meta.dev() || pre_meta.ino() != open_meta.ino() {
-            return None;
+            return Err("file changed between stat and open (TOCTOU)".to_string());
         }
     }
     use std::io::Read;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .ok()?;
+        .map_err(|e| format!("read failed: {e}"))?;
     if (buf.len() as u64) > max_bytes {
-        return None;
+        return Err(format!("exceeds {max_bytes}-byte cap"));
     }
-    String::from_utf8(buf).ok()
+    if has_binary_magic_bytes(&buf) {
+        return Err("binary-magic: executable binary header detected".to_string());
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| "binary-magic: non-UTF-8 binary payload".to_string())
 }
 
 fn file_regular_size(path: &Path) -> Option<u64> {
@@ -980,35 +1035,39 @@ fn is_safe_skill_entry_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
-fn has_blocked_skill_findings(raw: &str, is_companion_md: bool) -> bool {
-    if !scan_risk_findings(raw).is_empty() {
-        return true;
+/// Hard security block check for existing local/external skills.
+/// Uses origin-aware linting so `keyword-stuffing` and unpinned `npx` warn only
+/// (never dropping valid existing skills), while `ioc-exec`, `invisible-unicode`,
+/// and binary magic remain hard-blocked.
+fn check_skill_security_block(raw: &str, origin: SkillOrigin) -> Option<String> {
+    if let Some(finding) = scan_risk_findings(raw).into_iter().next() {
+        return Some(format!("{}: {}", finding.kind, finding.detail));
     }
-    let has_frontmatter = raw.lines().next().is_some_and(|l| l.trim() == "---");
-    lint_skill_content(raw).into_iter().any(|finding| {
-        if is_companion_md && !has_frontmatter && finding.class == "keyword-stuffing" {
-            // Companion SKILL.md without YAML frontmatter is only measured for size when
-            // SKILL.toon is selected; ignore repeated prose lines there while still blocking
-            // all ioc-exec, invisible-unicode, and frontmatter keyword-stuffing findings.
-            false
-        } else {
-            true
-        }
-    })
+    let (blocking, _warnings) = lint_skill_content_with_warnings(raw, origin);
+    blocking
+        .into_iter()
+        .next()
+        .map(|f| format!("{}: {}", f.class, f.detail))
 }
 
 #[allow(dead_code)]
 fn scan_skills_dir(dir: &Path, external: bool, max_skills: usize) -> Vec<SkillDocument> {
-    scan_skills_dir_with_priority(dir, external, max_skills, None)
+    scan_skills_dir_with_priority_report(dir, external, max_skills, None).0
 }
 
-fn scan_skills_dir_with_priority(
+fn scan_skills_dir_with_priority_report(
     dir: &Path,
     external: bool,
     max_skills: usize,
     priority_allow: Option<&[String]>,
-) -> Vec<SkillDocument> {
+) -> (Vec<SkillDocument>, Vec<SkippedSkill>) {
+    let origin = if external {
+        SkillOrigin::ExternalReadonly
+    } else {
+        SkillOrigin::HumanAuthored
+    };
     let mut out: BTreeMap<String, SkillDocument> = BTreeMap::new();
+    let mut skipped: Vec<SkippedSkill> = Vec::new();
     let mut blocked_flat_stems: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
@@ -1043,7 +1102,7 @@ fn scan_skills_dir_with_priority(
             }
         }
     } else if names.is_empty() {
-        return Vec::new();
+        return (Vec::new(), skipped);
     }
 
     for path in names {
@@ -1054,6 +1113,9 @@ fn scan_skills_dir_with_priority(
             continue;
         };
         if meta.file_type().is_symlink() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                record_skipped(&mut skipped, name, "symlink entry forbidden");
+            }
             continue;
         }
         if meta.file_type().is_dir() {
@@ -1068,63 +1130,86 @@ fn scan_skills_dir_with_priority(
             }
             let toon_path = path.join("SKILL.toon");
             let md_path = path.join("SKILL.md");
-            let md_raw = read_regular_bounded_string(&md_path, MAX_SKILL_FILE_BYTES);
+            let toon_read = read_regular_bounded_text_checked(&toon_path, MAX_SKILL_FILE_BYTES);
+            let md_read = read_regular_bounded_text_checked(&md_path, MAX_SKILL_FILE_BYTES);
+            let md_raw = match &md_read {
+                Ok(opt) => opt.as_deref(),
+                Err(_) => None,
+            };
             let md_fallback_bytes = file_regular_size(&md_path)
                 .map(|b| b.min(256 * 1024) as usize)
                 .unwrap_or(0);
-            if let Some(toon_raw) = read_regular_bounded_string(&toon_path, MAX_SKILL_FILE_BYTES) {
-                if has_blocked_skill_findings(&toon_raw, false) {
-                    continue;
+            match toon_read {
+                Ok(Some(toon_raw)) => {
+                    if let Some(reason) = check_skill_security_block(&toon_raw, origin) {
+                        record_skipped(&mut skipped, name, reason);
+                        continue;
+                    }
+                    if let Err(err) = &md_read {
+                        record_skipped(&mut skipped, name, format!("SKILL.md {err}"));
+                        continue;
+                    }
+                    if let Some(m) = md_raw {
+                        if let Some(reason) = check_skill_security_block(m, origin) {
+                            record_skipped(&mut skipped, name, format!("SKILL.md {reason}"));
+                            continue;
+                        }
+                    }
+                    let scrubbed = redact_secrets_and_pii(&toon_raw).text;
+                    let content = truncate_utf8_bytes(&scrubbed, SKILL_TOON_MAX_BYTES as usize);
+                    let toon_weight = text_token_weight(&content);
+                    let (full_chars, full_token_weight) = if let Some(m) = md_raw {
+                        (
+                            m.chars().count().max(content.chars().count()),
+                            text_token_weight(m).max(toon_weight),
+                        )
+                    } else {
+                        (
+                            md_fallback_bytes.max(content.chars().count()),
+                            md_fallback_bytes.max(toon_weight),
+                        )
+                    };
+                    out.insert(
+                        name.to_string(),
+                        SkillDocument {
+                            name: name.to_string(),
+                            format: SkillFormat::Toon,
+                            content,
+                            full_chars,
+                            full_token_weight,
+                            external,
+                        },
+                    );
                 }
-                if md_raw
-                    .as_deref()
-                    .is_some_and(|m| has_blocked_skill_findings(m, true))
-                {
-                    continue;
+                Err(err) => {
+                    record_skipped(&mut skipped, name, format!("SKILL.toon {err}"));
                 }
-                let scrubbed = redact_secrets_and_pii(&toon_raw).text;
-                let content = truncate_utf8_bytes(&scrubbed, SKILL_TOON_MAX_BYTES as usize);
-                let toon_weight = text_token_weight(&content);
-                let (full_chars, full_token_weight) = if let Some(m) = md_raw.as_deref() {
-                    (
-                        m.chars().count().max(content.chars().count()),
-                        text_token_weight(m).max(toon_weight),
-                    )
-                } else {
-                    (
-                        md_fallback_bytes.max(content.chars().count()),
-                        md_fallback_bytes.max(toon_weight),
-                    )
-                };
-                out.insert(
-                    name.to_string(),
-                    SkillDocument {
-                        name: name.to_string(),
-                        format: SkillFormat::Toon,
-                        content,
-                        full_chars,
-                        full_token_weight,
-                        external,
-                    },
-                );
-            } else if let Some(raw) = md_raw {
-                if has_blocked_skill_findings(&raw, false) {
-                    continue;
-                }
-                let content = redact_secrets_and_pii(&raw).text;
-                let full_chars = content.chars().count();
-                let full_token_weight = text_token_weight(&content);
-                out.insert(
-                    name.to_string(),
-                    SkillDocument {
-                        name: name.to_string(),
-                        format: SkillFormat::Markdown,
-                        content,
-                        full_chars,
-                        full_token_weight,
-                        external,
-                    },
-                );
+                Ok(None) => match md_read {
+                    Ok(Some(raw)) => {
+                        if let Some(reason) = check_skill_security_block(&raw, origin) {
+                            record_skipped(&mut skipped, name, reason);
+                            continue;
+                        }
+                        let content = redact_secrets_and_pii(&raw).text;
+                        let full_chars = content.chars().count();
+                        let full_token_weight = text_token_weight(&content);
+                        out.insert(
+                            name.to_string(),
+                            SkillDocument {
+                                name: name.to_string(),
+                                format: SkillFormat::Markdown,
+                                content,
+                                full_chars,
+                                full_token_weight,
+                                external,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        record_skipped(&mut skipped, name, format!("SKILL.md {err}"));
+                    }
+                    Ok(None) => {}
+                },
             }
         } else if meta.file_type().is_file() {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -1139,21 +1224,43 @@ fn scan_skills_dir_with_priority(
             if !is_safe_skill_entry_name(stem) || blocked_flat_stems.contains(stem) {
                 continue;
             }
-            let Some(raw) = read_regular_bounded_string(&path, MAX_SKILL_FILE_BYTES) else {
-                continue;
+            let raw = match read_regular_bounded_text_checked(&path, MAX_SKILL_FILE_BYTES) {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(err) => {
+                    if ext == "toon" {
+                        blocked_flat_stems.insert(stem.to_string());
+                        out.remove(stem);
+                    }
+                    record_skipped(&mut skipped, stem, err);
+                    continue;
+                }
             };
             let valid_companion_toon = if ext == "md" {
                 let toon_cand = path.with_extension("toon");
                 let toon_exists = fs::symlink_metadata(&toon_cand)
                     .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
                 if toon_exists {
-                    match read_regular_bounded_string(&toon_cand, MAX_SKILL_FILE_BYTES) {
-                        Some(toon_text) if !has_blocked_skill_findings(&toon_text, false) => {
-                            Some(toon_text)
-                        }
-                        _ => {
+                    match read_regular_bounded_text_checked(&toon_cand, MAX_SKILL_FILE_BYTES) {
+                        Ok(Some(toon_text)) => match check_skill_security_block(&toon_text, origin)
+                        {
+                            None => Some(toon_text),
+                            Some(reason) => {
+                                blocked_flat_stems.insert(stem.to_string());
+                                out.remove(stem);
+                                record_skipped(
+                                    &mut skipped,
+                                    stem,
+                                    format!("companion .toon {reason}"),
+                                );
+                                continue;
+                            }
+                        },
+                        Ok(None) => None,
+                        Err(err) => {
                             blocked_flat_stems.insert(stem.to_string());
                             out.remove(stem);
+                            record_skipped(&mut skipped, stem, format!("companion .toon {err}"));
                             continue;
                         }
                     }
@@ -1163,10 +1270,10 @@ fn scan_skills_dir_with_priority(
             } else {
                 None
             };
-            let is_companion_md = valid_companion_toon.is_some();
-            if has_blocked_skill_findings(&raw, is_companion_md) {
+            if let Some(reason) = check_skill_security_block(&raw, origin) {
                 blocked_flat_stems.insert(stem.to_string());
                 out.remove(stem);
+                record_skipped(&mut skipped, stem, reason);
                 continue;
             }
             let scrubbed = redact_secrets_and_pii(&raw).text;
@@ -1232,7 +1339,7 @@ fn scan_skills_dir_with_priority(
             }
         }
     }
-    out.into_values().collect()
+    (out.into_values().collect(), skipped)
 }
 
 pub fn normalize_memory_fact(content: &str) -> String {
@@ -3046,11 +3153,15 @@ impl StateDb {
     ) -> Result<MemoryEntry, StoreError> {
         let id = format!("mem-{}", random_hex(5)?);
         let ts = now_iso();
-        let redacted = redact_secrets_and_pii(content).text;
-        let clean = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean = redact_and_collapse_single_line(content);
         let normalized_key = normalize_memory_fact(&clean);
-        let tags_json = serde_json::to_string(tags)?;
-        let tags_joined = tags.join(" ");
+        let clean_tags: Vec<String> = tags
+            .iter()
+            .map(|t| redact_and_collapse_single_line(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let tags_json = serde_json::to_string(&clean_tags)?;
+        let tags_joined = clean_tags.join(" ");
 
         self.with_savepoint("sp_add_mem", |conn| {
             conn.execute(
@@ -3071,7 +3182,7 @@ impl StateDb {
             bot_slug: bot_slug.to_string(),
             source: source.to_string(),
             content: clean,
-            tags: tags.to_vec(),
+            tags: clean_tags,
             normalized_key,
             created_at: ts,
         })
@@ -3157,8 +3268,7 @@ impl StateDb {
         self.with_savepoint("sp_compact_mem", |conn| {
             let mut inserted = 0usize;
             for (source, content, tags) in entries {
-                let redacted = redact_secrets_and_pii(content).text;
-                let clean = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clean = redact_and_collapse_single_line(content);
                 if clean.is_empty() {
                     continue;
                 }
@@ -3175,8 +3285,13 @@ impl StateDb {
                 }
                 let id = format!("mem-{}", random_hex(5)?);
                 let ts = now_iso();
-                let tags_json = serde_json::to_string(tags)?;
-                let tags_joined = tags.join(" ");
+                let clean_tags: Vec<String> = tags
+                    .iter()
+                    .map(|t| redact_and_collapse_single_line(t))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let tags_json = serde_json::to_string(&clean_tags)?;
+                let tags_joined = clean_tags.join(" ");
                 conn.execute(
                     "INSERT INTO bot_memories(id, bot_slug, source, content, tags_json, normalized_key, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -7351,6 +7466,186 @@ mod tests {
         assert!(db.retry_pending_wal_scrub().unwrap());
         assert!(!db.has_pending_wal_scrub());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h1_h2_h3_h5_l3_store_regressions() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-store-r1-{}", random_hex(6).unwrap()));
+        let home_a = BotHome::new(dir.join("home-a"));
+        let home_b = BotHome::new(dir.join("home-b"));
+        home_a.init().unwrap();
+        home_b.init().unwrap();
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot = BotConfig {
+            version: 1,
+            slug: "sec".into(),
+            name: "Sec".into(),
+            description: "r1".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: None,
+            imported_from: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        home_a.create_bot(&bot, "Be concise.").unwrap();
+
+        // H1 + H2: local skill with Hangul before ':' + stuffed frontmatter + unpinned npx loads,
+        // while binary-magic skill is hard-blocked AND reported in SkippedSkill.
+        let local_skills = home_a.bot_dir("sec").join("skills");
+        let ko_skill = local_skills.join("ko-trusted");
+        fs::create_dir_all(&ko_skill).unwrap();
+        fs::write(
+            ko_skill.join("SKILL.md"),
+            format!(
+                "---\ntags: {}\n---\nAPI token 발급 방법: 예시\nRun npx demo@latest\n",
+                (0..35)
+                    .map(|i| format!("t{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .unwrap();
+        let elf_skill = local_skills.join("evil-elf");
+        fs::create_dir_all(&elf_skill).unwrap();
+        fs::write(elf_skill.join("SKILL.md"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let (docs, skipped) = home_a
+            .list_skill_documents_with_report("sec", &[], None)
+            .unwrap();
+        assert!(docs.iter().any(|d| d.name == "ko-trusted"));
+        assert!(!docs.iter().any(|d| d.name == "evil-elf"));
+        assert!(skipped
+            .iter()
+            .any(|s| s.name == "evil-elf" && s.reason.contains("binary-magic")));
+
+        // H3 + L3: two-pass redaction in add_memory, add_memories_batch, and tags.
+        let db_a = home_a.open_db().unwrap();
+        let mem = db_a
+            .add_memory(
+                "sec",
+                "user",
+                "password:\nhunter2secret",
+                &["bob@example.test".into(), "010  9988  7766".into()],
+            )
+            .unwrap();
+        assert!(!mem.content.contains("hunter2secret"));
+        assert!(!mem.tags.iter().any(|t| t.contains("bob@example.test")));
+        assert!(!mem.tags.iter().any(|t| t.contains("9988")));
+        let inserted = db_a
+            .add_memories_batch(
+                "sec",
+                &[(
+                    "archive".into(),
+                    "batch note\nAuthorization: Bearer\nabcdefghijklmnop123456".into(),
+                    vec!["010 1111\n2222".into()],
+                )],
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+        for row in db_a.list_memories(Some("sec"), 10).unwrap() {
+            assert!(!row.content.contains("abcdefghijklmnop123456"));
+            assert!(!row.tags.iter().any(|t| t.contains("2222")));
+        }
+
+        // H5: distinct StateDb paths do not collide on task-run:1 in_proc_leases.
+        let db_b = home_b.open_db().unwrap();
+        let new_task = |title: &str| NewTaskInput {
+            bot_slug: "sec".into(),
+            title: title.into(),
+            prompt: "p".into(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
+        };
+        let t_a = db_a.create_task(new_task("home-a task")).unwrap();
+        let t_b = db_b.create_task(new_task("home-b task")).unwrap();
+        assert_eq!(t_a.id, t_b.id);
+        let c_a = db_a
+            .claim_next_queued_task_with_lease(std::process::id(), 30_000, false)
+            .unwrap()
+            .expect("db_a claim");
+        let c_b = db_b
+            .claim_next_queued_task_with_lease(std::process::id(), 30_000, false)
+            .unwrap()
+            .expect("db_b must not be blocked by db_a task-run:1 lease");
+        assert_eq!(c_a.id, c_b.id);
+        let k = format!("task-run:{}", t_a.id);
+        assert!(db_a.is_lease_held_in_proc_for_db(&k));
+        assert!(db_b.is_lease_held_in_proc_for_db(&k));
+        db_a.release_lease(&k).unwrap();
+        assert!(!db_a.is_lease_held_in_proc_for_db(&k));
+        assert!(db_b.is_lease_held_in_proc_for_db(&k));
+        db_b.release_lease(&k).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "read-only audit against JEO_BOT_VERIFY_SKILLS_DIR"]
+    fn inspect_real_skills_dir_from_env() {
+        let Some(raw_dir) = std::env::var_os("JEO_BOT_VERIFY_SKILLS_DIR") else {
+            panic!("set JEO_BOT_VERIFY_SKILLS_DIR to run this audit");
+        };
+        let skills_dir = PathBuf::from(raw_dir);
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-skills-audit-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot = BotConfig {
+            version: 1,
+            slug: "audit".into(),
+            name: "Audit".into(),
+            description: "audit".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: None,
+            imported_from: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        home.create_bot(&bot, "audit").unwrap();
+        let (loaded, skipped) = home
+            .list_skill_documents_with_report("audit", &[skills_dir], None)
+            .unwrap();
+        let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
+        for s in &skipped {
+            let bucket = s
+                .reason
+                .split(':')
+                .next()
+                .unwrap_or(&s.reason)
+                .trim()
+                .to_string();
+            *by_reason.entry(bucket).or_insert(0) += 1;
+        }
+        println!(
+            "REAL_SKILLS_AUDIT loaded={} skipped={} reasons={:?}",
+            loaded.len(),
+            skipped.len(),
+            by_reason
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

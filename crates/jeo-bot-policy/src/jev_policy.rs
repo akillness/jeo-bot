@@ -3,7 +3,7 @@
 
 use crate::policy_gate::{is_exact_loopback_host, parse_http_url_host};
 use crate::sha256::sha256_hex;
-use jeo_bot_types::{JevAttestationTier, JevBackendKind, JevGateVerdict};
+use jeo_bot_types::{JevAttestationTier, JevBackendKind, JevGateVerdict, JevOperation};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -131,14 +131,13 @@ pub fn validate_jev_backend_url(kind: JevBackendKind, url: &str) -> Result<(), S
     Err(format!("backend '{kind}' does not accept an HTTP URL"))
 }
 
-pub fn enforce_jev_tier_for_op(
-    op: &str,
+pub fn enforce_jev_tier_for_operation(
+    op: JevOperation,
     tier: JevAttestationTier,
     raw_permit: bool,
     in_abstention: bool,
 ) -> JevGateVerdict {
-    let op_norm = op.trim().to_ascii_lowercase();
-    if op_norm == "review" {
+    if op == JevOperation::Review {
         return match tier {
             JevAttestationTier::Validated => {
                 if in_abstention {
@@ -170,23 +169,6 @@ pub fn enforce_jev_tier_for_op(
         };
     }
 
-    if matches!(op_norm.as_str(), "gate-tool" | "decide-action" | "moderate") {
-        return match tier {
-            JevAttestationTier::Validated | JevAttestationTier::LocalCalibrated => {
-                if in_abstention {
-                    JevGateVerdict::NeedsConfirm
-                } else if raw_permit {
-                    JevGateVerdict::Permit
-                } else {
-                    JevGateVerdict::Reject
-                }
-            }
-            JevAttestationTier::Unvalidated
-            | JevAttestationTier::Mock
-            | JevAttestationTier::OfflineFallback => JevGateVerdict::NeedsConfirm,
-        };
-    }
-
     match tier {
         JevAttestationTier::Validated | JevAttestationTier::LocalCalibrated => {
             if in_abstention {
@@ -200,6 +182,26 @@ pub fn enforce_jev_tier_for_op(
         JevAttestationTier::Unvalidated
         | JevAttestationTier::Mock
         | JevAttestationTier::OfflineFallback => JevGateVerdict::NeedsConfirm,
+    }
+}
+
+pub fn enforce_jev_tier_for_op(
+    op: &str,
+    tier: JevAttestationTier,
+    raw_permit: bool,
+    in_abstention: bool,
+) -> JevGateVerdict {
+    match JevOperation::parse_strict(op) {
+        Some(parsed) => enforce_jev_tier_for_operation(parsed, tier, raw_permit, in_abstention),
+        None => {
+            // Fail closed on unrecognized free-string operation names so callers
+            // cannot bypass `review` Validated-only rules via typos like `review-action`.
+            if raw_permit {
+                JevGateVerdict::NeedsConfirm
+            } else {
+                JevGateVerdict::Reject
+            }
+        }
     }
 }
 
@@ -406,6 +408,33 @@ mod tests {
                 "qev-1",
                 JevAttestationTier::LocalCalibrated,
             )
+        );
+    }
+
+    #[test]
+    fn m3_unknown_op_strings_fail_closed() {
+        assert_eq!(
+            JevOperation::parse_strict("review"),
+            Some(JevOperation::Review)
+        );
+        assert_eq!(JevOperation::parse_strict("review-action"), None);
+        assert_eq!(JevOperation::parse_strict("gate-tool-bypass"), None);
+        assert_eq!(
+            enforce_jev_tier_for_op("review-action", JevAttestationTier::Validated, true, false),
+            JevGateVerdict::NeedsConfirm
+        );
+        assert_eq!(
+            enforce_jev_tier_for_op("review-action", JevAttestationTier::Validated, false, false),
+            JevGateVerdict::Reject
+        );
+        assert_eq!(
+            enforce_jev_tier_for_operation(
+                JevOperation::Review,
+                JevAttestationTier::LocalCalibrated,
+                true,
+                false
+            ),
+            JevGateVerdict::ProposalOnly
         );
     }
 }

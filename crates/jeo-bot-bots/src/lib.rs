@@ -21,11 +21,11 @@ use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
     is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply, plan_tick_batch,
-    redact_secrets, redact_secrets_and_pii, scan_risk_findings, should_deliver, slugify_bot_name,
-    transition_after_failure, validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr,
-    CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
-    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT,
-    MIN_INTERVAL_MS,
+    redact_and_collapse_single_line, redact_secrets, scan_risk_findings, should_deliver,
+    slugify_bot_name, transition_after_failure, validate_env_var_name, CandidateJob,
+    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS,
+    DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K,
+    DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
@@ -1126,14 +1126,19 @@ impl BotOrchestrator {
             )));
         }
         let _lease = LeaseGuard::new(&db, mem_lease);
-        let redacted_content = redact_secrets_and_pii(content).text;
-        let key = jeo_bot_store::normalize_memory_fact(&redacted_content);
+        let clean_content = redact_and_collapse_single_line(content);
+        let clean_tags: Vec<String> = tags
+            .iter()
+            .map(|t| redact_and_collapse_single_line(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let key = jeo_bot_store::normalize_memory_fact(&clean_content);
         if !force && self.home.is_recently_forgotten(slug, &key)? {
             return Err(StoreError::MemoryForgotten(key).into());
         }
-        let entry = db.add_memory(slug, source, &redacted_content, tags)?;
+        let entry = db.add_memory(slug, source, &clean_content, &clean_tags)?;
         self.home
-            .append_memory_md_line(slug, source, &redacted_content)?;
+            .append_memory_md_line(slug, source, &clean_content)?;
         Ok(entry)
     }
 
@@ -2306,6 +2311,89 @@ mod tests {
             orch.authorize_cua("ro", "click", None, None, &CuaSecurityContext::default()),
             Err(BotsError::BotPaused(_))
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h1_h3_l3_memory_add_handles_utf8_multiline_and_redacts_tags() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-bots-mem-h1h3-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(base.join("home")));
+        orch.home.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            slug: Some("sec".into()),
+            name: "Secretary".into(),
+            description: Some("Memory test".into()),
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: Some("Be concise.".into()),
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // H1: Hangul before ':' and '=' must not panic.
+        let e1 = orch
+            .memory_add("sec", "user", "access token 한도: 100", &[], false)
+            .unwrap();
+        assert!(e1.content.contains("한도: 100"));
+        let e2 = orch
+            .memory_add("sec", "user", "내 password는 이것=abc", &[], false)
+            .unwrap();
+        assert!(e2.content.contains("이것=abc"));
+
+        // H3 + L3: multi-line secrets/phones collapse + second-pass redact, and tags are redacted.
+        let e3 = orch
+            .memory_add(
+                "sec",
+                "user",
+                "password:\nhunter2secret",
+                &[
+                    "alice@example.test".to_string(),
+                    "010  1234  5678".to_string(),
+                    "safe-tag".to_string(),
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(!e3.content.contains("hunter2secret"));
+        let e4 = orch
+            .memory_add(
+                "sec",
+                "user",
+                "Authorization: Bearer\nabcdefghijklmnop123456",
+                &[],
+                false,
+            )
+            .unwrap();
+        assert!(!e4.content.contains("abcdefghijklmnop123456"));
+        let e5 = orch
+            .memory_add("sec", "user", "phone 010 1234\n5678", &[], false)
+            .unwrap();
+        assert!(!e5.content.contains("1234"));
+        assert!(e5.content.contains("[REDACTED_PHONE]"));
+
+        assert!(!e3.tags.iter().any(|t| t.contains("alice@example.test")));
+        assert!(!e3.tags.iter().any(|t| t.contains("5678")));
+        assert!(e3.tags.iter().any(|t| t == "[REDACTED_EMAIL]"));
+        assert!(e3.tags.iter().any(|t| t == "[REDACTED_PHONE]"));
+        assert!(e3.tags.iter().any(|t| t == "safe-tag"));
+
+        let mem_md = fs::read_to_string(orch.home.bot_dir("sec").join("MEMORY.md")).unwrap();
+        assert!(!mem_md.contains("hunter2secret"));
+        assert!(!mem_md.contains("abcdefghijklmnop123456"));
+        assert!(!mem_md.contains("1234 5678"));
 
         let _ = fs::remove_dir_all(&base);
     }
