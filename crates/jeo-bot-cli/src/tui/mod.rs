@@ -9,7 +9,8 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use jeo_bot_types::TaskActivityEvent;
+use jeo_bot_store::BotHome;
+use jeo_bot_types::{TaskActivityEvent, TaskState};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, Write};
@@ -75,6 +76,68 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Poll `state.db` using a short WAL read and refresh `app.tasks` / `NeedsConfirm` /
+/// `task_events` when `latest_task_event_id` advances past `last_seen_event_id`.
+/// Never alters `app.input` or `app.cursor_chars`.
+pub fn sync_external_db_events(
+    home: &BotHome,
+    app: &mut TuiApp,
+    last_seen_event_id: &mut u64,
+) -> Result<bool, String> {
+    const MAX_BATCH: usize = 200;
+    let (latest, events, tasks) = {
+        let db = home.open_db().map_err(|e| e.to_string())?;
+        let latest = db.latest_task_event_id().map_err(|e| e.to_string())?;
+        if latest <= *last_seen_event_id {
+            return Ok(false);
+        }
+        let events = db
+            .list_all_task_events_since(*last_seen_event_id, MAX_BATCH)
+            .map_err(|e| e.to_string())?;
+        let mut tasks = db.list_tasks(None, None, 50).map_err(|e| e.to_string())?;
+        let pending_confirms = db
+            .list_tasks(None, Some(TaskState::NeedsConfirm), 64)
+            .map_err(|e| e.to_string())?;
+        for pc in pending_confirms {
+            if !tasks.iter().any(|t| t.id == pc.id) {
+                tasks.push(pc);
+            }
+        }
+        (latest, events, tasks)
+    };
+
+    let prev_confirm_ids: std::collections::BTreeSet<u64> = app
+        .tasks
+        .iter()
+        .filter(|t| t.state == TaskState::NeedsConfirm)
+        .map(|t| t.id)
+        .collect();
+    let new_confirm_id = tasks
+        .iter()
+        .find(|t| t.state == TaskState::NeedsConfirm && !prev_confirm_ids.contains(&t.id))
+        .map(|t| t.id);
+
+    let event_count = events.len();
+    let max_ev_id = events
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(*last_seen_event_id);
+    app.replace_tasks(tasks);
+    app.ingest_external_events(events);
+    if let Some(id) = new_confirm_id {
+        app.notice = Some(format!(
+            "Task #{id} needs confirmation — /confirm {id} <n> or Up/Down + Enter"
+        ));
+    }
+    *last_seen_event_id = if event_count < MAX_BATCH {
+        latest.max(max_ev_id)
+    } else {
+        max_ev_id
+    };
+    Ok(true)
+}
+
 pub fn run_tui_loop<F>(
     app: &mut TuiApp,
     event_rx: Receiver<TaskActivityEvent>,
@@ -85,12 +148,19 @@ where
 {
     let mut guard = TerminalGuard::enter()?;
     let mut last_tick = Instant::now();
+    let mut last_external_sync = Instant::now();
     let poll_timeout = Duration::from_millis(80);
     let tick_interval = Duration::from_millis(100);
+    let external_sync_interval = Duration::from_millis(500);
 
     loop {
         while let Ok(ev) = event_rx.try_recv() {
             app.apply_event(ev);
+        }
+
+        if last_external_sync.elapsed() >= external_sync_interval {
+            let _ = on_action(TuiAction::SyncExternal, app);
+            last_external_sync = Instant::now();
         }
 
         guard
@@ -549,5 +619,80 @@ mod tests {
                 profile: RouterProfile::Default
             }
         );
+    }
+
+    #[test]
+    fn m6_sync_external_db_events_refreshes_tasks_and_preserves_input() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-tui-m6-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+
+        let mut app = TuiApp::new(
+            "secretary".to_string(),
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "global".to_string(),
+        );
+        app.input = "in-progress".to_string();
+        app.cursor_chars = 11;
+
+        let mut last_seen = 0u64;
+        assert!(!sync_external_db_events(&home, &mut app, &mut last_seen).unwrap());
+        assert_eq!(last_seen, 0);
+
+        // Simulate external Web UI inserting a queued task and a NeedsConfirm task.
+        let db = home.open_db().unwrap();
+        let q = db
+            .create_task(jeo_bot_store::NewTaskInput {
+                bot_slug: "secretary".to_string(),
+                title: "web queued".to_string(),
+                prompt: "from web".to_string(),
+                mode: "auto".to_string(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            })
+            .unwrap();
+        let nc = db
+            .create_task_needing_confirm(
+                jeo_bot_store::NewTaskInput {
+                    bot_slug: "secretary".to_string(),
+                    title: "web confirm".to_string(),
+                    prompt: "confirm from web".to_string(),
+                    mode: "auto".to_string(),
+                    requested_thinking: ThinkingLevel::Auto,
+                    parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
+                },
+                "Proceed?",
+                &["Proceed".to_string(), "Cancel".to_string()],
+            )
+            .unwrap();
+        drop(db);
+
+        assert!(sync_external_db_events(&home, &mut app, &mut last_seen).unwrap());
+        assert!(last_seen > 0);
+        assert!(app.tasks.iter().any(|t| t.id == q.id));
+        assert!(app
+            .tasks
+            .iter()
+            .any(|t| t.id == nc.id && t.state == TaskState::NeedsConfirm));
+        assert_eq!(app.counts.needs_confirm, 1);
+        assert!(app.task_events.contains_key(&q.id));
+        assert!(app.task_events.contains_key(&nc.id));
+        assert_eq!(app.input, "in-progress");
+        assert_eq!(app.cursor_chars, 11);
+
+        let ev_count_before: usize = app.task_events.values().map(Vec::len).sum();
+        assert!(!sync_external_db_events(&home, &mut app, &mut last_seen).unwrap());
+        let ev_count_after: usize = app.task_events.values().map(Vec::len).sum();
+        assert_eq!(ev_count_before, ev_count_after);
+        assert_eq!(app.input, "in-progress");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

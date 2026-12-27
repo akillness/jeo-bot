@@ -22,7 +22,8 @@ use jeo_bot_bots::{
     AskOptions, BotOrchestrator, BotsError, EditBotParams, ProviderKind, SubmitTaskOptions,
     TaskExecutor,
 };
-use jeo_bot_policy::{constant_time_eq, redact_secrets, validate_bot_slug};
+use jeo_bot_policy::env_filter::is_invisible_or_bidi_char;
+use jeo_bot_policy::{constant_time_eq, redact_secrets, validate_bot_slug, RedactionReport};
 use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
     parse_execution_mode, BotConfig, ExecutionMode, RouterProfile, TaskRecord, TaskState,
@@ -46,7 +47,7 @@ pub const MAX_UI_SESSIONS: usize = 64;
 pub const UI_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MIN_LOOPBACK_TOKEN_LEN: usize = 16;
 pub const UI_SESSION_COOKIE_NAME: &str = "jeo_ui_session";
-pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
@@ -98,13 +99,20 @@ impl Default for UiServeConfig {
 
 pub(crate) struct UiSessionStore {
     sessions: VecDeque<(String, Instant)>,
+    session_ttl: Duration,
 }
 
 impl UiSessionStore {
     pub(crate) fn new() -> Self {
         Self {
             sessions: VecDeque::new(),
+            session_ttl: Duration::from_secs(UI_SESSION_TTL_SECS),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ttl(&mut self, ttl: Duration) {
+        self.session_ttl = ttl;
     }
 
     fn prune_expired(&mut self, now: Instant) {
@@ -117,8 +125,7 @@ impl UiSessionStore {
         while self.sessions.len() >= MAX_UI_SESSIONS {
             self.sessions.pop_front();
         }
-        self.sessions
-            .push_back((sid, now + Duration::from_secs(UI_SESSION_TTL_SECS)));
+        self.sessions.push_back((sid, now + self.session_ttl));
     }
 
     fn verify_constant_time(&mut self, candidate: &str) -> bool {
@@ -137,6 +144,11 @@ impl UiSessionStore {
         self.sessions
             .retain(|(sid, _)| !constant_time_eq(cand_bytes, sid.as_bytes()));
     }
+}
+
+enum UiAuthKind {
+    Bearer,
+    Cookie(String),
 }
 
 pub(crate) struct UiServerState {
@@ -172,6 +184,16 @@ impl UiServerState {
             bot_state_version: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
+        }
+    }
+
+    fn is_sse_auth_still_valid(&self, auth: &UiAuthKind) -> bool {
+        match auth {
+            UiAuthKind::Bearer => true,
+            UiAuthKind::Cookie(sid) => {
+                let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                store.verify_constant_time(sid)
+            }
         }
     }
 }
@@ -541,11 +563,12 @@ fn is_json_content_type(headers: &BTreeMap<String, String>) -> bool {
     media.eq_ignore_ascii_case("application/json")
 }
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
+fn parse_ui_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        Ok(ExecutionMode::Auto)
+    } else {
+        parse_execution_mode(raw)
+    }
 }
 
 fn skip_csi_seq<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>, out: &mut String) {
@@ -632,7 +655,7 @@ fn strip_ansi_and_controls(s: &str) -> String {
             out.push(ch);
             continue;
         }
-        if ch == '\r' || ch.is_control() || is_bidi_control(ch) {
+        if ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch) {
             continue;
         }
         out.push(ch);
@@ -640,17 +663,184 @@ fn strip_ansi_and_controls(s: &str) -> String {
     out
 }
 
-/// Strip ANSI/C1/BiDi/control chars FIRST so escape sequences cannot split secret tokens
-/// and reassemble them after redaction; then run `redact_secrets` and scrub the active token.
-fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
-    let cleaned = strip_ansi_and_controls(s);
-    let mut redacted = redact_secrets(&cleaned).text;
-    if let Some(tok) = active_token.filter(|t| !t.is_empty()) {
-        if redacted.contains(tok) {
-            redacted = redacted.replace(tok, "[redacted]");
+fn redact_triggered(rep: &RedactionReport) -> bool {
+    rep.redacted_lines > 0 || rep.dropped_key_blocks > 0 || rep.scrubbed_urls > 0
+}
+
+fn scrub_active_token(text: &str, active_token: Option<&str>) -> String {
+    let Some(tok) = active_token.filter(|t| !t.is_empty()) else {
+        return text.to_string();
+    };
+    let out = text.replace(tok, "[redacted]");
+    if !out.contains('\n') || tok.contains('\n') {
+        return out;
+    }
+
+    let mut compact = String::with_capacity(out.len());
+    let mut orig_starts: Vec<usize> = Vec::with_capacity(out.len());
+    let mut orig_ends: Vec<usize> = Vec::with_capacity(out.len());
+    for (byte_idx, ch) in out.char_indices() {
+        if ch == '\n' {
+            continue;
+        }
+        let end = byte_idx + ch.len_utf8();
+        compact.push(ch);
+        for _ in 0..ch.len_utf8() {
+            orig_starts.push(byte_idx);
+            orig_ends.push(end);
         }
     }
-    redacted
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos <= compact.len() {
+        let Some(rel) = compact[pos..].find(tok) else {
+            break;
+        };
+        let m_start = pos + rel;
+        let m_end = m_start + tok.len();
+        ranges.push((orig_starts[m_start], orig_ends[m_end - 1]));
+        pos = m_end;
+    }
+    if ranges.is_empty() {
+        return out;
+    }
+
+    let mut rebuilt = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        rebuilt.push_str(&out[cursor..start]);
+        rebuilt.push_str("[redacted]");
+        cursor = end;
+    }
+    rebuilt.push_str(&out[cursor..]);
+    rebuilt
+}
+
+fn line_ends_secret_continuation(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(lower.as_str(), "bearer" | "basic" | "token" | "digest")
+        || [
+            " bearer",
+            ":bearer",
+            "=bearer",
+            " basic",
+            ":basic",
+            "=basic",
+            " token",
+            ":token",
+            "=token",
+            " digest",
+            ":digest",
+            "=digest",
+            "authorization:",
+            "authorization=",
+            "password:",
+            "password=",
+            "secret:",
+            "secret=",
+            "token:",
+            "token=",
+            "key:",
+            "key=",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+fn redact_newline_split_secrets(text: &str) -> String {
+    if !text.contains('\n') {
+        return text.to_string();
+    }
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim().is_empty() {
+            out_lines.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        let max_j = lines.len().min(i + 16);
+        let mut matched: Option<(usize, String)> = None;
+        for j in (i + 1)..max_j {
+            if (lines[j].trim().is_empty() || line_ends_secret_continuation(lines[j]))
+                && j + 1 < max_j
+            {
+                continue;
+            }
+            let joined_concat = lines[i..=j].concat();
+            let rep_concat = redact_secrets(&joined_concat);
+            if redact_triggered(&rep_concat) {
+                matched = Some((j, rep_concat.text));
+                break;
+            }
+            let joined_space = lines[i..=j].join(" ");
+            let rep_space = redact_secrets(&joined_space);
+            if redact_triggered(&rep_space) {
+                matched = Some((j, rep_space.text));
+                break;
+            }
+        }
+        if let Some((j, replacement)) = matched {
+            let suffix_triggers = if j > i + 1 {
+                let tail_concat = lines[(i + 1)..=j].concat();
+                let tail_space = lines[(i + 1)..=j].join(" ");
+                redact_triggered(&redact_secrets(&tail_concat))
+                    || redact_triggered(&redact_secrets(&tail_space))
+            } else {
+                redact_triggered(&redact_secrets(lines[j]))
+            };
+            if suffix_triggers {
+                out_lines.push(lines[i].to_string());
+                i += 1;
+                continue;
+            }
+            out_lines.push(replacement);
+            i = j + 1;
+        } else {
+            out_lines.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+
+    let candidate = out_lines.join("\n");
+    if candidate.contains('\n') {
+        let rem_no_nl = candidate.replace('\n', "");
+        let rem_no_nl_rep = redact_secrets(&rem_no_nl);
+        if redact_triggered(&rem_no_nl_rep) {
+            return rem_no_nl_rep.text;
+        }
+        let rem_space = candidate.replace('\n', " ");
+        let rem_space_rep = redact_secrets(&rem_space);
+        if redact_triggered(&rem_space_rep) {
+            return rem_space_rep.text;
+        }
+    }
+    candidate
+}
+
+fn contains_active_token(s: &str, active_token: &str) -> bool {
+    if active_token.is_empty() {
+        return false;
+    }
+    let cleaned = strip_ansi_and_controls(s);
+    cleaned.contains(active_token) || cleaned.replace('\n', "").contains(active_token)
+}
+
+/// Strip ANSI/C1/invisible/BiDi/control chars FIRST so escape sequences cannot split secret tokens
+/// and reassemble them after redaction; then run `redact_secrets`, newline-split redaction, and
+/// active UI token scrubbing (including newline-split tokens).
+fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
+    let cleaned = strip_ansi_and_controls(s);
+    let redacted = redact_secrets(&cleaned).text;
+    let after_tok = scrub_active_token(&redacted, active_token);
+    let after_split = redact_newline_split_secrets(&after_tok);
+    scrub_active_token(&after_split, active_token)
 }
 
 pub(crate) fn sanitize_and_redact_json(v: &Value, active_token: Option<&str>) -> Value {
@@ -825,23 +1015,23 @@ fn verify_ui_auth(
     headers: &BTreeMap<String, String>,
     server_token: &str,
     ui_state: &UiServerState,
-) -> bool {
+) -> Option<UiAuthKind> {
     // Fail closed if an Authorization header is present and invalid; never fall through to cookie.
     if let Some(raw_auth) = headers.get("authorization") {
-        let Some(bearer) = raw_auth
+        let bearer = raw_auth
             .strip_prefix("Bearer ")
-            .or_else(|| raw_auth.strip_prefix("bearer "))
-        else {
-            return false;
-        };
-        return constant_time_eq(bearer.as_bytes(), server_token.as_bytes());
+            .or_else(|| raw_auth.strip_prefix("bearer "))?;
+        return constant_time_eq(bearer.as_bytes(), server_token.as_bytes())
+            .then_some(UiAuthKind::Bearer);
     }
     match extract_session_cookie(headers) {
         Ok(Some(sid)) => {
             let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            store.verify_constant_time(&sid)
+            store
+                .verify_constant_time(&sid)
+                .then_some(UiAuthKind::Cookie(sid))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -997,17 +1187,18 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     }
 
     // 7. Constant-time Bearer or HttpOnly cookie session verification
-    if !verify_ui_auth(headers, server_token, ui_state) {
+    let Some(auth_kind) = verify_ui_auth(headers, server_token, ui_state) else {
         return respond_ui_unauth_rate_limited(stream, limiters, peer_ip, "unauthorized");
-    }
+    };
 
     if !limiters.allow_verified(peer_ip) {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             429,
             "Too Many Requests",
             &json!({ "error": "rate_limited" }),
             &[("Retry-After", "60")],
+            Some(server_token),
         );
     }
 
@@ -1019,30 +1210,34 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         let clear_cookie =
             format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             200,
             "OK",
             &json!({ "ok": true }),
             &[("Set-Cookie", clear_cookie.as_str())],
+            Some(server_token),
         );
     }
 
     // 9. SSE stream endpoint (`GET /api/ui/events`) with dedicated MAX_SSE_CONNS budget
     if method == "GET" && path == "/api/ui/events" {
-        return handle_ui_sse(home, stream, runtime, active_sse, conn_guard, ui_state);
+        return handle_ui_sse(
+            home, stream, runtime, active_sse, conn_guard, ui_state, auth_kind,
+        );
     }
 
     // 10. Read bounded JSON body for POST endpoints
     let content_len = match parse_content_length(headers) {
         Ok(n) => n,
         Err(()) => {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_content_length" }),
                 &[],
+                Some(server_token),
             );
         }
     };
@@ -1106,12 +1301,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             let rest = &p["/api/ui/tasks/".len()..];
             match parse_strict_task_id(rest) {
                 Some(id) => handle_ui_show_task(home, stream, id, server_token),
-                None => write_ui_json(
+                None => write_ui_json_scrub(
                     stream,
                     404,
                     "Not Found",
                     &json!({ "error": "not_found" }),
                     &[],
+                    Some(server_token),
                 ),
             }
         }
@@ -1122,12 +1318,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(id) => {
                         handle_ui_confirm_task(home, stream, ui_state, id, &body, server_token)
                     }
-                    None => write_ui_json(
+                    None => write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": "invalid_task_id" }),
                         &[],
+                        Some(server_token),
                     ),
                 }
             } else if let Some(id_s) = rest.strip_suffix("/cancel") {
@@ -1135,46 +1332,50 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(id) => {
                         handle_ui_cancel_task(home, stream, ui_state, id, &body, server_token)
                     }
-                    None => write_ui_json(
+                    None => write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": "invalid_task_id" }),
                         &[],
+                        Some(server_token),
                     ),
                 }
             } else {
-                write_ui_json(
+                write_ui_json_scrub(
                     stream,
                     404,
                     "Not Found",
                     &json!({ "error": "not_found" }),
                     &[],
+                    Some(server_token),
                 )
             }
         }
         ("POST", p) if p.starts_with("/api/ui/bots/") => {
             let rest = &p["/api/ui/bots/".len()..];
             if let Some(slug) = rest.strip_suffix("/config") {
-                handle_ui_bot_config(home, stream, ui_state, slug, &body)
+                handle_ui_bot_config(home, stream, ui_state, slug, &body, server_token)
             } else if let Some(slug) = rest.strip_suffix("/reset-chat") {
-                handle_ui_bot_reset_chat(home, stream, ui_state, slug)
+                handle_ui_bot_reset_chat(home, stream, ui_state, slug, server_token)
             } else {
-                write_ui_json(
+                write_ui_json_scrub(
                     stream,
                     404,
                     "Not Found",
                     &json!({ "error": "not_found" }),
                     &[],
+                    Some(server_token),
                 )
             }
         }
-        _ => write_ui_json(
+        _ => write_ui_json_scrub(
             stream,
             404,
             "Not Found",
             &json!({ "error": "not_found" }),
             &[],
+            Some(server_token),
         ),
     }
 }
@@ -1611,19 +1812,21 @@ fn handle_ui_show_task(
             &[],
             Some(server_token),
         ),
-        Ok(None) => write_ui_json(
+        Ok(None) => write_ui_json_scrub(
             stream,
             404,
             "Not Found",
             &json!({ "error": "task_not_found" }),
             &[],
+            Some(server_token),
         ),
-        Err(e) => write_ui_json(
+        Err(e) => write_ui_json_scrub(
             stream,
             500,
             "Internal Server Error",
             &json!({ "error": e.to_string() }),
             &[],
+            Some(server_token),
         ),
     }
 }
@@ -1787,25 +1990,48 @@ fn handle_ui_submit_task(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if [raw_mode, raw_provider, raw_profile, raw_model]
+        .into_iter()
+        .flatten()
+        .any(|val| contains_active_token(val, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
     let mut ask = AskOptions {
         dry_run: effective_dry_run,
         thinking,
         ..Default::default()
     };
     let explicit_mode: Option<ExecutionMode> = if let Some(m_str) = raw_mode {
-        let mode = match parse_execution_mode(m_str) {
+        let mode = match parse_ui_execution_mode(m_str) {
             Ok(m) => m,
             Err(msg) => {
-                return write_ui_json(stream, 400, "Bad Request", &json!({ "error": msg }), &[]);
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
             }
         };
         if matches!(mode, ExecutionMode::Router { .. }) && raw_model.is_some() {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "router mode cannot pin a model; use router:<profile>" }),
                 &[],
+                Some(server_token),
             );
         }
         Some(mode)
@@ -1814,12 +2040,13 @@ fn handle_ui_submit_task(
             Some(p_str) => match ProviderKind::from_str(p_str) {
                 Ok(p) => Some(p),
                 Err(msg) => {
-                    return write_ui_json(
+                    return write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": msg }),
                         &[],
+                        Some(server_token),
                     );
                 }
             },
@@ -1829,24 +2056,26 @@ fn handle_ui_submit_task(
             Some(pf) => match RouterProfile::from_str(pf) {
                 Ok(p) => Some(p),
                 Err(msg) => {
-                    return write_ui_json(
+                    return write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": msg }),
                         &[],
+                        Some(server_token),
                     );
                 }
             },
             None => None,
         };
         if prov == Some(ProviderKind::Router) && raw_model.is_some() {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "router mode cannot pin a model; use profile" }),
                 &[],
+                Some(server_token),
             );
         }
         ask.provider = prov;
@@ -1921,31 +2150,34 @@ fn handle_ui_confirm_task(
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_json_body" }),
                 &[],
+                Some(server_token),
             );
         }
     };
     let Some(choice_u64) = parsed.get("choice_index").and_then(Value::as_u64) else {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "missing_choice_index" }),
             &[],
+            Some(server_token),
         );
     };
     let Ok(choice_index) = usize::try_from(choice_u64) else {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "invalid_choice_index" }),
             &[],
+            Some(server_token),
         );
     };
 
@@ -1999,12 +2231,13 @@ fn handle_ui_cancel_task(
                 .filter(|s| !s.is_empty())
                 .or_else(|| Some("cancelled from Web UI".to_string())),
             _ => {
-                return write_ui_json(
+                return write_ui_json_scrub(
                     stream,
                     400,
                     "Bad Request",
                     &json!({ "error": "invalid_json_body" }),
                     &[],
+                    Some(server_token),
                 );
             }
         }
@@ -2042,25 +2275,28 @@ fn handle_ui_bot_config(
     ui_state: &UiServerState,
     slug: &str,
     body: &[u8],
+    server_token: &str,
 ) -> Result<(), std::io::Error> {
     if validate_bot_slug(slug).is_err() {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "invalid_bot_slug" }),
             &[],
+            Some(server_token),
         );
     }
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid_json_body" }),
                 &[],
+                Some(server_token),
             );
         }
     };
@@ -2069,19 +2305,27 @@ fn handle_ui_bot_config(
         Ok(b) => b,
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
-            return write_ui_json(stream, status, reason, &json!({ "error": msg }), &[]);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
         }
     };
 
     let thinking_patch = match parse_optional_thinking_json(parsed.get("thinking")) {
         Ok(p) => p,
         Err(()) => {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
                 &[],
+                Some(server_token),
             );
         }
     };
@@ -2108,6 +2352,22 @@ fn handle_ui_bot_config(
         .map(str::trim)
         .unwrap_or("");
 
+    if [raw_mode, raw_provider, raw_profile]
+        .into_iter()
+        .flatten()
+        .any(|val| contains_active_token(val, server_token))
+        || (model_present && contains_active_token(raw_model_str, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
     let mut new_provider: Option<String> = None;
     let mut new_model: Option<String> = None;
     let mut new_profile: Option<RouterProfile> = None;
@@ -2115,22 +2375,30 @@ fn handle_ui_bot_config(
     let mut clear_profile = false;
 
     if let Some(m_str) = raw_mode {
-        let mode = match parse_execution_mode(m_str) {
+        let mode = match parse_ui_execution_mode(m_str) {
             Ok(m) => m,
             Err(msg) => {
-                return write_ui_json(stream, 400, "Bad Request", &json!({ "error": msg }), &[]);
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
             }
         };
         if matches!(mode, ExecutionMode::Router { .. })
             && model_present
             && !raw_model_str.is_empty()
         {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "router mode cannot pin a model; use router:<profile>" }),
                 &[],
+                Some(server_token),
             );
         }
         match mode {
@@ -2148,22 +2416,24 @@ fn handle_ui_bot_config(
                 let kind = match ProviderKind::from_str(&provider) {
                     Ok(k) => k,
                     Err(msg) => {
-                        return write_ui_json(
+                        return write_ui_json_scrub(
                             stream,
                             400,
                             "Bad Request",
                             &json!({ "error": msg }),
                             &[],
+                            Some(server_token),
                         );
                     }
                 };
                 if kind == ProviderKind::Router {
-                    return write_ui_json(
+                    return write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": "router mode cannot pin a model; use router:<profile>" }),
                         &[],
+                        Some(server_token),
                     );
                 }
                 new_provider = Some(kind.as_str().to_string());
@@ -2176,12 +2446,13 @@ fn handle_ui_bot_config(
             let kind = match ProviderKind::from_str(p_str) {
                 Ok(k) => k,
                 Err(msg) => {
-                    return write_ui_json(
+                    return write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": msg }),
                         &[],
+                        Some(server_token),
                     );
                 }
             };
@@ -2197,12 +2468,13 @@ fn handle_ui_bot_config(
             let prof = match RouterProfile::from_str(pf_str) {
                 Ok(p) => p,
                 Err(msg) => {
-                    return write_ui_json(
+                    return write_ui_json_scrub(
                         stream,
                         400,
                         "Bad Request",
                         &json!({ "error": msg }),
                         &[],
+                        Some(server_token),
                     );
                 }
             };
@@ -2214,12 +2486,13 @@ fn handle_ui_bot_config(
         }
         let eff_provider = new_provider.as_deref().or(existing.provider.as_deref());
         if eff_provider == Some("router") && model_present && !raw_model_str.is_empty() {
-            return write_ui_json(
+            return write_ui_json_scrub(
                 stream,
                 400,
                 "Bad Request",
                 &json!({ "error": "router mode cannot pin a model; use router:<profile>" }),
                 &[],
+                Some(server_token),
             );
         }
     }
@@ -2244,7 +2517,14 @@ fn handle_ui_bot_config(
         Ok(b) => b,
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
-            return write_ui_json(stream, status, reason, &json!({ "error": msg }), &[]);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
         }
     };
     if clear_provider_to_auto {
@@ -2290,7 +2570,7 @@ fn handle_ui_bot_config(
         .resolve_thinking_level(None, &updated)
         .unwrap_or((ThinkingLevel::Auto, "global"));
 
-    write_ui_json(
+    write_ui_json_scrub(
         stream,
         200,
         "OK",
@@ -2301,6 +2581,7 @@ fn handle_ui_bot_config(
             "thinking_source": think_src,
         }),
         &[],
+        Some(server_token),
     )
 }
 
@@ -2309,23 +2590,26 @@ fn handle_ui_bot_reset_chat(
     stream: &TcpStream,
     ui_state: &UiServerState,
     slug: &str,
+    server_token: &str,
 ) -> Result<(), std::io::Error> {
     if validate_bot_slug(slug).is_err() {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             400,
             "Bad Request",
             &json!({ "error": "invalid_bot_slug" }),
             &[],
+            Some(server_token),
         );
     }
     if home.load_bot(slug).is_err() {
-        return write_ui_json(
+        return write_ui_json_scrub(
             stream,
             404,
             "Not Found",
             &json!({ "error": "bot_not_found" }),
             &[],
+            Some(server_token),
         );
     }
 
@@ -2333,24 +2617,26 @@ fn handle_ui_bot_reset_chat(
         let db = match home.open_db() {
             Ok(d) => d,
             Err(e) => {
-                return write_ui_json(
+                return write_ui_json_scrub(
                     stream,
                     500,
                     "Internal Server Error",
                     &json!({ "error": e.to_string() }),
                     &[],
+                    Some(server_token),
                 );
             }
         };
         match db.list_tasks(Some(slug), None, 1) {
             Ok(list) => list.first().map_or(0, |t| t.id),
             Err(e) => {
-                return write_ui_json(
+                return write_ui_json_scrub(
                     stream,
                     500,
                     "Internal Server Error",
                     &json!({ "error": e.to_string() }),
                     &[],
+                    Some(server_token),
                 );
             }
         }
@@ -2364,7 +2650,7 @@ fn handle_ui_bot_reset_chat(
     }
     ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
 
-    write_ui_json(
+    write_ui_json_scrub(
         stream,
         200,
         "OK",
@@ -2374,6 +2660,7 @@ fn handle_ui_bot_reset_chat(
             "reset_after_task_id": max_id,
         }),
         &[],
+        Some(server_token),
     )
 }
 
@@ -2429,6 +2716,7 @@ fn handle_ui_sse(
     active_sse: &Arc<Mutex<usize>>,
     conn_guard: &mut ActiveConnGuard,
     ui_state: &UiServerState,
+    auth: UiAuthKind,
 ) -> Result<(), std::io::Error> {
     // Dedicated SSE slot budget completely separate from MAX_CONNS and MAX_PROXY_CONNS.
     let Some(_sse_guard) = try_acquire_slot(active_sse, runtime.max_sse_conns) else {
@@ -2443,6 +2731,11 @@ fn handle_ui_sse(
     // Release the shared MAX_CONNS slot immediately so open dashboard tabs never starve
     // proxy, Discord, Slack, or REST API traffic.
     conn_guard.release();
+
+    if !ui_state.is_sse_auth_still_valid(&auth) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
+    }
 
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
@@ -2459,7 +2752,10 @@ fn handle_ui_sse(
     let snapshot = match read_ui_state_payload(home, ui_state, true) {
         Ok(v) => v,
         Err(e) => {
-            let _ = write_ui_sse_frame(stream, "ping", None, &json!({ "error": e }), scrub);
+            if ui_state.is_sse_auth_still_valid(&auth) {
+                let _ = write_ui_sse_frame(stream, "ping", None, &json!({ "error": e }), scrub);
+            }
+            let _ = stream.shutdown(Shutdown::Both);
             return Ok(());
         }
     };
@@ -2469,11 +2765,18 @@ fn handle_ui_sse(
         .unwrap_or(0);
     let mut last_bots_fp = compute_bots_fingerprint(home, ui_state);
     let mut last_bot_scan = Instant::now();
+    if !ui_state.is_sse_auth_still_valid(&auth) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     write_ui_sse_frame(stream, "snapshot", Some(cursor_id), &snapshot, scrub)?;
 
     let mut last_ping = Instant::now();
     loop {
-        if ui_state.shutdown.load(Ordering::Relaxed) || is_stream_disconnected(stream) {
+        if ui_state.shutdown.load(Ordering::Relaxed)
+            || !ui_state.is_sse_auth_still_valid(&auth)
+            || is_stream_disconnected(stream)
+        {
             break;
         }
 
@@ -2505,6 +2808,10 @@ fn handle_ui_sse(
         if let Some((evs, tasks_by_id, counts)) = batch {
             drain_more = evs.len() == 100;
             for ev in evs {
+                if !ui_state.is_sse_auth_still_valid(&auth) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
                 cursor_id = cursor_id.max(ev.id);
                 let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
                 let payload = json!({
@@ -2533,6 +2840,10 @@ fn handle_ui_sse(
             let cur_bots_fp = compute_bots_fingerprint(home, ui_state);
             if cur_bots_fp != last_bots_fp {
                 last_bots_fp = cur_bots_fp;
+                if !ui_state.is_sse_auth_still_valid(&auth) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
                 if let Ok(state_val) = read_ui_state_payload(home, ui_state, false) {
                     let bot_payload = json!({
                         "bots": state_val.get("bots"),
@@ -2549,6 +2860,10 @@ fn handle_ui_sse(
         }
 
         if last_ping.elapsed() >= runtime.sse_ping_interval {
+            if !ui_state.is_sse_auth_still_valid(&auth) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             last_ping = Instant::now();
             if write_ui_sse_frame(
                 stream,
@@ -2569,7 +2884,9 @@ fn handle_ui_sse(
 
         let mut remaining = runtime.sse_poll_interval;
         while !remaining.is_zero() {
-            if ui_state.shutdown.load(Ordering::Relaxed) {
+            if ui_state.shutdown.load(Ordering::Relaxed) || !ui_state.is_sse_auth_still_valid(&auth)
+            {
+                let _ = stream.shutdown(Shutdown::Both);
                 return Ok(());
             }
             let step = remaining.min(Duration::from_millis(50));
@@ -2577,6 +2894,7 @@ fn handle_ui_sse(
             remaining = remaining.saturating_sub(step);
         }
     }
+    let _ = stream.shutdown(Shutdown::Both);
     Ok(())
 }
 
@@ -3462,14 +3780,14 @@ mod tests {
         assert!(!sub_resp.contains(&token), "{sub_resp}");
         assert!(!sub_resp.contains("REALSECRET9999999999"), "{sub_resp}");
 
-        // Mode transitions: router:coding -> pinned:openai/gpt-4o-mini -> auto (maps to router:default in parse_execution_mode!) -> router:coding -> provider=router (must reset to default!)
+        // Mode transitions: router:coding -> pinned:openai/gpt-4o-mini -> auto (ExecutionMode::Auto, no router.json) -> router:coding -> provider=router (must reset to default!)
         for (payload, expected_mode) in [
             (r#"{"mode":"router:coding"}"#, "router:coding"),
             (
                 r#"{"mode":"pinned:openai/gpt-4o-mini"}"#,
                 "pinned:openai/gpt-4o-mini",
             ),
-            (r#"{"mode":"auto"}"#, "router:default"),
+            (r#"{"mode":"auto"}"#, "auto"),
             (r#"{"mode":"router:coding"}"#, "router:coding"),
             (r#"{"provider":"router"}"#, "router:default"),
         ] {
@@ -3485,6 +3803,581 @@ mod tests {
             assert_eq!(v["execution_mode"], expected_mode, "for {payload}");
         }
 
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m1_auto_mode_works_without_provider_or_router_config() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-ui-m1-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "AutoBot".into(),
+            slug: Some("auto".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let token = "test-m1-token-0123456789abcdef0123456789abcdef".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let exec = Arc::new(
+            TaskExecutor::start_with_options(BotOrchestrator::new(home.clone()), None, true)
+                .unwrap(),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let e_c = Arc::clone(&exec);
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_ui_with_listener(
+                h_c,
+                listener,
+                addr,
+                t_c,
+                Some("auto".into()),
+                true,
+                Some(e_c),
+                300,
+                None,
+                s_c,
+            );
+        });
+
+        // 1. Omitted mode on submit
+        let b1 = r#"{"bot":"auto","prompt":"hello omitted","dry_run":true}"#;
+        let r1 = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b1}",
+                b1.len()
+            ),
+        );
+        assert_eq!(http_status(&r1), 201, "{r1}");
+        let v1: Value = serde_json::from_str(http_body(&r1)).unwrap();
+        assert_eq!(v1["task"]["mode"], "auto");
+        let id1 = v1["task"]["id"].as_u64().unwrap();
+
+        // 2. Explicit mode: "auto" on submit
+        let b2 = r#"{"bot":"auto","prompt":"hello explicit","mode":"auto","dry_run":true}"#;
+        let r2 = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b2}",
+                b2.len()
+            ),
+        );
+        assert_eq!(http_status(&r2), 201, "{r2}");
+        let v2: Value = serde_json::from_str(http_body(&r2)).unwrap();
+        assert_eq!(v2["task"]["mode"], "auto");
+        let id2 = v2["task"]["id"].as_u64().unwrap();
+
+        // 3. Headless task with mode: "auto" (runtime == None) executes cleanly
+        let headless_auto = BotOrchestrator::new(home.clone())
+            .submit_task_headless(
+                "auto",
+                "headless auto",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    mode: Some(ExecutionMode::Auto),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(headless_auto.mode, "auto");
+
+        // 4. POST /config {"mode":"auto"} keeps provider=null and execution_mode="auto"
+        let cfg_body = r#"{"mode":"auto"}"#;
+        let cfg_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/auto/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_body}",
+                cfg_body.len()
+            ),
+        );
+        assert_eq!(http_status(&cfg_resp), 200, "{cfg_resp}");
+        let cfg_json: Value = serde_json::from_str(http_body(&cfg_resp)).unwrap();
+        assert_eq!(cfg_json["execution_mode"], "auto");
+        assert!(cfg_json["bot"]["provider"].is_null());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let db = home.open_db().unwrap();
+            let done = [id1, id2, headless_auto.id].iter().all(|id| {
+                db.get_task(*id)
+                    .unwrap()
+                    .is_some_and(|t| t.state == TaskState::Done)
+            });
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "auto-mode tasks did not finish");
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m2_default_thinking_inherited_and_m3_assets_resilience_audit() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-ui-m2-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        home.save_router_config(&jeo_bot_types::RouterConfig {
+            default_thinking: ThinkingLevel::High,
+            ..Default::default()
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Inheriter".into(),
+            slug: Some("inh".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let token = "test-m2-token-0123456789abcdef0123456789abcdef".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let exec = Arc::new(
+            TaskExecutor::start_with_options(BotOrchestrator::new(home.clone()), None, true)
+                .unwrap(),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let e_c = Arc::clone(&exec);
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_ui_with_listener(
+                h_c,
+                listener,
+                addr,
+                t_c,
+                Some("inh".into()),
+                true,
+                Some(e_c),
+                300,
+                None,
+                s_c,
+            );
+        });
+
+        let st_resp = send_http(
+            addr,
+            &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&st_resp), 200);
+        let st_json: Value = serde_json::from_str(http_body(&st_resp)).unwrap();
+        assert!(st_json["bots"][0]["thinking"].is_null());
+        assert_eq!(st_json["bots"][0]["effective_thinking"], "high");
+        assert_eq!(st_json["bots"][0]["thinking_source"], "global");
+
+        // Omitting thinking honors router.json default_thinking=high
+        let sub_body = r#"{"bot":"inh","prompt":"use default thinking","dry_run":true}"#;
+        let sub_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                sub_body.len()
+            ),
+        );
+        assert_eq!(http_status(&sub_resp), 201, "{sub_resp}");
+        let sub_json: Value = serde_json::from_str(http_body(&sub_resp)).unwrap();
+        assert_eq!(sub_json["task"]["requested_thinking"], "high");
+
+        // Clearing per-bot thinking override back to null restores global high
+        for (payload, expected_eff, expected_bot_th) in [
+            (r#"{"thinking":"low"}"#, "low", json!("low")),
+            (r#"{"thinking":null}"#, "high", Value::Null),
+        ] {
+            let r = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/inh/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                ),
+            );
+            assert_eq!(http_status(&r), 200, "{r}");
+            let v: Value = serde_json::from_str(http_body(&r)).unwrap();
+            assert_eq!(v["effective_thinking"], expected_eff);
+            assert_eq!(v["bot"]["thinking"], expected_bot_th);
+        }
+
+        // Static JS audit for M1/M2/M3 invariants
+        assert!(!UI_APP_JS.contains("dom.thinkingSelect.value || \"auto\""));
+        assert!(UI_APP_JS.contains("modeVal !== \"auto\""));
+        assert!(UI_APP_JS.contains("networkError"));
+        assert!(UI_APP_JS.contains("finally {"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m4_sse_terminates_immediately_on_logout_and_ttl_expiry() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-ui-m4-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: Some(ThinkingLevel::Medium),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let token = "test-m4-token-0123456789abcdef0123456789abcdef".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ui_state = Arc::new(UiServerState::with_token_scrub(
+            addr,
+            Some("sec".into()),
+            true,
+            None,
+            Arc::clone(&shutdown),
+            Some(token.clone()),
+        ));
+        let ui_c = Arc::clone(&ui_state);
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let runtime = RuntimeIngressConfig {
+                max_sse_conns: 1,
+                sse_poll_interval: Duration::from_millis(40),
+                sse_ping_interval: Duration::from_secs(10),
+                ui: Some(ui_c),
+                shutdown: Some(s_c),
+                ..Default::default()
+            };
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 300, None, runtime);
+        });
+
+        let get_cookie = || {
+            let body = format!(r#"{{"token":"{token}"}}"#);
+            let resp = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/auth HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(http_status(&resp), 200);
+            http_header(&resp, "set-cookie")
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        // 1. Logout terminates open cookie SSE stream, blocks new events, and releases slot
+        let cookie1 = get_cookie();
+        let mut sse1 = TcpStream::connect(addr).unwrap();
+        sse1.write_all(
+            format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let snap1 = read_sse_until(&mut sse1, "event: snapshot", Duration::from_secs(2));
+        assert!(snap1.contains("event: snapshot"));
+
+        let logout = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&logout), 200);
+
+        let sub_body = r#"{"bot":"sec","prompt":"secret-after-logout","dry_run":true}"#;
+        let sub_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                sub_body.len()
+            ),
+        );
+        assert_eq!(http_status(&sub_resp), 201);
+
+        sse1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut rest1 = String::new();
+        sse1.read_to_string(&mut rest1).unwrap();
+        assert!(!rest1.contains("secret-after-logout"), "{rest1}");
+        drop(sse1);
+
+        // Slot released: a new SSE stream succeeds immediately (max_sse_conns = 1)
+        ui_state
+            .sessions
+            .lock()
+            .unwrap()
+            .set_ttl(Duration::from_millis(120));
+        let cookie2 = get_cookie();
+        let mut sse2 = TcpStream::connect(addr).unwrap();
+        sse2.write_all(
+            format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie2}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(2));
+        assert!(snap2.contains("event: snapshot"), "{snap2}");
+
+        thread::sleep(Duration::from_millis(180));
+        let sub_body2 = r#"{"bot":"sec","prompt":"secret-after-ttl","dry_run":true}"#;
+        let sub_resp2 = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body2}",
+                sub_body2.len()
+            ),
+        );
+        assert_eq!(http_status(&sub_resp2), 201);
+
+        sse2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut rest2 = String::new();
+        sse2.read_to_string(&mut rest2).unwrap();
+        assert!(!rest2.contains("secret-after-ttl"), "{rest2}");
+        drop(sse2);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn l1_l2_l4_invisible_newline_secrets_token_persistence_and_strict_csp() {
+        // L4: strict script-src without 'unsafe-inline', zero inline scripts
+        assert!(UI_CSP_HEADER.contains("script-src 'self';"));
+        assert!(!UI_CSP_HEADER.contains("script-src 'self' 'unsafe-inline'"));
+        let html_lower = UI_INDEX_HTML.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = html_lower[search_from..].find("<script") {
+            let start = search_from + rel;
+            let open_end = html_lower[start..].find('>').unwrap() + start;
+            let open_tag = &html_lower[start..=open_end];
+            assert!(open_tag.contains("src="), "inline script tag: {open_tag}");
+            let close = html_lower[open_end + 1..].find("</script>").unwrap() + open_end + 1;
+            assert!(
+                html_lower[open_end + 1..close].trim().is_empty(),
+                "script tag must have empty body"
+            );
+            search_from = close + "</script>".len();
+        }
+
+        // L1 unit checks: invisible/zero-width chars + newline-split secrets & active token
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        for inv in [
+            '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{00AD}', '\u{2060}', '\u{180E}',
+        ] {
+            let split = format!("sk-ant-{inv}api03-INVISSECRET1234567890");
+            let out = sanitize_and_redact_text(&split, Some(active_tok));
+            assert!(!out.contains("INVISSECRET1234567890"), "{inv:?} -> {out}");
+
+            let tok_split = format!("ACTIVEUISESSION{inv}TOKEN9876543210ABCDEF");
+            let tok_out = sanitize_and_redact_text(&tok_split, Some(active_tok));
+            assert!(!tok_out.contains(active_tok), "{inv:?} -> {tok_out}");
+        }
+        let nl_secret = "hello\nsk-ant-\napi03-NLSECRET1234567890\nworld";
+        let nl_out = sanitize_and_redact_text(nl_secret, Some(active_tok));
+        assert!(!nl_out.contains("NLSECRET1234567890"), "{nl_out}");
+        assert!(
+            nl_out.contains("hello") && nl_out.contains("world"),
+            "{nl_out}"
+        );
+
+        let nl_tok = "prefix\nACTIVEUISESSION\nTOKEN9876543210ABCDEF\nsuffix";
+        let nl_tok_out = sanitize_and_redact_text(nl_tok, Some(active_tok));
+        assert!(
+            !nl_tok_out.contains("TOKEN9876543210ABCDEF"),
+            "{nl_tok_out}"
+        );
+        assert!(
+            nl_tok_out.contains("prefix") && nl_tok_out.contains("suffix"),
+            "{nl_tok_out}"
+        );
+
+        let nl_auth = "Authorization:\nBearer\neyJhbGciOiJIUzI1NiJ9.payload.sig";
+        let nl_auth_out = sanitize_and_redact_text(nl_auth, Some(active_tok));
+        assert!(
+            !nl_auth_out.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "{nl_auth_out}"
+        );
+
+        let nl_auth_blank = "Authorization:\nBearer\n\neyJhbGciOiJIUzI1NiJ9.payload.sig";
+        let nl_auth_blank_out = sanitize_and_redact_text(nl_auth_blank, Some(active_tok));
+        assert!(
+            !nl_auth_blank_out.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "{nl_auth_blank_out}"
+        );
+
+        let benign_nl = "line1\nline2\nline3";
+        assert_eq!(
+            sanitize_and_redact_text(benign_nl, Some(active_tok)),
+            benign_nl
+        );
+
+        // L1 + L2 end-to-end HTTP + SSE + bot.json / state.db persistence checks
+        let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home("l1l2");
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // Pre-seed bot.json description with active token; /config must scrub it from response
+        let mut bot_cfg = home.load_bot("sec").unwrap();
+        bot_cfg.description = format!("owner pasted {token}");
+        home.save_bot(&bot_cfg).unwrap();
+        let scrub_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{{\"thinking\":\"hi\"}}"
+            ),
+        );
+        assert_eq!(http_status(&scrub_cfg), 400);
+        assert!(!scrub_cfg.contains(&token));
+        let ok_cfg_body = r#"{"thinking":"high"}"#;
+        let ok_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_cfg_body}",
+                ok_cfg_body.len()
+            ),
+        );
+        assert_eq!(http_status(&ok_cfg), 200);
+        assert!(!ok_cfg.contains(&token), "{ok_cfg}");
+
+        // Reject active token in /config model and mode fields (never written to bot.json)
+        let bad_model_cfg = serde_json::to_string(&json!({ "model": token })).unwrap();
+        let bad_mode_cfg =
+            serde_json::to_string(&json!({ "mode": format!("pinned:openai/{}", &token) })).unwrap();
+        let split_tok = format!("{}\u{200B}{}", &token[..12], &token[12..]);
+        let bad_split_cfg = serde_json::to_string(&json!({ "model": split_tok })).unwrap();
+        for payload in [bad_model_cfg, bad_mode_cfg, bad_split_cfg] {
+            let r = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                ),
+            );
+            assert_eq!(http_status(&r), 400, "{r}");
+            assert!(!r.contains(&token), "{r}");
+        }
+        let disk_bot = home.load_bot("sec").unwrap();
+        assert_ne!(disk_bot.model.as_deref(), Some(token.as_str()));
+
+        // Reject active token in task submit model/mode fields (never written to state.db)
+        let bad_task_model = serde_json::to_string(&json!({
+            "bot": "sec",
+            "prompt": "ok",
+            "model": token,
+            "dry_run": true,
+        }))
+        .unwrap();
+        let r_tm = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_task_model}",
+                bad_task_model.len()
+            ),
+        );
+        assert_eq!(http_status(&r_tm), 400);
+        assert!(!r_tm.contains(&token));
+        let db = home.open_db().unwrap();
+        assert!(db.list_tasks(None, None, 20).unwrap().is_empty());
+        drop(db);
+
+        // Open SSE and verify newline-split & invisible-char secret scrubbing in REST + SSE
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.write_all(
+            format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+
+        let nl_prompt = format!(
+            "a\nsk-ant-\napi03-SSENLSECRET1234567890\n{}\u{FEFF}{}",
+            &token[..10],
+            &token[10..]
+        );
+        let sub_body = serde_json::to_string(&json!({
+            "bot": "sec",
+            "prompt": nl_prompt,
+            "dry_run": true,
+        }))
+        .unwrap();
+        let sub_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                sub_body.len()
+            ),
+        );
+        assert_eq!(http_status(&sub_resp), 201);
+        assert!(!sub_resp.contains("SSENLSECRET1234567890"));
+        assert!(!sub_resp.contains(&token));
+        let sse_tail = read_sse_until(&mut sse, "event: task_update", Duration::from_secs(2));
+        assert!(sse_tail.contains("event: task_update"));
+        assert!(!sse_tail.contains("SSENLSECRET1234567890"));
+        assert!(!sse_tail.contains(&token));
+
+        drop(sse);
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
         exec.shutdown_and_join();

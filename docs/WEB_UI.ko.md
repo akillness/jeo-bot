@@ -37,8 +37,8 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | 연결 예산 | 전용 `MAX_SSE_CONNS = 16` 예산(`MAX_CONNS = 32`, `MAX_PROXY_CONNS = 16`과 완전 분리). 연결 종료·오류·패닉 시 RAII drop guard로 즉시 반환. |
 | Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), 모든 `/api/ui/*` 및 SSE 경로의 `Sec-Fetch-Site` CSRF 가드. 외부 `Origin`은 HTTP `403` 반환. 와일드카드 `*` CORS 없음(`Access-Control-Allow-Origin` 헤더 미전송). |
 | 인증 및 세션 쿠키 | 시작 시 1회 출력되는 CSPRNG 토큰(`getrandom`) 또는 `--token-env <VAR>` 토큰 사용(디스크·SQLite 미저장, 상수 시간 비교). `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
-| 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
-| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM(zero `innerHTML`), 작업 입력 및 모든 JSON/SSE 페이로드에 ANSI/C1/BiDi/OSC 52 제거를 `redact_secrets` **이전**에 수행(활성 UI 토큰 정확 마스킹 포함). |
+| 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
+| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM(zero `innerHTML`), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거, REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
 
 ## REST API
 
@@ -71,7 +71,8 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 - **N1 (`only_dry_run` 격리)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
 - **M2 (원자적 수거 및 임대)**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.
-- **N6 (프로세스 범위 종료)**: 정상 종료 시 현재 프로세스가 소유한 실행 중 작업만 drain합니다.
+- **N6 (프로세스 범위 종료 및 주기적 고아 작업 복구)**: `#![forbid(unsafe_code)]` 및 무의존성 제약으로 인해 `jeo-bot ui`는 별도 POSIX `SIGINT`/`SIGTERM` 시그널 핸들러를 설치하지 않습니다. 프로그래밍 방식의 정상 종료 시에만 현재 프로세스가 소유한 실행 중 작업을 drain하며, 갑작스러운 `Ctrl-C`/`SIGTERM`은 즉시 종료되고 실행 중인 `TaskExecutor`의 주기적 dead-PID/lease 만료 복구가 방치된 `running` 작업을 자동 정리합니다.
+- **양방향 TUI 동기화**: 실행 중인 `jeo-bot tui`는 약 500 ms 주기로 `latest_task_event_id`를 짧은 SQLite WAL 읽기로 확인해 워터마크가 증가하면 태스크 목록과 `NeedsConfirm` 인박스를 자동 갱신하므로, Web UI에서 생성한 작업과 승인 요청이 수동 `/tasks` 없이 즉시 표시됩니다.
 - 참고: `state.db`가 `SCHEMA_VERSION = 4`로 유지되므로(`v5`는 Phase B 예약) UI에서 선택한 봇별 라우터 프로필 오버라이드와 `/new` `reset_after_task_id` 표시 기준선은 프로세스 로컬 UI 상태입니다.
 
 > 참고: `rattle/crates/task_fsm`과 미러링된 작업 상태·큐 상한은 정적 패리티 검사와 Rust 테스트로 검증되며, macOS `arm64` 환경에서는 `rattleCompilerExecuted: false`입니다.

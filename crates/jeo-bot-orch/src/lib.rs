@@ -721,6 +721,7 @@ fn serve_with_runtime(
                     if shutdown.load(Ordering::Relaxed) {
                         break;
                     }
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
         }
@@ -728,7 +729,10 @@ fn serve_with_runtime(
         for incoming in listener.incoming() {
             let stream = match incoming {
                 Ok(s) => s,
-                Err(_) => continue,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
             };
             if dispatch(stream) {
                 handled += 1;

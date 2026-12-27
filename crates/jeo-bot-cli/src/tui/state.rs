@@ -154,6 +154,7 @@ pub enum TuiAction {
     SwitchBot(Option<String>),
     NewConversation,
     RefreshTasks,
+    SyncExternal,
     ShowStatus,
     ShowHelp,
     Quit,
@@ -333,6 +334,21 @@ impl TuiApp {
         }
         self.clamp_confirm_cursor();
         self.recompute_counts();
+    }
+
+    /// Append externally polled `task_events` without duplicating IDs or touching composer input.
+    pub fn ingest_external_events(&mut self, events: Vec<TaskEventRecord>) {
+        for ev in events {
+            let entry = self.task_events.entry(ev.task_id).or_default();
+            if entry.iter().any(|existing| existing.id == ev.id) {
+                continue;
+            }
+            entry.push(ev);
+            if entry.len() > MAX_EVENTS_PER_TASK {
+                let excess = entry.len() - MAX_EVENTS_PER_TASK;
+                entry.drain(0..excess);
+            }
+        }
     }
 
     pub fn open_model_picker(&mut self) {

@@ -1821,6 +1821,12 @@ fn run_tui_session(
         default_opts.dry_run,
     )
     .map_err(|e| e.to_string())?;
+    let mut last_seen_event_id = orch
+        .home
+        .open_db()
+        .ok()
+        .and_then(|db| db.latest_task_event_id().ok())
+        .unwrap_or(0);
     if let Ok(existing) = exec.list_tasks(None, None, 50) {
         app.replace_tasks(existing);
     }
@@ -1974,11 +1980,20 @@ fn run_tui_session(
             Ok(())
         }
         tui::TuiAction::RefreshTasks => {
+            if let Ok(db) = orch.home.open_db() {
+                if let Ok(latest) = db.latest_task_event_id() {
+                    last_seen_event_id = latest;
+                }
+            }
             if let Ok(list) = exec.list_tasks(None, None, 50) {
                 app.replace_tasks(list);
             }
             refresh_tui_memory(orch, app);
             app.notice = Some("Tasks refreshed".to_string());
+            Ok(())
+        }
+        tui::TuiAction::SyncExternal => {
+            let _ = tui::sync_external_db_events(&orch.home, app, &mut last_seen_event_id);
             Ok(())
         }
         tui::TuiAction::ShowStatus => {

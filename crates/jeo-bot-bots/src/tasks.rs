@@ -295,6 +295,9 @@ struct ExecutorShared {
     owner_pid: u32,
     executor_dry_run: bool,
     in_flight: AtomicUsize,
+    stale_task_secs: i64,
+    recovery_interval: Duration,
+    last_recovery: Mutex<Instant>,
 }
 
 #[derive(Default)]
@@ -349,10 +352,42 @@ impl TaskExecutor {
         event_tx: Option<Sender<TaskActivityEvent>>,
         executor_dry_run: bool,
     ) -> Result<Self, BotsError> {
+        Self::start_internal(
+            orch,
+            event_tx,
+            executor_dry_run,
+            DEFAULT_STALE_TASK_SECS,
+            Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn start_with_recovery_for_test(
+        orch: BotOrchestrator,
+        event_tx: Option<Sender<TaskActivityEvent>>,
+        executor_dry_run: bool,
+        stale_task_secs: i64,
+        recovery_interval: Duration,
+    ) -> Result<Self, BotsError> {
+        Self::start_internal(
+            orch,
+            event_tx,
+            executor_dry_run,
+            stale_task_secs,
+            recovery_interval,
+        )
+    }
+
+    fn start_internal(
+        orch: BotOrchestrator,
+        event_tx: Option<Sender<TaskActivityEvent>>,
+        executor_dry_run: bool,
+        stale_task_secs: i64,
+        recovery_interval: Duration,
+    ) -> Result<Self, BotsError> {
         orch.home.init()?;
         let db = orch.home.open_db()?;
-        let recovered =
-            db.recover_stale_running_tasks(std::process::id(), DEFAULT_STALE_TASK_SECS)?;
+        let recovered = db.recover_stale_running_tasks(std::process::id(), stale_task_secs)?;
         if let Some(ref tx) = event_tx {
             for task in recovered {
                 let _ = tx.send(TaskActivityEvent::Failed(task));
@@ -370,6 +405,9 @@ impl TaskExecutor {
             owner_pid: std::process::id(),
             executor_dry_run,
             in_flight: AtomicUsize::new(0),
+            stale_task_secs,
+            recovery_interval,
+            last_recovery: Mutex::new(Instant::now()),
         });
 
         let mut workers = Vec::with_capacity(MAX_CONCURRENT_TASKS as usize);
@@ -596,11 +634,42 @@ fn emit_shared(shared: &ExecutorShared, ev: TaskActivityEvent) {
     }
 }
 
+fn maybe_recover_stale_tasks(shared: &ExecutorShared) {
+    let should_run = {
+        let mut last = shared
+            .last_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() >= shared.recovery_interval {
+            *last = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if !should_run {
+        return;
+    }
+    let recovered = {
+        let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
+        match shared.orch.home.open_db() {
+            Ok(db) => db
+                .recover_stale_running_tasks(shared.owner_pid, shared.stale_task_secs)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    for task in recovered {
+        emit_shared(shared, TaskActivityEvent::Failed(task));
+    }
+}
+
 fn worker_loop(shared: Arc<ExecutorShared>) {
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
+        maybe_recover_stale_tasks(&shared);
         let claimed_with_opts = {
             let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
             let claimed = match shared.orch.home.open_db() {
@@ -717,17 +786,19 @@ fn run_claimed_task(
                 mock_replies: task.execution_options.mock_replies.clone(),
                 ..Default::default()
             };
-            if let Ok(mode) = jeo_bot_types::parse_execution_mode(&task.mode) {
-                match mode {
-                    ExecutionMode::Auto => {}
-                    ExecutionMode::Router { profile } => {
-                        fallback.provider = Some(jeo_bot_ai::ProviderKind::Router);
-                        fallback.router_profile = Some(profile);
-                    }
-                    ExecutionMode::Pinned { provider, model } => {
-                        if let Ok(p) = jeo_bot_ai::ProviderKind::from_str(&provider) {
-                            fallback.provider = Some(p);
-                            fallback.model = model;
+            if !task.mode.trim().eq_ignore_ascii_case("auto") {
+                if let Ok(mode) = jeo_bot_types::parse_execution_mode(&task.mode) {
+                    match mode {
+                        ExecutionMode::Auto => {}
+                        ExecutionMode::Router { profile } => {
+                            fallback.provider = Some(jeo_bot_ai::ProviderKind::Router);
+                            fallback.router_profile = Some(profile);
+                        }
+                        ExecutionMode::Pinned { provider, model } => {
+                            if let Ok(p) = jeo_bot_ai::ProviderKind::from_str(&provider) {
+                                fallback.provider = Some(p);
+                                fallback.model = model;
+                            }
                         }
                     }
                 }
@@ -1772,6 +1843,67 @@ mod tests {
             spec.is_some(),
             "leading benign prefix must not bypass destructive risk gate"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_live_executor_periodically_recovers_orphaned_running_task() {
+        let (dir, orch) = setup_orch("m5_periodic");
+        let (tx, rx) = mpsc::channel::<TaskActivityEvent>();
+        let exec = TaskExecutor::start_with_recovery_for_test(
+            BotOrchestrator::new(orch.home.clone()),
+            Some(tx),
+            true,
+            1,
+            Duration::from_millis(40),
+        )
+        .unwrap();
+
+        // Insert a task AFTER the executor is already running and simulate an abrupt
+        // crash of another process (claimed with dead foreign PID, lease expired/released).
+        let db = orch.home.open_db().unwrap();
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "sec".into(),
+                title: "orphaned crash task".into(),
+                prompt: "orphan work".into(),
+                mode: "auto".into(),
+                requested_thinking: jeo_bot_types::ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let claimed = db
+            .claim_next_queued_task_with_lease(999_999, 1, true)
+            .unwrap()
+            .expect("should claim orphan task");
+        assert_eq!(claimed.id, task.id);
+        let _ = db.release_lease(&format!("task-run:{}", task.id));
+        drop(db);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_failed = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(TaskActivityEvent::Failed(t)) if t.id == task.id => {
+                    saw_failed = true;
+                    break;
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_failed,
+            "running executor must periodically recover orphaned running task"
+        );
+        let db = orch.home.open_db().unwrap();
+        let after = db.get_task(task.id).unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Failed);
+        exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

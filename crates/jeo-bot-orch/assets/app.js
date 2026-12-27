@@ -141,6 +141,8 @@
       toastNoBot: "Select a bot before sending.",
       toastEmptyPrompt: "Enter a prompt first.",
       toastLoadFailed: "Request failed",
+      networkError: "Network error — server unreachable",
+      thinkingInheritPrefix: "default (",
       reasonCancelledUi: "cancelled from Web UI"
     },
     ko: {
@@ -264,6 +266,8 @@
       toastNoBot: "먼저 봇을 선택해 주세요.",
       toastEmptyPrompt: "프롬프트를 입력해 주세요.",
       toastLoadFailed: "요청 실패",
+      networkError: "네트워크 오류 — 서버에 연결할 수 없습니다",
+      thinkingInheritPrefix: "기본값 (",
       reasonCancelledUi: "Web UI에서 취소됨"
     }
   };
@@ -694,12 +698,17 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(path, {
-      method: opts.method || "GET",
-      credentials: "same-origin",
-      headers: headers,
-      body: body
-    });
+    let res = null;
+    try {
+      res = await fetch(path, {
+        method: opts.method || "GET",
+        credentials: "same-origin",
+        headers: headers,
+        body: body
+      });
+    } catch (_err) {
+      return { ok: false, status: 0, data: { error: t("networkError") } };
+    }
     let data = null;
     try {
       const text = await res.text();
@@ -991,17 +1000,23 @@
 
     // Thinking select
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const thinkSig = levels.join(",");
+    const inheritedLevel = (bot && !bot.thinking && bot.effective_thinking)
+      ? bot.effective_thinking
+      : ((state.router && state.router.default_thinking) ? state.router.default_thinking : "auto");
+    const thinkSig = state.lang + "|" + inheritedLevel + "|" + levels.join(",");
     if (thinkSig !== state.thinkingSelectSig) {
       state.thinkingSelectSig = thinkSig;
       clearNode(dom.thinkingSelect);
+      const inheritOpt = el("option", "", t("thinkingInheritPrefix") + inheritedLevel + ")");
+      inheritOpt.value = "";
+      dom.thinkingSelect.appendChild(inheritOpt);
       for (let i = 0; i < levels.length; i += 1) {
         const opt = el("option", "", levels[i]);
         opt.value = levels[i];
         dom.thinkingSelect.appendChild(opt);
       }
     }
-    const botThinking = bot && bot.thinking ? bot.thinking : "auto";
+    const botThinking = bot && bot.thinking ? bot.thinking : "";
     dom.thinkingSelect.value = botThinking;
     if (bot && bot.effective_thinking) {
       dom.thinkingSelect.setAttribute(
@@ -1685,11 +1700,17 @@
     renderConfirmCards();
     renderDetail();
 
-    const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/confirm", {
-      method: "POST",
-      body: { choice_index: choiceIndex }
-    });
-    state.pendingConfirm.delete(taskId);
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/confirm", {
+        method: "POST",
+        body: { choice_index: choiceIndex }
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.pendingConfirm.delete(taskId);
+    }
 
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -1721,11 +1742,17 @@
     renderConfirmCards();
     renderDetail();
 
-    const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {
-      method: "POST",
-      body: { reason: "cancelled from Web UI" }
-    });
-    state.pendingCancel.delete(taskId);
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {
+        method: "POST",
+        body: { reason: "cancelled from Web UI" }
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.pendingCancel.delete(taskId);
+    }
 
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -1791,11 +1818,17 @@
       return;
     }
     dom.resetChatBtn.disabled = true;
-    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", {
-      method: "POST",
-      body: {}
-    });
-    dom.resetChatBtn.disabled = false;
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", {
+        method: "POST",
+        body: {}
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      dom.resetChatBtn.disabled = !getSelectedBotObj();
+    }
 
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -1831,11 +1864,14 @@
     const payload = {
       bot: bot.slug,
       prompt: prompt,
-      dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked),
-      thinking: dom.thinkingSelect.value || "auto"
+      dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
     };
+    const selectedThinking = dom.thinkingSelect.value;
+    if (selectedThinking) {
+      payload.thinking = selectedThinking;
+    }
     const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
-    if (modeVal && modeVal !== CUSTOM_PINNED_VALUE) {
+    if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
       payload.mode = modeVal;
     }
     if (dom.requireConfirmCheckbox.checked) {
@@ -1846,14 +1882,19 @@
     dom.sendBtn.disabled = true;
     dom.sendBtn.textContent = t("sending");
 
-    const res = await apiFetch("/api/ui/tasks", {
-      method: "POST",
-      body: payload
-    });
-
-    state.composerBusy = false;
-    dom.sendBtn.disabled = false;
-    dom.sendBtn.textContent = t("send");
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/tasks", {
+        method: "POST",
+        body: payload
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.composerBusy = false;
+      dom.sendBtn.disabled = false;
+      dom.sendBtn.textContent = t("send");
+    }
 
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -1908,8 +1949,12 @@
       return;
     }
     dom.customPinnedApply.disabled = true;
-    const ok = await updateBotConfig({ mode: "pinned:" + raw });
-    dom.customPinnedApply.disabled = false;
+    let ok = false;
+    try {
+      ok = await updateBotConfig({ mode: "pinned:" + raw });
+    } finally {
+      dom.customPinnedApply.disabled = false;
+    }
     if (ok) {
       state.customPinnedOpen = false;
       dom.customPinnedWrap.hidden = true;
@@ -2192,9 +2237,7 @@
 
     dom.thinkingSelect.addEventListener("change", function () {
       const val = dom.thinkingSelect.value;
-      if (val) {
-        updateBotConfig({ thinking: val });
-      }
+      updateBotConfig({ thinking: val ? val : null });
     });
 
     dom.langToggle.addEventListener("click", function () {
