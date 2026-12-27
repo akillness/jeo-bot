@@ -61,11 +61,11 @@ Captured from the live running `bde35cd7` `jeo-bot ui` server using 100% synthet
 
 ![jeo-bot Web UI Skills HITL view in dark mode](./assets/ui-skills-hitl-dark.png)
 
-*Skills HITL (`1440×900`, dark, EN): owner-gated approval card (`release-brief`, `D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, HITL checkbox, `Approve`/`Reject`/`Defer`) plus quarantined `legacy-notes` recovery card.*
+*Skills HITL (`1440×900`, dark, EN): owner-gated approval card (`release-brief`, `D3 Stage-2 100.0% (10000 bps)`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, HITL checkbox, `Approve`/`Reject`/`Defer`) plus quarantined `legacy-notes` recovery card.*
 
 ![jeo-bot Web UI JEV Routing and RTK view in Korean light mode](./assets/ui-jev-routing-ko-light.png)
 
-*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against `qev-gateway`, RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`149ms`–`233ms`), and `Receipt v2` audit.*
+*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against `qev-gateway`, RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`132ms`–`233ms`), and `Receipt v2` audit.*
 
 ![jeo-bot Web UI Knowledge and Ontology view in dark mode](./assets/ui-ontology-dark.png)
 

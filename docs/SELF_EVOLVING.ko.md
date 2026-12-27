@@ -48,7 +48,19 @@
 - `jeo-bot evolve status [--bot <slug>] [--json]`
 - `jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
 - `jeo-bot evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]`
-- `jeo-bot evolve kg stats|search|ontology|rollback|export-turtle`
-- `jeo-bot evolve skill list|quarantine|restore|approve|retire` (`approve`/`retire`는 `--confirm-owner` HITL 플래그 필수; `retire`는 DB `quarantined_at` 기준 계산)
-- `jeo-bot evolve jev status|shadow-report`
-- `jeo-bot evolve code index|search`
+- `jeo-bot evolve kg stats [--bot <slug>] [--json]`
+- `jeo-bot evolve kg search <bot> <query> [--budget <chars>] [--json]`
+- `jeo-bot evolve kg ontology <bot> [--json]`
+- `jeo-bot evolve kg rollback <bot> --version <n> [--json]`
+- `jeo-bot evolve kg export-turtle <bot>`
+- `jeo-bot evolve skill list [--bot <slug>] [--json]`
+- `jeo-bot evolve skill quarantine <bot> <skill> [--reason <text>] [--json]`
+- `jeo-bot evolve skill restore <bot> --batch <id> [--json]`
+- `jeo-bot evolve skill approve <bot> <skill> --confirm-owner [--json]`
+- `jeo-bot evolve skill retire <bot> <skill> --confirm-owner [--json]`
+- `jeo-bot evolve jev status [--json]`
+- `jeo-bot evolve jev shadow-report [--json]`
+- `jeo-bot evolve code index <bot> [--json]`
+- `jeo-bot evolve code search <bot> <query> [--limit <n>] [--json]`
+
+`skill approve`와 `skill retire`는 명시적 `--confirm-owner` 없이 fail-closed 됩니다(`retire`는 DB `quarantined_at` 기준 경과일 계산).

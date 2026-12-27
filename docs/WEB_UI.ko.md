@@ -61,11 +61,11 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ![jeo-bot Web UI 스킬 승인 화면 다크 모드](./assets/ui-skills-hitl-dark.png)
 
-*스킬 승인 (`1440×900`, 다크, EN): 소유자 HITL 승인 카드(`release-brief`, `D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256` 및 영수증 배지, 체크박스, `Approve`/`Reject`/`Defer`) 및 격리 스킬 복원(`legacy-notes`).*
+*스킬 승인 (`1440×900`, 다크, EN): 소유자 HITL 승인 카드(`release-brief`, `D3 Stage-2 100.0% (10000 bps)`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256` 및 영수증 배지, 체크박스, `Approve`/`Reject`/`Defer`) 및 격리 스킬 복원(`legacy-notes`).*
 
 ![jeo-bot Web UI JEV 라우팅·압축 화면 한국어 라이트 모드](./assets/ui-jev-routing-ko-light.png)
 
-*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway` 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`149ms`–`233ms`), `Receipt v2` 감사.*
+*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway` 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`132ms`–`233ms`), `Receipt v2` 감사.*
 
 ![jeo-bot Web UI 지식·온톨로지 화면 다크 모드](./assets/ui-ontology-dark.png)
 

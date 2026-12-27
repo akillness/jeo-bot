@@ -285,6 +285,8 @@ The **Orca-inspired 3-zone glass shell** provides a monogram **Bots Switcher**, 
 
 All confirmation buttons use **`1`-based labels (`[1]`/`[2]`/`[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while REST `choice_index` remains 0-based. Toggle **EN/KO** and **Dark/Light** in the sidebar footer.
 
+> **Capture note**: The Web UI screenshots below were captured from the live `main` (`bde35cd7`) binary using 100% synthetic multi-bot data in an isolated temporary home alongside live local `qev-gateway` telemetry (zero secrets, real tokens, or personal paths).
+
 ![jeo-bot Tasks and Queue view with 1-based HITL confirmation buttons and slide-over Task Inspector](./docs/assets/ui-tasks-hitl-dark.png)
 
 *Tasks & Queue + Task Inspector (`1440×900`, dark, EN): slide-over inspector displaying `#4 NEEDS CONFIRM` metadata (`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, and prompt details.*
@@ -321,11 +323,11 @@ jeo-bot evolve jev shadow-report
 
 ![jeo-bot Skills HITL approval cards in dark mode with SHA-256 verification and quarantine recovery](./docs/assets/ui-skills-hitl-dark.png)
 
-*Skills HITL (`1440×900`, dark, EN): `release-brief` owner-gated approval card (`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, `Approve`/`Reject`/`Defer`) and quarantined `legacy-notes` recovery card.*
+*Skills HITL (`1440×900`, dark, EN): `release-brief` owner-gated approval card (`D3 Stage-2 100.0% (10000 bps)`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, `Approve`/`Reject`/`Defer`) and quarantined `legacy-notes` recovery card.*
 
 ![jeo-bot JEV Routing and RTK telemetry view in Korean light mode](./docs/assets/ui-jev-routing-ko-light.png)
 
-*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against local `qev-gateway` (`qev-0.8b-text-Q8_0`), RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`149ms`–`233ms`), and `Receipt v2` audit.*
+*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against local `qev-gateway` (`qev-0.8b-text-Q8_0`), RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`132ms`–`233ms`), and `Receipt v2` audit.*
 
 ![jeo-bot Knowledge and Ontology view in dark mode showing kg.db capacity and Ring-16 snapshots](./docs/assets/ui-ontology-dark.png)
 

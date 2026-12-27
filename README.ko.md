@@ -285,6 +285,8 @@ jeo-bot serve --ui
 
 모든 승인 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 동일한 **1부터 시작하는 라벨(`[1]`/`[2]`/`[3]`)**을 표시하며 REST `choice_index`는 0-based입니다. 좌측 사이드바 하단에서 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다.
 
+> **캡처 안내**: 아래 웹 UI 스크린샷은 격리된 임시 홈의 100% 합성 멀티 봇 데이터와 로컬 `qev-gateway` 실시간 텔레메트리를 사용해 `main`(`bde35cd7`) 바이너리에서 직접 캡처했습니다(시크릿·실제 토큰·개인 경로 없음).
+
 ![jeo-bot 작업·확인함 화면: 1-based HITL 승인 버튼과 슬라이드 작업 상세 인스펙터](./docs/assets/ui-tasks-hitl-dark.png)
 
 *작업·확인함 + 작업 상세 인스펙터 (`1440×900`, 다크, EN): `#4 NEEDS CONFIRM` 메타데이터(`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, 프롬프트 상세.*
@@ -321,11 +323,11 @@ jeo-bot evolve jev shadow-report
 
 ![jeo-bot 스킬 승인 화면 다크 모드: SHA-256 검증 기반 HITL 승인 카드 및 격리 스킬 복원](./docs/assets/ui-skills-hitl-dark.png)
 
-*스킬 승인 (`1440×900`, 다크, EN): `release-brief` 소유자 HITL 승인 카드(`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256`/영수증 배지, `Approve`/`Reject`/`Defer`) 및 격리 스킬 `legacy-notes` 복원 카드.*
+*스킬 승인 (`1440×900`, 다크, EN): `release-brief` 소유자 HITL 승인 카드(`D3 Stage-2 100.0% (10000 bps)`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256`/영수증 배지, `Approve`/`Reject`/`Defer`) 및 격리 스킬 `legacy-notes` 복원 카드.*
 
 ![jeo-bot JEV 라우팅·압축 화면 한국어 라이트 모드](./docs/assets/ui-jev-routing-ko-light.png)
 
-*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway`(`qev-0.8b-text-Q8_0`) 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`149ms`–`233ms`) 및 `Receipt v2` 감사.*
+*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway`(`qev-0.8b-text-Q8_0`) 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`132ms`–`233ms`) 및 `Receipt v2` 감사.*
 
 ![jeo-bot 지식·온톨로지 화면 다크 모드: kg.db 용량 및 Ring-16 스냅샷](./docs/assets/ui-ontology-dark.png)
 
