@@ -1376,12 +1376,55 @@ pub fn normalize_memory_fact(content: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Canonical Korean particles and copulas shared by FTS stemming, token-boundary
+/// forget matching, and KG tombstone canonicalization (longest-first).
+pub const KO_PARTICLES_AND_COPULAS: &[&str] = &[
+    "입니다",
+    "이에요",
+    "예요",
+    "이고",
+    "이랑",
+    "까지",
+    "부터",
+    "처럼",
+    "만큼",
+    "보다",
+    "마다",
+    "들은",
+    "들이",
+    "들을",
+    "조차",
+    "마저",
+    "밖에",
+    "으로",
+    "에서",
+    "에게",
+    "랑",
+    "들",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "에",
+    "의",
+    "로",
+    "도",
+    "만",
+    "과",
+    "와",
+];
+
+pub fn is_hangul_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+    )
+}
+
 pub fn strip_ko_particle(token: &str) -> &str {
-    const PARTICLES: &[&str] = &[
-        "으로", "에서", "에게", "은", "는", "이", "가", "을", "를", "에", "의", "로", "도", "만",
-        "과", "와",
-    ];
-    for p in PARTICLES {
+    for p in KO_PARTICLES_AND_COPULAS {
         if let Some(stem) = token.strip_suffix(p) {
             if stem.chars().count() >= 2 {
                 return stem;
@@ -1391,9 +1434,10 @@ pub fn strip_ko_particle(token: &str) -> &str {
     token
 }
 
-/// R2-H1: Match `norm_key` inside `raw` strictly on alphanumeric token boundaries
-/// (allowing Korean particles on the right boundary so e.g. `"tea"` never matches
-/// `"steak"`, `"Team"`, or `"Instead"`, while `"GIRAFFE77은"` matches `"GIRAFFE77"`).
+/// R2-H1 + R3-M1: Match `norm_key` inside `raw` strictly on alphanumeric token boundaries,
+/// treating a Hangul character immediately after an ASCII alphanumeric key as a right boundary
+/// and allowing shared Korean particles/copulas on the right boundary so e.g. `"tea"` never
+/// matches `"steak"`, `"Team"`, or `"Instead"`, while `"GIRAFFE77입니다"` matches `"GIRAFFE77"`.
 pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> bool {
     let target = normalize_memory_fact(norm_key);
     if target.is_empty() || raw.is_empty() {
@@ -1401,11 +1445,7 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
     }
     let is_word_char = |c: char| c.is_alphanumeric();
     let has_ko_particle_right_boundary = |after: &str| -> bool {
-        const PARTICLES: &[&str] = &[
-            "으로", "에서", "에게", "은", "는", "이", "가", "을", "를", "에", "의", "로", "도",
-            "만", "과", "와",
-        ];
-        PARTICLES.iter().any(|p| {
+        KO_PARTICLES_AND_COPULAS.iter().any(|p| {
             after
                 .strip_prefix(p)
                 .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_word_char(c)))
@@ -1414,6 +1454,10 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
     let matches_boundary = |hay: &str, needle: &str| -> bool {
         let need_left = needle.chars().next().is_some_and(is_word_char);
         let need_right = needle.chars().last().is_some_and(is_word_char);
+        let last_needle_is_ascii_alnum = needle
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
         let mut cursor = 0usize;
         while cursor <= hay.len() {
             let Some(rel) = hay[cursor..].find(needle) else {
@@ -1426,8 +1470,10 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
                     .chars()
                     .next_back()
                     .is_none_or(|c| !is_word_char(c));
+            let next_ch = hay[end..].chars().next();
             let right_ok = !need_right
-                || hay[end..].chars().next().is_none_or(|c| !is_word_char(c))
+                || next_ch.is_none_or(|c| !is_word_char(c))
+                || (last_needle_is_ascii_alnum && next_ch.is_some_and(is_hangul_char))
                 || has_ko_particle_right_boundary(&hay[end..]);
             if left_ok && right_ok {
                 return true;
@@ -1451,38 +1497,60 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
     matches_boundary(&collapsed_lower, &target)
 }
 
-/// R2-H1: Identify the minimal set of single lines and minimal contiguous multi-line
-/// windows containing `norm_key` on token boundaries, leaving unrelated neighboring lines intact.
+/// R2-H1 + R3-L2: Identify the minimal set of single lines and minimal multi-line windows
+/// (skipping blank lines when sizing windows so `alpha\n\nbeta` matches `"alpha beta"`)
+/// containing `norm_key` on token boundaries, leaving unrelated neighboring lines intact.
 pub fn find_minimal_matching_line_indices(lines: &[String], norm_key: &str) -> Vec<bool> {
     let target = normalize_memory_fact(norm_key);
     let mut drop_flags = vec![false; lines.len()];
     if target.is_empty() || lines.is_empty() {
         return drop_flags;
     }
-    for (i, line) in lines.iter().enumerate() {
-        if contains_normalized_key_on_token_boundary(line, &target) {
-            drop_flags[i] = true;
+    let non_blank: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if non_blank.is_empty() {
+        return drop_flags;
+    }
+    for &idx in &non_blank {
+        if contains_normalized_key_on_token_boundary(&lines[idx], &target) {
+            drop_flags[idx] = true;
         }
     }
     let max_win = target
         .split_whitespace()
         .count()
         .clamp(2, 16)
-        .min(lines.len());
+        .min(non_blank.len());
     for win in 2..=max_win {
-        for start in 0..=lines.len() - win {
+        for start in 0..=non_blank.len() - win {
             let end = start + win;
-            let joined = lines[start..end].join(" ");
+            let joined = non_blank[start..end]
+                .iter()
+                .map(|&i| lines[i].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             if !contains_normalized_key_on_token_boundary(&joined, &target) {
                 continue;
             }
-            let drop_left = lines[start + 1..end].join(" ");
-            let drop_right = lines[start..end - 1].join(" ");
+            let drop_left = non_blank[start + 1..end]
+                .iter()
+                .map(|&i| lines[i].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let drop_right = non_blank[start..end - 1]
+                .iter()
+                .map(|&i| lines[i].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             if !contains_normalized_key_on_token_boundary(&drop_left, &target)
                 && !contains_normalized_key_on_token_boundary(&drop_right, &target)
             {
-                for flag in &mut drop_flags[start..end] {
-                    *flag = true;
+                for &idx in &non_blank[start..end] {
+                    drop_flags[idx] = true;
                 }
             }
         }
@@ -3615,10 +3683,25 @@ impl StateDb {
         let deleted = self.with_savepoint("sp_forget_mem_key", |conn| {
             let ids_to_delete: Vec<String> = {
                 let mut stmt = conn.prepare(
-                    "SELECT id FROM bot_memories WHERE bot_slug = ?1 AND normalized_key = ?2",
+                    "SELECT id, normalized_key, content FROM bot_memories WHERE bot_slug = ?1",
                 )?;
-                let rows = stmt.query_map(params![slug, norm], |r| r.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
+                let rows = stmt.query_map(params![slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (rid, r_norm, r_content) = row?;
+                    if r_norm == norm
+                        || contains_normalized_key_on_token_boundary(&r_content, &norm)
+                    {
+                        matched.push(rid);
+                    }
+                }
+                matched
             };
             for del_id in &ids_to_delete {
                 conn.execute("DELETE FROM bot_memories WHERE id = ?1", params![del_id])?;
@@ -3655,11 +3738,22 @@ impl StateDb {
             let mut ids_to_delete: Vec<String> = Vec::new();
             if !norm_key.is_empty() {
                 let mut stmt = conn.prepare(
-                    "SELECT id FROM bot_memories WHERE bot_slug = ?1 AND normalized_key = ?2",
+                    "SELECT id, normalized_key, content FROM bot_memories WHERE bot_slug = ?1",
                 )?;
-                let rows = stmt.query_map(params![slug, norm_key], |r| r.get::<_, String>(0))?;
+                let rows = stmt.query_map(params![slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
                 for row in rows {
-                    ids_to_delete.push(row?);
+                    let (rid, r_norm, r_content) = row?;
+                    if r_norm == norm_key
+                        || contains_normalized_key_on_token_boundary(&r_content, &norm_key)
+                    {
+                        ids_to_delete.push(rid);
+                    }
                 }
             }
             if !ids_to_delete.iter().any(|x| x == id) {
@@ -8188,6 +8282,42 @@ mod tests {
                 "expected '{keep}' to survive, got:\n{notes_after_alpha}"
             );
         }
+
+        // R3-L2: blank line inside a multi-line phrase ("alpha\n\nbeta") still matches while keeping KEEP1-KEEP4.
+        fs::write(
+            mem_dir.join("notes.md"),
+            "KEEP1\nKEEP2\nalpha\n\nbeta\nKEEP3\nKEEP4\n",
+        )
+        .unwrap();
+        assert_eq!(
+            home.remove_memory_lines_matching("sec", "alpha beta")
+                .unwrap(),
+            2
+        );
+        let notes_blank = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        assert!(!notes_blank.contains("alpha"));
+        assert!(!notes_blank.contains("beta"));
+        for keep in ["KEEP1", "KEEP2", "KEEP3", "KEEP4"] {
+            assert!(notes_blank.contains(keep), "missing survivor '{keep}'");
+        }
+
+        // R3-M1: Korean copula & missing particles after ASCII key and Hangul key.
+        assert!(contains_normalized_key_on_token_boundary(
+            "금고 암호는 GIRAFFE77입니다",
+            "GIRAFFE77"
+        ));
+        assert!(contains_normalized_key_on_token_boundary(
+            "GIRAFFE77이에요",
+            "GIRAFFE77"
+        ));
+        assert!(contains_normalized_key_on_token_boundary(
+            "서울역까지 이동",
+            "서울역"
+        ));
+        assert!(contains_normalized_key_on_token_boundary(
+            "서울역입니다",
+            "서울역"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

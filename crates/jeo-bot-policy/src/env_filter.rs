@@ -225,6 +225,135 @@ pub fn redact_secrets_and_pii(text: &str) -> PiiRedactionReport {
     }
 }
 
+/// R3-M2: Whole-text multi-line secret & PII redaction that preserves exact 1:1 `\n`
+/// line count so code chunk `start_line`/`end_line` always match the original file.
+pub fn redact_secrets_and_pii_preserving_lines(text: &str) -> PiiRedactionReport {
+    const MAX_CHAIN_JOINS: u8 = 4;
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let mut out_lines: Vec<String> = raw_lines
+        .iter()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+
+    // Group lines using the exact same continuation rules as `join_secret_continuation_lines`,
+    // while tracking the original 0-based line indices belonging to each logical group.
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut in_pem_group = false;
+    let mut pending_join = false;
+    let mut join_depth: u8 = 0;
+
+    for (idx, raw_line) in raw_lines.iter().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_pem_group {
+            groups.push((line.to_string(), vec![idx]));
+            if is_pem_end(line) {
+                in_pem_group = false;
+            }
+            pending_join = false;
+            join_depth = 0;
+            continue;
+        }
+        if is_pem_begin(line) {
+            in_pem_group = !is_pem_end(line);
+            groups.push((line.to_string(), vec![idx]));
+            pending_join = false;
+            join_depth = 0;
+            continue;
+        }
+        let trimmed = line.trim();
+        if pending_join {
+            if let Some((prev_text, prev_indices)) = groups.last_mut() {
+                prev_indices.push(idx);
+                if !trimmed.is_empty() {
+                    prev_text.push(' ');
+                    prev_text.push_str(trimmed);
+                    join_depth = join_depth.saturating_add(1);
+                    pending_join = join_depth < MAX_CHAIN_JOINS
+                        && line_awaits_secret_continuation(prev_text.trim());
+                }
+                continue;
+            }
+        }
+        groups.push((line.to_string(), vec![idx]));
+        join_depth = 0;
+        pending_join = line_awaits_secret_continuation(trimmed);
+    }
+
+    let scrub_pii_line = |s: &str| -> (String, usize) {
+        let (s1, c1) = scrub_kr_rrn(s);
+        let (s2, c2) = scrub_us_ssn(&s1);
+        let (s3, c3) = scrub_card_pan(&s2);
+        let (s4, c4) = scrub_phone(&s3);
+        let (s5, c5) = scrub_email(&s4);
+        (s5, c1 + c2 + c3 + c4 + c5)
+    };
+
+    let mut in_key_block = false;
+    let mut redacted_lines = 0usize;
+    let mut dropped_key_blocks = 0usize;
+    let mut scrubbed_urls = 0usize;
+    let mut redacted_pii = 0usize;
+
+    for (logical_line, orig_indices) in groups {
+        if in_key_block {
+            redacted_lines += 1;
+            for orig_idx in orig_indices {
+                out_lines[orig_idx] = String::new();
+            }
+            if is_pem_end(&logical_line) {
+                in_key_block = false;
+            }
+            continue;
+        }
+        if is_pem_begin(&logical_line) {
+            in_key_block = !is_pem_end(&logical_line);
+            dropped_key_blocks += 1;
+            redacted_lines += 1;
+            out_lines[orig_indices[0]] = REDACTED_LINE_MARKER.to_string();
+            for orig_idx in &orig_indices[1..] {
+                out_lines[*orig_idx] = String::new();
+            }
+            continue;
+        }
+        if line_looks_secret(&logical_line) {
+            redacted_lines += 1;
+            out_lines[orig_indices[0]] = REDACTED_LINE_MARKER.to_string();
+            for orig_idx in &orig_indices[1..] {
+                out_lines[*orig_idx] = String::new();
+            }
+            continue;
+        }
+        let mut single_pii = 0usize;
+        for &orig_idx in &orig_indices {
+            let (url_scrubbed, url_cnt) = scrub_urls(&out_lines[orig_idx]);
+            scrubbed_urls += url_cnt;
+            let (pii_scrubbed, pii_cnt) = scrub_pii_line(&url_scrubbed);
+            single_pii += pii_cnt;
+            out_lines[orig_idx] = pii_scrubbed;
+        }
+        if orig_indices.len() > 1 {
+            let (_, joined_pii) = scrub_pii_line(&logical_line);
+            if joined_pii > single_pii {
+                redacted_pii += joined_pii;
+                out_lines[orig_indices[0]] = REDACTED_LINE_MARKER.to_string();
+                for orig_idx in &orig_indices[1..] {
+                    out_lines[*orig_idx] = String::new();
+                }
+                continue;
+            }
+        }
+        redacted_pii += single_pii;
+    }
+
+    PiiRedactionReport {
+        text: out_lines.join("\n"),
+        redacted_lines,
+        dropped_key_blocks,
+        scrubbed_urls,
+        redacted_pii,
+    }
+}
+
 fn is_valid_kr_rrn_digits(d: &[u8; 13]) -> bool {
     let month = d[2] * 10 + d[3];
     let day = d[4] * 10 + d[5];

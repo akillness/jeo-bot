@@ -23,7 +23,7 @@ use jeo_bot_jev::{
     HttpJevClient, HttpJevConfig, JevRouter, LocalBgeM3Http, LocalBgeRerankerClient,
     OfflineFallbackClient,
 };
-use jeo_bot_kg::{KgDb, KgError};
+pub use jeo_bot_kg::{KgDb, KgError};
 use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
@@ -556,7 +556,13 @@ impl BotOrchestrator {
         let recall_hits = db
             .search_memories_recall(prompt, &bot.slug, DEFAULT_RECALL_TOP_K as usize)
             .unwrap_or_default();
-        let kg_db_opt = self.open_kg().ok();
+        let kg_existed = self.home.kg_db_path().exists();
+        let kg_db_opt = match self.open_kg() {
+            Ok(kg) => Some(kg),
+            // R3-L6: Fail closed when an existing kg.db cannot be opened/read (do not skip skill filter).
+            Err(err) if kg_existed => return Err(err),
+            Err(_) => None,
+        };
         // L4: Surface corrupt jev.json instead of silently running as Off.
         let jev_cfg = self.load_jev_config()?;
         // R2-M3: Shadow mode must stay strictly passive for KG retrieval (only Advisory/Enforce enable neural embed/rerank).
@@ -600,17 +606,16 @@ impl BotOrchestrator {
             )
             .ok()
         });
-        // R2-M6: Block any skill registered in a non-active lifecycle state from prompt injection.
-        let blocked_skills: BTreeSet<String> = kg_db_opt
-            .as_ref()
-            .and_then(|kg| kg.list_skills(Some(&bot.slug)).ok())
-            .map(|list| {
-                list.into_iter()
-                    .filter(|s| s.state != "active")
-                    .map(|s| s.name)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // R2-M6 + R3-L6: Block any skill registered in a non-active lifecycle state; fail closed on kg.db error.
+        let blocked_skills: BTreeSet<String> = match kg_db_opt.as_ref() {
+            Some(kg) => kg
+                .list_skills(Some(&bot.slug))?
+                .into_iter()
+                .filter(|s| s.state != "active")
+                .map(|s| s.name)
+                .collect(),
+            None => BTreeSet::new(),
+        };
         let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
             &self.home,
             &bot,
@@ -908,36 +913,29 @@ impl BotOrchestrator {
                             DEFAULT_RECALL_TOP_K as usize,
                         )
                         .unwrap_or_default();
-                    let blocked_skills: BTreeSet<String> = self
-                        .open_kg()
-                        .ok()
-                        .and_then(|kg| kg.list_skills(Some(&bot.slug)).ok())
-                        .map(|list| {
-                            list.into_iter()
-                                .filter(|s| s.state != "active")
-                                .map(|s| s.name)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let sys = assemble_secretary_prompt_with_kg_and_blocked_skills(
-                        &self.home,
-                        &bot,
-                        PromptAssemblyContext {
-                            user_prompt: &trigger_text,
-                            extra_skills_dirs: &opts.skills_dirs,
-                            recall_hits: &recall_hits,
-                            room_context: Some((
-                                &room.id,
-                                &room.name,
-                                handoff.hop,
-                                room.max_hops,
-                                &history,
-                            )),
-                            room_total_messages: total_messages,
-                        },
-                        None,
-                        Some(&blocked_skills),
-                    );
+                    let sys = match self.blocked_skills_for_prompt(&bot.slug) {
+                        Err(e) => Err(e.to_string()),
+                        Ok(blocked_skills) => assemble_secretary_prompt_with_kg_and_blocked_skills(
+                            &self.home,
+                            &bot,
+                            PromptAssemblyContext {
+                                user_prompt: &trigger_text,
+                                extra_skills_dirs: &opts.skills_dirs,
+                                recall_hits: &recall_hits,
+                                room_context: Some((
+                                    &room.id,
+                                    &room.name,
+                                    handoff.hop,
+                                    room.max_hops,
+                                    &history,
+                                )),
+                                room_total_messages: total_messages,
+                            },
+                            None,
+                            Some(&blocked_skills),
+                        )
+                        .map_err(|e| e.to_string()),
+                    };
                     match sys {
                         Err(e) => Err(e.to_string()),
                         Ok(assembled) => {
@@ -1447,6 +1445,21 @@ impl BotOrchestrator {
     ) -> Result<Vec<MemoryEntry>, BotsError> {
         let db = self.home.open_db()?;
         Ok(db.search_memories(query, slug, limit)?)
+    }
+
+    /// R3-L6: Return non-`active` skill names for prompt exclusion. Fails closed if an
+    /// existing `kg.db` cannot be opened or queried (never silently allowing drafted skills).
+    pub fn blocked_skills_for_prompt(&self, slug: &str) -> Result<BTreeSet<String>, BotsError> {
+        if !self.home.kg_db_path().exists() {
+            return Ok(BTreeSet::new());
+        }
+        let kg = self.open_kg()?;
+        let skills = kg.list_skills(Some(slug))?;
+        Ok(skills
+            .into_iter()
+            .filter(|s| s.state != "active")
+            .map(|s| s.name)
+            .collect())
     }
 
     /// H1 + R2-M1: Drain durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.
@@ -3903,6 +3916,202 @@ mod tests {
         assert!(!assembled
             .system_prompt
             .contains("secret draft instructions"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_m1_korean_copula_forget_and_tombstone_zero_residue() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-r3m1-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let _ = orch
+            .memory_add("sec", "user", "금고 암호는 GIRAFFE77입니다", &[], false)
+            .unwrap();
+        let m_key = orch
+            .memory_add("sec", "user", "GIRAFFE77", &[], false)
+            .unwrap();
+        let _ = orch
+            .memory_add(
+                "sec",
+                "user",
+                "Owner is allergic to peanuts; steak only",
+                &[],
+                false,
+            )
+            .unwrap();
+        let _ = orch
+            .memory_add("sec", "user", "Team lead is Kim", &[], false)
+            .unwrap();
+        let m_tea = orch.memory_add("sec", "user", "tea", &[], false).unwrap();
+
+        let mem_dir = home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(mem_dir.join("notes.md"), "# Team\nInstead of X use Y\n").unwrap();
+
+        assert!(orch.memory_forget(&m_key.id).unwrap());
+        assert!(orch.memory_forget(&m_tea.id).unwrap());
+
+        let db = home.open_db().unwrap();
+        let rem: Vec<String> = db
+            .list_memories(Some("sec"), 20)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert!(rem.iter().all(|c| !c.contains("GIRAFFE77")));
+        assert!(rem.iter().any(|c| c.contains("steak only")));
+        assert!(rem.iter().any(|c| c.contains("Team lead is Kim")));
+
+        let core = home.read_memory_md("sec").unwrap();
+        assert!(!core.contains("GIRAFFE77"));
+        assert!(!core.contains("] tea"));
+        assert!(core.contains("steak only"));
+        assert!(core.contains("Team lead is Kim"));
+        let notes = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        assert!(notes.contains("# Team"));
+        assert!(notes.contains("Instead of X use Y"));
+
+        let kg = orch.open_kg().unwrap();
+        let packed = kg
+            .hybrid_search_and_pack("sec", "GIRAFFE77", None, None, None, &[], 3072)
+            .unwrap();
+        assert!(!packed.prompt_block.contains("GIRAFFE77"));
+        let hits = kg
+            .search_episodic_turns("sec", "GIRAFFE77", 5)
+            .unwrap_or_default();
+        assert!(hits.is_empty());
+        assert!(matches!(
+            kg.ingest_episode(
+                "sec",
+                "turn",
+                jeo_bot_policy::ProvenanceTier::UserDirect,
+                "u",
+                "",
+                "금고 암호는 GIRAFFE77입니다"
+            ),
+            Err(KgError::Tombstoned(_))
+        ));
+        assert!(matches!(
+            kg.record_episodic_turn("sec", "s", "user", "금고 암호는 GIRAFFE77입니다"),
+            Err(KgError::Tombstoned(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_l6_blocked_skill_filter_fails_closed_on_locked_or_corrupt_kg() {
+        use jeo_bot_policy::{ConfirmIntent, SkillOrigin, SkillState};
+        use std::thread;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-r3l6-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let draft_dir = home.bot_dir("sec").join("skills").join("draft-secret");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(
+            draft_dir.join("SKILL.md"),
+            "# draft-secret\nNever load when kg.db is locked or corrupt.\n",
+        )
+        .unwrap();
+        let kg = orch.open_kg().unwrap();
+        kg.register_skill(
+            "sec",
+            "draft-secret",
+            "draft skill",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "dhash",
+            None,
+        )
+        .unwrap();
+        drop(kg);
+
+        let dry = AskOptions {
+            dry_run: true,
+            ..AskOptions::default()
+        };
+
+        // 1. Corrupt kg.db -> both blocked_skills_for_prompt and ask fail closed immediately.
+        let kg_path = home.kg_db_path();
+        let backup = fs::read(&kg_path).unwrap();
+        fs::write(&kg_path, b"not a valid sqlite database").unwrap();
+        assert!(orch.blocked_skills_for_prompt("sec").is_err());
+        assert!(orch.ask("sec", "run draft-secret", &dry).is_err());
+
+        // 2. Restore valid kg.db and hold a write lock past busy_timeout -> blocked_skills_for_prompt fails closed.
+        fs::write(&kg_path, backup).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let lock_path = kg_path.clone();
+        let lock_thread = thread::spawn(move || {
+            let lock_kg = KgDb::open(&lock_path).unwrap();
+            lock_kg
+                .with_immediate("sp_hold_r3l6", |_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        // Hold EXCLUSIVE lock by writing a row inside the uncommitted immediate tx so reads also block.
+        assert!(orch.ask("sec", "run draft-secret", &dry).is_err());
+        let _ = release_tx.send(());
+        lock_thread.join().unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

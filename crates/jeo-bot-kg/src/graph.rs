@@ -33,6 +33,22 @@ pub(crate) fn text_matches_forgotten_key(raw: &str, norm_key: &str) -> bool {
 
 fn tombstone_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let push_piece = |piece: &str, kind: u8, out: &mut Vec<String>| {
+        if piece.is_empty() || out.len() >= 4096 {
+            return;
+        }
+        if kind == 2 {
+            if jeo_bot_store::KO_PARTICLES_AND_COPULAS.contains(&piece) {
+                return;
+            }
+            let s = jeo_bot_store::strip_ko_particle(piece);
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        } else {
+            out.push(piece.to_string());
+        }
+    };
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let lower = raw.to_lowercase();
         let trimmed = lower.trim_matches(|c| c == '_' || c == '-');
@@ -40,11 +56,34 @@ fn tombstone_tokens(text: &str) -> Vec<String> {
             continue;
         }
         let stem = jeo_bot_store::strip_ko_particle(trimmed);
-        if !stem.is_empty() {
-            out.push(stem.to_string());
-            if out.len() >= 4096 {
-                break;
+        if stem.is_empty() {
+            continue;
+        }
+        // R3-M1: Split ASCII alphanumeric <-> Hangul transitions (e.g. "giraffe77인가요").
+        let mut cur = String::new();
+        let mut prev_kind: Option<u8> = None;
+        for ch in stem.chars() {
+            let kind = if jeo_bot_store::is_hangul_char(ch) {
+                2
+            } else if ch.is_ascii_alphanumeric() {
+                1
+            } else {
+                0
+            };
+            if let Some(pk) = prev_kind {
+                if (pk == 1 && kind == 2) || (pk == 2 && kind == 1) {
+                    push_piece(&cur, pk, &mut out);
+                    cur.clear();
+                }
             }
+            cur.push(ch);
+            prev_kind = Some(kind);
+        }
+        if let Some(pk) = prev_kind {
+            push_piece(&cur, pk, &mut out);
+        }
+        if out.len() >= 4096 {
+            break;
         }
     }
     out
@@ -580,44 +619,33 @@ impl KgDb {
         }
         let ts = now_iso();
         self.with_immediate("sp_kg_merge_alias", |conn| {
-            let alias_row: Option<(String, String, Option<String>)> = conn
+            // R3-L5: Compare each entity's OWN provenance_tier (never upgraded by a cited episode).
+            let alias_row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT e.canonical_name, e.provenance_tier, ep.provenance_tier
-                     FROM kg_entities e
-                     LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
-                     WHERE e.id = ?1 AND e.bot_slug = ?2 AND e.tombstoned_at IS NULL",
+                    "SELECT canonical_name, provenance_tier
+                     FROM kg_entities
+                     WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
                     params![alias_entity_id, bot_slug],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some((alias_name, alias_tier_s, alias_ep_tier_s)) = alias_row else {
+            let Some((alias_name, alias_tier_s)) = alias_row else {
                 return Ok(false);
             };
-            let target_row: Option<(String, String, Option<String>)> = conn
+            let target_row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT e.aliases_json, e.provenance_tier, ep.provenance_tier
-                     FROM kg_entities e
-                     LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
-                     WHERE e.id = ?1 AND e.bot_slug = ?2 AND e.tombstoned_at IS NULL",
+                    "SELECT aliases_json, provenance_tier
+                     FROM kg_entities
+                     WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
                     params![canonical_entity_id, bot_slug],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some((target_aliases_raw, target_tier_s, target_ep_tier_s)) = target_row else {
+            let Some((target_aliases_raw, target_tier_s)) = target_row else {
                 return Ok(false);
             };
-            let alias_tier = parse_provenance_tier(&alias_tier_s).max(
-                alias_ep_tier_s
-                    .as_deref()
-                    .map(parse_provenance_tier)
-                    .unwrap_or_else(|| parse_provenance_tier(&alias_tier_s)),
-            );
-            let canon_tier = parse_provenance_tier(&target_tier_s).max(
-                target_ep_tier_s
-                    .as_deref()
-                    .map(parse_provenance_tier)
-                    .unwrap_or_else(|| parse_provenance_tier(&target_tier_s)),
-            );
+            let alias_tier = parse_provenance_tier(&alias_tier_s);
+            let canon_tier = parse_provenance_tier(&target_tier_s);
             // R2-M7: Enforce provenance monotonicity — higher-trust entity cannot redirect into lower-trust entity.
             if canon_tier < alias_tier {
                 return Err(KgError::PolicyRejected(format!(
@@ -1699,6 +1727,10 @@ mod tests {
             "GIRAFFE77.",
             "code=GIRAFFE77",
             "GIRAFFE77은 비밀",
+            "금고 암호는 GIRAFFE77입니다",
+            "GIRAFFE77이에요",
+            "GIRAFFE77까지",
+            "GIRAFFE77인가요",
             &format!("{long_pad}GIRAFFE77"),
         ] {
             assert!(
@@ -1777,6 +1809,18 @@ mod tests {
         assert!(db
             .record_episodic_turn("sec", "s", "user", "deploy window is Tuesday 9am")
             .is_ok());
+
+        // R3-M1: Hangul key followed by copula or extended particle.
+        let _ = db.forget_by_normalized_key("sec", "서울역").unwrap();
+        for ko_var in ["서울역입니다", "서울역까지"] {
+            assert!(
+                matches!(
+                    db.ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "", ko_var),
+                    Err(KgError::Tombstoned(_))
+                ),
+                "expected tombstone block for Korean variant: {ko_var}"
+            );
+        }
     }
 
     #[test]
@@ -1832,6 +1876,26 @@ mod tests {
             )
             .unwrap();
         assert!(redirect.is_none());
+
+        // R3-L5: Untrusted entity citing a UserDirect owner episode must STILL not receive UserDirect redirect.
+        let untrusted_citing_owner_ep = db
+            .upsert_entity(
+                "sec",
+                "Untrusted Citing Owner",
+                &ty,
+                "evil citing owner ep",
+                &[],
+                5000,
+                ProvenanceTier::Untrusted,
+                Some(&ep_ud.id),
+            )
+            .unwrap();
+        let err_cited =
+            db.merge_entity_alias("sec", &owner_ent.id, &untrusted_citing_owner_ep.id, 0.99);
+        assert!(
+            matches!(err_cited, Err(KgError::PolicyRejected(_))),
+            "expected PolicyRejected when Untrusted target cites owner episode, got {err_cited:?}"
+        );
 
         assert!(db
             .merge_entity_alias("sec", &untrusted_ent.id, &owner_ent.id, 0.99)

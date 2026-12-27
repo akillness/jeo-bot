@@ -991,7 +991,13 @@ impl KgDb {
             };
 
             let mut batch_modified = false;
-            scrub_dir_files(&batch_path, &norm, &mut scrubbed_files, &mut batch_modified)?;
+            scrub_dir_files(
+                &batch_path,
+                &norm,
+                0,
+                &mut scrubbed_files,
+                &mut batch_modified,
+            )?;
 
             if let Some(mut man) = manifest_opt {
                 let name_matched = text_matches_forgotten_key(&man.skill_name, &norm);
@@ -1093,6 +1099,7 @@ impl KgDb {
 fn scrub_dir_files(
     dir: &Path,
     norm_key: &str,
+    depth: usize,
     scrubbed_files: &mut usize,
     modified: &mut bool,
 ) -> Result<(), KgError> {
@@ -1104,9 +1111,10 @@ fn scrub_dir_files(
             continue;
         }
         if meta.is_dir() {
-            scrub_dir_files(&path, norm_key, scrubbed_files, modified)?;
+            scrub_dir_files(&path, norm_key, depth + 1, scrubbed_files, modified)?;
         } else if meta.is_file() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
+            // R3-L1: Skip ONLY the batch-root manifest.json (depth == 0), never a skill's own manifest.json.
+            if depth == 0 && path.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&path) else {
@@ -1750,12 +1758,17 @@ mod tests {
             "tampered quarantine must remain rejected after forget scrub, got {restore_err:?}"
         );
 
-        // 2. Untampered quarantine -> forget scrubs secret AND re-pins -> restore succeeds in Drafted.
+        // 2. Untampered quarantine -> forget scrubs secret (including nested <skill>/manifest.json, R3-L1) AND re-pins -> restore succeeds in Drafted.
         let clean_dir = skills_root.join("q-clean");
         fs::create_dir_all(&clean_dir).unwrap();
         fs::write(
             clean_dir.join("SKILL.md"),
             format!("# q-clean\nline with {secret}\nkeep clean\n"),
+        )
+        .unwrap();
+        fs::write(
+            clean_dir.join("manifest.json"),
+            format!("{{\"note\":\"nested {secret}\"}}\n"),
         )
         .unwrap();
         db.register_skill(
@@ -1784,6 +1797,10 @@ mod tests {
         let restored_md = fs::read_to_string(skills_root.join("q-clean/SKILL.md")).unwrap();
         assert!(!restored_md.contains(secret));
         assert!(restored_md.contains("keep clean"));
+        let restored_nested_manifest =
+            fs::read_to_string(skills_root.join("q-clean/manifest.json")).unwrap();
+        assert!(!restored_nested_manifest.contains(secret));
+        assert!(restored_nested_manifest.contains("[forgotten]"));
         let rec = db
             .list_skills(Some("sec"))
             .unwrap()

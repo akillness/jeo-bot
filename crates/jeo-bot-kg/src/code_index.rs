@@ -5,8 +5,8 @@
 use crate::vectors::{OfflineDeterministicHash, HASH_NGRAM_MODEL_ID};
 use crate::{fts_escape_query, KgDb, KgError};
 use jeo_bot_policy::{
-    is_never_read_import_path, redact_secrets_and_pii, sha256_hex, NEVER_READ_FOLDERS,
-    REDACTED_LINE_MARKER,
+    is_never_read_import_path, redact_secrets_and_pii_preserving_lines, sha256_hex,
+    NEVER_READ_FOLDERS,
 };
 use jeo_bot_store::{now_iso, random_hex};
 use jeo_bot_types::EmbeddingProvider;
@@ -180,114 +180,15 @@ fn detect_definition_symbol(line: &str) -> Option<String> {
     None
 }
 
-fn is_code_pem_begin(line: &str) -> bool {
-    let Some(pos) = line.find("-----BEGIN ") else {
-        return false;
-    };
-    let rest = &line[pos + "-----BEGIN ".len()..];
-    rest.contains("KEY-----")
-        || rest.contains("PRIVATE KEY BLOCK-----")
-        || rest.contains("CERTIFICATE-----")
-}
-
-fn is_code_pem_end(line: &str) -> bool {
-    let Some(pos) = line.find("-----END ") else {
-        return false;
-    };
-    let rest = &line[pos + "-----END ".len()..];
-    rest.contains("KEY-----")
-        || rest.contains("PRIVATE KEY BLOCK-----")
-        || rest.contains("CERTIFICATE-----")
-}
-
-fn is_code_secret_continuation_header(trimmed_line: &str) -> bool {
-    let lower = trimmed_line.to_lowercase();
-    if lower == "bearer" || lower == "authorization: bearer" {
-        return true;
-    }
-    const HEADERS: &[&str] = &[
-        "password:",
-        "passwd:",
-        "pwd:",
-        "authorization:",
-        "api_key:",
-        "apikey:",
-        "token:",
-        "secret:",
-        "password=",
-        "api_key=",
-        "token=",
-        "secret=",
-        "비밀번호:",
-        "암호:",
-        "비밀키:",
-        "시크릿:",
-        "인증키:",
-    ];
-    HEADERS.iter().any(|h| lower == *h)
-}
-
-/// R2-L6: Redact whole-file secrets/PEM blocks while keeping exact 1:1 line counts
-/// so reported chunk `start_line`/`end_line` match the original source file.
-fn redact_code_preserving_lines(text: &str) -> String {
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut out = Vec::with_capacity(raw_lines.len());
-    let mut in_pem = false;
-    let mut i = 0usize;
-    while i < raw_lines.len() {
-        let line = raw_lines[i].strip_suffix('\r').unwrap_or(raw_lines[i]);
-        if in_pem {
-            out.push(String::new());
-            if is_code_pem_end(line) {
-                in_pem = false;
-            }
-            i += 1;
-            continue;
-        }
-        if is_code_pem_begin(line) {
-            in_pem = !is_code_pem_end(line);
-            out.push(REDACTED_LINE_MARKER.to_string());
-            i += 1;
-            continue;
-        }
-        if is_code_secret_continuation_header(line.trim()) {
-            let mut joined = line.trim().to_string();
-            let mut end_idx = i;
-            let mut steps = 0usize;
-            while end_idx + 1 < raw_lines.len() && steps < 4 {
-                let nxt = raw_lines[end_idx + 1]
-                    .strip_suffix('\r')
-                    .unwrap_or(raw_lines[end_idx + 1]);
-                if is_code_pem_begin(nxt) {
-                    break;
-                }
-                end_idx += 1;
-                let trimmed_nxt = nxt.trim();
-                if !trimmed_nxt.is_empty() {
-                    joined.push(' ');
-                    joined.push_str(trimmed_nxt);
-                    steps += 1;
-                }
-            }
-            let report = redact_secrets_and_pii(&joined);
-            if report.redacted_lines > 0 || report.dropped_key_blocks > 0 || report.redacted_pii > 0
-            {
-                out.push(REDACTED_LINE_MARKER.to_string());
-                for _ in (i + 1)..=end_idx {
-                    out.push(String::new());
-                }
-                i = end_idx + 1;
-                continue;
-            }
-        }
-        out.push(redact_secrets_and_pii(line).text);
-        i += 1;
-    }
-    out.join("\n")
-}
-
 fn chunk_source(redacted_text: &str) -> Vec<RawChunk> {
-    let lines: Vec<&str> = redacted_text.split('\n').collect();
+    let body = redacted_text
+        .strip_suffix("\r\n")
+        .or_else(|| redacted_text.strip_suffix('\n'))
+        .unwrap_or(redacted_text);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = body.split('\n').collect();
     if lines.is_empty() {
         return Vec::new();
     }
@@ -495,8 +396,8 @@ impl KgDb {
             }
 
             let _ = self.ensure_quota_headroom()?;
-            // H4 + R2-L6: Redact the ENTIRE file BEFORE chunking while preserving 1:1 line numbers.
-            let redacted_text = redact_code_preserving_lines(&text);
+            // H4 + R2-L6 + R3-M2: Whole-text multi-line redaction preserving exact 1:1 line numbers.
+            let redacted_text = redact_secrets_and_pii_preserving_lines(&text).text;
             let chunks = chunk_source(&redacted_text);
             let lang = detect_language(&canon_file);
             let ts = now_iso();
@@ -1033,6 +934,101 @@ mod tests {
             )
             .unwrap();
         assert_eq!(removed_cnt, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_m2_l3_multiline_redaction_all_formats_and_exact_end_line() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-codeidx-r3m2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/cfg.json"),
+            "{\n  \"password\":\n    \"JSON_SECRET_99\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/cfg.ts"),
+            "export const cfg = {\n  \"api_key\":\n    \"TS_SECRET_99\",\n};\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/auth.rs"),
+            "pub fn f() {\n    let password =\n        \"RUST_SECRET_99\";\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/auth.js"),
+            "export function g() {\n  const password =\n    \"JS_SECRET_99\";\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/stack.yaml"),
+            "token:\n  YAML_TOK_1\npassword:\n  YAML_PASS_2\nsecret:\n  YAML_SEC_3\n",
+        )
+        .unwrap();
+        fs::write(base.join("src/single.rs"), "pub fn single_line_fn() {}\n").unwrap();
+        let pem_body = (0..30)
+            .map(|i| format!("R3PEMBODY{i:02}XXXX"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            base.join("src/after_pem.rs"),
+            format!(
+                "pub fn before_pem() {{}}\n// -----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n// -----END RSA PRIVATE KEY-----\n// pad 34\n// pad 35\npub fn target_line_36() -> i32 {{ 36 }}\n"
+            ),
+        )
+        .unwrap();
+
+        let db = KgDb::open_in_memory().unwrap();
+        let _ = db.index_workspace_code(&base, "sec", None).unwrap();
+
+        for secret in [
+            "JSON_SECRET_99",
+            "TS_SECRET_99",
+            "RUST_SECRET_99",
+            "JS_SECRET_99",
+            "YAML_TOK_1",
+            "YAML_PASS_2",
+            "YAML_SEC_3",
+            "R3PEMBODY",
+        ] {
+            let cnt: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM code_chunks WHERE content_redacted LIKE ?1",
+                    params![format!("%{secret}%")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                cnt, 0,
+                "multi-line secret leaked into code_chunks: {secret}"
+            );
+        }
+
+        let single_hits = db
+            .search_code_chunks("sec", "single_line_fn", None, 5)
+            .unwrap();
+        let single_hit = single_hits
+            .iter()
+            .find(|h| h.symbol_name == "single_line_fn")
+            .expect("single_line_fn missing");
+        assert_eq!(single_hit.start_line, 1);
+        assert_eq!(single_hit.end_line, 1);
+
+        let target_hits = db
+            .search_code_chunks("sec", "target_line_36", None, 5)
+            .unwrap();
+        let target_hit = target_hits
+            .iter()
+            .find(|h| h.symbol_name == "target_line_36")
+            .expect("target_line_36 missing");
+        assert_eq!(target_hit.start_line, 36);
+        assert_eq!(target_hit.end_line, 36);
 
         let _ = fs::remove_dir_all(&base);
     }

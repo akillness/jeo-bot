@@ -13,7 +13,8 @@ use jeo_bot_ai::{
     ChatResponse, SmartRouterProvider,
 };
 use jeo_bot_bots::{
-    assemble_secretary_prompt_with_budget, estimate_tokens, BotOrchestrator, PromptAssemblyContext,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, BotOrchestrator,
+    PromptAssemblyContext,
 };
 use jeo_bot_policy::{
     redact_secrets, validate_bot_slug, validate_router_model_name, validate_router_provider_name,
@@ -503,7 +504,18 @@ fn execute_proxy_target(
                         .ok()
                 })
                 .unwrap_or_default();
-            let assembled = assemble_secretary_prompt_with_budget(
+            let blocked_skills = BotOrchestrator::new(home.clone())
+                .blocked_skills_for_prompt(&bot.slug)
+                .map_err(|e| {
+                    (
+                        503,
+                        "Service Unavailable",
+                        "api_error",
+                        "skill_registry_unavailable",
+                        redact_secrets(&e.to_string()).text,
+                    )
+                })?;
+            let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
                 home,
                 &bot,
                 PromptAssemblyContext {
@@ -513,6 +525,8 @@ fn execute_proxy_target(
                     room_context: None,
                     room_total_messages: None,
                 },
+                None,
+                Some(&blocked_skills),
             )
             .map_err(|e| {
                 (
@@ -2483,5 +2497,164 @@ mod tests {
         );
         assert_eq!(parse_anthropic_thinking(&json!({})).unwrap(), None);
         assert!(parse_anthropic_thinking(&json!({ "thinking": { "type": "bogus" } })).is_err());
+    }
+
+    #[test]
+    fn r3_m3_proxy_excludes_drafted_skills_from_upstream_prompts() {
+        use jeo_bot_policy::{ConfirmIntent, SkillOrigin, SkillState};
+
+        let (u_ok, cap_ok, h_ok) = spawn_upstream(vec![
+            (200, "OK", openai_ok("openai-ok")),
+            (200, "OK", openai_ok("anthropic-ok")),
+        ]);
+        let routes = vec![ProviderRouteEntry {
+            provider: "openai".into(),
+            model: "ok".into(),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some(u_ok),
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+        }];
+        let (base, home) = setup_proxy_env("r3-m3-skills", routes);
+        let ws = base.join("ws");
+        let bot = BotConfig {
+            version: 1,
+            slug: "sec".into(),
+            name: "Sec".into(),
+            description: "".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: Some("router".into()),
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: None,
+            imported_from: None,
+            created_at: jeo_bot_store::now_iso(),
+            updated_at: jeo_bot_store::now_iso(),
+        };
+        home.create_bot(&bot, "Be helpful.").unwrap();
+
+        let skills_root = home.bot_dir("sec").join("skills");
+        let draft_dir = skills_root.join("draft-skill");
+        let active_dir = skills_root.join("active-skill");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::write(
+            draft_dir.join("SKILL.md"),
+            "# draft-skill\nDRAFT_GATEWAY_SECRET_99 draft instructions.\n",
+        )
+        .unwrap();
+        fs::write(
+            active_dir.join("SKILL.md"),
+            "# active-skill\nACTIVE_GATEWAY_BODY_99 active instructions.\n",
+        )
+        .unwrap();
+
+        let kg = BotOrchestrator::new(home.clone()).open_kg().unwrap();
+        kg.register_skill(
+            "sec",
+            "draft-skill",
+            "draft skill",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "dhash",
+            None,
+        )
+        .unwrap();
+        kg.register_skill(
+            "sec",
+            "active-skill",
+            "active skill",
+            SkillState::Active,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::HumanAuthored,
+            "manual",
+            true,
+            false,
+            "ahash",
+            None,
+        )
+        .unwrap();
+        drop(kg);
+
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            router_test_probes: Some((Some(false), Some(false))),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(2), runtime);
+        });
+
+        let body_oai = json!({
+            "model": "bot:sec",
+            "messages": [{"role": "user", "content": "use draft-skill and active-skill"}]
+        })
+        .to_string();
+        let r_oai = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_oai}",
+                body_oai.len()
+            ),
+        );
+        assert!(r_oai.starts_with("HTTP/1.1 200 OK"), "{r_oai}");
+
+        let body_ant = json!({
+            "model": "bot:sec",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "use draft-skill and active-skill"}]
+        })
+        .to_string();
+        let r_ant = send_http(
+            addr,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_ant}",
+                body_ant.len()
+            ),
+        );
+        assert!(r_ant.starts_with("HTTP/1.1 200 OK"), "{r_ant}");
+
+        let captured = cap_ok.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for req_body in captured.iter() {
+            assert!(
+                req_body.contains("ACTIVE_GATEWAY_BODY_99"),
+                "expected active skill in upstream prompt: {req_body}"
+            );
+            assert!(
+                !req_body.contains("DRAFT_GATEWAY_SECRET_99"),
+                "drafted skill leaked into upstream prompt: {req_body}"
+            );
+        }
+        drop(captured);
+
+        let _ = srv.join();
+        let _ = h_ok.join();
+        let _ = fs::remove_dir_all(&base);
     }
 }
