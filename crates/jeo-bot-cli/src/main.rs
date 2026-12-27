@@ -8,11 +8,12 @@ use jeo_bot_bots::{
     ProviderKind, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_orch::{
-    list_backends, orch_status, probe_tmux, serve_forever, ServeConfig, DEFAULT_HOST, DEFAULT_PORT,
+    list_backends, orch_status, probe_tmux, serve_forever, serve_ui_forever, ServeConfig,
+    UiServeConfig, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_UI_PORT,
 };
 use jeo_bot_policy::{
-    run_policy_verification, CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_ROOM_MAX_HOPS,
-    DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
+    run_policy_verification, validate_env_var_name, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
@@ -506,10 +507,64 @@ fn run(args: &[String]) -> Result<(), String> {
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
         "orch" => handle_orch(&home, rest),
+        "ui" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--no-executor", "--allow-non-loopback"],
+                &["--bot", "--host", "--port", "--token-env", "--rate-limit"],
+            )?;
+            let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
+            let port = flag_value(rest, "--port")
+                .map(|s| s.parse::<u16>().map_err(|_| format!("invalid port '{s}'")))
+                .transpose()?
+                .unwrap_or(DEFAULT_UI_PORT);
+            let rate_limit_per_min = flag_value(rest, "--rate-limit")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|_| format!("invalid rate limit '{s}'"))
+                })
+                .transpose()?
+                .unwrap_or(120);
+            let bot = flag_value(rest, "--bot");
+            if let Some(ref slug) = bot {
+                if orch.show_bot(slug).is_err() {
+                    return Err(format!(
+                        "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                    ));
+                }
+            }
+            let token_env_name = flag_value(rest, "--token-env");
+            let token = match token_env_name.as_deref() {
+                Some(var_name) => {
+                    validate_env_var_name("--token-env", var_name).map_err(|e| e.to_string())?;
+                    let val = std::env::var(var_name).map_err(|_| {
+                        format!("environment variable '{var_name}' is not set or not valid UTF-8")
+                    })?;
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!("environment variable '{var_name}' is empty"));
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
+            let cfg = UiServeConfig {
+                host,
+                port,
+                bot,
+                token,
+                token_env_name,
+                dry_run: has_flag(rest, "--dry-run"),
+                no_executor: has_flag(rest, "--no-executor"),
+                allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
+                rate_limit_per_min,
+            };
+            serve_ui_forever(home, cfg).map_err(|e| e.to_string())
+        }
         "serve" => {
             validate_flags(
                 rest,
-                &["--allow-non-loopback"],
+                &["--allow-non-loopback", "--ui"],
                 &["--host", "--port", "--token", "--rate-limit"],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
@@ -530,6 +585,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 token: flag_value(rest, "--token"),
                 rate_limit_per_min,
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
+                enable_ui: has_flag(rest, "--ui"),
             };
             serve_forever(home, cfg).map_err(|e| e.to_string())
         }
@@ -2849,7 +2905,8 @@ COMMANDS:
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
   orch status|backends [--json]              Standalone native orchestration backend status
-  serve [--host 127.0.0.1] [--port 7878]     Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
+  serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"

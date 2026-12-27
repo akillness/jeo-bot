@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>jeo-bot — Control Dashboard</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <div id="auth-overlay" class="auth-overlay" hidden>
+    <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">jeo-bot</span>
+      </div>
+      <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
+      <p id="auth-subtitle" class="auth-subtitle">
+        Enter the session token printed by the local server. Authentication uses an HttpOnly SameSite=Strict cookie and is never saved to browser storage.
+      </p>
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <label id="auth-token-label" for="auth-token-input" class="field-label">UI Access Token</label>
+        <input
+          id="auth-token-input"
+          class="text-input auth-input"
+          type="password"
+          name="token"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Paste access token"
+          required
+        >
+        <div id="auth-error" class="auth-error" role="alert" hidden></div>
+        <button id="auth-submit-btn" class="btn btn-primary auth-submit" type="submit">Unlock Dashboard</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-group topbar-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">jeo-bot</span>
+        <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
+      </div>
+
+      <div class="topbar-group topbar-controls">
+        <label class="control-field">
+          <span id="label-bot-select" class="control-label">Bot</span>
+          <select id="bot-select" class="select-input" aria-label="Active bot"></select>
+        </label>
+
+        <div class="mode-control-wrap">
+          <label class="control-field">
+            <span id="label-mode-select" class="control-label">Mode</span>
+            <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
+          </label>
+          <div id="custom-pinned-wrap" class="custom-pinned-wrap" hidden>
+            <input
+              id="custom-pinned-input"
+              class="text-input custom-pinned-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="provider/model"
+              aria-label="Custom pinned provider and model"
+            >
+            <button id="custom-pinned-apply" class="btn btn-primary btn-sm" type="button">Apply</button>
+            <button id="custom-pinned-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          </div>
+        </div>
+
+        <label class="control-field">
+          <span id="label-thinking-select" class="control-label">Thinking</span>
+          <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
+        </label>
+      </div>
+
+      <div class="topbar-group topbar-actions">
+        <span id="sse-badge" class="sse-badge is-connecting" role="status" aria-live="polite">
+          <span class="sse-dot" aria-hidden="true"></span>
+          <span id="sse-badge-text">Connecting</span>
+        </span>
+        <button id="lang-toggle" class="btn btn-ghost btn-sm" type="button" aria-label="Switch language">KO</button>
+        <button id="theme-toggle" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle color theme">Light</button>
+        <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside id="sidebar" class="sidebar" aria-label="Tasks and Queue">
+        <div class="sidebar-header">
+          <h2 id="sidebar-title" class="section-title">Tasks &amp; Queue</h2>
+          <span id="task-total-pill" class="count-total">0</span>
+        </div>
+
+        <div id="counts-bar" class="counts-bar" aria-label="Task counts">
+          <div class="stat-chip is-queued" data-stat="queued">
+            <span id="stat-label-queued" class="stat-label">Q</span>
+            <span id="stat-val-queued" class="stat-val">0</span>
+          </div>
+          <div class="stat-chip is-running" data-stat="running">
+            <span id="stat-label-running" class="stat-label">RUN</span>
+            <span id="stat-val-running" class="stat-val">0</span>
+          </div>
+          <button type="button" class="stat-chip is-confirm" id="stat-chip-confirm" data-stat="needs_confirm">
+            <span id="stat-label-confirm" class="stat-label">CONFIRM</span>
+            <span id="stat-val-confirm" class="stat-val">0</span>
+          </button>
+          <div class="stat-chip is-done" data-stat="done">
+            <span id="stat-label-done" class="stat-label">DONE</span>
+            <span id="stat-val-done" class="stat-val">0</span>
+          </div>
+          <div class="stat-chip is-failed" data-stat="failed">
+            <span id="stat-label-failed" class="stat-label">FAIL</span>
+            <span id="stat-val-failed" class="stat-val">0</span>
+          </div>
+          <div class="stat-chip is-cancelled" data-stat="cancelled">
+            <span id="stat-label-cancelled" class="stat-label">CANC</span>
+            <span id="stat-val-cancelled" class="stat-val">0</span>
+          </div>
+        </div>
+
+        <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Filter tasks">
+          <button type="button" class="filter-pill is-active" data-filter="all" id="filter-all" role="tab" aria-selected="true">All</button>
+          <button type="button" class="filter-pill" data-filter="active" id="filter-active" role="tab" aria-selected="false">Active</button>
+          <button type="button" class="filter-pill" data-filter="confirm" id="filter-confirm" role="tab" aria-selected="false">Confirm</button>
+          <button type="button" class="filter-pill" data-filter="bot" id="filter-bot" role="tab" aria-selected="false">Current Bot</button>
+        </div>
+
+        <div id="task-list" class="task-list" role="list"></div>
+      </aside>
+
+      <main class="main-panel">
+        <section id="confirm-section" class="confirm-section" aria-label="Pending approvals" hidden>
+          <div class="confirm-section-header">
+            <h2 id="confirm-section-title" class="section-title">NeedsConfirm Approvals</h2>
+            <span id="confirm-section-count" class="badge badge-confirm">0</span>
+          </div>
+          <div id="confirm-list" class="confirm-list"></div>
+        </section>
+
+        <section id="bot-strip" class="bot-strip" aria-label="Active bot summary"></section>
+
+        <div class="workspace-tabs" role="tablist" aria-label="Workspace views">
+          <button type="button" id="tab-thread" class="workspace-tab is-active" role="tab" aria-selected="true">
+            <span id="tab-thread-label">Conversation Thread</span>
+          </button>
+          <button type="button" id="tab-detail" class="workspace-tab" role="tab" aria-selected="false">
+            <span id="tab-detail-label">Task Detail &amp; Events</span>
+            <span id="tab-detail-id" class="tab-id-pill" hidden></span>
+          </button>
+        </div>
+
+        <div class="panels-grid">
+          <section id="panel-thread" class="panel panel-thread is-active-panel" aria-labelledby="tab-thread-label">
+            <div class="panel-header">
+              <div class="panel-header-title">
+                <h2 id="thread-title" class="panel-title">Conversation</h2>
+                <span id="thread-bot-pill" class="meta-pill" hidden></span>
+              </div>
+              <span id="thread-meta" class="panel-subtitle"></span>
+            </div>
+
+            <div id="thread-list" class="thread-list" role="log" aria-live="polite"></div>
+
+            <form id="composer-form" class="composer" autocomplete="off">
+              <label for="prompt-input" class="sr-only" id="prompt-input-label">Prompt</label>
+              <textarea
+                id="prompt-input"
+                class="composer-input"
+                rows="3"
+                placeholder="Send a prompt to the active bot…"
+              ></textarea>
+              <div class="composer-bar">
+                <div class="composer-options">
+                  <label class="checkbox-label" id="dry-run-wrap">
+                    <input type="checkbox" id="dry-run-checkbox">
+                    <span id="dry-run-label">Dry-run</span>
+                  </label>
+                  <label class="checkbox-label" id="require-confirm-wrap">
+                    <input type="checkbox" id="require-confirm-checkbox">
+                    <span id="require-confirm-label">Require confirm</span>
+                  </label>
+                  <span id="composer-hint" class="composer-hint">Enter to send · Shift+Enter newline</span>
+                </div>
+                <div class="composer-actions">
+                  <button type="button" id="reset-chat-btn" class="btn btn-ghost btn-sm">/new Reset Chat</button>
+                  <button type="submit" id="send-btn" class="btn btn-primary btn-sm">Send</button>
+                </div>
+              </div>
+            </form>
+          </section>
+
+          <section id="panel-detail" class="panel panel-detail" aria-labelledby="tab-detail-label">
+            <div class="panel-header">
+              <h2 id="detail-title" class="panel-title">Task Detail &amp; Events</h2>
+              <span id="detail-header-id" class="panel-subtitle"></span>
+            </div>
+            <div id="detail-scroll" class="detail-scroll">
+              <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
+              <div id="detail-content" class="detail-content" hidden></div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

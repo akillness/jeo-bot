@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod proxy;
+mod ui;
+
+pub use ui::{
+    bind_ui_server, serve_ui_forever, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
+    MAX_SSE_CONNS, UI_CSP_HEADER, UI_SESSION_COOKIE_NAME,
+};
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
 use jeo_bot_policy::{
@@ -20,6 +26,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -46,6 +53,10 @@ pub enum OrchError {
     Io(#[from] std::io::Error),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    #[error("bots error: {0}")]
+    Bots(#[from] jeo_bot_bots::BotsError),
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
     #[error("refusing non-loopback bind '{0}' without allow_non_loopback and token >= 32 chars")]
     UnsafeBind(String),
     #[error("invalid listen address '{0}': {1}")]
@@ -180,6 +191,7 @@ pub struct ServeConfig {
     pub token: Option<String>,
     pub rate_limit_per_min: u32,
     pub allow_non_loopback: bool,
+    pub enable_ui: bool,
 }
 
 impl Default for ServeConfig {
@@ -190,6 +202,7 @@ impl Default for ServeConfig {
             token: None,
             rate_limit_per_min: 60,
             allow_non_loopback: false,
+            enable_ui: false,
         }
     }
 }
@@ -411,11 +424,17 @@ impl Drop for ChannelWorkerPool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RuntimeIngressConfig {
     read_deadline: Duration,
     drain_deadline: Duration,
+    max_conns: usize,
     max_proxy_conns: usize,
+    max_sse_conns: usize,
+    sse_poll_interval: Duration,
+    sse_ping_interval: Duration,
+    ui: Option<Arc<ui::UiServerState>>,
+    shutdown: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     discord_api_base: Option<String>,
     #[cfg(test)]
@@ -441,7 +460,13 @@ impl Default for RuntimeIngressConfig {
         Self {
             read_deadline: Duration::from_secs(REQUEST_READ_DEADLINE_SECS),
             drain_deadline: Duration::from_secs(DRAIN_REJECT_DEADLINE_SECS),
+            max_conns: MAX_CONNS,
             max_proxy_conns: MAX_PROXY_CONNS,
+            max_sse_conns: MAX_SSE_CONNS,
+            sse_poll_interval: Duration::from_millis(200),
+            sse_ping_interval: Duration::from_secs(15),
+            ui: None,
+            shutdown: None,
             #[cfg(test)]
             discord_api_base: None,
             #[cfg(test)]
@@ -538,6 +563,28 @@ pub fn bind_server(
 }
 
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
+    if cfg.enable_ui {
+        let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
+        eprintln!(
+            "jeo-bot serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
+            home.token_path().display()
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
+            addr,
+            None,
+            false,
+            None,
+            Arc::clone(&shutdown),
+            Some(token.clone()),
+        ));
+        let runtime = RuntimeIngressConfig {
+            ui: Some(ui_state),
+            shutdown: Some(shutdown),
+            ..Default::default()
+        };
+        return serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+    }
     let (listener, addr, token) = bind_server(home.clone(), &cfg)?;
     eprintln!(
         "jeo-bot serve listening on http://{addr} (bearer token stored at {})",
@@ -580,17 +627,15 @@ fn serve_with_runtime(
     let token = Arc::new(token);
     let active = Arc::new(Mutex::new(0usize));
     let active_proxy = Arc::new(Mutex::new(0usize));
+    let active_sse = Arc::new(Mutex::new(0usize));
     let mut handled = 0usize;
-    let mut conn_handles = Vec::new();
+    let mut conn_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+    let max_conns = runtime.max_conns;
 
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+    let mut dispatch = |stream: TcpStream| {
         {
             let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
-            if *count >= MAX_CONNS {
+            if *count >= max_conns {
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                 let _ = write_http_json_and_close(
                     &stream,
@@ -600,7 +645,7 @@ fn serve_with_runtime(
                     None,
                     false,
                 );
-                continue;
+                return false;
             }
             *count += 1;
         }
@@ -610,9 +655,11 @@ fn serve_with_runtime(
         let pool_c = Arc::clone(&pool);
         let runtime_c = Arc::clone(&runtime);
         let active_proxy_c = Arc::clone(&active_proxy);
+        let active_sse_c = Arc::clone(&active_sse);
         let guard = ActiveConnGuard::new(Arc::clone(&active));
 
-        let handle = thread::spawn(move || {
+        let spawn_stream = stream.try_clone().ok();
+        let spawned = thread::Builder::new().spawn(move || {
             let _ = handle_connection(
                 &home_c,
                 stream,
@@ -621,16 +668,75 @@ fn serve_with_runtime(
                 &pool_c,
                 &runtime_c,
                 &active_proxy_c,
+                &active_sse_c,
                 guard,
             );
         });
-        if max_requests.is_some() {
+        let handle = match spawned {
+            Ok(h) => h,
+            Err(_) => {
+                if let Some(s) = spawn_stream {
+                    let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                    let _ = write_http_json_and_close(
+                        &s,
+                        503,
+                        "Service Unavailable",
+                        &json!({ "error": "server_overloaded" }),
+                        None,
+                        false,
+                    );
+                }
+                return false;
+            }
+        };
+        if max_requests.is_some() || runtime.shutdown.is_some() {
+            conn_handles.retain(|h| !h.is_finished());
             conn_handles.push(handle);
         }
-        handled += 1;
-        if let Some(limit) = max_requests {
-            if handled >= limit {
+        true
+    };
+
+    if let Some(ref shutdown) = runtime.shutdown {
+        listener.set_nonblocking(true)?;
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
                 break;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    if dispatch(stream) {
+                        handled += 1;
+                        if let Some(limit) = max_requests {
+                            if handled >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for incoming in listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if dispatch(stream) {
+                handled += 1;
+                if let Some(limit) = max_requests {
+                    if handled >= limit {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -682,13 +788,17 @@ fn read_exact_with_deadline<R: Read>(
     reader.read_exact(buf)
 }
 
-fn try_acquire_proxy_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
+fn try_acquire_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
     let mut count = counter.lock().unwrap_or_else(|e| e.into_inner());
     if *count >= cap {
         return None;
     }
     *count += 1;
     Some(ActiveConnGuard::new(Arc::clone(counter)))
+}
+
+fn try_acquire_proxy_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
+    try_acquire_slot(counter, cap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,6 +810,7 @@ fn handle_connection(
     pool: &ChannelWorkerPool,
     runtime: &RuntimeIngressConfig,
     active_proxy: &Arc<Mutex<usize>>,
+    active_sse: &Arc<Mutex<usize>>,
     mut conn_guard: ActiveConnGuard,
 ) -> Result<(), std::io::Error> {
     let deadline = Instant::now() + runtime.read_deadline;
@@ -751,7 +862,7 @@ fn handle_connection(
         );
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
     let is_proxy_route = matches!(
         (method, path),
         ("POST", "/v1/chat/completions")
@@ -760,7 +871,7 @@ fn handle_connection(
             | ("GET", "/v1/router/status")
     );
 
-    let mut headers = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut total_hdr = request_line.len();
     let mut duplicate_cl = false;
     let mut duplicate_auth_or_host = false;
@@ -835,6 +946,9 @@ fn handle_connection(
             "authorization"
                 | "x-api-key"
                 | "host"
+                | "origin"
+                | "sec-fetch-site"
+                | "content-type"
                 | "x-slack-signature"
                 | "x-slack-request-timestamp"
                 | "x-signature-ed25519"
@@ -843,7 +957,17 @@ fn handle_connection(
         {
             duplicate_auth_or_host = true;
         }
-        headers.insert(kl, v.trim().to_string());
+        if kl == "cookie" {
+            headers
+                .entry(kl)
+                .and_modify(|existing| {
+                    existing.push_str("; ");
+                    existing.push_str(v.trim());
+                })
+                .or_insert_with(|| v.trim().to_string());
+        } else {
+            headers.insert(kl, v.trim().to_string());
+        }
     }
 
     if duplicate_cl || duplicate_auth_or_host {
@@ -891,6 +1015,29 @@ fn handle_connection(
             None,
             false,
         );
+    }
+
+    // Embedded local Web Dashboard routes (opt-in via `jeo-bot ui` or `serve --ui`)
+    if let Some(ref ui_state) = runtime.ui {
+        if ui::is_ui_route(path) {
+            return ui::handle_ui_connection(
+                home,
+                &stream,
+                &mut reader,
+                deadline,
+                method,
+                path,
+                query,
+                &headers,
+                &peer_ip,
+                token,
+                limiters,
+                runtime,
+                active_sse,
+                &mut conn_guard,
+                ui_state,
+            );
+        }
     }
 
     // CSRF guard for authenticated endpoints (before reading body)
@@ -2428,6 +2575,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 2,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -2670,6 +2818,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -2877,6 +3026,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 50,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -2979,6 +3129,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3176,6 +3327,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3409,6 +3561,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3564,6 +3717,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 5,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3725,6 +3879,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3841,6 +3996,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let server_start = Instant::now();
@@ -4014,6 +4170,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -4147,6 +4304,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
 
         // (a) Immediate failure on paused bot: type:5 flushes BEFORE PATCH failure notice.

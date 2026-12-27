@@ -236,6 +236,7 @@ jeo-bot policy verify
 | `jeo-bot setup` | 스마트 라우터, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, Claude CLI 로그인(`--effort`), 오케스트레이션, 정책 미러 점검 |
 | `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | TTY에서 `ratatui` + `crossterm` 전체 TUI 실행(비-TTY 자동 plain 폴백); `Ctrl+M` 모드, `Ctrl+T` 사고수준, `NeedsConfirm` 수신함 |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 웹 대시보드(SSE 실시간 동기화, 쿠키/Bearer 인증, `state.db` v4 공유; `jeo-bot serve --ui` 지원) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | SQLite v4 다중 작업 큐 및 원자적 `NeedsConfirm` 수신함 (`MAX_CONCURRENT_TASKS = 4`) |
 | `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | 향상된 plain 비서 REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
@@ -300,6 +301,7 @@ jeo-bot policy verify
 ## 문서
 
 - [`docs/TUI.ko.md`](./docs/TUI.ko.md) · [`docs/TUI.md`](./docs/TUI.md)
+- [`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md) · [`docs/WEB_UI.md`](./docs/WEB_UI.md)
 - [`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md) · [`docs/ROUTER.md`](./docs/ROUTER.md)
 - [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md) · [`docs/CHANNELS.md`](./docs/CHANNELS.md)
 - [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md) · [`docs/EVALUATION.md`](./docs/EVALUATION.md)

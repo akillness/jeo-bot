@@ -1604,6 +1604,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -1845,6 +1846,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 1,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let srv = thread::spawn(move || {
@@ -1908,6 +1910,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2100,6 +2103,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2242,6 +2246,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2386,6 +2391,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            enable_ui: false,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -951,6 +952,253 @@ test("Stage 1 E2E: --thinking precedence, tasks ledger redaction, and plain/non-
     assert.equal(liveAfter.status, 0, liveAfter.stderr);
     assert.equal(JSON.parse(liveAfter.stdout).task.state, "queued");
   } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function waitForServer(url, child, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error(`Server exited early (code=${child.exitCode}, signal=${child.signalCode})`);
+    }
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // retry until ready
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+async function readSseUntil(reader, decoder, acc, needle, timeoutMs = 4000) {
+  let text = acc;
+  const deadline = Date.now() + timeoutMs;
+  let timer = null;
+  let pendingRead = null;
+  try {
+    while (!text.includes(needle)) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      if (!pendingRead) {
+        pendingRead = reader.read();
+      }
+      const next = await Promise.race([
+        pendingRead.then((v) => ({ kind: "data", v })),
+        new Promise((r) => {
+          timer = setTimeout(() => r({ kind: "timeout" }), rem);
+        }),
+      ]);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (next.kind === "timeout") break;
+      pendingRead = null;
+      if (next.v.done) break;
+      if (next.v.value) {
+        text += decoder.decode(next.v.value, { stream: true });
+      }
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return text;
+}
+
+test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confirm, and guards", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-stage2-ui-"));
+  const { env, workspace: ws } = makeIsolatedEnv(tmpBase);
+  let child = null;
+  let reader = null;
+  const ac = new AbortController();
+  try {
+    assert.equal(runCli(["init", "--json"], env).status, 0);
+    const created = runCli(
+      ["create", "sec", "--workspace", ws, "--provider", "mock", "--thinking", "medium", "--json"],
+      env,
+    );
+    assert.equal(created.status, 0, created.stderr);
+
+    // Unknown explicit --bot fails cleanly before starting executor
+    const badBot = runCli(["ui", "--bot", "no-such-bot", "--port", "0"], env);
+    assert.notEqual(badBot.status, 0);
+    assert.match(badBot.stderr, /not found/);
+
+    // Non-loopback bind without auth/opt-in fails closed
+    const badBind = runCli(["ui", "--host", "0.0.0.0", "--port", "0"], env);
+    assert.notEqual(badBind.status, 0);
+
+    const token = "stage2-e2e-ui-token-0123456789abcdef0123456789";
+    const port = await pickFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    child = spawn(
+      process.execPath,
+      [
+        binScript,
+        "ui",
+        "--bot",
+        "sec",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--token-env",
+        "JEO_TEST_UI_TOKEN",
+        "--dry-run",
+      ],
+      {
+        env: { ...env, JEO_TEST_UI_TOKEN: token },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      },
+    );
+    let stderrBuf = "";
+    child.stderr.on("data", (d) => {
+      stderrBuf += d.toString();
+    });
+    await waitForServer(`${baseUrl}/`, child);
+    assert.ok(!stderrBuf.includes(token), "startup logs must never leak env token");
+
+    // Static page + security headers + no CORS wildcard
+    const page = await fetch(`${baseUrl}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-security-policy") || "", /default-src 'self'/);
+    assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    assert.equal(page.headers.get("access-control-allow-origin"), null);
+
+    // Unauthenticated API -> 401
+    const unauth = await fetch(`${baseUrl}/api/ui/state`);
+    assert.equal(unauth.status, 401);
+
+    // External Origin -> 403
+    const evilOrigin = await fetch(`${baseUrl}/api/ui/state`, {
+      headers: {
+        Origin: "https://evil.example",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    assert.equal(evilOrigin.status, 403);
+    assert.equal(evilOrigin.headers.get("access-control-allow-origin"), null);
+
+    // Authenticate via POST /api/ui/auth cookie
+    const authRes = await fetch(`${baseUrl}/api/ui/auth`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(authRes.status, 200);
+    const setCookie = authRes.headers.get("set-cookie") || "";
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=Strict/);
+    const cookie = setCookie.split(";")[0];
+
+    // Open SSE stream via cookie (no query token!)
+    const sseRes = await fetch(`${baseUrl}/api/ui/events`, {
+      headers: { Cookie: cookie, Origin: baseUrl },
+      signal: ac.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseText = await readSseUntil(reader, decoder, "", "event: snapshot", 4000);
+    assert.match(sseText, /event: snapshot/);
+
+    // Submit confirm-gated task with ANSI-split fake secret and await needs_confirm BEFORE confirming
+    const subRes = await fetch(`${baseUrl}/api/ui/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        bot: "sec",
+        prompt: "Test sk-ant-\u001b[0mapi03-REDACTED1234567890 <script>alert(1)</script>",
+        dry_run: true,
+        require_confirm: true,
+      }),
+    });
+    assert.equal(subRes.status, 201);
+    const subJson = await subRes.json();
+    assert.ok(!JSON.stringify(subJson).includes("REDACTED1234567890"));
+    const tid = subJson.task.id;
+
+    sseText = await readSseUntil(reader, decoder, sseText, "event: needs_confirm", 4000);
+    assert.match(sseText, /event: needs_confirm/);
+    assert.ok(!sseText.includes("REDACTED1234567890"));
+
+    const confRes = await fetch(`${baseUrl}/api/ui/tasks/${tid}/confirm`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ choice_index: 0 }),
+    });
+    assert.equal(confRes.status, 200);
+
+    sseText = await readSseUntil(reader, decoder, sseText, '"state":"done"', 5000);
+    assert.ok(sseText.includes('"state":"done"'), sseText);
+  } finally {
+    if (reader) {
+      await reader.cancel().catch(() => {});
+    }
+    ac.abort();
+    if (child) {
+      const killGroup = (sig) => {
+        if (process.platform !== "win32" && typeof child.pid === "number") {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // fall through to direct kill
+          }
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // already exited
+        }
+      };
+      if (child.exitCode === null && child.signalCode === null) {
+        killGroup("SIGTERM");
+        let killTimer = null;
+        await Promise.race([
+          new Promise((resolve) => child.once("exit", resolve)),
+          new Promise((resolve) => {
+            killTimer = setTimeout(() => {
+              killGroup("SIGKILL");
+              resolve();
+            }, 3000);
+          }),
+        ]);
+        if (killTimer) clearTimeout(killTimer);
+      } else {
+        killGroup("SIGKILL");
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });

@@ -236,6 +236,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, default `ThinkingLevel`, & default bot |
 | `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login (`--effort`), orch backend, policy mirror |
 | `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | Full `ratatui` + `crossterm` terminal UI on TTY (auto-falls back to plain REPL on non-TTY); `Ctrl+M` mode, `Ctrl+T` thinking, `NeedsConfirm` inbox |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | Loopback embedded web dashboard (SSE live sync, cookie/bearer auth, shared `state.db` v4; also `jeo-bot serve --ui`) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | Persistent SQLite v4 multi-task queue & atomic `NeedsConfirm` inbox (`MAX_CONCURRENT_TASKS = 4`) |
 | `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | Enhanced plain Secretary REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
@@ -300,6 +301,7 @@ Full structured tables, methodology notes, and finding-by-finding cross-review t
 ## Documentation
 
 - [`docs/TUI.md`](./docs/TUI.md) · [`docs/TUI.ko.md`](./docs/TUI.ko.md)
+- [`docs/WEB_UI.md`](./docs/WEB_UI.md) · [`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)
 - [`docs/ROUTER.md`](./docs/ROUTER.md) · [`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)
 - [`docs/CHANNELS.md`](./docs/CHANNELS.md) · [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)
 - [`docs/EVALUATION.md`](./docs/EVALUATION.md) · [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)

@@ -54,6 +54,8 @@ const required = [
   "docs/ROUTER.ko.md",
   "docs/TUI.md",
   "docs/TUI.ko.md",
+  "docs/WEB_UI.md",
+  "docs/WEB_UI.ko.md",
 ];
 
 const disallowed = [

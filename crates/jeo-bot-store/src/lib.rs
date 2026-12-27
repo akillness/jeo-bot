@@ -5027,6 +5027,15 @@ impl StateDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn latest_task_event_id(&self) -> Result<u64, StoreError> {
+        let id: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM task_events", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(id.max(0) as u64)
+    }
+
     pub fn task_counts(&self) -> Result<TaskCounts, StoreError> {
         let mut stmt = self
             .conn
