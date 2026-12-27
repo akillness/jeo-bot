@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod tui;
+
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
     BotOrchestrator, ChannelListenOptions, ChatMessage, CreateBotParams, EditBotParams,
-    ProviderKind,
+    ProviderKind, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_forever, ServeConfig, DEFAULT_HOST, DEFAULT_PORT,
@@ -14,8 +16,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    AccessMode, ChannelEnvStatus, ChannelKind, CostTier, DeliveryMode, OrchBackendKind,
-    RouterProfile, RoutingStrategy, ScheduleKind,
+    parse_execution_mode, AccessMode, ChannelEnvStatus, ChannelKind, CostTier, DeliveryMode,
+    ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
+    TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -43,14 +46,19 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let Some(cmd) = args.first().map(String::as_str) else {
         let (bot, opts) = default_repl_target(&orch);
-        match bot {
-            Some(slug) => println!("Chatting live with @{slug}"),
-            None => println!(
-                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}` to create one."
-            ),
-        }
-        return run_repl(&orch, bot, opts);
+        return launch_interactive(&orch, bot, opts, false, false);
     };
+    if cmd == "--plain" || cmd == "--no-tui" {
+        validate_flags(args, &["--plain", "--no-tui"], &[])?;
+        let (bot, opts) = default_repl_target(&orch);
+        return launch_interactive(
+            &orch,
+            bot,
+            opts,
+            has_flag(args, "--plain"),
+            has_flag(args, "--no-tui"),
+        );
+    }
     let rest = &args[1..];
 
     match cmd {
@@ -62,15 +70,53 @@ fn run(args: &[String]) -> Result<(), String> {
             print_help();
             Ok(())
         }
-        "chat" => {
+        "tui" => {
             validate_flags(
                 rest,
-                &["--live", "--dry-run", "--json"],
+                &["--live", "--dry-run", "--plain", "--no-tui", "--json"],
                 &[
                     "--bot",
                     "--provider",
                     "--profile",
                     "--model",
+                    "--thinking",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
+            let (default_bot, default_opts) = default_repl_target(&orch);
+            let explicit_bot = flag_value(rest, "--bot");
+            let bot = explicit_bot.as_deref().or(default_bot);
+            let mut opts = parse_ask_options(rest)?;
+            if has_flag(rest, "--live") {
+                opts.dry_run = false;
+            } else if has_flag(rest, "--dry-run") {
+                opts.dry_run = true;
+            } else if explicit_bot.is_none() {
+                opts.dry_run = default_opts.dry_run;
+            } else {
+                opts.dry_run = bot.is_none();
+            }
+            launch_interactive(
+                &orch,
+                bot,
+                opts,
+                has_flag(rest, "--plain"),
+                has_flag(rest, "--no-tui"),
+            )
+        }
+        "chat" => {
+            validate_flags(
+                rest,
+                &["--live", "--dry-run", "--plain", "--no-tui", "--json"],
+                &[
+                    "--bot",
+                    "--provider",
+                    "--profile",
+                    "--model",
+                    "--thinking",
                     "--claude-config-dir",
                     "--timeout-secs",
                     "--skills-dir",
@@ -109,6 +155,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         "claude_cli_version": claude_cli.version,
                         "claude_cli_logged_in": claude_cli.logged_in,
                         "claude_cli_auth_method": claude_cli.auth_method,
+                        "claude_cli_supports_effort": claude_cli.supports_effort,
                         "router_configured": router_configured,
                         "router_available_routes": router_available_routes,
                         "orch_backend": status.resolved.as_str(),
@@ -148,7 +195,12 @@ fn run(args: &[String]) -> Result<(), String> {
                         if claude_cli.logged_in {
                             let method =
                                 claude_cli.auth_method.as_deref().unwrap_or("authenticated");
-                            format!("{ver} (logged in via {method})")
+                            let effort = if claude_cli.supports_effort {
+                                "supports --effort"
+                            } else {
+                                "no --effort"
+                            };
+                            format!("{ver} (logged in via {method}, {effort})")
                         } else {
                             format!("{ver} (not logged in; run `claude auth login`)")
                         }
@@ -205,6 +257,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--template",
                     "--model",
                     "--provider",
+                    "--thinking",
                     "--tools",
                     "--skills-dir",
                 ],
@@ -229,6 +282,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let template_id = flag_value(rest, "--template");
             let model = flag_value(rest, "--model");
             let provider = flag_value(rest, "--provider");
+            let thinking = flag_value(rest, "--thinking")
+                .map(|s| ThinkingLevel::from_str(&s))
+                .transpose()?;
             let tools_allow = flag_value(rest, "--tools").map(|s| {
                 s.split(',')
                     .map(|t| t.trim().to_string())
@@ -251,7 +307,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     workspace,
                     model,
                     provider,
-                    thinking: None,
+                    thinking,
                     template_id,
                     soul: None,
                     tools_allow,
@@ -312,6 +368,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--workspace",
                     "--model",
                     "--provider",
+                    "--thinking",
                     "--tools",
                     "--skills",
                     "--skills-dir",
@@ -329,6 +386,15 @@ fn run(args: &[String]) -> Result<(), String> {
             let access_mode = flag_value(rest, "--access")
                 .map(|s| AccessMode::from_str(&s))
                 .transpose()?;
+            let thinking = flag_value(rest, "--thinking")
+                .map(|s| {
+                    if s.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        ThinkingLevel::from_str(&s).map(Some)
+                    }
+                })
+                .transpose()?;
             let bot = orch
                 .edit_bot(
                     &slug,
@@ -339,6 +405,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         workspace: flag_value(rest, "--workspace").map(PathBuf::from),
                         model: flag_value(rest, "--model"),
                         provider: flag_value(rest, "--provider"),
+                        thinking,
                         paused,
                         allow_mcp_in_readonly: if has_flag(rest, "--allow-mcp") {
                             Some(true)
@@ -401,6 +468,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--provider",
                     "--profile",
                     "--model",
+                    "--thinking",
                     "--claude-config-dir",
                     "--timeout-secs",
                     "--skills-dir",
@@ -409,7 +477,7 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let pos = positionals(rest);
             if pos.len() < 2 {
-                return Err("usage: jeo-bot ask <bot> <prompt> [--dry-run] [--json]".to_string());
+                return Err("usage: jeo-bot ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
             }
             let opts = parse_ask_options(rest)?;
             let resp = orch
@@ -422,6 +490,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "tasks" => handle_tasks(&orch, rest),
         "setup" => handle_setup(&orch, rest),
         "router" => handle_router(&orch, rest),
         "room" => handle_room(&orch, rest),
@@ -1496,6 +1565,598 @@ impl ReplHistory {
     }
 }
 
+fn compute_mode_and_thinking(
+    orch: &BotOrchestrator,
+    bot_slug: &str,
+    opts: &AskOptions,
+) -> (ExecutionMode, ThinkingLevel, String) {
+    let bot = orch.show_bot(bot_slug).ok();
+    let has_router = orch.home.load_router_config().ok().flatten().is_some();
+    let mode = match opts.provider {
+        Some(ProviderKind::Router) => ExecutionMode::Router {
+            profile: opts.router_profile.unwrap_or_default(),
+        },
+        Some(p) => {
+            let m = opts
+                .model
+                .clone()
+                .or_else(|| bot.as_ref().and_then(|b| b.model.clone()));
+            ExecutionMode::pinned(p.as_str(), m)
+        }
+        None => {
+            let bot_provider = bot
+                .as_ref()
+                .and_then(|b| b.provider.as_deref())
+                .and_then(|p| ProviderKind::from_str(p).ok());
+            match bot_provider {
+                Some(ProviderKind::Router) => ExecutionMode::Router {
+                    profile: opts.router_profile.unwrap_or_default(),
+                },
+                Some(p) => {
+                    ExecutionMode::pinned(p.as_str(), bot.as_ref().and_then(|b| b.model.clone()))
+                }
+                None if has_router => ExecutionMode::Router {
+                    profile: opts.router_profile.unwrap_or_default(),
+                },
+                None => ExecutionMode::Auto,
+            }
+        }
+    };
+    let (thinking, src) = if let Some(lvl) = opts.thinking {
+        (lvl, "session")
+    } else if let Some(lvl) = bot.as_ref().and_then(|b| b.thinking) {
+        (lvl, "bot")
+    } else {
+        let g = orch
+            .home
+            .load_router_config()
+            .ok()
+            .flatten()
+            .map(|c| c.default_thinking)
+            .unwrap_or(ThinkingLevel::Auto);
+        (g, "global")
+    };
+    (mode, thinking, src.to_string())
+}
+
+fn launch_interactive(
+    orch: &BotOrchestrator,
+    bot: Option<&str>,
+    opts: AskOptions,
+    plain: bool,
+    no_tui: bool,
+) -> Result<(), String> {
+    let use_tui = tui::should_use_tui(
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        plain,
+        no_tui,
+    );
+    if use_tui {
+        run_tui_session(orch, bot, opts)
+    } else {
+        match bot {
+            Some(slug) => println!("Chatting live with @{slug}"),
+            None => println!(
+                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}` to create one."
+            ),
+        }
+        run_repl(orch, bot, opts)
+    }
+}
+
+fn build_model_choices(orch: &BotOrchestrator) -> Vec<tui::ModelPickerItem> {
+    let mut items = Vec::new();
+    if let Ok(Some(cfg)) = orch.home.load_router_config() {
+        for r in cfg.routes {
+            if !r.enabled
+                || matches!(
+                    ProviderKind::from_str(&r.provider),
+                    Ok(ProviderKind::Router)
+                )
+            {
+                continue;
+            }
+            items.push(tui::ModelPickerItem {
+                label: format!("pinned:{}/{}", r.provider, r.model),
+                detail: format!("cost:{} prio:{}", r.cost_tier.as_str(), r.priority),
+                mode: ExecutionMode::pinned(r.provider, Some(r.model)),
+            });
+        }
+    }
+    for (prov, model, detail) in [
+        ("claude-cli", "sonnet", "local Claude CLI"),
+        ("anthropic", "claude-sonnet-4-20250514", "Anthropic API"),
+        ("openai", "gpt-4o-mini", "OpenAI standard"),
+        ("openai", "o3-mini", "OpenAI reasoning"),
+        ("gemini", "gemini-2.5-flash", "Google Gemini"),
+        ("ollama", "llama3.2", "Local Ollama"),
+    ] {
+        items.push(tui::ModelPickerItem {
+            label: format!("pinned:{prov}/{model}"),
+            detail: detail.to_string(),
+            mode: ExecutionMode::pinned(prov, Some(model.to_string())),
+        });
+    }
+    items
+}
+
+fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
+    if let Ok(stats) = orch.memory_stats(&app.active_bot) {
+        app.memory_core_lines = stats.core_lines;
+        app.memory_recall_count = stats.recall_entries;
+        app.token_saved_pct = if stats.recall_entries > 0 { 65 } else { 0 };
+    }
+}
+
+fn run_tui_session(
+    orch: &BotOrchestrator,
+    default_bot: Option<&str>,
+    mut default_opts: AskOptions,
+) -> Result<(), String> {
+    let active_bot = default_bot
+        .map(str::to_string)
+        .or_else(|| {
+            orch.list_bots()
+                .ok()
+                .and_then(|list| list.into_iter().next().map(|b| b.slug))
+        })
+        .unwrap_or_else(|| DEFAULT_REPL_BOT.to_string());
+    let bot_exists = orch.show_bot(&active_bot).is_ok();
+    if !bot_exists {
+        default_opts.dry_run = true;
+    }
+
+    let (mode, thinking, thinking_src) =
+        compute_mode_and_thinking(orch, &active_bot, &default_opts);
+    let mut app = tui::TuiApp::new(
+        active_bot.clone(),
+        default_opts.dry_run,
+        mode,
+        thinking,
+        thinking_src,
+    );
+    app.available_bots = orch
+        .list_bots()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| b.slug)
+        .collect();
+    app.set_model_choices(build_model_choices(orch));
+    refresh_tui_memory(orch, &mut app);
+    if !bot_exists {
+        app.notice = Some(format!(
+            "No '@{active_bot}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}`."
+        ));
+    }
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<TaskActivityEvent>();
+    let exec = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), Some(ev_tx))
+        .map_err(|e| e.to_string())?;
+    if let Ok(existing) = exec.list_tasks(None, None, 50) {
+        app.replace_tasks(existing);
+    }
+
+    let mut history_parent: Option<u64> = None;
+    let res = tui::run_tui_loop(&mut app, ev_rx, |action, app| match action {
+        tui::TuiAction::SubmitPrompt { prompt } => {
+            if orch.show_bot(&app.active_bot).is_err() {
+                app.notice = Some(format!(
+                    "Bot '@{}' does not exist; run `jeo-bot setup --default-bot {}` first",
+                    app.active_bot, app.active_bot
+                ));
+                return Ok(());
+            }
+            let mut ask = default_opts.clone();
+            ask.thinking = if app.thinking_source == "session" {
+                Some(app.thinking)
+            } else {
+                None
+            };
+            let task = exec
+                .submit_task(
+                    &app.active_bot,
+                    &prompt,
+                    SubmitTaskOptions {
+                        ask,
+                        mode: Some(app.mode.clone()),
+                        title: None,
+                        parent_task_id: history_parent,
+                        require_confirm: false,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            history_parent = Some(task.id);
+            app.notice = Some(format!("Queued #{} {}", task.id, task.title));
+            Ok(())
+        }
+        tui::TuiAction::FollowUp { task_id, prompt } => {
+            let mut ask = default_opts.clone();
+            ask.thinking = if app.thinking_source == "session" {
+                Some(app.thinking)
+            } else {
+                None
+            };
+            let task = exec
+                .submit_task(
+                    &app.active_bot,
+                    &prompt,
+                    SubmitTaskOptions {
+                        ask,
+                        mode: Some(app.mode.clone()),
+                        title: None,
+                        parent_task_id: Some(task_id),
+                        require_confirm: false,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            history_parent = Some(task.id);
+            app.notice = Some(format!("Follow-up #{} -> parent #{task_id}", task.id));
+            Ok(())
+        }
+        tui::TuiAction::ConfirmTask {
+            task_id,
+            choice_index,
+        } => {
+            let updated = exec
+                .confirm_task(task_id, choice_index)
+                .map_err(|e| e.to_string())?;
+            app.notice = Some(format!("Task #{task_id} -> {}", updated.state.short_pill()));
+            Ok(())
+        }
+        tui::TuiAction::CancelTask { task_id } => {
+            let updated = exec
+                .cancel_task(task_id, Some("cancelled from TUI"))
+                .map_err(|e| e.to_string())?;
+            app.notice = Some(format!(
+                "Cancelled #{task_id} ({})",
+                updated.state.short_pill()
+            ));
+            Ok(())
+        }
+        tui::TuiAction::SetMode(mode) => {
+            match &mode {
+                ExecutionMode::Auto => {
+                    default_opts.provider = None;
+                    default_opts.model = None;
+                    default_opts.router_profile = None;
+                }
+                ExecutionMode::Router { profile } => {
+                    default_opts.provider = Some(ProviderKind::Router);
+                    default_opts.model = None;
+                    default_opts.router_profile = Some(*profile);
+                }
+                ExecutionMode::Pinned { provider, model } => {
+                    let p = ProviderKind::from_str(provider)?;
+                    if p == ProviderKind::Router {
+                        return Err(
+                            "router mode cannot pin a model; use router:<profile>".to_string()
+                        );
+                    }
+                    default_opts.provider = Some(p);
+                    default_opts.model = model.clone();
+                    default_opts.router_profile = None;
+                }
+            }
+            app.mode = mode;
+            app.notice = Some(format!("Mode set to {}", app.mode));
+            Ok(())
+        }
+        tui::TuiAction::SetThinking(level) => {
+            default_opts.thinking = Some(level);
+            app.thinking = level;
+            app.thinking_source = "session".to_string();
+            Ok(())
+        }
+        tui::TuiAction::SwitchBot(Some(slug)) => match orch.show_bot(&slug) {
+            Ok(bot) if bot.paused => {
+                app.notice = Some(format!("Bot '@{}' is paused; resume it first", bot.slug));
+                Ok(())
+            }
+            Ok(bot) => {
+                app.active_bot = bot.slug;
+                app.dry_run = default_opts.dry_run;
+                history_parent = None;
+                let (m, th, src) = compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
+                app.mode = m;
+                app.thinking = th;
+                app.thinking_source = src;
+                refresh_tui_memory(orch, app);
+                app.notice = Some(format!("Switched to @{}", app.active_bot));
+                Ok(())
+            }
+            Err(_) => {
+                app.notice = Some(format!("Unknown bot '@{slug}'"));
+                Ok(())
+            }
+        },
+        tui::TuiAction::SwitchBot(None) => {
+            app.available_bots = orch
+                .list_bots()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.slug)
+                .collect();
+            app.notice = Some(format!("Bots: {}", app.available_bots.join(", ")));
+            Ok(())
+        }
+        tui::TuiAction::NewConversation => {
+            history_parent = None;
+            app.notice = Some("Started a new conversation thread".to_string());
+            Ok(())
+        }
+        tui::TuiAction::RefreshTasks => {
+            if let Ok(list) = exec.list_tasks(None, None, 50) {
+                app.replace_tasks(list);
+            }
+            refresh_tui_memory(orch, app);
+            app.notice = Some("Tasks refreshed".to_string());
+            Ok(())
+        }
+        tui::TuiAction::ShowStatus => {
+            let c = exec.counts().unwrap_or_default();
+            app.notice = Some(format!(
+                "@{} | {} | think:{} ({}) | Q:{} R:{} C:{} D:{} F:{}",
+                app.active_bot,
+                app.mode,
+                app.thinking,
+                app.thinking_source,
+                c.queued,
+                c.running,
+                c.needs_confirm,
+                c.done,
+                c.failed
+            ));
+            Ok(())
+        }
+        tui::TuiAction::ShowHelp => {
+            app.notice = Some(
+                "Ctrl+M /model | Ctrl+T /thinking | Tab focus | Alt+1..9 task | /confirm <id> <n> | /cancel <id> | /quit"
+                    .to_string(),
+            );
+            Ok(())
+        }
+        tui::TuiAction::Quit => {
+            app.should_quit = true;
+            Ok(())
+        }
+    });
+    exec.shutdown_and_join();
+    res
+}
+
+fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    match sub {
+        "list" => {
+            validate_flags(rest, &["--json"], &["--bot", "--state", "--limit"])?;
+            let bot = flag_value(rest, "--bot");
+            let state = flag_value(rest, "--state")
+                .map(|s| TaskState::from_str(&s))
+                .transpose()?;
+            let limit = flag_value(rest, "--limit")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .map_err(|_| "invalid --limit".to_string())
+                })
+                .transpose()?
+                .unwrap_or(50);
+            let tasks = orch
+                .list_tasks(bot.as_deref(), state, limit)
+                .map_err(|e| e.to_string())?;
+            let counts = orch.task_counts().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "tasks": tasks,
+                        "counts": counts,
+                    }))
+                    .unwrap()
+                );
+            } else if tasks.is_empty() {
+                println!("No tasks recorded.");
+            } else {
+                println!(
+                    "Tasks (Q:{} R:{} CONFIRM:{} D:{} F:{} C:{})",
+                    counts.queued,
+                    counts.running,
+                    counts.needs_confirm,
+                    counts.done,
+                    counts.failed,
+                    counts.cancelled
+                );
+                for t in tasks {
+                    let think = t
+                        .effective_thinking
+                        .unwrap_or(t.requested_thinking)
+                        .as_str();
+                    println!(
+                        "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} {}",
+                        t.id,
+                        t.state.short_pill(),
+                        t.bot_slug,
+                        think,
+                        t.fallback_count,
+                        t.title
+                    );
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            validate_flags(rest, &["--json"], &["--events-limit"])?;
+            let raw_id = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot tasks show <id> [--events-limit <n>] [--json]".to_string()
+            })?;
+            let id = raw_id
+                .trim_start_matches('#')
+                .parse::<u64>()
+                .map_err(|_| "invalid task id".to_string())?;
+            let events_limit = flag_value(rest, "--events-limit")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .map_err(|_| "invalid --events-limit".to_string())
+                })
+                .transpose()?
+                .unwrap_or(50);
+            let (task, events) = orch
+                .show_task(id, events_limit)
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "task": task,
+                        "events": events,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "#{} [{}] @{} {}",
+                    task.id,
+                    task.state.short_pill(),
+                    task.bot_slug,
+                    task.title
+                );
+                println!("  Mode:     {}", task.mode);
+                println!(
+                    "  Thinking: requested={} effective={}",
+                    task.requested_thinking,
+                    task.effective_thinking.map(|t| t.as_str()).unwrap_or("-")
+                );
+                if let Some(ref note) = task.thinking_note {
+                    println!("  Note:     {note}");
+                }
+                if let Some(ref q) = task.confirm_question {
+                    println!("  Confirm:  {q}");
+                    for (idx, opt) in task.confirm_options.iter().enumerate() {
+                        println!("    {}. {opt}", idx + 1);
+                    }
+                }
+                if let Some(ref text) = task.result_text {
+                    println!("\n{text}");
+                }
+                if let Some(ref err) = task.error_text {
+                    println!("\nerror: {err}");
+                }
+                if !events.is_empty() {
+                    println!("\nEvents:");
+                    for ev in events {
+                        println!("  [{}] {}: {}", ev.id, ev.event_kind, ev.message);
+                    }
+                }
+            }
+            Ok(())
+        }
+        "submit" => {
+            validate_flags(
+                rest,
+                &["--dry-run", "--require-confirm", "--json"],
+                &[
+                    "--provider",
+                    "--profile",
+                    "--model",
+                    "--thinking",
+                    "--title",
+                    "--followup",
+                    "--claude-config-dir",
+                    "--timeout-secs",
+                    "--skills-dir",
+                    "--mock-reply",
+                ],
+            )?;
+            let pos = positionals(rest);
+            if pos.len() < 2 {
+                return Err(
+                    "usage: jeo-bot tasks submit <bot> <prompt...> [--thinking <lvl>] [--title <t>] [--followup <id>] [--require-confirm] [--dry-run] [--json]"
+                        .to_string(),
+                );
+            }
+            let ask = parse_ask_options(rest)?;
+            let parent_task_id = flag_value(rest, "--followup")
+                .map(|s| {
+                    s.trim_start_matches('#')
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --followup task id".to_string())
+                })
+                .transpose()?;
+            let task = orch
+                .submit_task_headless(
+                    &pos[0],
+                    &pos[1..].join(" "),
+                    SubmitTaskOptions {
+                        ask,
+                        mode: None,
+                        title: flag_value(rest, "--title"),
+                        parent_task_id,
+                        require_confirm: has_flag(rest, "--require-confirm"),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&task).unwrap());
+            } else {
+                println!("#{} [{}] {}", task.id, task.state.short_pill(), task.title);
+            }
+            Ok(())
+        }
+        "cancel" => {
+            validate_flags(rest, &["--json"], &["--reason"])?;
+            let raw_id = first_positional(rest)
+                .ok_or_else(|| "usage: jeo-bot tasks cancel <id> [--json]".to_string())?;
+            let id = raw_id
+                .trim_start_matches('#')
+                .parse::<u64>()
+                .map_err(|_| "invalid task id".to_string())?;
+            let task = orch
+                .cancel_task(id, flag_value(rest, "--reason").as_deref())
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&task).unwrap());
+            } else {
+                println!("Cancelled task #{} ({})", task.id, task.state.short_pill());
+            }
+            Ok(())
+        }
+        "confirm" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let pos = positionals(rest);
+            if pos.len() < 2 {
+                return Err(
+                    "usage: jeo-bot tasks confirm <id> <choice_1_based> [--json]".to_string(),
+                );
+            }
+            let id = pos[0]
+                .trim_start_matches('#')
+                .parse::<u64>()
+                .map_err(|_| "invalid task id".to_string())?;
+            let choice_1 = pos[1]
+                .parse::<usize>()
+                .map_err(|_| "invalid choice number (expected 1-based integer)".to_string())?;
+            let choice_idx = choice_1
+                .checked_sub(1)
+                .ok_or_else(|| "choice number must be >= 1".to_string())?;
+            let task = orch
+                .confirm_task_headless(id, choice_idx)
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&task).unwrap());
+            } else {
+                println!(
+                    "Confirmed task #{} choice {choice_1} -> {}",
+                    task.id,
+                    task.state.short_pill()
+                );
+            }
+            Ok(())
+        }
+        _ => Err("unknown tasks subcommand (expected list|show|submit|cancel|confirm)".to_string()),
+    }
+}
+
 fn repl_ask(
     orch: &BotOrchestrator,
     history: &mut ReplHistory,
@@ -1509,6 +2170,15 @@ fn repl_ask(
     };
     match orch.ask(slug, prompt, &opts) {
         Ok(resp) => {
+            let think = resp.thinking_level.map(|t| t.as_str()).unwrap_or("auto");
+            println!(
+                "[{}/{} | think:{think}]",
+                resp.provider.as_str(),
+                resp.model
+            );
+            if let Some(ref note) = resp.thinking_note {
+                println!("  note: {note}");
+            }
             println!("{}", resp.text);
             history.record(slug, prompt, &resp.text);
         }
@@ -1519,15 +2189,24 @@ fn repl_ask(
 fn run_repl(
     orch: &BotOrchestrator,
     default_bot: Option<&str>,
-    default_opts: AskOptions,
+    mut default_opts: AskOptions,
 ) -> Result<(), String> {
-    println!("jeo-bot v{VERSION} Secretary REPL (type /help for commands, /exit to quit)");
+    let mut active_bot = default_bot.map(str::to_string);
+    println!(
+        "jeo-bot v{VERSION} Secretary REPL (plain mode; type /help for commands, /quit to exit)"
+    );
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut history = ReplHistory::default();
+    let mut last_task_id: Option<u64> = None;
     loop {
-        print!("jeo-bot> ");
+        if let Some(ref slug) = active_bot {
+            let (mode, th, _) = compute_mode_and_thinking(orch, slug, &default_opts);
+            print!("jeo-bot [@{slug} | {mode} | think:{th}]> ");
+        } else {
+            print!("jeo-bot> ");
+        }
         let _ = stdout.flush();
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -1538,71 +2217,260 @@ fn run_repl(
         if trimmed.is_empty() {
             continue;
         }
-        match trimmed {
-            "/exit" | "/quit" => break,
-            "/help" => {
-                println!(
-                    "Slash commands: /new /bots /room /schedule /memory /policy /doctor /help /exit"
-                );
-                println!("Route message:  @<bot> <message>");
-                println!("/new forgets this conversation and starts a new one");
-            }
-            "/new" => {
-                history.clear();
-                println!("Started a new conversation.");
-            }
-            "/bots" => {
-                for b in orch.list_bots().unwrap_or_default() {
-                    println!("  {} ({})", b.slug, b.access_mode);
+        if trimmed == "/exit" || trimmed == "/quit" {
+            break;
+        }
+        if trimmed.starts_with('/') {
+            let (cmd, arg) = match trimmed.split_once(char::is_whitespace) {
+                Some((c, rest)) => (c, rest.trim()),
+                None => (trimmed, ""),
+            };
+            match cmd {
+                "/help" => {
+                    println!(
+                        "Slash commands: /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
+                    );
+                    println!("Route message:  @<bot> <message>");
                 }
-            }
-            "/room" => {
-                for r in orch.room_list().unwrap_or_default() {
-                    println!("  {} ({}) members={}", r.id, r.name, r.members.join(","));
+                "/new" => {
+                    history.clear();
+                    last_task_id = None;
+                    println!("Started a new conversation.");
                 }
-            }
-            "/schedule" => {
-                for s in orch.schedule_list(None).unwrap_or_default() {
-                    println!("  {} [{}] enabled={} {}", s.id, s.slug, s.enabled, s.name);
+                "/model" => {
+                    if arg.is_empty() {
+                        if let Some(ref slug) = active_bot {
+                            let (m, _, _) = compute_mode_and_thinking(orch, slug, &default_opts);
+                            println!("  mode: {m} (usage: /model router:<profile> | pinned:<provider>/<model>)");
+                        } else {
+                            println!(
+                                "  usage: /model router:<profile> | pinned:<provider>/<model>"
+                            );
+                        }
+                    } else {
+                        match parse_execution_mode(arg) {
+                            Ok(ExecutionMode::Auto) => {
+                                default_opts.provider = None;
+                                default_opts.model = None;
+                                default_opts.router_profile = None;
+                                println!("  mode set to auto");
+                            }
+                            Ok(ExecutionMode::Router { profile }) => {
+                                default_opts.provider = Some(ProviderKind::Router);
+                                default_opts.model = None;
+                                default_opts.router_profile = Some(profile);
+                                println!("  mode set to router:{profile}");
+                            }
+                            Ok(ExecutionMode::Pinned { provider, model }) => {
+                                match ProviderKind::from_str(&provider) {
+                                    Ok(p) => {
+                                        let m_disp =
+                                            model.as_deref().unwrap_or("default").to_string();
+                                        default_opts.provider = Some(p);
+                                        default_opts.model = model;
+                                        default_opts.router_profile = None;
+                                        println!("  mode set to pinned:{}/{m_disp}", p.as_str());
+                                    }
+                                    Err(e) => println!("error: {e}"),
+                                }
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                 }
-            }
-            "/memory" => {
-                for m in orch.memory_list(None, 10).unwrap_or_default() {
-                    println!("  {} [{}] {}", m.id, m.bot_slug, m.content);
+                "/profile" => {
+                    if arg.is_empty() {
+                        println!("  usage: /profile default|fast|coding|reasoning|cheap|local");
+                    } else {
+                        match RouterProfile::from_str(arg) {
+                            Ok(p) => {
+                                default_opts.provider = Some(ProviderKind::Router);
+                                default_opts.model = None;
+                                default_opts.router_profile = Some(p);
+                                println!("  mode set to router:{p}");
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                 }
-            }
-            "/policy" => {
-                let r = run_policy_verification();
-                println!(
-                    "  policy mirror: {} (rattle_compiler_executed={})",
-                    if r.all_passed { "PASS" } else { "FAIL" },
-                    r.rattle_compiler_executed
-                );
-            }
-            "/doctor" => {
-                let claude_cli = probe_claude_cli(default_opts.claude_config_dir.as_deref());
-                println!(
-                    "  home={} tmux={} claude_cli={} logged_in={}",
-                    orch.home.root.display(),
-                    probe_tmux(),
-                    claude_cli.available,
-                    claude_cli.logged_in
-                );
-            }
-            msg if msg.starts_with('@') => {
-                if let Some((target, body)) = msg[1..].split_once(char::is_whitespace) {
-                    repl_ask(orch, &mut history, target, body.trim(), &default_opts);
-                } else {
-                    println!("usage: @<bot> <message>");
+                "/thinking" => {
+                    if arg.is_empty() {
+                        if let Some(ref slug) = active_bot {
+                            let (_, th, src) = compute_mode_and_thinking(orch, slug, &default_opts);
+                            println!("  thinking: {th} ({src})");
+                        } else {
+                            println!("  usage: /thinking auto|off|low|medium|high|max");
+                        }
+                    } else {
+                        match ThinkingLevel::from_str(arg) {
+                            Ok(lvl) => {
+                                default_opts.thinking = Some(lvl);
+                                println!("  thinking set to {lvl} (session)");
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                 }
-            }
-            msg => {
-                if let Some(target) = default_bot {
-                    repl_ask(orch, &mut history, target, msg, &default_opts);
-                } else {
-                    println!("prefix with @<bot> <message> or type /help");
+                "/bot" => {
+                    if arg.is_empty() {
+                        for b in orch.list_bots().unwrap_or_default() {
+                            println!("  {} ({})", b.slug, b.access_mode);
+                        }
+                    } else if orch.show_bot(arg).is_ok() {
+                        active_bot = Some(arg.to_string());
+                        println!("  switched to @{arg}");
+                    } else {
+                        println!("error: bot '@{arg}' not found");
+                    }
                 }
+                "/bots" => {
+                    for b in orch.list_bots().unwrap_or_default() {
+                        println!("  {} ({})", b.slug, b.access_mode);
+                    }
+                }
+                "/tasks" => {
+                    for t in orch.list_tasks(None, None, 20).unwrap_or_default() {
+                        println!(
+                            "  #{} [{}] @{} {}",
+                            t.id,
+                            t.state.short_pill(),
+                            t.bot_slug,
+                            t.title
+                        );
+                    }
+                }
+                "/status" => {
+                    let c = orch.task_counts().unwrap_or_default();
+                    if let Some(ref slug) = active_bot {
+                        let (m, th, src) = compute_mode_and_thinking(orch, slug, &default_opts);
+                        println!(
+                            "  @{slug} | {m} | think:{th} ({src}) | Q:{} R:{} CONFIRM:{} D:{} F:{}",
+                            c.queued, c.running, c.needs_confirm, c.done, c.failed
+                        );
+                    } else {
+                        println!(
+                            "  Q:{} R:{} CONFIRM:{} D:{} F:{}",
+                            c.queued, c.running, c.needs_confirm, c.done, c.failed
+                        );
+                    }
+                }
+                "/confirm" => {
+                    let mut parts = arg.split_whitespace();
+                    match (parts.next(), parts.next()) {
+                        (Some(id_s), Some(ch_s)) => {
+                            let id = id_s.trim_start_matches('#').parse::<u64>();
+                            let ch = ch_s.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                            match (id, ch) {
+                                (Ok(tid), Some(idx)) => {
+                                    match orch.confirm_task_headless(tid, idx) {
+                                        Ok(t) => println!(
+                                            "  confirmed #{tid} -> {}",
+                                            t.state.short_pill()
+                                        ),
+                                        Err(e) => println!("error: {e}"),
+                                    }
+                                }
+                                _ => println!("error: usage /confirm <id> <choice_1_based>"),
+                            }
+                        }
+                        _ => println!("error: usage /confirm <id> <choice_1_based>"),
+                    }
+                }
+                "/cancel" => match arg.trim_start_matches('#').parse::<u64>() {
+                    Ok(tid) => match orch.cancel_task(tid, Some("cancelled from REPL")) {
+                        Ok(t) => println!("  cancelled #{tid} ({})", t.state.short_pill()),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Err(_) => println!("error: usage /cancel <id>"),
+                },
+                "/followup" => {
+                    if let Some((id_s, body)) = arg.split_once(char::is_whitespace) {
+                        if let Ok(tid) = id_s.trim_start_matches('#').parse::<u64>() {
+                            if let Some(ref slug) = active_bot {
+                                let mut opts = default_opts.clone();
+                                if let Ok((parent, _)) = orch.show_task(tid, 5) {
+                                    if parent.bot_slug != *slug {
+                                        println!(
+                                            "error: task #{tid} belongs to '@{}', not '@{slug}'",
+                                            parent.bot_slug
+                                        );
+                                    } else {
+                                        opts.history.push(ChatMessage {
+                                            role: "user".to_string(),
+                                            content: parent.prompt,
+                                        });
+                                        if let Some(ans) = parent.result_text {
+                                            opts.history.push(ChatMessage {
+                                                role: "assistant".to_string(),
+                                                content: ans,
+                                            });
+                                        }
+                                        repl_ask(orch, &mut history, slug, body.trim(), &opts);
+                                        last_task_id = Some(tid);
+                                    }
+                                } else {
+                                    println!("error: task #{tid} not found");
+                                }
+                            } else {
+                                println!("error: no active bot (use /bot <slug>)");
+                            }
+                        } else {
+                            println!("error: usage /followup <id> <prompt>");
+                        }
+                    } else if let Some(tid) = last_task_id {
+                        println!("  usage: /followup {tid} <prompt>");
+                    } else {
+                        println!("  usage: /followup <id> <prompt>");
+                    }
+                }
+                "/room" => {
+                    for r in orch.room_list().unwrap_or_default() {
+                        println!("  {} ({}) members={}", r.id, r.name, r.members.join(","));
+                    }
+                }
+                "/schedule" => {
+                    for s in orch.schedule_list(None).unwrap_or_default() {
+                        println!("  {} [{}] enabled={} {}", s.id, s.slug, s.enabled, s.name);
+                    }
+                }
+                "/memory" => {
+                    for m in orch.memory_list(None, 10).unwrap_or_default() {
+                        println!("  {} [{}] {}", m.id, m.bot_slug, m.content);
+                    }
+                }
+                "/policy" => {
+                    let r = run_policy_verification();
+                    println!(
+                        "  policy mirror: {} (rattle_compiler_executed={})",
+                        if r.all_passed { "PASS" } else { "FAIL" },
+                        r.rattle_compiler_executed
+                    );
+                }
+                "/doctor" => {
+                    let claude_cli = probe_claude_cli(default_opts.claude_config_dir.as_deref());
+                    println!(
+                        "  home={} tmux={} claude_cli={} logged_in={} supports_effort={}",
+                        orch.home.root.display(),
+                        probe_tmux(),
+                        claude_cli.available,
+                        claude_cli.logged_in,
+                        claude_cli.supports_effort
+                    );
+                }
+                _ => println!("unknown command (type /help)"),
             }
+            continue;
+        }
+        if let Some(msg) = trimmed.strip_prefix('@') {
+            if let Some((target, body)) = msg.split_once(char::is_whitespace) {
+                repl_ask(orch, &mut history, target, body.trim(), &default_opts);
+            } else {
+                println!("usage: @<bot> <message>");
+            }
+        } else if let Some(ref target) = active_bot {
+            repl_ask(orch, &mut history, target, trimmed, &default_opts);
+        } else {
+            println!("prefix with @<bot> <message> or type /help");
         }
     }
     Ok(())
@@ -1691,6 +2559,9 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     let router_profile = flag_value(args, "--profile")
         .map(|s| RouterProfile::from_str(&s))
         .transpose()?;
+    let thinking = flag_value(args, "--thinking")
+        .map(|s| ThinkingLevel::from_str(&s))
+        .transpose()?;
     let model = flag_value(args, "--model");
     if provider == Some(ProviderKind::Router)
         && model.as_deref().is_some_and(|m| !m.trim().is_empty())
@@ -1703,7 +2574,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     let timeout_secs = flag_value(args, "--timeout-secs")
         .map(|s| {
             s.parse::<u64>()
-                .map_err(|_| format!("invalid --timeout-secs '{s}'"))
+                .map_err(|_| "invalid --timeout-secs (expected positive integer)".to_string())
         })
         .transpose()?;
     let skills_dirs = flag_values(args, "--skills-dir")
@@ -1714,6 +2585,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         dry_run: has_flag(args, "--dry-run"),
         provider,
         model,
+        thinking,
         mock_replies,
         claude_config_dir: flag_value(args, "--claude-config-dir"),
         timeout_secs,
@@ -1721,6 +2593,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         fail_on_unconfigured_provider: false,
         router_profile,
         history: Vec::new(),
+        progress_tx: None,
     })
 }
 
@@ -1735,7 +2608,13 @@ fn is_value_flag(arg: &str) -> bool {
             | "--model"
             | "--provider"
             | "--profile"
+            | "--thinking"
             | "--strategy"
+            | "--state"
+            | "--title"
+            | "--followup"
+            | "--events-limit"
+            | "--reason"
             | "--providers"
             | "--default-bot"
             | "--priority"
@@ -1898,21 +2777,24 @@ fn print_help() {
 
 USAGE:
   jeo-bot [COMMAND] [OPTIONS]
-  jeo-bot                                    Chat live with the `secretary` bot (dry-run REPL if it does not exist)
+  jeo-bot [--plain|--no-tui]                 Launch ratatui TUI (auto-falls back to plain REPL on non-TTY)
 
 COMMANDS:
-  chat [--bot <slug>] [--live] [options]     Interactive Secretary REPL
+  tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
+  chat [--bot <slug>] [--live] [--plain|--no-tui] [options] Interactive Secretary REPL (plain mode)
+  tasks list|show|submit|cancel|confirm      Multi-task queue & NeedsConfirm inbox (SQLite v4)
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
-  setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, default bot, and proxy
+  setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
-  create <slug|name> [--name <display>] [options] Create a bot persona (default: readonly)
+  create <slug|name> [--name <display>] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
-  edit <slug> [options]                      Update bot config or pause/resume
+  edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume
   rm <slug>                                  Remove a bot
   ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|router)
-                                             [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
+                                             [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
+                                             [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler
@@ -1977,6 +2859,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         &[
             "--strategy",
             "--providers",
+            "--thinking",
             "--default-bot",
             "--workspace",
             "--claude-config-dir",
@@ -2006,6 +2889,10 @@ fn handle_setup_io<R: BufRead, W: Write>(
         .map(|s| RoutingStrategy::from_str(&s))
         .transpose()?
         .unwrap_or(RoutingStrategy::TaskAuto);
+    let mut default_thinking = flag_value(args, "--thinking")
+        .map(|s| ThinkingLevel::from_str(&s))
+        .transpose()?
+        .unwrap_or(ThinkingLevel::Auto);
     let mut providers: Vec<String> = flag_value(args, "--providers")
         .map(|s| {
             s.split(',')
@@ -2057,6 +2944,14 @@ fn handle_setup_io<R: BufRead, W: Write>(
             strategy.as_str(),
         )?;
         strategy = RoutingStrategy::from_str(&strat_in)?;
+
+        let think_in = prompt_line_io(
+            reader,
+            writer,
+            "Default thinking level (auto|off|low|medium|high|max)",
+            default_thinking.as_str(),
+        )?;
+        default_thinking = ThinkingLevel::from_str(&think_in)?;
 
         let prov_default = providers.join(",");
         let prov_in = prompt_line_io(
@@ -2120,7 +3015,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
     }
 
     let planned_cfg = orch
-        .build_router_config_from_providers(strategy, &providers)
+        .build_router_config_from_providers_with_thinking(strategy, &providers, default_thinking)
         .map_err(|e| e.to_string())?;
 
     if dry_run {
@@ -2165,7 +3060,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
     }
 
     let saved_cfg = orch
-        .router_init(strategy, &providers, force)
+        .router_init_with_thinking(strategy, &providers, default_thinking, force)
         .map_err(|e| e.to_string())?;
 
     let mut bot_summary: Option<(String, String, bool)> = None;
@@ -2304,11 +3199,19 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "init" => {
-            validate_flags(rest, &["--force", "--json"], &["--strategy", "--providers"])?;
+            validate_flags(
+                rest,
+                &["--force", "--json"],
+                &["--strategy", "--providers", "--thinking"],
+            )?;
             let strategy = flag_value(rest, "--strategy")
                 .map(|s| RoutingStrategy::from_str(&s))
                 .transpose()?
                 .unwrap_or(RoutingStrategy::TaskAuto);
+            let default_thinking = flag_value(rest, "--thinking")
+                .map(|s| ThinkingLevel::from_str(&s))
+                .transpose()?
+                .unwrap_or(ThinkingLevel::Auto);
             let providers: Vec<String> = flag_value(rest, "--providers")
                 .map(|s| {
                     s.split(',')
@@ -2318,7 +3221,12 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 })
                 .unwrap_or_else(|| vec!["claude-cli".to_string(), "openai".to_string()]);
             let cfg = orch
-                .router_init(strategy, &providers, has_flag(rest, "--force"))
+                .router_init_with_thinking(
+                    strategy,
+                    &providers,
+                    default_thinking,
+                    has_flag(rest, "--force"),
+                )
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
@@ -2338,9 +3246,10 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
             } else {
                 println!(
-                    "Router strategy={} default_profile={} max_fallback_hops={}",
+                    "Router strategy={} default_profile={} default_thinking={} max_fallback_hops={}",
                     cfg.strategy.as_str(),
                     cfg.default_profile.as_str(),
+                    cfg.default_thinking.as_str(),
                     cfg.max_fallback_hops
                 );
                 for r in &cfg.routes {
@@ -2841,7 +3750,7 @@ mod tests {
         let orch = BotOrchestrator::new(home);
         let ws_s = ws.to_string_lossy().to_string();
 
-        // Interactive answers: default strategy, default providers, blank bot (skip!), blank channel (skip!)
+        // Interactive answers: default strategy, default thinking, default providers, blank bot (skip!), blank channel (skip!)
         let args: Vec<String> = [
             "--skip-ollama-probe",
             "--providers",
@@ -2857,7 +3766,7 @@ mod tests {
             &orch,
             &args,
             true,
-            &mut io::Cursor::new("\n\n\n\n"),
+            &mut io::Cursor::new("\n\n\n\n\n"),
             &mut out,
         )
         .unwrap();

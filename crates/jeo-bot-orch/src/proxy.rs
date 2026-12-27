@@ -20,7 +20,7 @@ use jeo_bot_policy::{
     MAX_PROXY_MESSAGES,
 };
 use jeo_bot_store::{random_hex, BotHome};
-use jeo_bot_types::{CostTier, ProviderRouteEntry, RouterConfig, RouterProfile};
+use jeo_bot_types::{CostTier, ProviderRouteEntry, RouterConfig, RouterProfile, ThinkingLevel};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -341,6 +341,19 @@ fn parse_optional_temperature(raw: Option<&Value>) -> Result<Option<f64>, String
     Ok(Some(t))
 }
 
+fn parse_optional_thinking(raw: Option<&Value>) -> Result<Option<ThinkingLevel>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| "'reasoning_effort' must be a string".to_string())?;
+    ThinkingLevel::from_str(s).map(Some)
+}
+
 fn estimate_prompt_tokens(system_prompt: &str, messages: &[ChatMessage]) -> usize {
     let mut total = estimate_tokens(system_prompt);
     for m in messages {
@@ -356,6 +369,7 @@ struct ProxyExecutionInput<'a> {
     messages: Vec<ChatMessage>,
     max_tokens: Option<u32>,
     temperature: Option<f64>,
+    thinking: Option<ThinkingLevel>,
 }
 
 struct ProxyExecutionOutput {
@@ -377,6 +391,7 @@ fn execute_proxy_target(
         messages,
         max_tokens,
         temperature,
+        thinking,
     } = input;
     let last_user_prompt = messages
         .iter()
@@ -405,6 +420,8 @@ fn execute_proxy_target(
                 max_tokens,
                 temperature,
                 router_profile: Some(*profile),
+                thinking,
+                progress_tx: None,
             };
             let (r, _decision) = router.complete(&req).map_err(|e| {
                 (
@@ -496,6 +513,10 @@ fn execute_proxy_target(
                 max_tokens,
                 temperature,
                 router_profile: Some(RouterProfile::Default),
+                thinking: thinking
+                    .or(bot.thinking)
+                    .or_else(|| router_cfg.map(|c| c.default_thinking)),
+                progress_tx: None,
             };
             if use_router {
                 router.complete(&req).map(|(r, _)| r).map_err(|e| {
@@ -562,6 +583,8 @@ fn execute_proxy_target(
                 max_tokens,
                 temperature,
                 router_profile: Some(RouterProfile::Default),
+                thinking,
+                progress_tx: None,
             };
             router
                 .complete_explicit_route(&route, &req)
@@ -736,6 +759,23 @@ fn handle_openai_chat(
             );
         }
     };
+    let thinking = match parse_optional_thinking(parsed.get("reasoning_effort")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_proxy_json(
+                stream,
+                400,
+                "Bad Request",
+                &proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+                &[],
+            );
+        }
+    };
     let want_stream = parsed
         .get("stream")
         .and_then(Value::as_bool)
@@ -758,6 +798,7 @@ fn handle_openai_chat(
             messages,
             max_tokens,
             temperature,
+            thinking,
         },
     ) {
         Ok(r) => r,
@@ -996,6 +1037,7 @@ fn handle_anthropic_messages(
             messages,
             max_tokens,
             temperature,
+            thinking: None,
         },
     ) {
         Ok(r) => r,
@@ -1400,6 +1442,7 @@ mod tests {
             version: 1,
             strategy: RoutingStrategy::Priority,
             default_profile: RouterProfile::Default,
+            default_thinking: ThinkingLevel::Auto,
             max_fallback_hops: 5,
             default_timeout_secs: None,
             routes,

@@ -233,10 +233,12 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 
 | Command | Purpose |
 |---|---|
-| `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router & default bot |
-| `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login, orch backend, policy mirror |
-| `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jeo-bot chat [--bot <slug>] [--live]` | Interactive Secretary REPL (`/new /bots /room /schedule /memory /policy /doctor /help /exit`); bare `jeo-bot` chats live with `secretary` when registered |
+| `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, default `ThinkingLevel`, & default bot |
+| `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login (`--effort`), orch backend, policy mirror |
+| `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | Full `ratatui` + `crossterm` terminal UI on TTY (auto-falls back to plain REPL on non-TTY); `Ctrl+M` mode, `Ctrl+T` thinking, `NeedsConfirm` inbox |
+| `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | Persistent SQLite v4 multi-task queue & atomic `NeedsConfirm` inbox (`MAX_CONCURRENT_TASKS = 4`) |
+| `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
+| `jeo-bot chat [--bot <slug>] [--live]` | Enhanced plain Secretary REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jeo-bot serve [--host 127.0.0.1] [--port 7878]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, and signed channel ingress |
 | `jeo-bot create\|list\|show\|edit\|rm` | Bot persona registry (`0700`/`0600`, readonly by default) |
@@ -258,7 +260,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 - **Lean 9-Crate Zero-`unsafe` Rust 2021 Workspace** (MSRV `1.87`): `#![forbid(unsafe_code)]` enforced across all 9 crates, zero heavy async stacks (no `tokio`, `reqwest`, `hyper`, or `clap`), SQLite WAL (`busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions.
 - **Token Optimization & 3-Tier Memory (`jeo-skills`-Inspired)**: Tier-1 `SKILL.toon` (`1536 B` cap) preferred over `SKILL.md`, Top-`3` lexical routing (`6144` chars) with conversational abstention (`0` skills injected), static-to-dynamic prompt-cache ordering (`persona → core → skills → recall → group-room`), and `PromptBudgetStats` telemetry in `ask --json`.
 - **Security Highlights**: Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` gate; `build_bot_child_env` allowlist stripping messaging tokens, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, and host secrets; `claude-cli` invoked via explicit argv + `0600` RAII `--system-prompt-file`; env-var-only secrets (`0600`/`0700`); SSRF host pinning; loopback daemon constant-time bearer/`x-api-key` auth, CSRF `Origin` block, and rate limiting; CUA risk policy blocking credential managers and dangerous shortcuts.
-- **Honest Rattle Policy Parity**: `rattle/` contains 4 specification crates (`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`) pinned to [`anthropics/rattle`](https://github.com/anthropics/rattle) commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (`Apache-2.0`, research preview). Because upstream Rattle requires **x86-64 Linux, AVX2, 32 GiB RAM, and Bazel**, the `rattle`/`antt` proof-checking compilers were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). This repo verifies `58` static parity checks (`node scripts/check-rattle-parity.mjs`) plus Rust mirror tests (`cargo test --workspace`, `jeo-bot policy verify`). See [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
+- **Honest Rattle Policy Parity**: `rattle/` contains 5 specification crates (`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`) pinned to [`anthropics/rattle`](https://github.com/anthropics/rattle) commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (`Apache-2.0`, research preview). Because upstream Rattle requires **x86-64 Linux, AVX2, 32 GiB RAM, and Bazel**, the `rattle`/`antt` proof-checking compilers were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). This repo verifies `74` static parity checks (`node scripts/check-rattle-parity.mjs`) plus Rust mirror tests (`cargo test --workspace`, `jeo-bot policy verify`). See [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
 
 <details>
 <summary>Crate & <code>jeo-code</code> structural mapping</summary>
@@ -273,7 +275,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` routing, fence escaping, loop guard, tool/CUA gate |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, atomic WAL room handoffs, isolated child env, scheduler tick loop, Discord/Slack channels, secret-redacted `import` |
 | `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`) + loopback HTTP/JSON-RPC daemon & compatible proxy |
-| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + interactive Secretary REPL (`/new`, `/bots`, `/room`, `/schedule`, `/memory`, `/policy`, `/doctor`, `/help`, `/exit`) |
+| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + `ratatui`/`crossterm` TUI (`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` inbox) + plain/non-TTY REPL fallback |
 
 </details>
 
@@ -297,6 +299,7 @@ Full structured tables, methodology notes, and finding-by-finding cross-review t
 
 ## Documentation
 
+- [`docs/TUI.md`](./docs/TUI.md) · [`docs/TUI.ko.md`](./docs/TUI.ko.md)
 - [`docs/ROUTER.md`](./docs/ROUTER.md) · [`docs/ROUTER.ko.md`](./docs/ROUTER.ko.md)
 - [`docs/CHANNELS.md`](./docs/CHANNELS.md) · [`docs/CHANNELS.ko.md`](./docs/CHANNELS.ko.md)
 - [`docs/EVALUATION.md`](./docs/EVALUATION.md) · [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)

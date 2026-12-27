@@ -23,6 +23,7 @@
 | `crates/room_fsm` | `crates/jeo-bot-policy/src/room_fsm.rs` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`, monotonic `stop_room` cutoff, sequence fencing |
 | `crates/env_filter` | `crates/jeo-bot-policy/src/env_filter.rs` | `LD_` ASCII byte prefix `[76, 68, 95]` strip, strict allowlist-only env class policy |
 | `crates/scheduler_fsm` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | Minute-bucket dedupe, `pending_due` preservation, concurrency slot clamp, `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5` |
+| `crates/task_fsm` | `crates/jeo-bot-policy/src/task_fsm.rs` | `MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`, strict task transition graph & confirm option bounds |
 
 ## Checking Proofs on x86-64 Linux
 

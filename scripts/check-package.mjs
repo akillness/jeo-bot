@@ -52,6 +52,8 @@ const required = [
   "docs/RATTLE_VERIFICATION.md",
   "docs/ROUTER.md",
   "docs/ROUTER.ko.md",
+  "docs/TUI.md",
+  "docs/TUI.ko.md",
 ];
 
 const disallowed = [

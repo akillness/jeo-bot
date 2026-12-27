@@ -4,7 +4,9 @@ pub mod router;
 pub use router::*;
 
 use jeo_bot_policy::{build_bot_child_env, redact_secrets, validate_provider_base_url};
-use jeo_bot_types::{PromptBudgetStats, RouterExecutionTrace, RouterProfile};
+use jeo_bot_types::{
+    PromptBudgetStats, RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -129,6 +131,8 @@ pub struct ClaudeCliStatus {
     pub logged_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    #[serde(default)]
+    pub supports_effort: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -160,6 +164,10 @@ pub struct ChatRequest {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_profile: Option<RouterProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(skip)]
+    pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +180,36 @@ pub struct ChatResponse {
     pub budget: Option<PromptBudgetStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_trace: Option<RouterExecutionTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_note: Option<String>,
+}
+
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if name.starts_with("gpt-5-chat") {
+        return false;
+    }
+    for prefix in ["o1", "o3", "o4", "gpt-5"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with('-')
+                || rest.starts_with('.')
+                || rest.starts_with('_')
+            {
+                return true;
+            }
+        }
+    }
+    name.starts_with("codex-") || name == "codex-mini"
+}
+
+pub(crate) fn emit_progress(req: &ChatRequest, signal: TaskProgressSignal) {
+    if let Some(ref tx) = req.progress_tx {
+        let _ = tx.send(signal);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +423,7 @@ fn build_claude_args(
     prompt_file: Option<&Path>,
     system_prompt: &str,
     requested_model: Option<&str>,
+    effort: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec!["-p".to_string()];
     if use_safe_mode {
@@ -412,6 +451,10 @@ fn build_claude_args(
     );
     if let Some(model) = requested_model {
         args.push(format!("--model={model}"));
+    }
+    if let Some(eff) = effort {
+        args.push("--effort".to_string());
+        args.push(eff.to_string());
     }
     if !system_prompt.trim().is_empty() {
         if use_prompt_file {
@@ -516,6 +559,17 @@ impl AiRouter {
     }
 
     fn complete_mock(&self, req: &ChatRequest) -> ChatResponse {
+        let model = req
+            .model
+            .clone()
+            .unwrap_or_else(|| "mock-offline-v1".to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling mock ({model})"),
+            },
+        );
         let text = if let Some(custom) = req.mock_replies.get(&req.bot_slug) {
             custom.clone()
         } else {
@@ -524,14 +578,13 @@ impl AiRouter {
         };
         ChatResponse {
             provider: ProviderKind::Mock,
-            model: req
-                .model
-                .clone()
-                .unwrap_or_else(|| "mock-offline-v1".to_string()),
+            model,
             text,
             dry_run: true,
             budget: None,
             router_trace: None,
+            thinking_level: req.thinking.or(Some(ThinkingLevel::Auto)),
+            thinking_note: None,
         }
     }
 
@@ -559,16 +612,64 @@ impl AiRouter {
             .model
             .clone()
             .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling anthropic ({model})"),
+            },
+        );
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let desired_budget: Option<u32> = match requested_thinking {
+            ThinkingLevel::Low => Some(1024),
+            ThinkingLevel::Medium => Some(4096),
+            ThinkingLevel::High => Some(10240),
+            ThinkingLevel::Max => Some(24576),
+            ThinkingLevel::Off | ThinkingLevel::Auto => None,
+        };
+        let mut effective_thinking = requested_thinking;
+        let mut thinking_note: Option<String> = None;
+        let mut active_budget: Option<u32> = None;
+        let max_tokens = match (desired_budget, req.max_tokens) {
+            (Some(desired), None) => {
+                active_budget = Some(desired);
+                desired.saturating_add(4096)
+            }
+            (Some(_), Some(mt)) if mt <= 1024 => {
+                effective_thinking = ThinkingLevel::Off;
+                thinking_note = Some(format!(
+                    "disabled anthropic thinking: max_tokens ({mt}) must exceed 1024"
+                ));
+                mt
+            }
+            (Some(desired), Some(mt)) => {
+                let clamped = desired.min(mt - 1);
+                if clamped < desired {
+                    thinking_note = Some(format!(
+                        "clamped anthropic thinking budget {desired} -> {clamped} for max_tokens {mt}"
+                    ));
+                }
+                active_budget = Some(clamped);
+                mt
+            }
+            (None, Some(mt)) => mt,
+            (None, None) => 1024,
+        };
         let messages_json = build_anthropic_messages(req);
         let mut body = json!({
             "model": model,
-            "max_tokens": req.max_tokens.unwrap_or(1024),
+            "max_tokens": max_tokens,
             "messages": messages_json,
         });
         if !req.system_prompt.trim().is_empty() {
             body["system"] = json!(req.system_prompt);
         }
-        if let Some(temp) = req.temperature {
+        if let Some(budget) = active_budget {
+            body["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
+        } else if let Some(temp) = req.temperature {
             if temp.is_finite() {
                 body["temperature"] = json!(temp);
             }
@@ -584,13 +685,23 @@ impl AiRouter {
             provider: "anthropic",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
-        let text = parsed["content"][0]["text"]
-            .as_str()
-            .ok_or_else(|| AiError::BadResponse {
+        let text_parts: Vec<&str> = parsed["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["type"].as_str() == Some("text"))
+                    .filter_map(|b| b["text"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if text_parts.is_empty() {
+            return Err(AiError::BadResponse {
                 provider: "anthropic",
-                message: "missing content[0].text".to_string(),
-            })?
-            .to_string();
+                message: "missing text block in content array".to_string(),
+            });
+        }
+        let text = text_parts.join("\n");
         Ok(ChatResponse {
             provider: ProviderKind::Anthropic,
             model,
@@ -598,6 +709,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
+            thinking_level: Some(effective_thinking),
+            thinking_note,
         })
     }
 
@@ -640,6 +753,24 @@ impl AiRouter {
         };
         let prompt_file_path = prompt_file_guard.as_ref().map(PrivatePromptFile::path);
 
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!(
+                    "calling claude-cli ({})",
+                    requested_model.unwrap_or("default")
+                ),
+            },
+        );
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let mut use_effort = matches!(
+            requested_thinking,
+            ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Max
+        );
+        let thinking_level = Some(requested_thinking);
+        let mut thinking_note: Option<String> = None;
+
         let mut use_safe_mode = true;
         let mut use_setting_sources = true;
         let mut use_prompt_file = true;
@@ -653,6 +784,11 @@ impl AiRouter {
             prompt_file_path,
             &req.system_prompt,
             requested_model,
+            if use_effort {
+                Some(requested_thinking.as_str())
+            } else {
+                None
+            },
         );
         let mut output = run_cli_bounded(
             "claude-cli",
@@ -664,7 +800,7 @@ impl AiRouter {
             timeout_secs,
         )?;
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             if output.status.success() {
                 break;
             }
@@ -696,6 +832,19 @@ impl AiRouter {
                 }
                 use_prompt_file = false;
                 changed = true;
+            } else if use_effort
+                && stderr_lower.contains("--effort")
+                && (stderr_lower.contains("unknown option")
+                    || stderr_lower.contains("unrecognized")
+                    || stderr_lower.contains("unexpected argument")
+                    || stderr_lower.contains("invalid option"))
+            {
+                use_effort = false;
+                thinking_note = Some(
+                    "claude-cli does not support --effort; degraded without effort flag"
+                        .to_string(),
+                );
+                changed = true;
             }
             if !changed {
                 break;
@@ -711,6 +860,11 @@ impl AiRouter {
                 prompt_file_path,
                 &req.system_prompt,
                 requested_model,
+                if use_effort {
+                    Some(requested_thinking.as_str())
+                } else {
+                    None
+                },
             );
             output = run_cli_bounded(
                 "claude-cli",
@@ -777,6 +931,8 @@ impl AiRouter {
                 dry_run: false,
                 budget: None,
                 router_trace: None,
+                thinking_level,
+                thinking_note,
             });
         }
 
@@ -794,6 +950,8 @@ impl AiRouter {
                 dry_run: false,
                 budget: None,
                 router_trace: None,
+                thinking_level,
+                thinking_note,
             });
         }
 
@@ -842,16 +1000,54 @@ impl AiRouter {
             .model
             .clone()
             .unwrap_or_else(|| "gpt-4o-mini".to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling openai ({model})"),
+            },
+        );
+        let reasoning_model = is_openai_reasoning_model(&model);
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let mut effective_thinking = requested_thinking;
+        let mut thinking_note: Option<String> = None;
         let mut body = json!({
             "model": model,
             "messages": build_openai_messages(req),
         });
-        if let Some(max_tok) = req.max_tokens {
-            body["max_tokens"] = json!(max_tok);
-        }
-        if let Some(temp) = req.temperature {
-            if temp.is_finite() {
-                body["temperature"] = json!(temp);
+        if reasoning_model {
+            if let Some(max_tok) = req.max_tokens {
+                body["max_completion_tokens"] = json!(max_tok);
+            }
+            match requested_thinking {
+                ThinkingLevel::Low => body["reasoning_effort"] = json!("low"),
+                ThinkingLevel::Medium => body["reasoning_effort"] = json!("medium"),
+                ThinkingLevel::High => body["reasoning_effort"] = json!("high"),
+                ThinkingLevel::Max => {
+                    body["reasoning_effort"] = json!("high");
+                    effective_thinking = ThinkingLevel::High;
+                    thinking_note = Some("clamped thinking max -> high for openai".to_string());
+                }
+                ThinkingLevel::Off | ThinkingLevel::Auto => {}
+            }
+        } else {
+            if let Some(max_tok) = req.max_tokens {
+                body["max_tokens"] = json!(max_tok);
+            }
+            if let Some(temp) = req.temperature {
+                if temp.is_finite() {
+                    body["temperature"] = json!(temp);
+                }
+            }
+            if matches!(
+                requested_thinking,
+                ThinkingLevel::Low
+                    | ThinkingLevel::Medium
+                    | ThinkingLevel::High
+                    | ThinkingLevel::Max
+            ) {
+                thinking_note =
+                    Some("reasoning_effort omitted on standard openai model".to_string());
             }
         }
         let resp = agent
@@ -878,6 +1074,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
+            thinking_level: Some(effective_thinking),
+            thinking_note,
         })
     }
 
@@ -906,6 +1104,13 @@ impl AiRouter {
             .model
             .clone()
             .unwrap_or_else(|| "anthropic/claude-3.5-sonnet".to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling openrouter ({model})"),
+            },
+        );
         let mut body = json!({
             "model": model,
             "messages": build_openai_messages(req),
@@ -937,6 +1142,19 @@ impl AiRouter {
                 message: "missing choices[0].message.content".to_string(),
             })?
             .to_string();
+        let thinking_note = match req.thinking {
+            Some(
+                ThinkingLevel::Off
+                | ThinkingLevel::Low
+                | ThinkingLevel::Medium
+                | ThinkingLevel::High
+                | ThinkingLevel::Max,
+            ) => Some(
+                "openrouter provider does not map thinking_level directly; omitted from request"
+                    .to_string(),
+            ),
+            Some(ThinkingLevel::Auto) | None => None,
+        };
         Ok(ChatResponse {
             provider: ProviderKind::OpenRouter,
             model,
@@ -944,6 +1162,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
+            thinking_level: req.thinking.or(Some(ThinkingLevel::Auto)),
+            thinking_note,
         })
     }
 
@@ -982,10 +1202,26 @@ impl AiRouter {
                 message: "invalid gemini model identifier".to_string(),
             });
         }
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling gemini ({model})"),
+            },
+        );
         let url = format!(
             "{}/v1beta/models/{model}:generateContent",
             base.trim_end_matches('/')
         );
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let thinking_budget: Option<u32> = match requested_thinking {
+            ThinkingLevel::Off => Some(0),
+            ThinkingLevel::Low => Some(1024),
+            ThinkingLevel::Medium => Some(4096),
+            ThinkingLevel::High => Some(8192),
+            ThinkingLevel::Max => Some(24576),
+            ThinkingLevel::Auto => None,
+        };
         let contents = build_gemini_contents(req);
         let mut body = json!({
             "contents": contents,
@@ -993,7 +1229,7 @@ impl AiRouter {
         if !req.system_prompt.trim().is_empty() {
             body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
-        if req.max_tokens.is_some() || req.temperature.is_some() {
+        if req.max_tokens.is_some() || req.temperature.is_some() || thinking_budget.is_some() {
             let mut gen_cfg = serde_json::Map::new();
             if let Some(mt) = req.max_tokens {
                 gen_cfg.insert("maxOutputTokens".to_string(), json!(mt));
@@ -1002,6 +1238,12 @@ impl AiRouter {
                 if temp.is_finite() {
                     gen_cfg.insert("temperature".to_string(), json!(temp));
                 }
+            }
+            if let Some(budget) = thinking_budget {
+                gen_cfg.insert(
+                    "thinkingConfig".to_string(),
+                    json!({ "thinkingBudget": budget }),
+                );
             }
             if !gen_cfg.is_empty() {
                 body["generationConfig"] = serde_json::Value::Object(gen_cfg);
@@ -1017,13 +1259,23 @@ impl AiRouter {
             provider: "gemini",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
-        let text = parsed["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .ok_or_else(|| AiError::BadResponse {
+        let text_parts: Vec<&str> = parsed["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["thought"].as_bool() != Some(true))
+                    .filter_map(|p| p["text"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if text_parts.is_empty() {
+            return Err(AiError::BadResponse {
                 provider: "gemini",
-                message: "missing candidates[0].content.parts[0].text".to_string(),
-            })?
-            .to_string();
+                message: "missing non-thought text part in candidates[0].content.parts".to_string(),
+            });
+        }
+        let text = text_parts.join("\n");
         Ok(ChatResponse {
             provider: ProviderKind::Gemini,
             model,
@@ -1031,6 +1283,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
+            thinking_level: Some(requested_thinking),
+            thinking_note: None,
         })
     }
 
@@ -1049,6 +1303,14 @@ impl AiRouter {
     ) -> Result<ChatResponse, AiError> {
         let url = format!("{}/v1/chat/completions", host.trim_end_matches('/'));
         let model = req.model.clone().unwrap_or_else(|| "llama3.2".to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling ollama ({model})"),
+            },
+        );
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
         let mut body = json!({
             "model": model,
             "messages": build_openai_messages(req),
@@ -1060,6 +1322,14 @@ impl AiRouter {
             if temp.is_finite() {
                 body["temperature"] = json!(temp);
             }
+        }
+        match requested_thinking {
+            ThinkingLevel::Off => body["think"] = json!(false),
+            ThinkingLevel::Low
+            | ThinkingLevel::Medium
+            | ThinkingLevel::High
+            | ThinkingLevel::Max => body["think"] = json!(true),
+            ThinkingLevel::Auto => {}
         }
         let resp = agent
             .post(&url)
@@ -1084,6 +1354,8 @@ impl AiRouter {
             dry_run: false,
             budget: None,
             router_trace: None,
+            thinking_level: Some(requested_thinking),
+            thinking_note: None,
         })
     }
 }
@@ -1349,6 +1621,7 @@ pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> 
         version: None,
         logged_in: false,
         auth_method: None,
+        supports_effort: false,
     };
     let Ok(clean_env) = build_claude_cli_env(claude_config_dir) else {
         return unavailable;
@@ -1403,11 +1676,28 @@ pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> 
         _ => (false, None),
     };
 
+    let help_args = vec!["--help".to_string()];
+    let supports_effort = run_cli_bounded(
+        "claude-cli",
+        bin,
+        &help_args,
+        &clean_env,
+        None,
+        None,
+        PROBE_CLI_TIMEOUT_SECS,
+    )
+    .is_ok_and(|out| {
+        out.status.success()
+            && (String::from_utf8_lossy(&out.stdout).contains("--effort")
+                || String::from_utf8_lossy(&out.stderr).contains("--effort"))
+    });
+
     ClaudeCliStatus {
         available: true,
         version,
         logged_in,
         auth_method,
+        supports_effort,
     }
 }
 
@@ -2271,5 +2561,450 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         assert!(is_retryable_cli_error_raw("Credit balance is too low"));
         assert!(is_retryable_cli_error_raw("credit balance exhausted"));
         assert!(!is_retryable_cli_error_raw("invalid json syntax"));
+    }
+
+    fn spawn_capture_http(
+        response_body: String,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        thread::JoinHandle<()>,
+    ) {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let cap_c = Arc::clone(&captured);
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in hdr.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if buf.len() >= end + content_len {
+                                    if let Ok(val) =
+                                        serde_json::from_slice::<serde_json::Value>(&buf[end..])
+                                    {
+                                        *cap_c.lock().unwrap() = Some(val);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    #[test]
+    fn openai_reasoning_model_classifier() {
+        for m in [
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o3",
+            "o3-mini",
+            "o4",
+            "o4-mini",
+            "o3.1",
+            "o4_preview",
+            "O3-MINI",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-codex",
+            "codex-mini",
+            "codex-1",
+            "openai/o3-mini",
+        ] {
+            assert!(is_openai_reasoning_model(m), "expected reasoning: {m}");
+        }
+        for m in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-3.5-turbo",
+            "gpt-5-chat",
+            "gpt-5-chat-latest",
+            "gpt-50",
+            "o10",
+            "claude-sonnet-4",
+        ] {
+            assert!(!is_openai_reasoning_model(m), "expected standard: {m}");
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_budget_temp_omission_and_text_block_extraction() {
+        let router = AiRouter::new();
+        let body_resp = json!({
+            "content": [
+                { "type": "thinking", "thinking": "internal chain" },
+                { "type": "redacted_thinking", "data": "abc" },
+                { "type": "text", "text": "final answer" }
+            ]
+        })
+        .to_string();
+
+        // High with no max_tokens -> budget 10240, max_tokens 14336, no temperature
+        let (url, cap, h) = spawn_capture_http(body_resp.clone());
+        let (tx, rx) = mpsc::channel();
+        let resp = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "think".into(),
+                    model: Some("claude-sonnet-4-20250514".into()),
+                    temperature: Some(0.5),
+                    thinking: Some(ThinkingLevel::High),
+                    progress_tx: Some(tx),
+                    ..Default::default()
+                },
+                &url,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent = cap.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["thinking"]["type"], "enabled");
+        assert_eq!(sent["thinking"]["budget_tokens"], 10240);
+        assert_eq!(sent["max_tokens"], 14336);
+        assert!(sent.get("temperature").is_none());
+        assert_eq!(resp.text, "final answer");
+        assert_eq!(resp.thinking_level, Some(ThinkingLevel::High));
+        assert!(resp.thinking_note.is_none());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            TaskProgressSignal::Stage { stage, .. } if stage == "calling_provider"
+        ));
+        let _ = h.join();
+
+        // Max with max_tokens=2048 -> clamped to 2047 with note, no temperature
+        let (url2, cap2, h2) = spawn_capture_http(body_resp.clone());
+        let resp2 = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "think".into(),
+                    max_tokens: Some(2048),
+                    temperature: Some(0.7),
+                    thinking: Some(ThinkingLevel::Max),
+                    ..Default::default()
+                },
+                &url2,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent2 = cap2.lock().unwrap().clone().unwrap();
+        assert_eq!(sent2["thinking"]["budget_tokens"], 2047);
+        assert_eq!(sent2["max_tokens"], 2048);
+        assert!(sent2.get("temperature").is_none());
+        assert!(resp2.thinking_note.as_deref().unwrap().contains("clamped"));
+        let _ = h2.join();
+
+        // Low with max_tokens=1024 -> thinking disabled, effective Off, temperature kept
+        let (url3, cap3, h3) = spawn_capture_http(body_resp);
+        let resp3 = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "think".into(),
+                    max_tokens: Some(1024),
+                    temperature: Some(0.2),
+                    thinking: Some(ThinkingLevel::Low),
+                    ..Default::default()
+                },
+                &url3,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent3 = cap3.lock().unwrap().clone().unwrap();
+        assert!(sent3.get("thinking").is_none());
+        assert_eq!(sent3["temperature"], 0.2);
+        assert_eq!(resp3.thinking_level, Some(ThinkingLevel::Off));
+        assert!(resp3.thinking_note.is_some());
+        let _ = h3.join();
+    }
+
+    #[test]
+    fn openai_reasoning_vs_standard_thinking_mapping() {
+        let router = AiRouter::new();
+        let ok = json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string();
+
+        // Reasoning model with Max -> clamped to high, max_completion_tokens, no temperature
+        let (url, cap, h) = spawn_capture_http(ok.clone());
+        let resp = router
+            .complete_openai_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "solve".into(),
+                    model: Some("o3-mini".into()),
+                    max_tokens: Some(2048),
+                    temperature: Some(0.5),
+                    thinking: Some(ThinkingLevel::Max),
+                    ..Default::default()
+                },
+                &url,
+                "sk-openai-test-key",
+            )
+            .unwrap();
+        let sent = cap.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["reasoning_effort"], "high");
+        assert_eq!(sent["max_completion_tokens"], 2048);
+        assert!(sent.get("max_tokens").is_none());
+        assert!(sent.get("temperature").is_none());
+        assert_eq!(resp.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            resp.thinking_note.as_deref(),
+            Some("clamped thinking max -> high for openai")
+        );
+        let _ = h.join();
+
+        // Standard model with High -> reasoning_effort omitted, max_tokens + temperature kept, note set
+        let (url2, cap2, h2) = spawn_capture_http(ok);
+        let resp2 = router
+            .complete_openai_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hi".into(),
+                    model: Some("gpt-4o-mini".into()),
+                    max_tokens: Some(512),
+                    temperature: Some(0.3),
+                    thinking: Some(ThinkingLevel::High),
+                    ..Default::default()
+                },
+                &url2,
+                "sk-openai-test-key",
+            )
+            .unwrap();
+        let sent2 = cap2.lock().unwrap().clone().unwrap();
+        assert!(sent2.get("reasoning_effort").is_none());
+        assert_eq!(sent2["max_tokens"], 512);
+        assert_eq!(sent2["temperature"], 0.3);
+        assert_eq!(
+            resp2.thinking_note.as_deref(),
+            Some("reasoning_effort omitted on standard openai model")
+        );
+        let _ = h2.join();
+    }
+
+    #[test]
+    fn gemini_thinking_config_and_thought_part_skipping() {
+        let router = AiRouter::new();
+        let ok = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "scratchpad" },
+                        { "text": "visible reply" }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+
+        for (lvl, expected_budget) in [
+            (ThinkingLevel::Off, Some(0)),
+            (ThinkingLevel::Low, Some(1024)),
+            (ThinkingLevel::Medium, Some(4096)),
+            (ThinkingLevel::High, Some(8192)),
+            (ThinkingLevel::Max, Some(24576)),
+            (ThinkingLevel::Auto, None),
+        ] {
+            let (url, cap, h) = spawn_capture_http(ok.clone());
+            let resp = router
+                .complete_gemini_with_target(
+                    &router.agent,
+                    &ChatRequest {
+                        bot_slug: "b".into(),
+                        user_prompt: "hi".into(),
+                        thinking: Some(lvl),
+                        ..Default::default()
+                    },
+                    &url,
+                    "gm-test-key",
+                )
+                .unwrap();
+            let sent = cap.lock().unwrap().clone().unwrap();
+            if let Some(b) = expected_budget {
+                assert_eq!(
+                    sent["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                    b
+                );
+            } else {
+                assert!(
+                    sent.get("generationConfig")
+                        .and_then(|g| g.get("thinkingConfig"))
+                        .is_none(),
+                    "auto must omit thinkingConfig"
+                );
+            }
+            assert_eq!(resp.text, "visible reply");
+            assert_eq!(resp.thinking_level, Some(lvl));
+            let _ = h.join();
+        }
+    }
+
+    #[test]
+    fn ollama_think_flag_mapping() {
+        let router = AiRouter::new();
+        let ok = json!({ "choices": [{ "message": { "content": "ok" } }] }).to_string();
+        for (lvl, expected) in [
+            (ThinkingLevel::Off, Some(false)),
+            (ThinkingLevel::Low, Some(true)),
+            (ThinkingLevel::Medium, Some(true)),
+            (ThinkingLevel::High, Some(true)),
+            (ThinkingLevel::Max, Some(true)),
+            (ThinkingLevel::Auto, None),
+        ] {
+            let (url, cap, h) = spawn_capture_http(ok.clone());
+            let resp = router
+                .complete_ollama_with_target(
+                    &router.agent,
+                    &ChatRequest {
+                        bot_slug: "b".into(),
+                        user_prompt: "hi".into(),
+                        thinking: Some(lvl),
+                        ..Default::default()
+                    },
+                    &url,
+                )
+                .unwrap();
+            let sent = cap.lock().unwrap().clone().unwrap();
+            assert_eq!(sent.get("think").and_then(|v| v.as_bool()), expected);
+            assert_eq!(resp.thinking_level, Some(lvl));
+            let _ = h.join();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_cli_effort_flag_probe_and_degradation_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-effort-test-{}",
+            jeo_bot_policy::hex_encode(&[std::process::id() as u8, 0x77])
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let stub_effort = dir.join("claude-effort");
+        fs::write(
+            &stub_effort,
+            r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "2.2.0"; exit 0; fi
+if [ "${1:-}" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"oauth"}'; exit 0; fi
+if [ "${1:-}" = "--help" ]; then echo "  --effort <level>  reasoning effort"; exit 0; fi
+cat >/dev/null
+printf '{"is_error":false,"result":"ARGS=%s"}\n' "$*"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub_effort, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = probe_claude_cli_with_bin(&stub_effort.to_string_lossy(), None);
+        assert!(status.supports_effort);
+
+        let router = AiRouter::with_claude_bin(stub_effort.to_string_lossy());
+        let resp = router
+            .complete(&ChatRequest {
+                bot_slug: "b".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                thinking: Some(ThinkingLevel::High),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resp.text.contains("--effort high"), "{}", resp.text);
+        assert_eq!(resp.thinking_level, Some(ThinkingLevel::High));
+        assert!(resp.thinking_note.is_none());
+
+        let resp_off = router
+            .complete(&ChatRequest {
+                bot_slug: "b".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                thinking: Some(ThinkingLevel::Off),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!resp_off.text.contains("--effort"), "{}", resp_off.text);
+        assert_eq!(resp_off.thinking_level, Some(ThinkingLevel::Off));
+
+        // Degradation retry when --effort is unrecognized
+        let stub_old = dir.join("claude-old");
+        fs::write(
+            &stub_old,
+            r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "1.0.0"; exit 0; fi
+if [ "${1:-}" = "auth" ]; then echo '{"loggedIn":true}'; exit 0; fi
+if [ "${1:-}" = "--help" ]; then echo "no effort flag"; exit 0; fi
+cat >/dev/null
+case "$*" in
+  *"--effort"*)
+    printf "error: unrecognized option '--effort'\n" >&2
+    exit 1
+    ;;
+esac
+printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub_old, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status_old = probe_claude_cli_with_bin(&stub_old.to_string_lossy(), None);
+        assert!(!status_old.supports_effort);
+
+        let router_old = AiRouter::with_claude_bin(stub_old.to_string_lossy());
+        let resp_deg = router_old
+            .complete(&ChatRequest {
+                bot_slug: "b".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                thinking: Some(ThinkingLevel::Max),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resp_deg.text, "DEGRADED_OK");
+        assert_eq!(
+            resp_deg.thinking_note.as_deref(),
+            Some("claude-cli does not support --effort; degraded without effort flag")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

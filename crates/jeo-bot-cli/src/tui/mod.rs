@@ -1,0 +1,548 @@
+pub mod render;
+pub mod state;
+
+pub use state::{should_use_tui, ModelPickerItem, TuiAction, TuiApp};
+
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use jeo_bot_types::TaskActivityEvent;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+pub fn restore_terminal_if_active() {
+    if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        let _ = stdout.flush();
+    }
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_if_active();
+            prev(info);
+        }));
+    });
+}
+
+pub struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalGuard {
+    pub fn enter() -> Result<Self, String> {
+        install_panic_hook();
+        enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
+        RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+            restore_terminal_if_active();
+            return Err(format!("failed to enter alternate screen: {err}"));
+        }
+
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = match Terminal::new(backend) {
+            Ok(term) => term,
+            Err(err) => {
+                restore_terminal_if_active();
+                return Err(format!("failed to initialize terminal: {err}"));
+            }
+        };
+
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_if_active();
+    }
+}
+
+pub fn run_tui_loop<F>(
+    app: &mut TuiApp,
+    event_rx: Receiver<TaskActivityEvent>,
+    mut on_action: F,
+) -> Result<(), String>
+where
+    F: FnMut(TuiAction, &mut TuiApp) -> Result<(), String>,
+{
+    let mut guard = TerminalGuard::enter()?;
+    let mut last_tick = Instant::now();
+    let poll_timeout = Duration::from_millis(80);
+    let tick_interval = Duration::from_millis(100);
+
+    loop {
+        while let Ok(ev) = event_rx.try_recv() {
+            app.apply_event(ev);
+        }
+
+        guard
+            .terminal
+            .draw(|frame| render::draw(frame, app))
+            .map_err(|e| format!("tui draw failed: {e}"))?;
+
+        if app.should_quit {
+            break;
+        }
+
+        if event::poll(poll_timeout).map_err(|e| format!("tui poll failed: {e}"))? {
+            if let Event::Key(key) = event::read().map_err(|e| format!("tui read failed: {e}"))? {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                let actions = app.handle_key(key);
+                for action in actions {
+                    if let Err(err) = on_action(action, app) {
+                        let safe = jeo_bot_policy::redact_secrets(&err)
+                            .text
+                            .replace(['\r', '\n'], " ");
+                        app.notice = Some(format!("error: {safe}"));
+                    }
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= tick_interval {
+            app.tick_spinner();
+            last_tick = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use jeo_bot_types::{
+        ExecutionMode, RouterProfile, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    };
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::text::Span;
+
+    fn sample_task(id: u64, title: &str, state: TaskState) -> TaskRecord {
+        TaskRecord {
+            id,
+            bot_slug: "secretary".to_string(),
+            title: title.to_string(),
+            prompt: format!("Prompt for {title}"),
+            state,
+            mode: "router:default".to_string(),
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            requested_thinking: ThinkingLevel::Auto,
+            effective_thinking: Some(ThinkingLevel::Medium),
+            thinking_note: None,
+            stage: "working".to_string(),
+            route_summary: None,
+            fallback_count: 0,
+            latency_ms: Some(120),
+            result_text: None,
+            error_text: None,
+            confirm_question: None,
+            confirm_options: Vec::new(),
+            confirm_choice_index: None,
+            confirm_choice_label: None,
+            parent_task_id: None,
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            started_at: Some("2026-12-26T00:00:01Z".to_string()),
+            updated_at: "2026-12-26T00:00:02Z".to_string(),
+            finished_at: None,
+        }
+    }
+
+    fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render::draw(frame, app))
+            .expect("draw succeeds");
+        buffer_text(terminal.backend().buffer())
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let area = buf.area;
+        let mut lines = Vec::with_capacity(area.height as usize);
+        for y in area.top()..area.bottom() {
+            let mut line = String::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let sym = buf[(x, y)].symbol();
+                let w = Span::raw(sym).width().max(1) as u16;
+                line.push_str(sym);
+                x = x.saturating_add(w);
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn status_bar_renders_bot_mode_thinking_counts_and_memory() {
+        let mut app = TuiApp::new(
+            "secretary",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Coding,
+            },
+            ThinkingLevel::Medium,
+            "session",
+        );
+        app.memory_core_lines = 42;
+        app.memory_recall_count = 7;
+        app.token_saved_pct = 68;
+        app.apply_event(TaskActivityEvent::Submitted(sample_task(
+            1,
+            "Build parser",
+            TaskState::Running,
+        )));
+        app.apply_event(TaskActivityEvent::Submitted(sample_task(
+            2,
+            "Old check",
+            TaskState::Done,
+        )));
+
+        let router_screen = render_to_string(&app, 120, 30);
+        assert!(router_screen.contains("@secretary"));
+        assert!(router_screen.contains("[dry-run]"));
+        assert!(router_screen.contains("router:coding"));
+        assert!(router_screen.contains("think:medium"));
+        assert!(router_screen.contains("RUN:1 · CONFIRM:0 · DONE:1"));
+        assert!(router_screen.contains("mem:42L/7R · saved:68%"));
+
+        app.mode = ExecutionMode::Pinned {
+            provider: "openai".to_string(),
+            model: Some("gpt-4o".to_string()),
+        };
+        let pinned_screen = render_to_string(&app, 120, 30);
+        assert!(pinned_screen.contains("pinned:openai/gpt-4o"));
+    }
+
+    #[test]
+    fn background_task_updates_do_not_clobber_korean_input() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        for ch in "안녕하세요".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.input, "안녕하세요");
+        assert_eq!(app.cursor_chars, 5);
+
+        app.apply_event(TaskActivityEvent::Submitted(sample_task(
+            10,
+            "BG task",
+            TaskState::Running,
+        )));
+        app.apply_event(TaskActivityEvent::Event(TaskEventRecord {
+            id: 1,
+            task_id: 10,
+            event_kind: "stage".to_string(),
+            stage: Some("tool".to_string()),
+            message: "Scanning workspace".to_string(),
+            payload_json: None,
+            created_at: "2026-12-26T00:00:03Z".to_string(),
+        }));
+        let mut done = sample_task(10, "BG task", TaskState::Done);
+        done.result_text = Some("Finished.".to_string());
+        app.apply_event(TaskActivityEvent::Completed(done));
+
+        assert_eq!(app.input, "안녕하세요");
+        assert_eq!(app.cursor_chars, 5);
+
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("안녕하세요"));
+
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.input, "안녕하요");
+        assert_eq!(app.cursor_chars, 3);
+    }
+
+    #[test]
+    fn ctrl_m_model_picker_selects_router_coding_and_esc_dismisses() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        assert!(app.handle_key(ctrl('m')).is_empty());
+        assert!(matches!(app.modal, state::ActiveModal::ModelPicker { .. }));
+        assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.modal, state::ActiveModal::None);
+
+        app.handle_key(ctrl('m'));
+        // RouterProfile::ALL order: Default (0), Fast (1), Coding (2)
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            actions,
+            vec![TuiAction::SetMode(ExecutionMode::Router {
+                profile: RouterProfile::Coding,
+            })]
+        );
+        assert_eq!(
+            app.mode,
+            ExecutionMode::Router {
+                profile: RouterProfile::Coding,
+            }
+        );
+        assert_eq!(app.modal, state::ActiveModal::None);
+    }
+
+    #[test]
+    fn ctrl_t_thinking_picker_updates_status_bar_to_high() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        app.handle_key(ctrl('t'));
+        assert!(matches!(
+            app.modal,
+            state::ActiveModal::ThinkingPicker { .. }
+        ));
+        // ThinkingLevel::ALL order: Auto (0), Off (1), Low (2), Medium (3), High (4), Max (5)
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(actions, vec![TuiAction::SetThinking(ThinkingLevel::High)]);
+        assert_eq!(app.thinking, ThinkingLevel::High);
+        assert_eq!(app.thinking_source, "session");
+
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("think:high"));
+    }
+
+    #[test]
+    fn needs_confirm_binds_enter_to_exact_task_id_amid_parallel_tasks() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "bot",
+        );
+
+        let mut confirm_task = sample_task(1, "Apply patch", TaskState::NeedsConfirm);
+        confirm_task.confirm_question = Some("Approve write to src/lib.rs?".to_string());
+        confirm_task.confirm_options = vec!["Approve once".to_string(), "Abort".to_string()];
+        app.apply_event(TaskActivityEvent::NeedsConfirm(confirm_task));
+
+        // Parallel task submitted afterwards must not steal selection from #1.
+        app.apply_event(TaskActivityEvent::Submitted(sample_task(
+            2,
+            "Run audit",
+            TaskState::Running,
+        )));
+        assert_eq!(app.selected_task().map(|t| t.id), Some(1));
+
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("Needs Confirm — Task #1"));
+        assert!(screen.contains("1. Approve once"));
+        assert!(screen.contains("2. Abort"));
+        assert!(screen.contains("#2"));
+        assert!(screen.contains("Run audit"));
+
+        // Move focus Input -> Sidebar -> Main, select option 2 (index 1), confirm.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, state::FocusPane::Main);
+        app.handle_key(key(KeyCode::Down));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            actions,
+            vec![TuiAction::ConfirmTask {
+                task_id: 1,
+                choice_index: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn fallback_hop_renders_badge_in_sidebar_and_log_in_main_pane() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let mut task = sample_task(7, "Summarize diff", TaskState::Running);
+        task.fallback_count = 1;
+        app.apply_event(TaskActivityEvent::Submitted(task));
+        app.apply_event(TaskActivityEvent::Event(TaskEventRecord {
+            id: 99,
+            task_id: 7,
+            event_kind: "fallback".to_string(),
+            stage: Some("fallback".to_string()),
+            message: "anthropic/sonnet -> openai/gpt-4o (rate limit)".to_string(),
+            payload_json: None,
+            created_at: "2026-12-26T00:00:05Z".to_string(),
+        }));
+
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("↺1"));
+        assert!(screen.contains("[fallback]"));
+        assert!(screen.contains("anthropic/sonnet -> openai/gpt-4o (rate limit)"));
+    }
+
+    #[test]
+    fn should_use_tui_matrix() {
+        assert!(should_use_tui(true, true, false, false));
+        assert!(!should_use_tui(false, true, false, false));
+        assert!(!should_use_tui(true, false, false, false));
+        assert!(!should_use_tui(true, true, true, false));
+        assert!(!should_use_tui(true, true, false, true));
+    }
+
+    #[test]
+    fn slash_confirm_wrong_id_rejects_without_emitting() {
+        let mut app = TuiApp::new(
+            "secretary",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let mut task = sample_task(42, "Deploy check", TaskState::NeedsConfirm);
+        task.confirm_question = Some("Proceed?".to_string());
+        task.confirm_options = vec!["Yes".to_string(), "No".to_string()];
+        app.apply_event(TaskActivityEvent::NeedsConfirm(task));
+
+        for ch in "/confirm 99 1".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        assert!(app.input.is_empty());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("#99")));
+
+        for ch in "/confirm 42 9".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+
+        for ch in "/confirm 42 1".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let ok_actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            ok_actions,
+            vec![TuiAction::ConfirmTask {
+                task_id: 42,
+                choice_index: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_osc_csi_and_control_bytes() {
+        let evil = "ok\x1b]52;c;ZXZpbA==\x07 \x1b[2Jclean\x1b[31m!\x1b[0m";
+        let sanitized = render::sanitize_terminal_text(evil);
+        assert_eq!(sanitized, "ok clean!");
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+
+        let mut app = TuiApp::new(
+            "secretary".to_string(),
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global".to_string(),
+        );
+        let mut t = sample_task(1, "t\x1b]52;c;bad\x07itle", TaskState::Done);
+        t.result_text = Some("hi \x1b[2Jworld".to_string());
+        app.replace_tasks(vec![t]);
+        let rendered = render_to_string(&app, 100, 24);
+        assert!(rendered.contains("title"));
+        assert!(rendered.contains("hi world"));
+        assert!(!rendered.contains("ZXZpbA"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn model_slash_command_does_not_optimistically_mutate_mode() {
+        let mut app = TuiApp::new(
+            "secretary".to_string(),
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global".to_string(),
+        );
+        for ch in "/model pinned:bogus/m1".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            actions,
+            vec![TuiAction::SetMode(ExecutionMode::pinned(
+                "bogus",
+                Some("m1".to_string())
+            ))]
+        );
+        // Caller validates provider before updating `app.mode`.
+        assert_eq!(
+            app.mode,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default
+            }
+        );
+    }
+}

@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm"];
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm"];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -42,7 +42,7 @@ assertIncludes("rattle/MODULE.bazel", EXPECTED_COMMIT, "pinned upstream Rattle c
 assertIncludes("crates/jeo-bot-policy/src/lib.rs", EXPECTED_COMMIT, "pinned upstream Rattle commit");
 assertIncludes("NOTICE", EXPECTED_COMMIT, "pinned upstream Rattle commit");
 
-// 2. All 4 Rattle crates have required files and clean proofs/
+// 2. All Rattle crates have required files and clean proofs/
 for (const crate of RATTLE_CRATES) {
   const base = `rattle/crates/${crate}`;
   for (const req of ["BUILD.bazel", "src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt"]) {
@@ -127,6 +127,22 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;", "DEFAULT_SCHEDULER_MAX_CONCURRENT"],
   ["rattle/crates/scheduler_fsm/src/lib.rt", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
   ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
+  ["rattle/crates/task_fsm/src/lib.rt", "MAX_CONCURRENT_TASKS: u32 = 4;", "MAX_CONCURRENT_TASKS"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "MAX_CONCURRENT_TASKS: u32 = 4;", "MAX_CONCURRENT_TASKS"],
+  ["rattle/crates/task_fsm/src/lib.rt", "MAX_TASK_QUEUE_DEPTH: u32 = 64;", "MAX_TASK_QUEUE_DEPTH"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "MAX_TASK_QUEUE_DEPTH: u32 = 64;", "MAX_TASK_QUEUE_DEPTH"],
+  ["rattle/crates/task_fsm/src/lib.rt", "MAX_TASK_TITLE_CHARS: u32 = 120;", "MAX_TASK_TITLE_CHARS"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "MAX_TASK_TITLE_CHARS: u32 = 120;", "MAX_TASK_TITLE_CHARS"],
+  ["rattle/crates/task_fsm/src/lib.rt", "MAX_CONFIRM_OPTIONS: u32 = 6;", "MAX_CONFIRM_OPTIONS"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "MAX_CONFIRM_OPTIONS: u32 = 6;", "MAX_CONFIRM_OPTIONS"],
+  ["rattle/crates/task_fsm/src/lib.rt", "pub fn can_transition(from: TaskState, to: TaskState) -> bool", "can_transition"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "pub fn can_transition(from: TaskState, to: TaskState) -> bool", "can_transition"],
+  ["rattle/crates/task_fsm/src/lib.rt", "pub fn is_terminal_state(state: TaskState) -> bool", "is_terminal_state"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "pub fn is_terminal_state(state: TaskState) -> bool", "is_terminal_state"],
+  ["rattle/crates/task_fsm/src/lib.rt", "pub fn is_valid_confirm_choice(choice_index: u32, option_count: u32) -> bool", "is_valid_confirm_choice"],
+  ["crates/jeo-bot-policy/src/task_fsm.rs", "pub fn is_valid_confirm_choice(choice_index: u32, option_count: u32) -> bool", "is_valid_confirm_choice"],
+  ["rattle/crates/task_fsm/src/lib.rt", "pub enum TaskState", "TaskState enum"],
+  ["crates/jeo-bot-types/src/lib.rs", "pub enum TaskState", "TaskState enum"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);

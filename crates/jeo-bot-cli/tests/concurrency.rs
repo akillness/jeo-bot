@@ -160,3 +160,80 @@ fn multiprocess_room_post_separate_and_same_room_zero_locked_errors() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn multiprocess_tasks_submit_list_cancel_and_atomic_confirm() {
+    let base = std::env::temp_dir().join(format!(
+        "jeo-bot-mp-tasks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = base.join("home");
+    let ws = base.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_s = ws.to_string_lossy().to_string();
+
+    assert!(run_cli(&home, &["init", "--json"]).status.success());
+    assert!(run_cli(
+        &home,
+        &[
+            "create",
+            "sec",
+            "--workspace",
+            &ws_s,
+            "--provider",
+            "mock",
+            "--thinking",
+            "medium",
+            "--json"
+        ]
+    )
+    .status
+    .success());
+
+    // 12 concurrent task submissions + list checks with zero SQLite lock errors.
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let h = home.clone();
+        handles.push(thread::spawn(move || {
+            let prompt = format!("parallel task {i}");
+            let out = run_cli(&h, &["tasks", "submit", "sec", &prompt, "--json"]);
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "submit {i} failed: {stderr}");
+            assert!(!stderr.contains("database is locked"), "locked: {stderr}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let id = v["id"].as_u64().unwrap();
+            let listed = run_cli(&h, &["tasks", "list", "--json"]);
+            assert!(listed.status.success());
+            id
+        }));
+    }
+    let ids: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(ids.len(), 12);
+
+    // Concurrent cancellations on the same task: exactly 1 succeeds, others return conflict.
+    let victim = ids[0].to_string();
+    let mut cancel_handles = Vec::new();
+    for _ in 0..4 {
+        let h = home.clone();
+        let v = victim.clone();
+        cancel_handles.push(thread::spawn(move || {
+            let out = run_cli(&h, &["tasks", "cancel", &v, "--json"]);
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(!stderr.contains("database is locked"), "locked: {stderr}");
+            out.status.success()
+        }));
+    }
+    let mut winners = 0usize;
+    for h in cancel_handles {
+        if h.join().unwrap() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "exactly one concurrent cancel should win");
+
+    let _ = fs::remove_dir_all(&base);
+}

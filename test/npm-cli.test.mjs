@@ -839,3 +839,75 @@ test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test("Stage 1 E2E: --thinking precedence, tasks ledger redaction, and plain/non-TTY fallback", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-stage1-"));
+  const { env, workspace: ws } = makeIsolatedEnv(tmpBase);
+  try {
+    assert.equal(runCli(["init", "--json"], env).status, 0);
+    const created = runCli(
+      ["create", "sec", "--workspace", ws, "--provider", "mock", "--thinking", "high", "--json"],
+      env,
+    );
+    assert.equal(created.status, 0, created.stderr);
+    assert.equal(JSON.parse(created.stdout).thinking, "high");
+
+    // 3-tier precedence: bot=high, session override=low
+    const askBot = runCli(["ask", "sec", "hello", "--dry-run", "--json"], env);
+    assert.equal(askBot.status, 0, askBot.stderr);
+    assert.equal(JSON.parse(askBot.stdout).thinking_level, "high");
+
+    const askOverride = runCli(
+      ["ask", "sec", "hello", "--thinking", "low", "--dry-run", "--json"],
+      env,
+    );
+    assert.equal(askOverride.status, 0, askOverride.stderr);
+    assert.equal(JSON.parse(askOverride.stdout).thinking_level, "low");
+
+    // Clear bot thinking with --thinking ""
+    const cleared = runCli(["edit", "sec", "--thinking", "", "--json"], env);
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.equal(JSON.parse(cleared.stdout).thinking ?? null, null);
+
+    // Invalid thinking value never echoes raw secret-like input
+    const badThink = runCli(["ask", "sec", "hi", "--thinking", "sk-ant-SUPERSECRET9999"], env);
+    assert.notEqual(badThink.status, 0);
+    assert.ok(!badThink.stderr.includes("SUPERSECRET9999"));
+
+    // tasks submit/list/show/cancel + secret redaction in stored SQLite row
+    const fakeKey = "sk-ant-api03-TESTREDACT9876543210";
+    const sub = runCli(
+      ["tasks", "submit", "sec", `Summarize token ${fakeKey}`, "--thinking", "medium", "--dry-run", "--json"],
+      env,
+    );
+    assert.equal(sub.status, 0, sub.stderr);
+    const task = JSON.parse(sub.stdout);
+    assert.equal(task.state, "queued");
+    assert.equal(task.requested_thinking, "medium");
+    assert.ok(!JSON.stringify(task).includes("TESTREDACT9876543210"));
+
+    const shown = runCli(["tasks", "show", String(task.id), "--json"], env);
+    assert.equal(shown.status, 0, shown.stderr);
+    assert.ok(!shown.stdout.includes("TESTREDACT9876543210"));
+
+    const listed = runCli(["tasks", "list", "--json"], env);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.equal(JSON.parse(listed.stdout).tasks.length, 1);
+
+    const cancelled = runCli(["tasks", "cancel", String(task.id), "--json"], env);
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    assert.equal(JSON.parse(cancelled.stdout).state, "cancelled");
+
+    // Non-TTY / --plain falls back cleanly to plain REPL and exits on /quit
+    const repl = spawnSync(process.execPath, [binScript, "--plain"], {
+      env,
+      input: "/status\n/thinking max\n/quit\n",
+      encoding: "utf8",
+    });
+    assert.equal(repl.status, 0, repl.stderr);
+    assert.ok(repl.stdout.includes("plain mode"), repl.stdout);
+    assert.ok(repl.stdout.includes("thinking set to max"), repl.stdout);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});

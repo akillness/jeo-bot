@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot task_fsm (mirrors crates/jeo-bot-policy/src/task_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, true, ◌&&◌, ◌-◌
+from Rattle.task_fsm.types use Allow, Cancelled, Done, Failed, NeedsConfirm, Queued, RejectInvalidTransition, RejectTerminal, Running, TaskState, TransitionDecision
+
+abbrev pub max_concurrent_tasks : ℕ
+max_concurrent_tasks = 4
+
+abbrev pub max_task_queue_depth : ℕ
+max_task_queue_depth = 64
+
+abbrev pub max_task_title_chars : ℕ
+max_task_title_chars = 120
+
+abbrev pub max_confirm_options : ℕ
+max_confirm_options = 6
+
+abbrev pub is_terminal_state_spec : TaskState → Bool
+is_terminal_state_spec Queued = false
+is_terminal_state_spec Running = false
+is_terminal_state_spec NeedsConfirm = false
+is_terminal_state_spec Done = true
+is_terminal_state_spec Failed = true
+is_terminal_state_spec Cancelled = true
+
+abbrev pub can_transition_spec : TaskState → TaskState → Bool
+can_transition_spec Queued Running = true
+can_transition_spec Queued Cancelled = true
+can_transition_spec Queued Failed = true
+can_transition_spec Running NeedsConfirm = true
+can_transition_spec Running Done = true
+can_transition_spec Running Failed = true
+can_transition_spec Running Cancelled = true
+can_transition_spec NeedsConfirm Queued = true
+can_transition_spec NeedsConfirm Running = true
+can_transition_spec NeedsConfirm Cancelled = true
+can_transition_spec NeedsConfirm Failed = true
+can_transition_spec _ _ = false
+
+abbrev pub check_transition_spec : TaskState → TaskState → TransitionDecision
+check_transition_spec from to =
+  cond (is_terminal_state_spec from)
+    RejectTerminal
+    (cond (can_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub can_enqueue_spec : ℕ → ℕ → Bool
+can_enqueue_spec queued_count max_queue_depth = ltb queued_count max_queue_depth
+
+abbrev pub available_task_slots_spec : ℕ → ℕ → ℕ
+available_task_slots_spec max_concurrent running_count = max_concurrent - running_count
+
+abbrev pub is_valid_confirm_choice_spec : ℕ → ℕ → Bool
+is_valid_confirm_choice_spec choice_index option_count =
+  ltb 0 option_count && leb option_count max_confirm_options && ltb choice_index option_count

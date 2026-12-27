@@ -4,6 +4,8 @@ pub mod channels;
 pub use channels::*;
 pub mod router;
 pub use router::*;
+pub mod tasks;
+pub use tasks::*;
 
 use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
@@ -93,6 +95,9 @@ pub struct EditBotParams {
     pub workspace: Option<PathBuf>,
     pub model: Option<String>,
     pub provider: Option<String>,
+    /// `None` keeps existing value, `Some(None)` clears to inherit global default,
+    /// and `Some(Some(level))` saves a per-bot default.
+    pub thinking: Option<Option<ThinkingLevel>>,
     pub paused: Option<bool>,
     pub allow_mcp_in_readonly: Option<bool>,
     pub tools_allow: Option<Vec<String>>,
@@ -105,6 +110,7 @@ pub struct AskOptions {
     pub dry_run: bool,
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
     pub mock_replies: BTreeMap<String, String>,
     pub claude_config_dir: Option<String>,
     pub timeout_secs: Option<u64>,
@@ -113,6 +119,7 @@ pub struct AskOptions {
     pub router_profile: Option<RouterProfile>,
     /// Earlier turns of this conversation, oldest first; used by `ask` only.
     pub history: Vec<ChatMessage>,
+    pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
 }
 
 /// Earlier turns followed by the new prompt, or `None` for a one-shot request.
@@ -304,6 +311,9 @@ impl BotOrchestrator {
         if let Some(p) = new_provider {
             bot.provider = Some(p);
         }
+        if let Some(th) = params.thinking {
+            bot.thinking = th;
+        }
         if let Some(v) = params.paused {
             bot.paused = v;
         }
@@ -341,6 +351,29 @@ impl BotOrchestrator {
         build_bot_child_env(&base, &extra)
     }
 
+    /// 3-tier ThinkingLevel precedence:
+    /// 1) session/request override (`"session"`)
+    /// 2) per-bot saved level (`"bot"`)
+    /// 3) global `router.json` `default_thinking` (`"global"`), defaulting to `Auto`.
+    pub fn resolve_thinking_level(
+        &self,
+        opts_thinking: Option<ThinkingLevel>,
+        bot: &BotConfig,
+    ) -> Result<(ThinkingLevel, &'static str), BotsError> {
+        if let Some(level) = opts_thinking {
+            return Ok((level, "session"));
+        }
+        if let Some(level) = bot.thinking {
+            return Ok((level, "bot"));
+        }
+        let global = self
+            .home
+            .load_router_config()?
+            .map(|c| c.default_thinking)
+            .unwrap_or(ThinkingLevel::Auto);
+        Ok((global, "global"))
+    }
+
     pub fn ask(
         &self,
         slug: &str,
@@ -350,6 +383,12 @@ impl BotOrchestrator {
         let bot = self.home.load_bot(slug)?;
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
+        }
+        if let Some(ref tx) = opts.progress_tx {
+            let _ = tx.send(jeo_bot_types::TaskProgressSignal::Stage {
+                stage: "assembling_prompt".to_string(),
+                message: format!("Assembling prompt and recall memory for @{}", bot.slug),
+            });
         }
         let db = self.home.open_db()?;
         let recall_hits = db
@@ -391,12 +430,15 @@ impl BotOrchestrator {
         } else {
             explicit_model.or_else(|| bot.model.clone())
         };
+        let (resolved_thinking, _thinking_src) =
+            self.resolve_thinking_level(opts.thinking, &bot)?;
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: assembled.system_prompt,
             user_prompt: prompt.to_string(),
             model: req_model,
             provider,
+            thinking: Some(resolved_thinking),
             dry_run: opts.dry_run,
             mock_replies: opts.mock_replies.clone(),
             claude_config_dir: opts.claude_config_dir.clone(),
@@ -407,12 +449,23 @@ impl BotOrchestrator {
             max_tokens: None,
             temperature: None,
             router_profile: opts.router_profile,
+            progress_tx: opts.progress_tx.clone(),
         };
         let mut resp = self.complete_chat(&req)?;
+        if let Some(ref tx) = opts.progress_tx {
+            let _ = tx.send(jeo_bot_types::TaskProgressSignal::Stage {
+                stage: "finalizing".to_string(),
+                message: "Finalizing response and recording audit trail".to_string(),
+            });
+        }
+        if resp.thinking_level.is_none() {
+            resp.thinking_level = Some(resolved_thinking);
+        }
         resp.budget = Some(assembled.stats.clone());
         let mut audit_detail = json!({
             "provider": resp.provider.as_str(),
             "dry_run": resp.dry_run,
+            "thinking_level": resp.thinking_level.map(|t| t.as_str()),
             "budget": assembled.stats,
         });
         if let Some(ref trace) = resp.router_trace {
@@ -608,12 +661,17 @@ impl BotOrchestrator {
                                         } else {
                                             explicit_model.clone().or_else(|| bot.model.clone())
                                         };
+                                        let resolved_thinking = self
+                                            .resolve_thinking_level(opts.thinking, &bot)
+                                            .map(|(lvl, _)| lvl)
+                                            .unwrap_or(ThinkingLevel::Auto);
                                         let req = ChatRequest {
                                             bot_slug: bot.slug.clone(),
                                             system_prompt,
                                             user_prompt: trigger_text,
                                             model: req_model,
                                             provider,
+                                            thinking: Some(resolved_thinking),
                                             dry_run: opts.dry_run,
                                             mock_replies: opts.mock_replies.clone(),
                                             claude_config_dir: opts.claude_config_dir.clone(),
@@ -625,6 +683,7 @@ impl BotOrchestrator {
                                             max_tokens: None,
                                             temperature: None,
                                             router_profile: opts.router_profile,
+                                            progress_tx: opts.progress_tx.clone(),
                                         };
                                         self.complete_chat(&req)
                                             .map(|r| (r.text, r.router_trace))

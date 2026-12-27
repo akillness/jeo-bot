@@ -3,8 +3,8 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key,
-    AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN,
+    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin,
+    scrub_key, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN,
     MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
@@ -18,6 +18,7 @@ use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     CostTier, ProviderRouteEntry, RouteCandidateInfo, RouteDecision, RouterAttemptRecord,
     RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind,
+    TaskProgressSignal, ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -26,6 +27,17 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OLLAMA_PROBE_TIMEOUT_MS: u64 = 500;
 pub const DEFAULT_ROUTER_TIMEOUT_SECS: u64 = 120;
+
+pub fn resolve_auto_thinking(profile: RouterProfile, task_kind: TaskKind) -> ThinkingLevel {
+    if profile == RouterProfile::Cheap {
+        return ThinkingLevel::Low;
+    }
+    match task_kind {
+        TaskKind::Fast => ThinkingLevel::Low,
+        TaskKind::Balanced => ThinkingLevel::Medium,
+        TaskKind::Coding | TaskKind::Reasoning => ThinkingLevel::High,
+    }
+}
 
 pub fn resolve_router_timeout_secs(
     cfg_timeout: Option<u64>,
@@ -660,6 +672,15 @@ impl SmartRouterProvider {
             req.claude_config_dir.as_deref(),
         )?;
 
+        let effective_thinking = match req.thinking {
+            Some(ThinkingLevel::Auto) => {
+                resolve_auto_thinking(decision.profile, decision.task_kind)
+            }
+            Some(level) => level,
+            None if cfg.default_thinking != ThinkingLevel::Auto => cfg.default_thinking,
+            None => resolve_auto_thinking(decision.profile, decision.task_kind),
+        };
+
         if let Some(selected) = candidates.first() {
             if !req.dry_run {
                 let _ = selected;
@@ -686,6 +707,7 @@ impl SmartRouterProvider {
                 profile: decision.profile,
                 task_kind: decision.task_kind,
                 strategy: decision.strategy,
+                effective_thinking: Some(effective_thinking),
                 fallback_attempts: 0,
                 fallback_used: false,
                 latency_ms: 0,
@@ -706,6 +728,8 @@ impl SmartRouterProvider {
                     dry_run: true,
                     budget: None,
                     router_trace: Some(trace),
+                    thinking_level: Some(effective_thinking),
+                    thinking_note: None,
                 },
                 decision,
             ));
@@ -723,6 +747,9 @@ impl SmartRouterProvider {
         let total_timeout_secs = self.resolve_total_timeout_secs(cfg.default_timeout_secs, req);
         let overall_start = Instant::now();
         let deadline = overall_start + Duration::from_secs(total_timeout_secs);
+
+        let mut route_req = req.clone();
+        route_req.thinking = Some(effective_thinking);
 
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
@@ -743,13 +770,24 @@ impl SmartRouterProvider {
             let route = &candidates[idx];
             hop_count += 1;
             let attempt_start = Instant::now();
+            emit_progress(
+                req,
+                TaskProgressSignal::RouteSelected {
+                    provider: route.provider.clone(),
+                    model: route.model.clone(),
+                    profile: decision.profile.as_str().to_string(),
+                    effective_thinking,
+                },
+            );
 
-            match self.execute_single_route(route, req, hop_budget) {
+            match self.execute_single_route(route, &route_req, hop_budget) {
                 Ok(mut resp) => {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
                     let total_lat = overall_start.elapsed().as_millis() as u64;
                     let fallback_attempts = hop_count.saturating_sub(1);
                     let fallback_used = fallback_attempts > 0;
+                    let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
+                    resp.thinking_level = Some(final_thinking);
                     attempts.push(RouterAttemptRecord {
                         provider: route.provider.clone(),
                         model: resp.model.clone(),
@@ -765,13 +803,14 @@ impl SmartRouterProvider {
                             lat_ms,
                             fallback_used,
                         );
-                        let _ = db.append_router_audit(
+                        let _ = db.append_router_audit_with_thinking(
                             decision.profile.as_str(),
                             &route.provider,
                             &route.model,
                             fallback_attempts as u32,
                             "ok",
                             total_lat,
+                            Some(final_thinking.as_str()),
                         );
                     }
                     resp.router_trace = Some(RouterExecutionTrace {
@@ -780,6 +819,7 @@ impl SmartRouterProvider {
                         profile: decision.profile,
                         task_kind: decision.task_kind,
                         strategy: decision.strategy,
+                        effective_thinking: Some(final_thinking),
                         fallback_attempts,
                         fallback_used,
                         latency_ms: total_lat,
@@ -806,6 +846,20 @@ impl SmartRouterProvider {
                                     has_more_hops,
                                 );
                             }
+                            if has_more_hops {
+                                let next_route = &candidates[idx + 1];
+                                emit_progress(
+                                    req,
+                                    TaskProgressSignal::Fallback {
+                                        from_provider: route.provider.clone(),
+                                        from_model: route.model.clone(),
+                                        to_provider: next_route.provider.clone(),
+                                        to_model: next_route.model.clone(),
+                                        hop: hop_count as u32,
+                                        reason: safe_err.clone(),
+                                    },
+                                );
+                            }
                             attempts.push(RouterAttemptRecord {
                                 provider: route.provider.clone(),
                                 model: route.model.clone(),
@@ -825,6 +879,20 @@ impl SmartRouterProvider {
                             } else {
                                 None
                             };
+                            if let Some(next_idx) = next_higher {
+                                let next_route = &candidates[next_idx];
+                                emit_progress(
+                                    req,
+                                    TaskProgressSignal::Fallback {
+                                        from_provider: route.provider.clone(),
+                                        from_model: route.model.clone(),
+                                        to_provider: next_route.provider.clone(),
+                                        to_model: next_route.model.clone(),
+                                        hop: hop_count as u32,
+                                        reason: safe_err.clone(),
+                                    },
+                                );
+                            }
                             attempts.push(RouterAttemptRecord {
                                 provider: route.provider.clone(),
                                 model: route.model.clone(),
@@ -862,13 +930,14 @@ impl SmartRouterProvider {
             let last_attempt = attempts.last();
             let p = last_attempt.map(|a| a.provider.as_str()).unwrap_or("none");
             let m = last_attempt.map(|a| a.model.as_str()).unwrap_or("none");
-            let _ = db.append_router_audit(
+            let _ = db.append_router_audit_with_thinking(
                 decision.profile.as_str(),
                 p,
                 m,
                 hop_count.saturating_sub(1) as u32,
                 "error",
                 total_lat,
+                Some(effective_thinking.as_str()),
             );
         }
         Err(last_err
@@ -911,27 +980,56 @@ impl SmartRouterProvider {
         let cfg_timeout = self.read_configured_default_timeout();
         let timeout_secs = self.resolve_total_timeout_secs(cfg_timeout, req);
         let profile = req.router_profile.unwrap_or(RouterProfile::Default);
+        let task_kind = classify_prompt_task(&req.user_prompt, req.router_profile);
+        let configured_default_thinking = self
+            .home
+            .load_router_config()
+            .ok()
+            .flatten()
+            .map(|c| c.default_thinking)
+            .unwrap_or(ThinkingLevel::Auto);
+        let requested_thinking = req.thinking.unwrap_or(configured_default_thinking);
+        let effective_thinking = if requested_thinking == ThinkingLevel::Auto {
+            resolve_auto_thinking(profile, task_kind)
+        } else {
+            requested_thinking
+        };
+        let mut route_req = req.clone();
+        route_req.thinking = Some(effective_thinking);
+        emit_progress(
+            req,
+            TaskProgressSignal::RouteSelected {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                profile: profile.as_str().to_string(),
+                effective_thinking,
+            },
+        );
         let start = Instant::now();
-        match self.execute_single_route(route, req, Duration::from_secs(timeout_secs)) {
+        match self.execute_single_route(route, &route_req, Duration::from_secs(timeout_secs)) {
             Ok(mut resp) => {
                 let lat_ms = start.elapsed().as_millis() as u64;
+                let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
+                resp.thinking_level = Some(final_thinking);
                 if let Ok(db) = self.home.open_db() {
                     let _ = db.record_router_success(&route.provider, &route.model, lat_ms, false);
-                    let _ = db.append_router_audit(
+                    let _ = db.append_router_audit_with_thinking(
                         profile.as_str(),
                         &route.provider,
                         &route.model,
                         0,
                         "ok",
                         lat_ms,
+                        Some(final_thinking.as_str()),
                     );
                 }
                 resp.router_trace = Some(RouterExecutionTrace {
                     selected_provider: route.provider.clone(),
                     selected_model: resp.model.clone(),
                     profile,
-                    task_kind: classify_prompt_task(&req.user_prompt, req.router_profile),
+                    task_kind,
                     strategy: RoutingStrategy::Priority,
+                    effective_thinking: Some(final_thinking),
                     fallback_attempts: 0,
                     fallback_used: false,
                     latency_ms: lat_ms,
@@ -961,13 +1059,14 @@ impl SmartRouterProvider {
                             false,
                         );
                     }
-                    let _ = db.append_router_audit(
+                    let _ = db.append_router_audit_with_thinking(
                         profile.as_str(),
                         &route.provider,
                         &route.model,
                         0,
                         "error",
                         lat_ms,
+                        Some(effective_thinking.as_str()),
                     );
                 }
                 Err(err)
@@ -2183,6 +2282,119 @@ mod tests {
             )
             .unwrap();
         assert_eq!(resp.provider, ProviderKind::Mock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_auto_thinking_maps_profiles_and_task_kinds() {
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Cheap, TaskKind::Coding),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Cheap, TaskKind::Reasoning),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Fast, TaskKind::Fast),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Default, TaskKind::Fast),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Default, TaskKind::Balanced),
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Coding, TaskKind::Coding),
+            ThinkingLevel::High
+        );
+        assert_eq!(
+            resolve_auto_thinking(RouterProfile::Reasoning, TaskKind::Reasoning),
+            ThinkingLevel::High
+        );
+    }
+
+    #[test]
+    fn router_emits_route_selected_fallback_and_preserves_provider_clamp() {
+        let (dir, home) = make_temp_home("progress-signals");
+        let (u_fail, _c1, h1) = spawn_mock_http(vec![(
+            429,
+            "Too Many Requests",
+            r#"{"error":"rate limit for sk-ant-SECRET999999999999"}"#.into(),
+        )]);
+        let (u_ok, _c2, h2) = spawn_mock_http(vec![(200, "OK", openai_ok("clamped-ok"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![
+                make_route("openai", "m-fail", Some(u_fail), 1, CostTier::Low, 128_000),
+                make_route("openai", "o3-mini", Some(u_ok), 2, CostTier::Low, 128_000),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "prove this theorem".into(),
+                    thinking: Some(ThinkingLevel::Max),
+                    progress_tx: Some(tx),
+                    timeout_secs: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "clamped-ok");
+        assert_eq!(resp.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            resp.thinking_note.as_deref(),
+            Some("clamped thinking max -> high for openai")
+        );
+        let trace = resp.router_trace.unwrap();
+        assert_eq!(trace.effective_thinking, Some(ThinkingLevel::High));
+
+        let signals: Vec<TaskProgressSignal> = rx.try_iter().collect();
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            TaskProgressSignal::RouteSelected {
+                provider,
+                model,
+                effective_thinking: ThinkingLevel::Max,
+                ..
+            } if provider == "openai" && model == "m-fail"
+        )));
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            TaskProgressSignal::Fallback {
+                from_model,
+                to_model,
+                hop: 1,
+                reason,
+                ..
+            } if from_model == "m-fail"
+                && to_model == "o3-mini"
+                && !reason.contains("SECRET999999999999")
+        )));
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            TaskProgressSignal::RouteSelected {
+                model,
+                effective_thinking: ThinkingLevel::Max,
+                ..
+            } if model == "o3-mini"
+        )));
+
+        let _ = h1.join();
+        let _ = h2.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

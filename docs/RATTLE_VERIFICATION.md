@@ -20,6 +20,8 @@
 | `rattle/crates/env_filter` | `is_env_class_allowed` | `EnvFilter.is_env_class_allowed_spec` | `crates/jeo-bot-policy/src/env_filter.rs` | `env_filter::tests::build_bot_child_env_strips_ambient_harness_extra_and_host_secrets` |
 | `rattle/crates/scheduler_fsm` | `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5`, `DEFAULT_SCHEDULER_MAX_CONCURRENT = 2`, `CATCHUP_WINDOW_SECS = 300` | `SchedulerFsm.*` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | `scheduler_fsm::tests::scheduler_dedupe_pending_due_and_failure_streak` |
 | `rattle/crates/scheduler_fsm` | `is_minute_bucket_fresh`, `available_slots`, `effective_due_timestamp`, `next_failure_state` | `SchedulerFsm.*_spec` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | `scheduler_fsm::tests::scheduler_dedupe_pending_due_and_failure_streak` |
+| `rattle/crates/task_fsm` | `MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6` | `TaskFsm.*` | `crates/jeo-bot-policy/src/task_fsm.rs` | `task_fsm::tests::terminal_states_and_bounds` |
+| `rattle/crates/task_fsm` | `is_terminal_state`, `can_transition`, `check_transition`, `can_enqueue`, `available_task_slots`, `is_valid_confirm_choice` | `TaskFsm.*_spec` | `crates/jeo-bot-policy/src/task_fsm.rs` | `task_fsm::tests::all_36_transition_pairs_match_spec` |
 
 ## Verifying Proofs on x86-64 Linux
 
@@ -44,6 +46,7 @@ bazel build //crates/policy_gate:policy_gate
 bazel build //crates/room_fsm:room_fsm
 bazel build //crates/env_filter:env_filter
 bazel build //crates/scheduler_fsm:scheduler_fsm
+bazel build //crates/task_fsm:task_fsm
 ```
 
 Never pass `proved = False`, `unproved`, `axioms`, or `rattle build --unproved` as verified.

@@ -464,6 +464,7 @@ mod tests {
             version: 1,
             strategy: RoutingStrategy::TaskAuto,
             default_profile: RouterProfile::Default,
+            default_thinking: jeo_bot_types::ThinkingLevel::Auto,
             max_fallback_hops: 5,
             default_timeout_secs: None,
             routes: vec![ProviderRouteEntry {

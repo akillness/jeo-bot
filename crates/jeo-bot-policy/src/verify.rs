@@ -29,8 +29,13 @@ use crate::scheduler_fsm::{
     available_slots, effective_due_timestamp, is_minute_bucket_fresh, transition_after_failure,
     DEFAULT_MAX_CONSECUTIVE_FAILURES,
 };
+use crate::task_fsm::{
+    available_task_slots, can_enqueue, can_transition, check_transition, clamp_task_title,
+    is_terminal_state, is_valid_confirm_choice, TransitionDecision, MAX_CONCURRENT_TASKS,
+    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, MAX_TASK_TITLE_CHARS,
+};
 use crate::RATTLE_UPSTREAM_COMMIT;
-use jeo_bot_types::{AccessMode, ScheduleKind, TaskKind};
+use jeo_bot_types::{AccessMode, ScheduleKind, TaskKind, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -233,6 +238,65 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "router".to_string(),
         passed: router_ok,
         detail: "zero-LLM task classifier, SSRF host pinning (cloud HTTPS + ollama loopback), api_key_env validation"
+            .to_string(),
+    });
+
+    // 8. task_fsm
+    let mut transitions_ok = true;
+    for &from in &TaskState::ALL {
+        for &to in &TaskState::ALL {
+            let expected_allowed = matches!(
+                (from, to),
+                (TaskState::Queued, TaskState::Running)
+                    | (TaskState::Queued, TaskState::Cancelled)
+                    | (TaskState::Queued, TaskState::Failed)
+                    | (TaskState::Running, TaskState::NeedsConfirm)
+                    | (TaskState::Running, TaskState::Done)
+                    | (TaskState::Running, TaskState::Failed)
+                    | (TaskState::Running, TaskState::Cancelled)
+                    | (TaskState::NeedsConfirm, TaskState::Queued)
+                    | (TaskState::NeedsConfirm, TaskState::Running)
+                    | (TaskState::NeedsConfirm, TaskState::Cancelled)
+                    | (TaskState::NeedsConfirm, TaskState::Failed)
+            );
+            let expected_decision = if is_terminal_state(from) {
+                TransitionDecision::RejectTerminal
+            } else if expected_allowed {
+                TransitionDecision::Allow
+            } else {
+                TransitionDecision::RejectInvalidTransition
+            };
+            if can_transition(from, to) != expected_allowed
+                || check_transition(from, to) != expected_decision
+            {
+                transitions_ok = false;
+            }
+        }
+    }
+    let long_title = clamp_task_title(&"한".repeat(MAX_TASK_TITLE_CHARS as usize + 20));
+    let secret_title = clamp_task_title("api_key: sk-secret-999999999");
+    let task_fsm_ok = transitions_ok
+        && MAX_CONCURRENT_TASKS == 4
+        && MAX_TASK_QUEUE_DEPTH == 64
+        && MAX_TASK_TITLE_CHARS == 120
+        && MAX_CONFIRM_OPTIONS == 6
+        && can_enqueue(MAX_TASK_QUEUE_DEPTH - 1, MAX_TASK_QUEUE_DEPTH)
+        && !can_enqueue(MAX_TASK_QUEUE_DEPTH, MAX_TASK_QUEUE_DEPTH)
+        && available_task_slots(MAX_CONCURRENT_TASKS, 2) == 2
+        && available_task_slots(MAX_CONCURRENT_TASKS, 9) == 0
+        && is_valid_confirm_choice(0, 1)
+        && !is_valid_confirm_choice(1, 1)
+        && !is_valid_confirm_choice(0, 0)
+        && !is_valid_confirm_choice(0, MAX_CONFIRM_OPTIONS + 1)
+        && clamp_task_title("  \n\t ") == "(untitled task)"
+        && clamp_task_title("  a   b\nc ") == "a b c"
+        && long_title.chars().count() == MAX_TASK_TITLE_CHARS as usize
+        && long_title.ends_with("...")
+        && !secret_title.contains("sk-secret-999999999");
+    checks.push(PolicyCheckResult {
+        crate_name: "task_fsm".to_string(),
+        passed: task_fsm_ok,
+        detail: "36-pair task FSM transitions, queue/concurrency bounds, confirm option bounds, title redaction & clamping"
             .to_string(),
     });
 

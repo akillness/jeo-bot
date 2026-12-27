@@ -45,23 +45,35 @@ impl FromStr for AccessMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingLevel {
+    #[default]
+    Auto,
+    Off,
     Low,
     Medium,
     High,
-    Xhigh,
     Max,
 }
 
 impl ThinkingLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Max,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
-            Self::Xhigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -78,14 +90,13 @@ impl FromStr for ThinkingLevel {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::Xhigh),
             "max" => Ok(Self::Max),
-            other => Err(format!(
-                "invalid thinking level '{other}' (expected: low, medium, high, xhigh, max)"
-            )),
+            _ => Err("invalid thinking level (expected: auto, off, low, medium, high, max)".into()),
         }
     }
 }
@@ -104,7 +115,11 @@ pub struct BotConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "thinking_level",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thinking: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_allow: Option<Vec<String>>,
@@ -694,9 +709,10 @@ impl FromStr for RouterProfile {
             "reasoning" | "reason" | "deep" => Ok(Self::Reasoning),
             "cheap" | "budget" | "economy" => Ok(Self::Cheap),
             "local" => Ok(Self::Local),
-            other => Err(format!(
-                "invalid router profile '{other}' (expected: default, fast, coding, reasoning, cheap, local)"
-            )),
+            _ => Err(
+                "invalid router profile (expected: default, fast, coding, reasoning, cheap, local)"
+                    .into(),
+            ),
         }
     }
 }
@@ -826,9 +842,10 @@ impl FromStr for RoutingStrategy {
             "priority" => Ok(Self::Priority),
             "cost" => Ok(Self::Cost),
             "local_first" | "local-first" => Ok(Self::LocalFirst),
-            other => Err(format!(
-                "invalid routing strategy '{other}' (expected: task_auto, priority, cost, local_first)"
-            )),
+            _ => Err(
+                "invalid routing strategy (expected: task_auto, priority, cost, local_first)"
+                    .into(),
+            ),
         }
     }
 }
@@ -883,6 +900,8 @@ pub struct RouterConfig {
     pub strategy: RoutingStrategy,
     #[serde(default)]
     pub default_profile: RouterProfile,
+    #[serde(default)]
+    pub default_thinking: ThinkingLevel,
     #[serde(default = "default_max_fallback_hops")]
     pub max_fallback_hops: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,6 +918,7 @@ impl Default for RouterConfig {
             version: default_router_version(),
             strategy: RoutingStrategy::TaskAuto,
             default_profile: RouterProfile::Default,
+            default_thinking: ThinkingLevel::Auto,
             max_fallback_hops: default_max_fallback_hops(),
             default_timeout_secs: None,
             routes: Vec::new(),
@@ -954,6 +974,8 @@ pub struct RouterExecutionTrace {
     pub profile: RouterProfile,
     pub task_kind: TaskKind,
     pub strategy: RoutingStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_thinking: Option<ThinkingLevel>,
     pub fallback_attempts: usize,
     pub fallback_used: bool,
     pub latency_ms: u64,
@@ -987,4 +1009,439 @@ pub struct RouterAuditRow {
     pub fallback_count: u32,
     pub status: String,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+/// Explicit execution mode separating Smart Router profiles from pinned provider/model pairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExecutionMode {
+    Auto,
+    Router {
+        profile: RouterProfile,
+    },
+    Pinned {
+        provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+}
+
+impl ExecutionMode {
+    pub fn router(profile: RouterProfile) -> Self {
+        Self::Router { profile }
+    }
+
+    pub fn pinned(provider: impl Into<String>, model: Option<String>) -> Self {
+        Self::Pinned {
+            provider: provider.into(),
+            model: model.and_then(|m| {
+                let t = m.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }),
+        }
+    }
+
+    pub fn display_compact(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Router { profile } => write!(f, "router:{profile}"),
+            Self::Pinned { provider, model } => {
+                let m = model.as_deref().unwrap_or("default");
+                write!(f, "pinned:{provider}/{m}")
+            }
+        }
+    }
+}
+
+fn is_safe_mode_provider(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_safe_mode_model(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+fn normalize_router_provider_alias(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "router" | "smart-router" | "auto"
+    )
+}
+
+/// Parse `"router"`, `"router:<profile>"`, `"pinned:<provider>/<model>"`, `"pinned:<provider>"`,
+/// or `"<provider>/<model>"`, enforcing Item 60 N1 invariants (router cannot pin a model).
+pub fn parse_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("execution mode cannot be empty".into());
+    }
+    if trimmed.eq_ignore_ascii_case("router")
+        || trimmed.eq_ignore_ascii_case("smart-router")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return Ok(ExecutionMode::Router {
+            profile: RouterProfile::Default,
+        });
+    }
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = trimmed_lower.strip_prefix("router:") {
+        let prof_str = rest.trim();
+        if prof_str.is_empty() {
+            return Err("router profile cannot be empty (expected router:<profile>)".into());
+        }
+        let profile = RouterProfile::from_str(prof_str).map_err(|_| {
+            "invalid router profile (expected: default, fast, coding, reasoning, cheap, local)"
+                .to_string()
+        })?;
+        return Ok(ExecutionMode::Router { profile });
+    }
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("pinned:") {
+        let inner = trimmed[7..].trim();
+        if inner.is_empty() {
+            return Err("pinned mode requires <provider> or <provider>/<model>".into());
+        }
+        if let Some((prov_raw, model_raw)) = inner.split_once('/') {
+            let prov = prov_raw.trim().to_ascii_lowercase();
+            let model = model_raw.trim();
+            if normalize_router_provider_alias(&prov) {
+                return Err("router mode cannot pin a model; use router:<profile> instead".into());
+            }
+            if !is_safe_mode_provider(&prov) {
+                return Err("invalid provider identifier in pinned mode".into());
+            }
+            if model.is_empty() || !is_safe_mode_model(model) {
+                return Err("invalid model identifier in pinned mode".into());
+            }
+            return Ok(ExecutionMode::Pinned {
+                provider: prov,
+                model: Some(model.to_string()),
+            });
+        }
+        let prov = inner.to_ascii_lowercase();
+        if normalize_router_provider_alias(&prov) {
+            return Err("use router:<profile> instead of pinned:router".into());
+        }
+        if !is_safe_mode_provider(&prov) {
+            return Err("invalid provider identifier in pinned mode".into());
+        }
+        return Ok(ExecutionMode::Pinned {
+            provider: prov,
+            model: None,
+        });
+    }
+    if let Some((prov_raw, model_raw)) = trimmed.split_once('/') {
+        let prov = prov_raw.trim().to_ascii_lowercase();
+        let model = model_raw.trim();
+        if normalize_router_provider_alias(&prov) {
+            return Err("router mode cannot pin a model; use router:<profile> instead".into());
+        }
+        if !is_safe_mode_provider(&prov) {
+            return Err("invalid provider identifier in execution mode".into());
+        }
+        if model.is_empty() || !is_safe_mode_model(model) {
+            return Err("invalid model identifier in execution mode".into());
+        }
+        return Ok(ExecutionMode::Pinned {
+            provider: prov,
+            model: Some(model.to_string()),
+        });
+    }
+    Err(
+        "invalid execution mode (expected router[:<profile>], pinned:<provider>[/<model>], or <provider>/<model>)"
+            .into(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Queued,
+    Running,
+    NeedsConfirm,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskState {
+    pub const ALL: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::NeedsConfirm,
+        Self::Done,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::NeedsConfirm => "needs_confirm",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn short_pill(self) -> &'static str {
+        match self {
+            Self::Queued => "QUEUE",
+            Self::Running => "RUN",
+            Self::NeedsConfirm => "CONFIRM",
+            Self::Done => "DONE",
+            Self::Failed => "FAIL",
+            Self::Cancelled => "CANC",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for TaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "needs_confirm" | "needs-confirm" | "confirm" => Ok(Self::NeedsConfirm),
+            "done" => Ok(Self::Done),
+            "failed" | "fail" => Ok(Self::Failed),
+            "cancelled" | "canceled" | "canc" => Ok(Self::Cancelled),
+            _ => Err(
+                "invalid task state (expected: queued, running, needs_confirm, done, failed, cancelled)"
+                    .into(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: u64,
+    pub bot_slug: String,
+    pub title: String,
+    pub prompt: String,
+    pub state: TaskState,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub requested_thinking: ThinkingLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_note: Option<String>,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_summary: Option<String>,
+    #[serde(default)]
+    pub fallback_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_question: Option<String>,
+    #[serde(default)]
+    pub confirm_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_choice_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_choice_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<u64>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEventRecord {
+    pub id: u64,
+    pub task_id: u64,
+    pub event_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<serde_json::Value>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCounts {
+    pub queued: u32,
+    pub running: u32,
+    pub needs_confirm: u32,
+    pub done: u32,
+    pub failed: u32,
+    pub cancelled: u32,
+}
+
+impl TaskCounts {
+    pub fn total(self) -> u32 {
+        self.queued
+            .saturating_add(self.running)
+            .saturating_add(self.needs_confirm)
+            .saturating_add(self.done)
+            .saturating_add(self.failed)
+            .saturating_add(self.cancelled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskProgressSignal {
+    Stage {
+        stage: String,
+        message: String,
+    },
+    RouteSelected {
+        provider: String,
+        model: String,
+        profile: String,
+        effective_thinking: ThinkingLevel,
+    },
+    Fallback {
+        from_provider: String,
+        from_model: String,
+        to_provider: String,
+        to_model: String,
+        hop: u32,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskActivityEvent {
+    Submitted(TaskRecord),
+    Updated(TaskRecord),
+    Event(TaskEventRecord),
+    NeedsConfirm(TaskRecord),
+    Completed(TaskRecord),
+    Failed(TaskRecord),
+    Cancelled(TaskRecord),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_level_roundtrip_and_non_echo_error() {
+        for lvl in ThinkingLevel::ALL {
+            let parsed = ThinkingLevel::from_str(lvl.as_str()).expect("valid level");
+            assert_eq!(parsed, lvl);
+            assert_eq!(parsed.to_string(), lvl.as_str());
+            let json = serde_json::to_string(&lvl).expect("serialize");
+            let back: ThinkingLevel = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, lvl);
+        }
+        assert_eq!(ThinkingLevel::default(), ThinkingLevel::Auto);
+        let secret = "sk-ant-api03-SUPERSECRETVALUE123456";
+        let err = ThinkingLevel::from_str(secret).expect_err("must fail");
+        assert!(!err.contains("SUPERSECRETVALUE"));
+        assert!(ThinkingLevel::from_str("xhigh").is_err());
+    }
+
+    #[test]
+    fn router_config_deserializes_legacy_without_default_thinking() {
+        let legacy =
+            r#"{"version":1,"strategy":"task_auto","default_profile":"default","routes":[]}"#;
+        let cfg: RouterConfig = serde_json::from_str(legacy).expect("legacy router config");
+        assert_eq!(cfg.default_thinking, ThinkingLevel::Auto);
+    }
+
+    #[test]
+    fn bot_config_accepts_thinking_and_thinking_level_alias() {
+        let json_alias = r#"{
+            "version": 1,
+            "slug": "sec",
+            "name": "Secretary",
+            "workspace": "/tmp",
+            "thinking_level": "high",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let bot: BotConfig = serde_json::from_str(json_alias).expect("alias parse");
+        assert_eq!(bot.thinking, Some(ThinkingLevel::High));
+        let serialized = serde_json::to_string(&bot).expect("serialize");
+        assert!(serialized.contains("\"thinking\":\"high\""));
+    }
+
+    #[test]
+    fn execution_mode_parse_display_and_n1_rejection() {
+        let r = parse_execution_mode("router").expect("router");
+        assert_eq!(r.to_string(), "router:default");
+        let rc = parse_execution_mode("router:coding").expect("router:coding");
+        assert_eq!(rc.to_string(), "router:coding");
+        let p = parse_execution_mode("pinned:anthropic/claude-sonnet-4-20250514").expect("pinned");
+        assert_eq!(p.to_string(), "pinned:anthropic/claude-sonnet-4-20250514");
+        let p2 = parse_execution_mode("openai/gpt-4o-mini").expect("short pinned");
+        assert_eq!(p2.to_string(), "pinned:openai/gpt-4o-mini");
+        let p3 = parse_execution_mode("pinned:ollama").expect("pinned no model");
+        assert_eq!(p3.to_string(), "pinned:ollama/default");
+
+        assert!(parse_execution_mode("router/gpt-4o").is_err());
+        assert!(parse_execution_mode("pinned:router/gpt-4o").is_err());
+        assert!(parse_execution_mode("pinned:router").is_err());
+        let bad = "sk-ant-api03-SECRETTOKEN1234567890";
+        let err = parse_execution_mode(bad).expect_err("must reject");
+        assert!(!err.contains("SECRETTOKEN"));
+    }
+
+    #[test]
+    fn task_state_roundtrip_and_pills() {
+        for state in TaskState::ALL {
+            assert_eq!(TaskState::from_str(state.as_str()).expect("parse"), state);
+            assert!(!state.short_pill().is_empty());
+            let json = serde_json::to_string(&state).expect("ser");
+            let back: TaskState = serde_json::from_str(&json).expect("de");
+            assert_eq!(back, state);
+        }
+        assert!(TaskState::Done.is_terminal());
+        assert!(TaskState::Failed.is_terminal());
+        assert!(TaskState::Cancelled.is_terminal());
+        assert!(!TaskState::Queued.is_terminal());
+        assert!(!TaskState::Running.is_terminal());
+        assert!(!TaskState::NeedsConfirm.is_terminal());
+    }
 }

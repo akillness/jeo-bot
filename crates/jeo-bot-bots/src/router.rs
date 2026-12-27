@@ -14,7 +14,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_types::{
     CostTier, ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
-    RoutingStrategy,
+    RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,6 +67,8 @@ pub struct RouterStatusReport {
     pub strategy: Option<RoutingStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<RouterProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<ThinkingLevel>,
     pub max_fallback_hops: u32,
     pub total_routes: usize,
     pub available_routes: usize,
@@ -208,6 +210,19 @@ impl BotOrchestrator {
         strategy: RoutingStrategy,
         providers: &[String],
     ) -> Result<RouterConfig, BotsError> {
+        self.build_router_config_from_providers_with_thinking(
+            strategy,
+            providers,
+            ThinkingLevel::Auto,
+        )
+    }
+
+    pub fn build_router_config_from_providers_with_thinking(
+        &self,
+        strategy: RoutingStrategy,
+        providers: &[String],
+        default_thinking: ThinkingLevel,
+    ) -> Result<RouterConfig, BotsError> {
         let mut routes = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (idx, raw) in providers.iter().enumerate() {
@@ -231,6 +246,7 @@ impl BotOrchestrator {
             version: 1,
             strategy,
             default_profile: RouterProfile::Default,
+            default_thinking,
             max_fallback_hops: MAX_ROUTER_FALLBACK_HOPS,
             default_timeout_secs: None,
             routes,
@@ -292,7 +308,21 @@ impl BotOrchestrator {
         providers: &[String],
         force: bool,
     ) -> Result<RouterConfig, BotsError> {
-        let cfg = self.build_router_config_from_providers(strategy, providers)?;
+        self.router_init_with_thinking(strategy, providers, ThinkingLevel::Auto, force)
+    }
+
+    pub fn router_init_with_thinking(
+        &self,
+        strategy: RoutingStrategy,
+        providers: &[String],
+        default_thinking: ThinkingLevel,
+        force: bool,
+    ) -> Result<RouterConfig, BotsError> {
+        let cfg = self.build_router_config_from_providers_with_thinking(
+            strategy,
+            providers,
+            default_thinking,
+        )?;
         self.with_router_config_lease(|| {
             if !force && self.home.router_config_path().exists() {
                 return Err(BotsError::InvalidArg(
@@ -416,6 +446,7 @@ impl BotOrchestrator {
                 user_prompt: prompt.to_string(),
                 model: None,
                 provider: Some(ProviderKind::Router),
+                thinking: None,
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: claude_config_dir.map(str::to_string),
@@ -426,6 +457,7 @@ impl BotOrchestrator {
                 max_tokens: None,
                 temperature: None,
                 router_profile: profile,
+                progress_tx: None,
             },
         )?;
         Ok(RouterTestResult {
@@ -446,6 +478,7 @@ impl BotOrchestrator {
                 configured: false,
                 strategy: None,
                 default_profile: None,
+                default_thinking: None,
                 max_fallback_hops: MAX_ROUTER_FALLBACK_HOPS,
                 total_routes: 0,
                 available_routes: 0,
@@ -515,6 +548,7 @@ impl BotOrchestrator {
             configured: true,
             strategy: Some(cfg.strategy),
             default_profile: Some(cfg.default_profile),
+            default_thinking: Some(cfg.default_thinking),
             max_fallback_hops: cfg.max_fallback_hops,
             total_routes: routes.len(),
             available_routes,

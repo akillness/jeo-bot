@@ -1,0 +1,61 @@
+# `jeo-bot` Terminal TUI & ThinkingLevel Guide
+
+`jeo-bot` (and `jeo-bot tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
+
+## Layout
+
+- **Top status header**: active `@bot` (with `[dry-run]` when offline), execution mode (`router:<profile>` or `pinned:<provider>/<model>`), `think:<level>` (plus provenance `session` / `bot` / `global` in the border), live task counters (`RUN · CONFIRM · DONE`), and memory/savings summary.
+- **Left sidebar (`Tasks & Inbox`)**: scrollable `#id` task queue showing animated spinner (`RUN`), colored status pill (`QUEUE`, `RUN`, `CONFIRM`, `DONE`, `FAIL`, `CANC`), fallback badge (`↺<n>`), and truncated title.
+- **Right main pane**: correlated answer card (`#id`, title, provider/model, effective `thinking_level`, `thinking_note`, latency, fallbacks), interactive numbered confirmation card for `NeedsConfirm` tasks, scrollable prompt/response body, and recent live stage/fallback event log.
+- **Bottom input bar**: UTF-8 / CJK-safe non-clobbering input buffer (background task events never disturb in-progress typing) with dynamic `/` slash-command hints.
+
+## Keybindings
+
+| Key | Action |
+|---|---|
+| `Ctrl+M` | Open/close Model & Profile picker popup (`router:<profile>` vs `pinned:<provider>/<model>`). On legacy non-kitty terminals where `Ctrl+M` maps to Enter, use `/model`. |
+| `Ctrl+T` | Open/close `ThinkingLevel` picker popup (`auto`, `off`, `low`, `medium`, `high`, `max`). |
+| `Tab` / `Shift+Tab` | Autocomplete `/` slash commands, or cycle focus (`Input -> Sidebar -> Main`). |
+| `Alt+1..9` | Jump directly to task #1..9 in the sidebar. |
+| `Up` / `Down` | Move task selection (`Sidebar`), confirmation choice (`NeedsConfirm` in `Main` or empty `Input`), or scroll answer body (`Main`). |
+| `Enter` | Submit prompt/slash command (`Input`), select picker item, or confirm exact selected `NeedsConfirm` task (`Main` or empty `Input`). |
+| `x` | Cancel selected non-terminal task (`Sidebar`). |
+| `Esc` | Close active popup, or return focus to `Input`. |
+| `Ctrl+C` | Quit cleanly (RAII terminal guard + panic hook always restore raw mode and cursor). |
+
+## Slash Commands
+
+`/model`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+
+- `/confirm <id> <n>` uses **1-based** numbering matching the confirmation card options and is executed atomically under SQLite `BEGIN IMMEDIATE` so wrong-task or duplicate approvals are rejected.
+
+## `ThinkingLevel` (3-Tier Precedence & Provider Mapping)
+
+Precedence (highest to lowest):
+
+1. **Session / request override**: `--thinking <level>`, `/thinking <level>`, or `Ctrl+T` (`session`).
+2. **Per-bot default**: `bot.json` `thinking` (also accepts `thinking_level` alias) via `create`/`edit --thinking <level>` (`bot`). Pass `--thinking ""` on `edit` to clear.
+3. **Global default**: `router.json` `default_thinking` via `jeo-bot setup` or `jeo-bot router init --thinking <level>` (`global`, defaults to `auto`).
+
+| Provider | Mapping |
+|---|---|
+| `claude-cli` | `low`/`medium`/`high`/`max` → `--effort <level>` (auto-degrades with `thinking_note` if unsupported); `off`/`auto` omit `--effort`. |
+| `anthropic` | `low=1024`, `medium=4096`, `high=10240`, `max=24576` (`thinking.budget_tokens < max_tokens`, omits `temperature`, skips `thinking`/`redacted_thinking` blocks). |
+| `openai` | Reasoning models (`o1`, `o3`, `o4`, `gpt-5` excl. `gpt-5-chat`, `codex-*`): `reasoning_effort` (`max` clamped → `high` with note), uses `max_completion_tokens`, omits `temperature`. Standard models omit `reasoning_effort` with note. |
+| `gemini` | `generationConfig.thinkingConfig.thinkingBudget` (`off=0`, `low=1024`, `medium=4096`, `high=8192`, `max=24576`, skips `thought: true` parts). |
+| `ollama` | `off` → `think: false`; `low..max` → `think: true`; `auto` omitted. |
+| `router` (`auto`) | `cheap`/`fast` → `low`; `balanced` → `medium`; `coding`/`reasoning` → `high`. |
+
+## Headless Parity & Plain Fallback
+
+```bash
+jeo-bot --plain
+jeo-bot tui --no-tui --bot secretary
+jeo-bot tasks list [--bot <slug>] [--state <state>] [--json]
+jeo-bot tasks submit <bot> <prompt...> [--thinking <level>] [--followup <id>] [--require-confirm] [--dry-run] [--json]
+jeo-bot tasks show <id> [--events-limit <n>] [--json]
+jeo-bot tasks confirm <id> <choice_1_based> [--json]
+jeo-bot tasks cancel <id> [--reason <text>] [--json]
+```
+
+Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v4 (`tasks` and `task_events` tables, secret-redacted, ready for Stage 2 SSE streaming).
