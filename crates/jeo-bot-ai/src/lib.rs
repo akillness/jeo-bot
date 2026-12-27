@@ -1957,6 +1957,67 @@ pub(crate) struct CliOutput {
 }
 
 #[cfg(unix)]
+fn resolve_kill_bin() -> &'static str {
+    for candidate in ["/bin/kill", "/usr/bin/kill"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "kill"
+}
+
+#[cfg(unix)]
+fn is_esrch_stderr(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    msg.contains("no such process") || msg.contains("esrch")
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let kill_bin = resolve_kill_bin();
+    let neg_pgid = format!("-{pgid}");
+    let dash_sig = format!("-{signal}");
+    let attempts: [&[&str]; 3] = [
+        // GNU procps-ng 4.x requires `--` before a negative PGID; BSD kill accepts it too.
+        &["-s", signal, "--", &neg_pgid],
+        &["-s", signal, &neg_pgid],
+        &[&dash_sig, &neg_pgid],
+    ];
+    for args in attempts {
+        if let Ok(output) = Command::new(kill_bin)
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            if output.status.success() || is_esrch_stderr(&output.stderr) {
+                return true;
+            }
+        }
+    }
+    Command::new("/bin/sh")
+        .env("LC_ALL", "C")
+        .args([
+            "-c",
+            "kill -s \"$1\" -- -\"$2\" 2>/dev/null || kill -s \"$1\" -\"$2\" 2>/dev/null || kill -\"$1\" -\"$2\" 2>/dev/null",
+            "_",
+            signal,
+            &pgid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
 fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::ChildStdin>)> {
     use std::os::unix::process::CommandExt;
     if child_pgid == 0 {
@@ -1968,9 +2029,10 @@ fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::C
     cmd.process_group(0)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
         .args([
             "-c",
-            "IFS= read -r line; [ \"$line\" = \"ok\" ] && exit 0; /bin/kill -s TERM -\"$1\" 2>/dev/null || true; sleep 0.2; /bin/kill -s KILL -\"$1\" 2>/dev/null || true",
+            "IFS= read -r line; [ \"$line\" = \"ok\" ] && exit 0; (/bin/kill -s TERM -- -\"$1\" 2>/dev/null || /usr/bin/kill -s TERM -- -\"$1\" 2>/dev/null || kill -s TERM -- -\"$1\" 2>/dev/null || kill -s TERM -\"$1\" 2>/dev/null || kill -TERM -\"$1\" 2>/dev/null || true); (sleep 0.2 2>/dev/null || sleep 1); (/bin/kill -s KILL -- -\"$1\" 2>/dev/null || /usr/bin/kill -s KILL -- -\"$1\" 2>/dev/null || kill -s KILL -- -\"$1\" 2>/dev/null || kill -s KILL -\"$1\" 2>/dev/null || kill -KILL -\"$1\" 2>/dev/null || true)",
             "_",
             &child_pgid.to_string(),
         ])
@@ -2028,25 +2090,14 @@ impl ChildGuard {
             {
                 let pid = child.id();
                 if pid > 0 {
-                    // Safe zero-`unsafe` process-group termination via `/bin/kill`
+                    // Safe zero-`unsafe` process-group termination via POSIX `kill -s <SIG> -- -<pgid>`
                     // (child is spawned with `CommandExt::process_group(0)`).
                     // Keep the direct child unreaped during the grace period so its
                     // PID/PGID cannot be reused, and ALWAYS send group SIGKILL so
                     // `trap '' TERM` grandchildren cannot survive a timeout (L-b).
-                    let pgid = format!("-{pid}");
-                    let _ = Command::new("/bin/kill")
-                        .args(["-s", "TERM", &pgid])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let _ = signal_process_group(pid, "TERM");
                     thread::sleep(Duration::from_millis(150));
-                    let _ = Command::new("/bin/kill")
-                        .args(["-s", "KILL", &pgid])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let _ = signal_process_group(pid, "KILL");
                 }
             }
             let _ = child.kill();
@@ -3607,6 +3658,48 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert!(
             !sentinel.exists(),
             "TERM-ignoring grandchild survived timeout and created sentinel"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_process_group_terminates_live_group_and_handles_missing_pgid() {
+        use std::os::unix::process::CommandExt;
+
+        assert!(!signal_process_group(0, "TERM"));
+        assert!(signal_process_group(999_999, "0"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-signal-pgid-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("survived.txt");
+        let script = format!(
+            "(trap '' TERM; sleep 1.5; echo ALIVE > '{}') &\nsleep 10\n",
+            sentinel.to_string_lossy()
+        );
+        let mut child = Command::new("/bin/sh")
+            .process_group(0)
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            signal_process_group(pid, "KILL"),
+            "signal_process_group(KILL) should succeed for live group {pid}"
+        );
+        let _ = child.wait();
+        thread::sleep(Duration::from_millis(2000));
+        assert!(
+            !sentinel.exists(),
+            "process group grandchild survived signal_process_group(KILL)"
         );
         let _ = fs::remove_dir_all(&dir);
     }
