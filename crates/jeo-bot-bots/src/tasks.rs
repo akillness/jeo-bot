@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -294,6 +294,7 @@ struct ExecutorShared {
     shutdown: AtomicBool,
     owner_pid: u32,
     executor_dry_run: bool,
+    in_flight: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -312,6 +313,21 @@ struct TaskLeaseGuard<'a> {
 impl Drop for TaskLeaseGuard<'_> {
     fn drop(&mut self) {
         let _ = self.db.release_lease(&self.key);
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -353,6 +369,7 @@ impl TaskExecutor {
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
             executor_dry_run,
+            in_flight: AtomicUsize::new(0),
         });
 
         let mut workers = Vec::with_capacity(MAX_CONCURRENT_TASKS as usize);
@@ -534,6 +551,10 @@ impl TaskExecutor {
         Ok(db.task_counts()?)
     }
 
+    pub fn in_flight_count(&self) -> usize {
+        self.shared.in_flight.load(Ordering::SeqCst)
+    }
+
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.cv.notify_all();
@@ -584,7 +605,11 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
             let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
             let claimed = match shared.orch.home.open_db() {
                 Ok(db) => db
-                    .claim_next_queued_task_with_lease(shared.owner_pid, TASK_LEASE_TTL_MS)
+                    .claim_next_queued_task_with_lease(
+                        shared.owner_pid,
+                        TASK_LEASE_TTL_MS,
+                        shared.executor_dry_run,
+                    )
                     .ok()
                     .flatten()
                     .map(|task| (db, task)),
@@ -619,6 +644,7 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
             db: &db,
             key: format!("task-run:{task_id}"),
         };
+        let _in_flight = InFlightGuard::new(&shared.in_flight);
         if pre_cancelled {
             if let Ok(c) = db.cancel_task(task_id, Some("cancelled before execution")) {
                 emit_shared(&shared, TaskActivityEvent::Cancelled(c));
@@ -1478,17 +1504,134 @@ mod tests {
         assert_eq!(d2.provider.as_deref(), Some("mock"));
         exec.shutdown_and_join();
 
-        // 3. Executor with dry_run=true forces non-dry-run queued task into dry-run.
+        // 3. Dry-run executor claims ONLY persisted dry-run tasks and leaves live queued tasks untouched.
         let t3 = orch
-            .submit_task_headless("live", "must not hit network", SubmitTaskOptions::default())
+            .submit_task_headless("live", "must stay queued", SubmitTaskOptions::default())
             .unwrap();
         assert!(!t3.dry_run);
+        let t4 = orch
+            .submit_task_headless(
+                "live",
+                "persisted dry run for dry executor",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(t4.dry_run);
         let exec_dry =
             TaskExecutor::start_with_options(BotOrchestrator::new(orch.home.clone()), None, true)
                 .unwrap();
-        let d3 = wait_for_state(&orch, t3.id, TaskState::Done, Duration::from_secs(5));
-        assert_eq!(d3.provider.as_deref(), Some("mock"));
+        let d4 = wait_for_state(&orch, t4.id, TaskState::Done, Duration::from_secs(5));
+        assert_eq!(d4.provider.as_deref(), Some("mock"));
+        thread::sleep(Duration::from_millis(200));
+        let (t3_after, _) = orch.show_task(t3.id, 10).unwrap();
+        assert_eq!(t3_after.state, TaskState::Queued);
+        assert!(t3_after.provider.is_none());
         exec_dry.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_executor_never_claims_live_tasks_with_concurrent_live_executor() {
+        let (dir, orch) = setup_orch("n1_concurrent");
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let mut mock = BTreeMap::new();
+            mock.insert("sec".into(), format!("live-{i}"));
+            let t = orch
+                .submit_task_headless(
+                    "sec",
+                    &format!("live task {i}"),
+                    SubmitTaskOptions {
+                        ask: AskOptions {
+                            dry_run: false,
+                            mock_replies: mock,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!t.dry_run);
+            ids.push(t.id);
+        }
+
+        let (dry_tx, dry_rx) = mpsc::channel();
+        let (live_tx, live_rx) = mpsc::channel();
+        let exec_dry = TaskExecutor::start_with_options(
+            BotOrchestrator::new(orch.home.clone()),
+            Some(dry_tx),
+            true,
+        )
+        .unwrap();
+        let exec_live = TaskExecutor::start_with_options(
+            BotOrchestrator::new(orch.home.clone()),
+            Some(live_tx),
+            false,
+        )
+        .unwrap();
+
+        for id in ids {
+            let done = wait_for_state(&orch, id, TaskState::Done, Duration::from_secs(10));
+            assert_eq!(done.state, TaskState::Done);
+        }
+
+        exec_dry.shutdown_and_join();
+        exec_live.shutdown_and_join();
+
+        let dry_claims = dry_rx
+            .try_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    TaskActivityEvent::Updated(_)
+                        | TaskActivityEvent::Completed(_)
+                        | TaskActivityEvent::Failed(_)
+                )
+            })
+            .count();
+        let live_completed = live_rx
+            .try_iter()
+            .filter(|ev| matches!(ev, TaskActivityEvent::Completed(_)))
+            .count();
+        assert_eq!(dry_claims, 0, "dry-run executor must claim 0 live tasks");
+        assert_eq!(live_completed, 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_flight_count_excludes_other_process_running_tasks() {
+        let (dir, orch) = setup_orch("n6_inflight");
+        let db = orch.home.open_db().unwrap();
+        let other = db
+            .create_task(NewTaskInput {
+                bot_slug: "sec".into(),
+                title: "other proc task".into(),
+                prompt: "running elsewhere".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            })
+            .unwrap();
+        assert!(db.claim_task_running(other.id, 999_999).unwrap().is_some());
+        assert!(db
+            .try_acquire_lease(&format!("task-run:{}", other.id), 60_000)
+            .unwrap());
+        drop(db);
+
+        let exec = TaskExecutor::start(BotOrchestrator::new(orch.home.clone()), None).unwrap();
+        assert_eq!(exec.counts().unwrap().running, 1);
+        assert_eq!(exec.in_flight_count(), 0);
+        exec.shutdown_and_join();
+
+        let db = orch.home.open_db().unwrap();
+        let _ = db.release_lease(&format!("task-run:{}", other.id));
         let _ = fs::remove_dir_all(&dir);
     }
 

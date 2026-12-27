@@ -370,10 +370,12 @@ fn parse_anthropic_thinking(parsed: &Value) -> Result<Option<ThinkingLevel>, Str
                 .map(|s| s.trim().to_ascii_lowercase());
             match kind.as_deref() {
                 Some("disabled") => Ok(Some(ThinkingLevel::Off)),
-                Some("adaptive") => match parse_optional_thinking(output_effort)? {
-                    Some(lvl) => Ok(Some(lvl)),
-                    None => Ok(Some(ThinkingLevel::Medium)),
-                },
+                Some("adaptive") | Some("between_tools") => {
+                    match parse_optional_thinking(output_effort)? {
+                        Some(lvl) => Ok(Some(lvl)),
+                        None => Ok(Some(ThinkingLevel::Medium)),
+                    }
+                }
                 Some("enabled") => {
                     let budget = obj.get("budget_tokens").and_then(Value::as_u64);
                     let lvl = match budget {
@@ -385,7 +387,10 @@ fn parse_anthropic_thinking(parsed: &Value) -> Result<Option<ThinkingLevel>, Str
                     };
                     Ok(Some(lvl))
                 }
-                _ => Err("invalid 'thinking.type' (expected: enabled, adaptive, disabled)".into()),
+                _ => Err(
+                    "invalid 'thinking.type' (expected: enabled, adaptive, between_tools, disabled)"
+                        .into(),
+                ),
             }
         }
     }
@@ -2447,6 +2452,21 @@ mod tests {
             }))
             .unwrap(),
             Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({
+                "thinking": { "type": "between_tools" }
+            }))
+            .unwrap(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            parse_anthropic_thinking(&json!({
+                "thinking": { "type": "between_tools" },
+                "output_config": { "effort": "high" }
+            }))
+            .unwrap(),
+            Some(ThinkingLevel::High)
         );
         assert_eq!(
             parse_anthropic_thinking(&json!({

@@ -3522,10 +3522,13 @@ impl StateDb {
     /// Atomically claim the next queued task AND acquire its `bot_leases` row
     /// (plus in-process lease map entry) inside the same `BEGIN IMMEDIATE` transaction
     /// so a concurrent startup recovery pass can never false-fail a just-claimed task.
+    /// When `only_dry_run` is `true`, only queued tasks with persisted `dry_run == true`
+    /// in `options_json` are eligible; live queued tasks remain untouched in `queued`.
     pub fn claim_next_queued_task_with_lease(
         &self,
         owner_pid: u32,
         lease_ttl_ms: i64,
+        only_dry_run: bool,
     ) -> Result<Option<TaskRecord>, StoreError> {
         let ts = now_iso();
         let expires_at = now_ms().saturating_add(lease_ttl_ms.max(1_000));
@@ -3543,21 +3546,32 @@ impl StateDb {
             if !can_transition(TaskState::Queued, TaskState::Running) {
                 return Ok(None);
             }
-            let next_id: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(task_id) = next_id else {
+            let candidates: Vec<(i64, Option<String>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, options_json FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![i64::from(MAX_TASK_QUEUE_DEPTH)], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
+            let selected = candidates.into_iter().find(|(id, opts_json)| {
+                if held.contains_key(&format!("task-run:{id}")) {
+                    return false;
+                }
+                if !only_dry_run {
+                    return true;
+                }
+                opts_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<TaskExecutionOptions>(s).ok())
+                    .is_some_and(|o| o.dry_run)
+            });
+            let Some((task_id, _)) = selected else {
                 return Ok(None);
             };
             let lease_key = format!("task-run:{task_id}");
-            let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
-            if held.contains_key(&lease_key) {
-                return Ok(None);
-            }
             let changed = conn.execute(
                 "UPDATE tasks
                  SET state = 'running', stage = 'running', owner_pid = ?1,
@@ -6030,7 +6044,7 @@ mod tests {
             })
             .unwrap();
         let claimed = db
-            .claim_next_queued_task_with_lease(4242, 30_000)
+            .claim_next_queued_task_with_lease(4242, 30_000, false)
             .unwrap()
             .expect("should claim");
         assert_eq!(claimed.id, task.id);
@@ -6046,6 +6060,66 @@ mod tests {
 
         db.release_lease(&lease_key).unwrap();
         assert!(!StateDb::is_lease_held_in_proc(&lease_key));
+    }
+
+    #[test]
+    fn claim_next_queued_task_with_lease_only_dry_run_skips_live_tasks() {
+        let db = StateDb::open_in_memory().unwrap();
+        let live = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "live job".into(),
+                prompt: "run live".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            })
+            .unwrap();
+        let dry = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "dry job".into(),
+                prompt: "run dry".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let claimed_dry = db
+            .claim_next_queued_task_with_lease(5001, 30_000, true)
+            .unwrap()
+            .expect("dry-run claim should pick dry job");
+        assert_eq!(claimed_dry.id, dry.id);
+        assert_eq!(
+            db.get_task(live.id).unwrap().unwrap().state,
+            TaskState::Queued
+        );
+
+        // No more dry-run tasks remain; live job must stay untouched in queued.
+        assert!(db
+            .claim_next_queued_task_with_lease(5001, 30_000, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_task(live.id).unwrap().unwrap().state,
+            TaskState::Queued
+        );
+
+        // Live claim picks up the live job cleanly.
+        let claimed_live = db
+            .claim_next_queued_task_with_lease(5002, 30_000, false)
+            .unwrap()
+            .expect("live claim should pick live job");
+        assert_eq!(claimed_live.id, live.id);
+
+        db.release_lease(&format!("task-run:{}", dry.id)).unwrap();
+        db.release_lease(&format!("task-run:{}", live.id)).unwrap();
     }
 
     #[test]

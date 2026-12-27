@@ -88,6 +88,13 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let (default_bot, default_opts) = default_repl_target(&orch);
             let explicit_bot = flag_value(rest, "--bot");
+            if let Some(ref slug) = explicit_bot {
+                if orch.show_bot(slug).is_err() {
+                    return Err(format!(
+                        "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                    ));
+                }
+            }
             let bot = explicit_bot.as_deref().or(default_bot);
             let mut opts = parse_ask_options(rest)?;
             if has_flag(rest, "--live") {
@@ -1698,6 +1705,13 @@ fn run_tui_session(
     default_bot: Option<&str>,
     mut default_opts: AskOptions,
 ) -> Result<(), String> {
+    if let Some(slug) = default_bot {
+        if orch.show_bot(slug).is_err() {
+            return Err(format!(
+                "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+            ));
+        }
+    }
     let active_bot = default_bot
         .map(str::to_string)
         .or_else(|| {
@@ -1939,10 +1953,9 @@ fn run_tui_session(
             Ok(())
         }
     });
-    if let Ok(c) = exec.counts() {
-        if c.running > 0 {
-            eprintln!("Waiting for {} in-flight task(s) to finish...", c.running);
-        }
+    let own_running = exec.in_flight_count();
+    if own_running > 0 {
+        eprintln!("Waiting for {own_running} in-flight task(s) to finish...");
     }
     exec.shutdown_and_join();
     res
@@ -3909,6 +3922,46 @@ mod tests {
         );
         assert!(!clean.contains('\x1b'));
         assert!(clean.contains("한글"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_session_rejects_unknown_explicit_bot_without_claiming_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-n1-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Secretary".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: Some("claude-sonnet-4-6".into()),
+            provider: Some("anthropic".into()),
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let queued = orch
+            .submit_task_headless("sec", "LIVEjob", SubmitTaskOptions::default())
+            .unwrap();
+        let err = run_tui_session(&orch, Some("secc"), AskOptions::default())
+            .expect_err("unknown explicit bot must fail");
+        assert!(err.contains("secc"));
+        assert!(err.contains("not found"));
+        let (after, _) = orch.show_task(queued.id, 10).unwrap();
+        assert_eq!(after.state, TaskState::Queued);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

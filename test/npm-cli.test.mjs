@@ -939,6 +939,17 @@ test("Stage 1 E2E: --thinking precedence, tasks ledger redaction, and plain/non-
     );
     assert.equal(oscShow.status, 0, oscShow.stderr);
     assert.ok(!oscShow.stdout.includes("\u001b"), oscShow.stdout);
+
+    // Unknown explicit --bot on tui fails cleanly and leaves queued tasks untouched
+    const liveQueued = runCli(["tasks", "submit", "sec", "LIVEkeep", "--json"], env);
+    assert.equal(liveQueued.status, 0, liveQueued.stderr);
+    const liveTask = JSON.parse(liveQueued.stdout);
+    const badBot = runCli(["tui", "--bot", "nonexistent-bot", "--plain"], env);
+    assert.notEqual(badBot.status, 0);
+    assert.ok(badBot.stderr.includes("not found"), badBot.stderr);
+    const liveAfter = runCli(["tasks", "show", String(liveTask.id), "--json"], env);
+    assert.equal(liveAfter.status, 0, liveAfter.stderr);
+    assert.equal(JSON.parse(liveAfter.stdout).task.state, "queued");
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

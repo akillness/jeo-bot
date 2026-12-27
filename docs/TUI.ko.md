@@ -40,7 +40,7 @@
 | 프로바이더 | 매핑 |
 |---|---|
 | `claude-cli` | `low`/`medium`/`high`/`max` → `--effort <level>`(CLI가 거부하면 플래그 없이 재시도하고 실효 `auto` + `thinking_note` 보고); `off`는 `--effort`를 생략하고 실효 `auto` + `thinking_note` 보고(`claude-cli`는 사고 비활성화 미지원); `auto` 생략. |
-| `anthropic` | `auto`는 `thinking`/`output_config` 모두 생략; `off`는 `thinking` 생략; 명시적 `low`/`medium`/`high`/`max`는 최신 Claude 모델(4.6+, Opus 4.7+, Sonnet 5+ 등)에서 적응형 사고(`thinking: { type: "adaptive" }` + `output_config: { effort }`) 사용, 레거시 `budget_tokens`(`1024`/`4096`/`10240`/`24576`)는 구형 Claude 3.7 / 4.0–4.5 모델에만 사용. |
+| `anthropic` | `auto`는 `thinking`/`output_config` 모두 생략; `off`는 `thinking`을 생략하고 기본 비사고 모델에서는 실효 `off`, 기본 사고 모델(Opus 5+, Sonnet 5+, Haiku 5.5+, Fable 5+)에서는 실효 `auto` + `thinking_note` 보고; 명시적 `low`/`medium`/`high`/`max`는 최신 Claude 모델(4.6+, Opus 4.7+, Sonnet 5+ 등)에서 적응형 사고(`thinking: { type: "adaptive" }` + `output_config: { effort }`) 사용, 레거시 `budget_tokens`(`1024`/`4096`/`10240`/`24576`)는 구형 Claude 3.7 / 4.0–4.5 모델에만 사용. |
 | `openai` | 추론 모델(`o1`, `o3`, `o4`, `gpt-5`(`gpt-5-chat` 제외), `codex-*`): `reasoning_effort`(`max`→`high` 클램프 및 안내), `max_completion_tokens`, `temperature` 생략; `off`는 생략하고 실효 `auto` + 안내. 일반 모델은 `reasoning_effort`를 생략하고 `low..max` 요청 시 실효 `off` + 안내. |
 | `gemini` | `generationConfig.thinkingConfig.thinkingBudget`(`off=0`, `low=1024`, `medium=4096`, `high=8192`, `max=24576`, `thought: true` 파트 제외). |
 | `ollama` | `/v1/chat/completions` 엔드포인트는 Ollama 네이티브 `/api/chat` `think` 토글을 지원하지 않으므로 `think` 필드를 보내지 않고 실효 `auto`를 보고합니다(`auto` 외 요청 시 `thinking_note` 포함). |
@@ -48,7 +48,7 @@
 
 ## 헤드리스 명령 및 Plain 폴백
 
-> **큐 실행 모델**: 헤드리스 `jeo-bot tasks submit`은 작업을 SQLite v4(`tasks`, `task_events`) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jeo-bot` / `jeo-bot tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. 저장된 `--dry-run` 플래그 및 실행 옵션은 실행기 기본 모드와 무관하게 그대로 유지됩니다.
+> **큐 실행 모델**: 헤드리스 `jeo-bot tasks submit`은 작업을 SQLite v4(`tasks`, `task_events`) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jeo-bot` / `jeo-bot tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. `--dry-run` TUI/실행기는 `--dry-run`이 저장된 작업만 수거하며 일반(라이브) 대기 작업은 `queued` 상태로 남겨둡니다. `--bot <name>`은 존재하는 봇을 요구합니다(없는 이름은 실행기를 띄우지 않고 오류로 종료). 저장된 `--dry-run` 플래그 및 실행 옵션은 라이브 실행기가 처리할 때도 그대로 유지됩니다.
 
 ```bash
 jeo-bot --plain

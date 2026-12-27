@@ -232,6 +232,34 @@ pub fn is_legacy_anthropic_budget_model(model: &str) -> bool {
         || m == "claude-opus-4"
 }
 
+/// Returns `true` for Anthropic models that think by default when `thinking` is omitted
+/// (Opus 5+, Sonnet 5+, Haiku 5.5+, Fable 5+).
+pub fn is_anthropic_default_thinking_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let parse_ver = |rest: &str| -> Option<(u32, u32)> {
+        let mut parts = rest.split(['-', '.']);
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(0);
+        Some((major, minor))
+    };
+    if let Some(rest) = m.strip_prefix("claude-opus-") {
+        return parse_ver(rest).is_some_and(|(maj, _)| maj >= 5);
+    }
+    if let Some(rest) = m.strip_prefix("claude-sonnet-") {
+        return parse_ver(rest).is_some_and(|(maj, _)| maj >= 5);
+    }
+    if let Some(rest) = m.strip_prefix("claude-fable-") {
+        return parse_ver(rest).is_some_and(|(maj, _)| maj >= 5);
+    }
+    if let Some(rest) = m.strip_prefix("claude-haiku-") {
+        return parse_ver(rest).is_some_and(|(maj, min)| maj > 5 || (maj == 5 && min >= 5));
+    }
+    false
+}
+
 pub(crate) fn emit_progress(req: &ChatRequest, signal: TaskProgressSignal) {
     if let Some(ref tx) = req.progress_tx {
         let _ = tx.send(signal);
@@ -651,6 +679,12 @@ impl AiRouter {
         let mut thinking_note: Option<String> = None;
         let mut active_budget: Option<u32> = None;
         let mut use_adaptive_effort: Option<&'static str> = None;
+        if requested_thinking == ThinkingLevel::Off && is_anthropic_default_thinking_model(&model) {
+            effective_thinking = ThinkingLevel::Auto;
+            thinking_note = Some(format!(
+                "model '{model}' thinks by default when thinking is omitted; cannot guarantee off (effective: auto)"
+            ));
+        }
 
         let max_tokens = match requested_thinking {
             ThinkingLevel::Auto | ThinkingLevel::Off => req.max_tokens.unwrap_or(1024),
@@ -3194,5 +3228,75 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anthropic_off_reports_honestly_on_think_by_default_models() {
+        assert!(is_anthropic_default_thinking_model("claude-opus-5-6"));
+        assert!(is_anthropic_default_thinking_model("claude-sonnet-5"));
+        assert!(is_anthropic_default_thinking_model("claude-haiku-5-5"));
+        assert!(is_anthropic_default_thinking_model("claude-fable-5"));
+        assert!(!is_anthropic_default_thinking_model("claude-haiku-5-0"));
+        assert!(!is_anthropic_default_thinking_model("claude-sonnet-4-6"));
+        assert!(!is_anthropic_default_thinking_model("claude-opus-4-7"));
+
+        let router = AiRouter::new();
+        let body_resp = json!({
+            "content": [{ "type": "text", "text": "ok" }]
+        })
+        .to_string();
+
+        for model in [
+            "claude-sonnet-5",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+        ] {
+            let (url, cap, h) = spawn_capture_http(body_resp.clone());
+            let resp = router
+                .complete_anthropic_with_target(
+                    &router.agent,
+                    &ChatRequest {
+                        bot_slug: "b".into(),
+                        user_prompt: "hi".into(),
+                        model: Some(model.into()),
+                        thinking: Some(ThinkingLevel::Off),
+                        ..Default::default()
+                    },
+                    &url,
+                    "sk-ant-test-key",
+                )
+                .unwrap();
+            let sent = cap.lock().unwrap().clone().unwrap();
+            assert!(sent.get("thinking").is_none());
+            assert_eq!(resp.thinking_level, Some(ThinkingLevel::Auto));
+            assert!(resp
+                .thinking_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("thinks by default"));
+            let _ = h.join();
+        }
+
+        let (url_old, cap_old, h_old) = spawn_capture_http(body_resp);
+        let resp_old = router
+            .complete_anthropic_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "b".into(),
+                    user_prompt: "hi".into(),
+                    model: Some("claude-sonnet-4-6".into()),
+                    thinking: Some(ThinkingLevel::Off),
+                    ..Default::default()
+                },
+                &url_old,
+                "sk-ant-test-key",
+            )
+            .unwrap();
+        let sent_old = cap_old.lock().unwrap().clone().unwrap();
+        assert!(sent_old.get("thinking").is_none());
+        assert_eq!(resp_old.thinking_level, Some(ThinkingLevel::Off));
+        assert!(resp_old.thinking_note.is_none());
+        let _ = h_old.join();
     }
 }
