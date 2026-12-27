@@ -2,6 +2,8 @@
 
 `jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares the same SQLite WAL `state.db` (`SCHEMA_VERSION = 5`, preserving all Stage 1 v4 task tables; isolated from `kg.db` v1) as `jeo-bot tui` and `jeo-bot tasks`.
 
+> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` are on `main` (build from source with Cargo) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+
 ## Quick Start
 
 ```bash
@@ -15,7 +17,7 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot ui --dry-run
 jeo-bot ui --no-executor
 
-# Also available on the daemon/proxy without starting a background TaskExecutor
+# Also available on the daemon/proxy (default 127.0.0.1:7878) without starting a background TaskExecutor
 jeo-bot serve --ui
 ```
 
@@ -28,7 +30,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 - Passing an unknown explicit `--bot <slug>` fails cleanly before binding the socket or starting `TaskExecutor` (matching Stage 1 N1).
 - Default bind is `127.0.0.1:4789`. Non-loopback binds are refused fail-closed unless **both** `--allow-non-loopback` **and** an explicit token (`>= 32` characters via `--token-env <VAR>`) are provided.
 - Non-loopback binds transmit bearer tokens and the `jeo_ui_session` cookie (no `Secure` flag over local HTTP) in plaintext unless placed behind a TLS reverse proxy, and enforce exact literal `Host`/`Origin` matching fail-closed.
-- `jeo-bot serve --ui` mounts the same embedded dashboard on `serve` without starting a background `TaskExecutor`, reusing the same token validation rules (`>= 16` chars loopback / `>= 32` chars non-loopback, no whitespace/control chars).
+- `jeo-bot serve --ui` mounts the same embedded dashboard on `serve` (default `http://127.0.0.1:7878/`, vs `http://127.0.0.1:4789/` for standalone `jeo-bot ui`) without starting a background `TaskExecutor`, reusing the same token validation rules (`>= 16` chars loopback / `>= 32` chars non-loopback, no whitespace/control chars).
 
 ## Screenshots
 
@@ -74,7 +76,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/tasks` | Lists tasks with optional `?bot=<slug>&state=<state>&limit=<n>` filters. |
 | `GET /api/ui/tasks/<id>` | Fetches task detail and correlated event history. |
 | `POST /api/ui/tasks` | Enqueues a new task; honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, N1 router rejection, and confirmation risk gate. |
-| `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice for a `NeedsConfirm` task. |
+| `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice (`choice_index` is 0-based, matching UI `[0]`-based labels; CLI `tasks confirm` and TUI `/confirm` are 1-based). |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
 | `POST /api/ui/bots/<slug>/config` | Updates model/provider and `ThinkingLevel` (enforces N1 router rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
 | `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v5 schema remains untouched). Requires `X-Jeo-Csrf-Token`. |

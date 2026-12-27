@@ -109,6 +109,8 @@ jeo-bot doctor          # or: jb doctor
 
 ## Quick Start & Running
 
+> **Version note (`main` vs published `v0.3.0`)**: `tui`, `ui`, `tasks`, `evolve`, `mcp call`, `serve --ui`, `--thinking`, and `--plain` are on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+
 ### Step 1 — Guided Setup & Diagnostics (`jeo-bot setup` / `jeo-bot doctor`)
 
 ```bash
@@ -116,6 +118,7 @@ jeo-bot doctor          # or: jb doctor
 jeo-bot setup
 
 # Non-interactive setup creating a default router-backed `secretary` bot
+# Run from a project directory (or pass --workspace <dir>), NOT from $HOME
 jeo-bot setup --non-interactive --yes --default-bot secretary
 
 # Preview detected configuration without writing any files
@@ -126,11 +129,11 @@ jeo-bot doctor
 jeo-bot doctor --json
 ```
 
-> `jeo-bot setup` requires an interactive TTY unless `--yes` / `--non-interactive` (or `--dry-run`) is passed, and requires `--force` to overwrite an existing `router.json`.
+> `jeo-bot setup` requires an interactive TTY unless `--yes` / `--non-interactive` (or `--dry-run`) is passed, and requires `--force` to overwrite an existing `router.json`. **Run `setup --default-bot ...` from a project directory (or pass `--workspace <dir>`), NOT from `$HOME`**: `$HOME` contains `~/.jeo-bot`, so bot creation fails halfway with `overlaps protected config root` after `router.json` has already been written (requiring `--force` on retry).
 
-![jeo-bot CLI workflow showing version, doctor, tasks list, evolve status, cua-status, and policy verify](./docs/assets/cli-tui-workflow.png)
+![jeo-bot CLI workflow composite showing version, doctor, tasks list, evolve status, cua-status, and policy verify](./docs/assets/cli-tui-workflow.png)
 
-*Real CLI workflow output captured in an isolated `~/.jeo-bot` home: `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, and `policy verify` (honestly reporting `rattleCompilerExecuted: false` on macOS `arm64`).*
+*Styled composite rendered from real CLI output in an isolated home (with the home path shortened to `~/.jeo-bot`; not a raw terminal/TUI screenshot): `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, and `policy verify` (honestly reporting `rattleCompilerExecuted: false` on macOS `arm64`).*
 
 ### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
@@ -164,81 +167,11 @@ jeo-bot chat --bot secretary --live --provider router
 # Headless SQLite v5 multi-task queue (`task_fsm`, MAX_CONCURRENT_TASKS = 4, atomic NeedsConfirm)
 jeo-bot tasks submit secretary "Summarize release notes" --thinking high --require-confirm
 jeo-bot tasks list
-jeo-bot tasks confirm <task-id> 1
+jeo-bot tasks confirm <task-id> 1   # 1-based: 1 = first option (Proceed); Web UI labels start at [0] (so [1] in the screenshot is "Preview dry-run first")
 jeo-bot tasks cancel <task-id>
 ```
 
 > `ThinkingLevel` resolves with 3-tier precedence **`session > bot > global`** (`--thinking` / `/thinking` / `Ctrl+T` > `bot.json` > `router.json`), while `bot.json` caps automatic / JEV-selected levels only. See **[`docs/TUI.md`](./docs/TUI.md)** (Korean: **[`docs/TUI.ko.md`](./docs/TUI.ko.md)**).
-
----
-
-## Live Dashboard & Self-Evolving Walkthrough
-
-### Local Web Dashboard (`jeo-bot ui`)
-
-Start the zero-build loopback dashboard embedded directly inside the `jeo-bot` binary (shares SQLite WAL `state.db` v5 with `jeo-bot tui` and `jeo-bot tasks`; isolated from `kg.db` v1):
-
-```bash
-# Default loopback bind (127.0.0.1:4789) with one-time CSPRNG token printed to stderr
-jeo-bot ui
-
-# Pin an existing bot and supply token via env var (or run offline with --dry-run)
-export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
-jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
-
-# Also available on the daemon/proxy without starting a background TaskExecutor
-jeo-bot serve --ui
-```
-
-Open `http://127.0.0.1:4789/`, sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the top bar. Task updates, `NeedsConfirm` approvals, and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
-
-![jeo-bot Web UI desktop overview in dark mode showing Tasks & Queue, NeedsConfirm approvals, Conversation Thread, and Task Detail](./docs/assets/ui-overview-dark.png)
-
-*Desktop Web Dashboard (`1440×900`, dark, EN): multi-bot `@secretary` / `@release-helper` queue (`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), active `NeedsConfirm` approval card, `ThinkingLevel` & mode selectors, live SSE badge, and Task Detail event metadata.*
-
-<p align="center">
-  <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI mobile responsive Korean layout in dark mode" width="320" />
-</p>
-
-*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, Korean queue stats/filters, and touch-ready `승인 요청 (NeedsConfirm)` approval card.*
-
-### Self-Evolving Workflows (`jeo-bot evolve`)
-
-Inspect and govern JEV routing traces, RTK output compression savings, `kg.db` ontology drift & ring-16 snapshots, declarative skill HITL promotions/quarantines, and the opt-in CUA policy gate from either the CLI or the Web UI **Self-Evolving** tab:
-
-```bash
-# Integrated overview & CUA gate status
-jeo-bot evolve status --bot secretary
-jeo-bot evolve cua-status --bot secretary
-
-# Skill HITL promotion/retirement (explicit --confirm-owner required; verifies on-disk SHA-256)
-jeo-bot evolve skill list --bot secretary
-jeo-bot evolve skill approve secretary release-brief --confirm-owner
-jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
-jeo-bot evolve skill restore release-helper --batch <batch-id>
-
-# Ontology drift & atomic ring-16 rollback
-jeo-bot evolve kg ontology secretary
-jeo-bot evolve kg rollback secretary --version 1
-
-# Optional JEV System-1 status & shadow comparison report
-jeo-bot evolve jev status
-jeo-bot evolve jev shadow-report
-```
-
-> **Safety & honesty note**: Browser / CUA execution is **disabled by default** (`cua.enabled = false` in `~/.jeo-bot/jev.json`) and **no external OS GUI driver or OS GUI injection ships yet** — only the fail-closed policy/risk/`Receipt v2` gate pipeline (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`) is wired. Formal Rattle/AnTT proof compilation requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on macOS `arm64`).
-
-![jeo-bot Web UI Self-Evolving tab in dark mode showing Skill HITL approval card, Ontology Drift & Snapshots, JEV Routing Trace & RTK, and disabled CUA Gate](./docs/assets/ui-self-evolving-dark.png)
-
-*Self-Evolving tab (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3=9850bps`, `rubric=9400bps`, `PASS`, owner-confirmation gate), ontology drift (`0.082`, `0` violations, `kg.db` `256 MiB` cap, ring-16 snapshots with Rollback), JEV advisory mode (`local_qev_gateway:closed(0)`, `48.8 KiB` RTK saved), and disabled-by-default CUA gate (`100%` receipt coverage on `1/1` evaluation).*
-
-![jeo-bot Web UI Self-Evolving tab in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
-
-*Self-Evolving tab (`1440×900`, light, KO): full bilingual localization across skill HITL (`승인`/`거절`/`보류`), ontology snapshots (`롤백`), JEV/RTK metrics, and CUA denial log (`비활성`).*
-
-See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**) and **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)** (Korean: **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**).
-
----
 
 ### Step 3 — OpenAI / Anthropic Compatible Proxy (`jeo-bot serve`)
 
@@ -323,7 +256,79 @@ jeo-bot router status
 jeo-bot policy verify
 ```
 
-### Command Cheatsheet
+---
+
+## Live Dashboard & Self-Evolving Walkthrough
+
+> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `evolve`, `tui`, `tasks`, `mcp call`, `--thinking`, and `--plain` are on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+
+### Local Web Dashboard (`jeo-bot ui`)
+
+Start the zero-build loopback dashboard embedded directly inside the `jeo-bot` binary (shares SQLite WAL `state.db` v5 with `jeo-bot tui` and `jeo-bot tasks`; isolated from `kg.db` v1):
+
+```bash
+# Default loopback bind (127.0.0.1:4789) with one-time CSPRNG token printed to stderr
+jeo-bot ui
+
+# Pin an existing bot and supply token via env var (or run offline with --dry-run)
+export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
+jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
+
+# Also available on the daemon/proxy (default http://127.0.0.1:7878/) without starting a background TaskExecutor
+jeo-bot serve --ui
+```
+
+Open `http://127.0.0.1:4789/` for standalone `jeo-bot ui` (or `http://127.0.0.1:7878/` for `jeo-bot serve --ui`), sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the top bar. Task updates, `NeedsConfirm` approvals (note: Web UI buttons label choices starting at `[0]`, whereas CLI `tasks confirm` uses 1-based numbering), and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
+
+![jeo-bot Web UI desktop overview in dark mode showing Tasks & Queue, NeedsConfirm approvals, Conversation Thread, and Task Detail](./docs/assets/ui-overview-dark.png)
+
+*Desktop Web Dashboard (`1440×900`, dark, EN): multi-bot `@secretary` / `@release-helper` queue (`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), active `NeedsConfirm` approval card (`[0]`-based labels; `[1]` is "Preview dry-run first"), `ThinkingLevel` & mode selectors, live SSE badge, and Task Detail event metadata.*
+
+<p align="center">
+  <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI mobile responsive Korean layout in dark mode" width="320" />
+</p>
+
+*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, Korean queue stats/filters, and touch-ready `승인 요청 (NeedsConfirm)` approval card.*
+
+### Self-Evolving Workflows (`jeo-bot evolve`)
+
+Inspect and govern JEV routing traces, RTK output compression savings, `kg.db` ontology drift & ring-16 snapshots, declarative skill HITL promotions/quarantines, and the opt-in CUA policy gate from either the CLI or the Web UI **Self-Evolving** tab:
+
+```bash
+# Integrated overview & CUA gate status
+jeo-bot evolve status --bot secretary
+jeo-bot evolve cua-status --bot secretary
+
+# Skill HITL promotion/retirement (explicit --confirm-owner required; verifies on-disk SHA-256)
+jeo-bot evolve skill list --bot secretary
+jeo-bot evolve skill approve secretary release-brief --confirm-owner
+jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
+jeo-bot evolve skill restore release-helper --batch <batch-id>
+
+# Ontology drift & atomic ring-16 rollback
+jeo-bot evolve kg ontology secretary
+jeo-bot evolve kg rollback secretary --version 1
+
+# Optional JEV System-1 status & shadow comparison report
+jeo-bot evolve jev status
+jeo-bot evolve jev shadow-report
+```
+
+> **Safety & honesty note**: Browser / CUA execution is **disabled by default** (`cua.enabled = false` in `~/.jeo-bot/jev.json`) and **no external OS GUI driver or OS GUI injection ships yet** — only the fail-closed policy/risk/`Receipt v2` gate pipeline (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`) is wired. Formal Rattle/AnTT proof compilation requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on macOS `arm64`).
+
+![jeo-bot Web UI Self-Evolving tab in dark mode showing Skill HITL approval card, Ontology Drift & Snapshots, JEV Routing Trace & RTK, and disabled CUA Gate](./docs/assets/ui-self-evolving-dark.png)
+
+*Self-Evolving tab (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3=9850bps`, `rubric=9400bps`, `PASS`, owner-confirmation gate), ontology drift (`0.082`, `kg.db` `256 MiB` cap, ring-16 snapshots with Rollback), JEV advisory mode (`local_qev_gateway:closed(0)`, `48.8 KiB` RTK saved), and disabled-by-default CUA gate (`100%` receipt coverage on `1/1` evaluation).*
+
+![jeo-bot Web UI Self-Evolving tab in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
+
+*Self-Evolving tab (`1440×900`, light, KO): full bilingual localization across skill HITL (`승인`/`거절`/`보류`), ontology snapshots (`롤백`), JEV/RTK metrics, and CUA denial log (`비활성`).*
+
+See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**) and **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)** (Korean: **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**).
+
+---
+
+## Command Cheatsheet
 
 Every command works with either `jeo-bot` or the short alias `jb`.
 

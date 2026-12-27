@@ -2,6 +2,8 @@
 
 `jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, Stage 1 v4 작업 테이블 전체 보존; `kg.db` v1과 분리)를 공유합니다.
 
+> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며(Cargo 소스 빌드 필요), 배포된 `v0.3.0` Bun/npm 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+
 ## 빠른 시작
 
 ```bash
@@ -15,7 +17,7 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot ui --dry-run
 jeo-bot ui --no-executor
 
-# 데몬/프록시에서 백그라운드 TaskExecutor 없이 동일한 대시보드 활성화
+# 데몬/프록시(기본 127.0.0.1:7878)에서 백그라운드 TaskExecutor 없이 동일한 대시보드 활성화
 jeo-bot serve --ui
 ```
 
@@ -28,7 +30,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 - 존재하지 않는 명시적 `--bot <slug>`는 소켓 바인드 및 `TaskExecutor` 기동 전에 깔끔하게 오류로 종료됩니다(Stage 1 N1 일치).
 - 기본 바인드는 `127.0.0.1:4789`입니다. 비-루프백 바인드는 `--allow-non-loopback`과 `--token-env <VAR>`를 통한 명시적 토큰(`32`자 이상)을 **모두** 지정하지 않으면 fail-closed로 거부됩니다.
 - 비-루프백 바인드는 TLS 리버스 프록시 뒤에서 사용하지 않으면 베어러 토큰과 `jeo_ui_session` 쿠키(`Secure` 미설정 HTTP)가 평문으로 전송되며, 정확한 리터럴 `Host`/`Origin` 일치를 fail-closed로 검증합니다.
-- `jeo-bot serve --ui`는 백그라운드 `TaskExecutor`를 띄우지 않고 `serve`에 동일한 내장 대시보드를 제공하며 동일한 토큰 검증 규칙(루프백 `16`자 / 비-루프백 `32`자 이상, 공백·제어문자 금지)을 적용합니다.
+- `jeo-bot serve --ui`는 백그라운드 `TaskExecutor`를 띄우지 않고 `serve`(기본 `http://127.0.0.1:7878/`, 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`)에 동일한 내장 대시보드를 제공하며 동일한 토큰 검증 규칙(루프백 `16`자 / 비-루프백 `32`자 이상, 공백·제어문자 금지)을 적용합니다.
 
 ## 스크린샷
 
@@ -74,7 +76,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `GET /api/ui/tasks` | `?bot=<slug>&state=<state>&limit=<n>` 필터를 지원하는 작업 목록 조회. |
 | `GET /api/ui/tasks/<id>` | 단일 작업 상세 및 관련 이벤트 이력 조회. |
 | `POST /api/ui/tasks` | 새 작업을 적재합니다(`MAX_TASK_QUEUE_DEPTH = 64`, dry-run 하한, N1 라우터 거부, 확인 위험 게이트 적용). |
-| `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다. |
+| `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다(`choice_index` 및 UI 버튼 라벨은 `[0]`부터 시작하며 CLI `tasks confirm` 및 TUI `/confirm`은 `1`부터 시작). |
 | `POST /api/ui/tasks/<id>/cancel` | 비종료 작업을 취소합니다. |
 | `POST /api/ui/bots/<slug>/config` | 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(N1 라우터 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
 | `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v5 스키마 미변경). `X-Jeo-Csrf-Token` 필수. |
