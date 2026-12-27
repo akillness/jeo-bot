@@ -295,6 +295,9 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         .collect::<Vec<_>>()
                         .join(",")
                 );
+                for w in &res.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(())
         }
@@ -360,6 +363,12 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
                             synced.added_routes.join(", ")
                         }
                     );
+                    for w in &synced.warnings {
+                        println!("  warning: {w}");
+                    }
+                }
+                for w in &res.warnings {
+                    println!("  warning: {w}");
                 }
             }
             if res.exit_code != 0 {
@@ -463,6 +472,9 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
                     res.status.logged_in,
                     res.updated_routes
                 );
+                for w in &res.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(())
         }
@@ -494,6 +506,9 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
                     res.removed_label,
                     res.profile_dir_deleted
                 );
+                for w in &res.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(())
         }
@@ -580,6 +595,9 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     if has_flag(args, "--json") {
         println!("{}", serde_json::to_string_pretty(&res).unwrap());
     } else if res.needs_confirm {
+        for w in &res.warnings {
+            eprintln!("warning: {w}");
+        }
         println!(
             "Confirmation required for {} ({}) in {}",
             res.plan.provider,
@@ -592,6 +610,9 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             println!("Re-run with --confirm-owner to execute, or --dry-run to preview.");
         }
     } else {
+        for w in &res.warnings {
+            eprintln!("warning: {w}");
+        }
         println!("{}", res.output);
     }
     Ok(())

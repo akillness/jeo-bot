@@ -41,6 +41,75 @@ pub fn mask_email_in_text(raw: &str) -> String {
     out
 }
 
+fn is_path_boundary_before(s: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    match s[..start].chars().next_back() {
+        Some(c) => {
+            c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | '[' | '{' | '=' | ',' | ';')
+        }
+        None => true,
+    }
+}
+
+fn scan_unix_path_end(s: &str, after_marker: usize, allow_spaces_in_first_segment: bool) -> usize {
+    let is_hard_delim = |c: char| matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';' | ':');
+    let mut idx = after_marker;
+    let mut seen_slash = false;
+    while idx < s.len() {
+        let ch = match s[idx..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if is_hard_delim(ch) || (ch.is_whitespace() && ch != ' ') {
+            break;
+        }
+        if ch == ' ' {
+            if !allow_spaces_in_first_segment || seen_slash {
+                break;
+            }
+            let next_start = idx + 1;
+            let next_ch = s[next_start..].chars().next();
+            if matches!(next_ch, None | Some('/')) || next_ch.is_some_and(char::is_whitespace) {
+                break;
+            }
+            let max_end = s.len().min(next_start + 64);
+            let mut look = next_start;
+            let mut found_slash = false;
+            while look < max_end {
+                let Some(lc) = s[look..].chars().next() else {
+                    break;
+                };
+                if is_hard_delim(lc) || (lc.is_whitespace() && lc != ' ') {
+                    break;
+                }
+                if s[look..].starts_with(" /") || s[look..].starts_with("://") {
+                    break;
+                }
+                if lc == '/' {
+                    found_slash = true;
+                    break;
+                }
+                look += lc.len_utf8();
+            }
+            if !found_slash {
+                break;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch == '/' {
+            seen_slash = true;
+        }
+        idx += ch.len_utf8();
+    }
+    while idx > after_marker && s[..idx].ends_with('.') {
+        idx -= 1;
+    }
+    idx
+}
+
 pub fn scrub_host_paths(raw: &str) -> String {
     let mut out = raw.to_string();
     for marker in ["/Users/", "/home/"] {
@@ -69,15 +138,11 @@ pub fn scrub_host_paths(raw: &str) -> String {
         while let Some(rel) = out[cursor..].find(marker) {
             let start = cursor + rel;
             let after_marker = start + marker.len();
-            let mut seg_end = out[after_marker..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
-                })
-                .map(|r| after_marker + r)
-                .unwrap_or(out.len());
-            while seg_end > after_marker && out[..seg_end].ends_with('.') {
-                seg_end -= 1;
+            if !is_path_boundary_before(&out, start) {
+                cursor = after_marker;
+                continue;
             }
+            let seg_end = scan_unix_path_end(&out, after_marker, marker == "/Volumes/");
             if seg_end > after_marker {
                 let slice = &out[start..seg_end];
                 let base = Path::new(slice)
@@ -657,6 +722,108 @@ pub struct CodingExecutionPlan {
     pub requires_confirmation: bool,
 }
 
+pub fn jeo_available_providers(status: &AgentAuthStatus) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in &status.models {
+        if m.available {
+            if let Some((prov, rest)) = m.id.trim().split_once('/') {
+                let p = prov.trim().to_ascii_lowercase();
+                if !p.is_empty() && !rest.trim().is_empty() && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(ref dm) = status.default_model {
+            if let Some((prov, rest)) = dm.trim().split_once('/') {
+                let p = prov.trim().to_ascii_lowercase();
+                if !p.is_empty() && !rest.trim().is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn best_available_model(status: &AgentAuthStatus) -> Option<String> {
+    status
+        .default_model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            status
+                .models
+                .iter()
+                .find(|m| m.available)
+                .map(|m| m.id.clone())
+        })
+}
+
+/// Replace `configured_model` ONLY when proven incompatible with `status`:
+/// - `configured_model` is empty/whitespace or `"default"`, OR
+/// - for `jeo`, it carries an explicit `<provider>/...` prefix whose provider is absent
+///   from the account's active/available providers.
+///
+/// For all non-`jeo` agents (`claude`, `codex`, `agy`, `gemini`, `opencode`, `pi`), any
+/// non-empty user-chosen model is preserved verbatim even if absent from the static catalog.
+/// Returns `Some((replacement, notice))` when a replacement is made.
+pub fn reconcile_model_for_status(
+    configured_model: &str,
+    status: &AgentAuthStatus,
+) -> Option<(String, String)> {
+    if !status.logged_in {
+        return None;
+    }
+    let trimmed = configured_model.trim();
+    let empty_or_default = trimmed.is_empty() || trimmed == "default";
+    let jeo_mismatch = if status.agent == CliAgentKind::Jeo {
+        trimmed.split_once('/').and_then(|(prov, rest)| {
+            let p = prov.trim().to_ascii_lowercase();
+            if p.is_empty() || rest.trim().is_empty() {
+                return None;
+            }
+            let active = jeo_available_providers(status);
+            if !active.is_empty() && !active.iter().any(|a| a == &p) {
+                Some((p, active))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if !empty_or_default && jeo_mismatch.is_none() {
+        return None;
+    }
+    let replacement = best_available_model(status)?;
+    if replacement == trimmed {
+        return None;
+    }
+    let notice = if let Some((old_prov, active)) = jeo_mismatch {
+        format!(
+            "replaced incompatible jeo model '{}' (provider '{}' unavailable; active: {}) with '{}'",
+            trimmed,
+            old_prov,
+            active.join(","),
+            replacement
+        )
+    } else {
+        format!(
+            "set {} route model from '{}' to '{}'",
+            status.agent.as_str(),
+            if trimmed.is_empty() {
+                "<empty>"
+            } else {
+                trimmed
+            },
+            replacement
+        )
+    };
+    Some((replacement, notice))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingRunResult {
     pub ok: bool,
@@ -675,6 +842,8 @@ pub struct CodingRunResult {
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -754,6 +923,18 @@ mod tests {
             "{ext_scrubbed}"
         );
         assert_eq!(ext_scrubbed, "mounted .../lib.rs and tool .../node.");
+        // R4-L4: path boundaries keep URLs and relative paths intact, and scrub spaces in /Volumes/<Name>/...
+        assert_eq!(
+            scrub_host_paths("https://ex.com/opt/docs/x.html"),
+            "https://ex.com/opt/docs/x.html"
+        );
+        assert_eq!(scrub_host_paths("src/opt/mod.rs"), "src/opt/mod.rs");
+        assert_eq!(scrub_host_paths("/opt/secret/file.rs"), ".../file.rs");
+        assert_eq!(scrub_host_paths("/Volumes/My Disk/secret/f.rs"), ".../f.rs");
+        assert_eq!(
+            scrub_host_paths("open /Volumes/Disk and /tmp/a"),
+            "open .../Disk and /tmp/a"
+        );
         let ws = redact_workspace_display("/private/tmp/jeo-bot-xyz/my-repo");
         assert!(!ws.starts_with('/'), "unexpected raw abs path: {ws}");
         assert!(ws.contains("my-repo"), "{ws}");

@@ -2581,20 +2581,24 @@ fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
 
 fn scrub_tmp_and_var_paths(raw: &str) -> String {
     let mut out = raw.to_string();
-    for marker in [
-        "/private/tmp/",
-        "/var/folders/",
-        "/tmp/",
-        "/Volumes/",
-        "/opt/",
-    ] {
+    for marker in ["/private/tmp/", "/var/folders/", "/tmp/"] {
         let mut cursor = 0usize;
         while let Some(rel) = out[cursor..].find(marker) {
             let start = cursor + rel;
             let after_marker = start + marker.len();
+            let boundary_ok = start == 0
+                || out[..start].chars().next_back().is_none_or(|c| {
+                    c.is_whitespace()
+                        || matches!(c, '\'' | '"' | '`' | '(' | '[' | '{' | '=' | ',' | ';')
+                });
+            if !boundary_ok {
+                cursor = after_marker;
+                continue;
+            }
             let mut seg_end = out[after_marker..]
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                    c.is_whitespace()
+                        || matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';' | ':')
                 })
                 .map(|r| after_marker + r)
                 .unwrap_or(out.len());
@@ -3085,6 +3089,7 @@ fn handle_ui_accounts_select(
                     "applies_to_direct_cli": true,
                     "updated_routes": sel.updated_routes,
                 },
+                "warnings": sel.warnings,
                 "agents": build_sanitized_agents_payload(home, &snap),
             });
             write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
@@ -3329,6 +3334,7 @@ fn handle_ui_agents_sync_router(
                         "total_routes": sync.total_routes,
                         "router_file": "router.json",
                     },
+                    "warnings": sync.warnings,
                     "agents": agents_payload,
                     "router": router_summary,
                 }),
@@ -10025,6 +10031,23 @@ exit 0
         assert!(
             !err_s.contains("/opt/custom") && err_s.contains(".../tool"),
             "{err_s}"
+        );
+        // R4-L4: URLs and relative paths stay intact while standalone /opt/ and spaced /Volumes/ scrub cleanly.
+        assert_eq!(
+            scrub_ui_text_with_workspaces("https://ex.com/opt/docs/x.html", &[]),
+            "https://ex.com/opt/docs/x.html"
+        );
+        assert_eq!(
+            scrub_ui_text_with_workspaces("src/opt/mod.rs", &[]),
+            "src/opt/mod.rs"
+        );
+        assert_eq!(
+            scrub_ui_text_with_workspaces("/opt/secret/file.rs", &[]),
+            ".../file.rs"
+        );
+        assert_eq!(
+            scrub_ui_text_with_workspaces("/Volumes/My Disk/secret/f.rs", &[]),
+            ".../f.rs"
         );
 
         task.result_text = None;

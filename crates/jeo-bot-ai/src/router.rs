@@ -834,6 +834,7 @@ impl SmartRouterProvider {
             cooldown_until: Option<String>,
             cooldown_dt: Option<DateTime<Utc>>,
             reason: String,
+            failover_rank: u8,
         }
 
         let mut evaluated = Vec::with_capacity(cfg.routes.len());
@@ -890,6 +891,7 @@ impl SmartRouterProvider {
                 cooldown_until: cooldown_until.clone(),
                 cooldown_dt,
                 reason,
+                failover_rank: 0,
             });
             // Multi-account Chat failover: when neither caller nor route pinned a specific
             // managed account, expose remaining logged-in managed accounts for this CLI agent
@@ -915,29 +917,62 @@ impl SmartRouterProvider {
                         }
                         if evaluated.iter().any(|e| {
                             e.entry.provider == route.provider
-                                && e.entry.model == route.model
                                 && e.entry.managed_account.as_deref() == Some(extra.id.as_str())
                         }) {
                             continue;
                         }
                         let mut alt = route.clone();
                         alt.managed_account = Some(extra.id.clone());
-                        let profile_ok = self
+                        let canon_alt_profile = self
                             .home
                             .account_profile_dir(kind, &extra.id)
                             .ok()
-                            .is_some_and(|p| {
+                            .and_then(|p| {
                                 validate_managed_profile_dir_containment(
                                     &self.home.accounts_dir(),
                                     &p,
                                 )
-                                .is_ok()
+                                .ok()
                             });
-                        if !profile_ok {
+                        let Some(canon_alt_profile) = canon_alt_profile else {
                             continue;
-                        }
+                        };
+                        let jeo_forced_test = {
+                            #[cfg(any(test, feature = "test-loopback"))]
+                            {
+                                self.test_agent_logins
+                                    .as_ref()
+                                    .is_some_and(|m| m.contains_key(&kind))
+                            }
+                            #[cfg(not(any(test, feature = "test-loopback")))]
+                            {
+                                false
+                            }
+                        };
                         let (alt_avail, alt_reason) = if dry_run {
                             (true, format!("managed account '{}' (failover)", extra.id))
+                        } else if kind == CliAgentKind::Jeo && !jeo_forced_test {
+                            let st = AgentLoginManager::new(self.agent_bins.clone())
+                                .probe_single_with_profile(
+                                    kind,
+                                    claude_config_dir,
+                                    Some(canon_alt_profile.as_path()),
+                                );
+                            if st.logged_in {
+                                if let Some((rep, _)) =
+                                    jeo_bot_types::reconcile_model_for_status(&alt.model, &st)
+                                {
+                                    alt.model = rep;
+                                }
+                                (true, format!("{} logged in", alt.provider))
+                            } else {
+                                (
+                                    false,
+                                    st.remediation.unwrap_or_else(|| {
+                                        format!("{} unavailable or not logged in", alt.provider)
+                                    }),
+                                )
+                            }
                         } else {
                             self.is_route_available_with_profile(
                                 &alt,
@@ -957,6 +992,7 @@ impl SmartRouterProvider {
                                 cooldown_until: None,
                                 cooldown_dt: None,
                                 reason: alt_reason,
+                                failover_rank: 1,
                             });
                         }
                     }
@@ -964,22 +1000,60 @@ impl SmartRouterProvider {
                     if active_id.is_some()
                         && !evaluated.iter().any(|e| {
                             e.entry.provider == route.provider
-                                && e.entry.model == route.model
                                 && e.entry.managed_account.as_deref() == Some("system")
                         })
                     {
                         let mut sys_alt = route.clone();
                         sys_alt.managed_account = Some("system".to_string());
                         if !dry_run {
-                            let (sys_ok, sys_reason) = self.is_route_available_with_profile(
-                                &sys_alt,
-                                &mut claude_cache,
-                                &mut ollama_cache,
-                                false,
-                                claude_config_dir,
-                                None,
-                                &accounts,
-                            );
+                            let jeo_forced_test = {
+                                #[cfg(any(test, feature = "test-loopback"))]
+                                {
+                                    self.test_agent_logins
+                                        .as_ref()
+                                        .is_some_and(|m| m.contains_key(&kind))
+                                }
+                                #[cfg(not(any(test, feature = "test-loopback")))]
+                                {
+                                    false
+                                }
+                            };
+                            let (sys_ok, sys_reason) =
+                                if kind == CliAgentKind::Jeo && !jeo_forced_test {
+                                    let st = AgentLoginManager::new(self.agent_bins.clone())
+                                        .probe_single_with_profile(kind, claude_config_dir, None);
+                                    if st.logged_in {
+                                        if let Some((rep, _)) =
+                                            jeo_bot_types::reconcile_model_for_status(
+                                                &sys_alt.model,
+                                                &st,
+                                            )
+                                        {
+                                            sys_alt.model = rep;
+                                        }
+                                        (true, format!("{} logged in", sys_alt.provider))
+                                    } else {
+                                        (
+                                            false,
+                                            st.remediation.unwrap_or_else(|| {
+                                                format!(
+                                                    "{} unavailable or not logged in",
+                                                    sys_alt.provider
+                                                )
+                                            }),
+                                        )
+                                    }
+                                } else {
+                                    self.is_route_available_with_profile(
+                                        &sys_alt,
+                                        &mut claude_cache,
+                                        &mut ollama_cache,
+                                        false,
+                                        claude_config_dir,
+                                        None,
+                                        &accounts,
+                                    )
+                                };
                             if sys_ok {
                                 evaluated.push(EvaluatedRoute {
                                     entry: sys_alt,
@@ -988,6 +1062,7 @@ impl SmartRouterProvider {
                                     cooldown_until: None,
                                     cooldown_dt: None,
                                     reason: sys_reason,
+                                    failover_rank: 2,
                                 });
                             }
                         }
@@ -1003,7 +1078,24 @@ impl SmartRouterProvider {
             let b_prof = profile_match_rank(&b.entry, profile);
             let key_a = ranking_key(&a.entry, effective_strategy, profile, task_kind, a_prof);
             let key_b = ranking_key(&b.entry, effective_strategy, profile, task_kind, b_prof);
-            key_a.cmp(&key_b)
+            (
+                key_a.0,
+                key_a.1,
+                key_a.2,
+                key_a.3,
+                &key_a.4,
+                a.failover_rank,
+                &key_a.5,
+            )
+                .cmp(&(
+                    key_b.0,
+                    key_b.1,
+                    key_b.2,
+                    key_b.3,
+                    &key_b.4,
+                    b.failover_rank,
+                    &key_b.5,
+                ))
         });
 
         let healthy_available: Vec<&EvaluatedRoute> = evaluated

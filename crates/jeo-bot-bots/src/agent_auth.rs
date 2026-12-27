@@ -14,9 +14,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{now_ms, random_hex};
 use jeo_bot_types::{
-    mask_email_in_text, redact_workspace_display, sanitize_agent_text, AgentAuthStatus,
-    AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult, ExecutionMode,
-    JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
+    mask_email_in_text, reconcile_model_for_status, redact_workspace_display, sanitize_agent_text,
+    AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult,
+    ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
     ManagedAccountSummary, OrcaAccountSummary, RouterConfig, RouterProfile, RoutingStrategy,
     ThinkingLevel,
 };
@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
+
+type CodingCandidate = (CliAgentKind, Option<String>);
 
 const DEFAULT_CODING_TIMEOUT_SECS: u64 = 180;
 
@@ -111,6 +113,8 @@ pub struct SyncRouterResult {
     pub skipped_logged_out: Vec<CliAgentKind>,
     pub total_routes: usize,
     pub router_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +152,8 @@ pub struct AccountAddResult {
     pub status: AgentAuthStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_router: Option<SyncRouterResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +193,8 @@ pub struct AccountSelectResult {
     pub applies_to_direct_cli: bool,
     pub status: AgentAuthStatus,
     pub updated_routes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +203,8 @@ pub struct AccountRemoveResult {
     pub removed_id: String,
     pub removed_label: String,
     pub profile_dir_deleted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn slugify_account_id(label: &str) -> String {
@@ -317,43 +327,13 @@ fn is_retryable_coding_error(err: &AiError) -> bool {
     )
 }
 
-fn is_model_available_in_status(model: &str, status: &AgentAuthStatus) -> bool {
-    let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed == "default" {
-        return false;
-    }
-    status.default_model.as_deref() == Some(trimmed)
-        || status.models.iter().any(|m| m.available && m.id == trimmed)
-}
-
-fn best_available_model(status: &AgentAuthStatus) -> Option<String> {
-    status
-        .default_model
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| {
-            status
-                .models
-                .iter()
-                .find(|m| m.available)
-                .map(|m| m.id.clone())
-        })
-}
-
 fn reconcile_route_model_for_status(
     existing: &mut jeo_bot_types::ProviderRouteEntry,
     status: &AgentAuthStatus,
-) -> bool {
-    if !status.logged_in || is_model_available_in_status(&existing.model, status) {
-        return false;
-    }
-    if let Some(replacement) = best_available_model(status) {
-        if existing.model != replacement {
-            existing.model = replacement;
-            return true;
-        }
-    }
-    false
+) -> Option<String> {
+    let (replacement, notice) = reconcile_model_for_status(&existing.model, status)?;
+    existing.model = replacement;
+    Some(notice)
 }
 
 /// Convert an Orca account selector (`system`, non-email ID, `orca-idx:N`, or email)
@@ -593,6 +573,7 @@ impl BotOrchestrator {
         status.active_managed_account = Some(active_id);
         AgentLoginManager::invalidate_cache();
 
+        let mut warnings = Vec::new();
         if activate {
             let prov_name = params.agent.provider_name();
             if let Ok(Some(mut cfg)) = self.home.load_router_config() {
@@ -601,8 +582,9 @@ impl BotOrchestrator {
                     if existing.managed_account.take().is_some() {
                         changed = true;
                     }
-                    if reconcile_route_model_for_status(existing, &status) {
+                    if let Some(notice) = reconcile_route_model_for_status(existing, &status) {
                         changed = true;
+                        warnings.push(notice);
                     }
                     if changed {
                         validate_router_config(&cfg)
@@ -654,6 +636,7 @@ impl BotOrchestrator {
             exit_code,
             status: status.sanitized(),
             synced_router,
+            warnings,
         })
     }
 
@@ -771,6 +754,7 @@ impl BotOrchestrator {
         AgentLoginManager::invalidate_cache();
 
         let mut updated_routes = 0usize;
+        let mut warnings = Vec::new();
         let prov_name = params.agent.provider_name();
         if let Ok(Some(mut cfg)) = self.home.load_router_config() {
             let clean_model = params
@@ -788,8 +772,9 @@ impl BotOrchestrator {
                         existing.model = m.clone();
                     }
                     changed = true;
-                } else if reconcile_route_model_for_status(existing, &status) {
+                } else if let Some(notice) = reconcile_route_model_for_status(existing, &status) {
                     changed = true;
+                    warnings.push(notice);
                 }
                 if let Some(role) = params.role {
                     let eff_role = if role == AuthSelectRole::Both && !status.supports_chat {
@@ -843,6 +828,7 @@ impl BotOrchestrator {
             applies_to_direct_cli: true,
             status: status.sanitized(),
             updated_routes,
+            warnings,
         })
     }
 
@@ -857,7 +843,7 @@ impl BotOrchestrator {
 
     pub fn account_remove_with_bins(
         &self,
-        _bins: &AgentBinaryOverrides,
+        bins: &AgentBinaryOverrides,
         agent: CliAgentKind,
         selector: &str,
         confirm_owner: bool,
@@ -890,21 +876,51 @@ impl BotOrchestrator {
         let profile_dir_deleted = self.home.remove_account_profile_dir(agent, &removed.id)?;
         self.home.save_accounts_file(&accounts)?;
         // M1: Clear matching managed_account pins from both router.json routes and bot.json bots.
+        // R4-L1: Reconcile incompatible jeo route models against the newly active account / system login.
+        let mut warnings = Vec::new();
         let matches_removed = |pin: &str| {
             let trimmed = pin.trim();
             trimmed == removed.id || trimmed.eq_ignore_ascii_case(&removed.label)
         };
         if let Ok(Some(mut cfg)) = self.home.load_router_config() {
             let mut router_dirty = false;
+            let mut has_agent_route = false;
             for r in &mut cfg.routes {
                 let route_agent = r
                     .agent
                     .or_else(|| CliAgentKind::from_provider_name(&r.provider));
-                if route_agent == Some(agent)
-                    && r.managed_account.as_deref().is_some_and(matches_removed)
-                {
-                    r.managed_account = None;
-                    router_dirty = true;
+                if route_agent == Some(agent) {
+                    has_agent_route = true;
+                    if r.managed_account.as_deref().is_some_and(matches_removed) {
+                        r.managed_account = None;
+                        router_dirty = true;
+                    }
+                }
+            }
+            if has_agent_route {
+                let next_profile = accounts
+                    .accounts
+                    .iter()
+                    .find(|a| a.agent == agent && a.active)
+                    .and_then(|a| self.home.account_profile_dir(agent, &a.id).ok())
+                    .and_then(|p| {
+                        validate_managed_profile_dir_containment(&self.home.accounts_dir(), &p).ok()
+                    });
+                let next_status = AgentLoginManager::new(bins.clone()).probe_single_with_profile(
+                    agent,
+                    None,
+                    next_profile.as_deref(),
+                );
+                for r in &mut cfg.routes {
+                    let route_agent = r
+                        .agent
+                        .or_else(|| CliAgentKind::from_provider_name(&r.provider));
+                    if route_agent == Some(agent) {
+                        if let Some(notice) = reconcile_route_model_for_status(r, &next_status) {
+                            router_dirty = true;
+                            warnings.push(notice);
+                        }
+                    }
                 }
             }
             if router_dirty {
@@ -947,6 +963,7 @@ impl BotOrchestrator {
             removed_id: removed.id,
             removed_label: removed.label,
             profile_dir_deleted,
+            warnings,
         })
     }
 
@@ -1196,7 +1213,7 @@ impl BotOrchestrator {
                         ),
                         updated_routes: sel.updated_routes,
                         router_path: self.home.router_config_path().to_string_lossy().to_string(),
-                        warnings: Vec::new(),
+                        warnings: sel.warnings,
                     });
                 }
             }
@@ -1430,6 +1447,7 @@ impl BotOrchestrator {
 
         let mut added_routes = Vec::new();
         let mut skipped_logged_out = Vec::new();
+        let mut warnings = Vec::new();
         let mut kept_existing_routes = 0usize;
         let mut seen_providers = BTreeSet::new();
 
@@ -1468,9 +1486,9 @@ impl BotOrchestrator {
                         existing.managed_account = None;
                     }
                 }
-                if !reconcile_route_model_for_status(existing, st)
-                    && (existing.model.trim().is_empty() || existing.model == "default")
-                {
+                if let Some(notice) = reconcile_route_model_for_status(existing, st) {
+                    warnings.push(notice);
+                } else if existing.model.trim().is_empty() || existing.model == "default" {
                     existing.model = model.clone();
                 }
                 kept_existing_routes += 1;
@@ -1498,6 +1516,7 @@ impl BotOrchestrator {
             skipped_logged_out,
             total_routes: cfg.routes.len(),
             router_path: self.home.router_config_path().to_string_lossy().to_string(),
+            warnings,
         })
     }
 
@@ -1584,7 +1603,7 @@ impl BotOrchestrator {
         let explicit_agent = opts.agent.or_else(|| bot.as_ref().and_then(|b| b.agent));
         let bot_managed_pin = bot.as_ref().and_then(|b| b.managed_account.as_deref());
         let mgr = AgentLoginManager::new(bins.clone());
-        let candidates = self.resolve_coding_agent_candidates(
+        let (candidates, warnings) = self.resolve_coding_agent_candidates(
             &mgr,
             explicit_agent,
             clean_model.as_deref(),
@@ -1659,6 +1678,7 @@ impl BotOrchestrator {
                 receipt_sha256: Some(receipt_sha256),
                 latency_ms: 0,
                 error: None,
+                warnings,
             });
         }
 
@@ -1716,6 +1736,7 @@ impl BotOrchestrator {
                 receipt_sha256: Some(receipt_sha256),
                 latency_ms: 0,
                 error: Some(reason),
+                warnings,
             });
         }
 
@@ -1805,6 +1826,7 @@ impl BotOrchestrator {
                         receipt_sha256: Some(final_receipt),
                         latency_ms,
                         error: None,
+                        warnings,
                     });
                 }
                 Err(err) => {
@@ -1856,7 +1878,7 @@ impl BotOrchestrator {
         profile: RouterProfile,
         prompt: &str,
         claude_config_dir: Option<&str>,
-    ) -> Result<Vec<(CliAgentKind, Option<String>)>, BotsError> {
+    ) -> Result<(Vec<CodingCandidate>, Vec<String>), BotsError> {
         if let Some(agent) = explicit_agent {
             let (_, prof_dir) = self.resolve_managed_account_profile(
                 agent,
@@ -1878,7 +1900,7 @@ impl BotOrchestrator {
                 .map(str::to_string)
                 .or(st.default_model)
                 .or_else(|| default_route_for_provider(agent.provider_name()).map(|r| r.model));
-            return Ok(vec![(agent, model)]);
+            return Ok((vec![(agent, model)], Vec::new()));
         }
 
         let accounts = self.home.load_accounts_file()?;
@@ -1896,6 +1918,7 @@ impl BotOrchestrator {
         }
 
         let mut ordered = Vec::new();
+        let mut warnings = Vec::new();
         let mut seen = BTreeSet::new();
         let mut excluded_from_coding = BTreeSet::new();
         let loaded_cfg = self.home.load_router_config().ok().flatten();
@@ -1930,7 +1953,7 @@ impl BotOrchestrator {
                     }
                 }
                 if !ordered.is_empty() {
-                    return Ok(ordered);
+                    return Ok((ordered, warnings));
                 }
                 let hints = matched
                     .iter()
@@ -1971,12 +1994,13 @@ impl BotOrchestrator {
                             mgr.probe_single_with_profile(kind, claude_config_dir, prof.as_deref());
                         if st.logged_in && st.supports_coding && seen.insert(kind) {
                             let m = explicit_model.map(str::to_string).or_else(|| {
-                                if is_model_available_in_status(&route.model, &st) {
-                                    Some(route.model.clone())
+                                if let Some((replacement, notice)) =
+                                    reconcile_model_for_status(&route.model, &st)
+                                {
+                                    warnings.push(notice);
+                                    Some(replacement)
                                 } else {
-                                    best_available_model(&st).or_else(|| {
-                                        Some(route.model.clone()).filter(|s| !s.is_empty())
-                                    })
+                                    Some(route.model.clone()).filter(|s| !s.trim().is_empty())
                                 }
                             });
                             ordered.push((kind, m));
@@ -2007,7 +2031,7 @@ impl BotOrchestrator {
                     .to_string(),
             ));
         }
-        Ok(ordered)
+        Ok((ordered, warnings))
     }
 
     fn record_coding_audit(
@@ -2046,6 +2070,48 @@ mod tests {
     use jeo_bot_types::AccessMode;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static AGENT_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    const AGENT_ENV_VARS: &[&str] = &[
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "JEO_CONFIG_DIR",
+        "GEMINI_CLI_HOME",
+        "PI_CODING_AGENT_DIR",
+    ];
+
+    struct AgentEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl Drop for AgentEnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    fn clear_agent_env_vars() -> AgentEnvGuard {
+        let lock = AGENT_ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = AGENT_ENV_VARS
+            .iter()
+            .map(|&k| {
+                let prev = std::env::var_os(k);
+                std::env::remove_var(k);
+                (k, prev)
+            })
+            .collect();
+        AgentEnvGuard { _lock: lock, saved }
+    }
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
@@ -2069,6 +2135,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sync_router_select_and_coding_gates_work_end_to_end() {
+        let _env_guard = clear_agent_env_vars();
         let (base, ws, orch) = temp_setup("e2e");
         // Seed existing HTTP route to confirm sync-router is non-destructive.
         orch.router_init(RoutingStrategy::TaskAuto, &["openai".to_string()], true)
@@ -2593,6 +2660,7 @@ fi"#,
     #[cfg(unix)]
     #[test]
     fn la_coding_exit2_partial_edit_does_not_failover_and_ld_masks_bot_orca_account() {
+        let _env_guard = clear_agent_env_vars();
         let (base, bins_dir, orch) = temp_setup("la-ld");
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -2719,6 +2787,7 @@ fi"#,
 
     #[test]
     fn phase3_managed_accounts_isolate_env_across_probe_chat_coding_and_failover() {
+        let _env_guard = clear_agent_env_vars();
         let (base, ws, orch) = temp_setup("phase3-managed");
         let bin_dir = base.join("bins");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -3105,6 +3174,7 @@ mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt";
     #[cfg(unix)]
     #[test]
     fn phase3_direct_cli_chat_probes_managed_profile_when_system_signed_out() {
+        let _env_guard = clear_agent_env_vars();
         let (base, ws, orch) = temp_setup("phase3-probe-managed");
         let bin_dir = base.join("bins");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -3210,6 +3280,7 @@ exit 0"#,
     #[cfg(unix)]
     #[test]
     fn pass5_m1_m2_m5_l1_l3_l4_l5_l9_lifecycle_failover_and_containment() {
+        let _env_guard = clear_agent_env_vars();
         // --- M1 + M2: unpinned account select, jeo provider switch, router failover, rm clears pins ---
         {
             let (base, ws, orch) = temp_setup("pass5-m1-m2");
@@ -3899,5 +3970,440 @@ exit 0"#,
             assert!(codex_reply.text.contains("CODEX_OK"));
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pass6_r4_m1_custom_model_preserved_and_l1_l2_jeo_rm_and_failover() {
+        let _env_guard = clear_agent_env_vars();
+        let (base, ws, orch) = temp_setup("pass6-r4");
+        let bin_dir = base.join("bins");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let no_cli = bin_dir.join("no-cli").to_string_lossy().to_string();
+
+        let mock_claude = write_exec(
+            &bin_dir,
+            "claude",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; echo "${CLAUDE_CONFIG_DIR##*/}" > "$CLAUDE_CONFIG_DIR/acct.txt"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":true,"authMethod":"oauth"}'; exit 0; fi
+if [ "$1" = "--help" ]; then echo "--effort"; exit 0; fi
+MODEL="none"
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--model" ]; then MODEL="$a"; fi
+  case "$a" in --model=*) MODEL="${a#--model=}" ;; esac
+  PREV="$a"
+done
+ID="SYSTEM"
+[ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ] && ID=$(cat "$CLAUDE_CONFIG_DIR/acct.txt")
+echo "{\"result\":\"CLAUDE_OK:${ID}:${MODEL}\",\"modelUsage\":{\"${MODEL}\":{}}}"
+exit 0"#,
+        );
+        let mock_jeo = write_exec(
+            &bin_dir,
+            "jeo",
+            r#"if [ "$1" = "--version" ]; then echo "0.9.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  mkdir -p "$JEO_CONFIG_DIR"
+  PROV="${3:-anthropic}"
+  echo "$PROV" > "$JEO_CONFIG_DIR/prov.txt"
+  echo "${JEO_CONFIG_DIR##*/}" > "$JEO_CONFIG_DIR/acct.txt"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  PROV="anthropic"
+  [ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/prov.txt" ] && PROV=$(cat "$JEO_CONFIG_DIR/prov.txt")
+  echo "{\"version\":\"0.9.0\",\"defaultModel\":\"${PROV}/m-${PROV}\",\"providers\":[{\"name\":\"${PROV}\",\"ready\":true,\"authKind\":\"oauth\",\"loggedIn\":true}]}"
+  exit 0
+fi
+PROV="anthropic"
+[ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/prov.txt" ] && PROV=$(cat "$JEO_CONFIG_DIR/prov.txt")
+ID="SYSTEM"
+[ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/acct.txt" ] && ID=$(cat "$JEO_CONFIG_DIR/acct.txt")
+if [ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/limit.flag" ]; then echo "429 rate limit exceeded" >&2; exit 1; fi
+MODEL=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "-m" ] || [ "$PREV" = "--model" ]; then MODEL="$a"; fi
+  case "$a" in --model=*) MODEL="${a#--model=}" ;; esac
+  PREV="$a"
+done
+case "$MODEL" in
+  "${PROV}/"*) echo "{\"result\":\"JEO_OK:${ID}:${PROV}:${MODEL}\"}" ; exit 0 ;;
+  *) echo "provider mismatch: requested $MODEL on $PROV account" >&2 ; exit 1 ;;
+esac"#,
+        );
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, no_cli.clone())
+            .with_bin(CliAgentKind::Claude, mock_claude)
+            .with_bin(CliAgentKind::Codex, no_cli.clone())
+            .with_bin(CliAgentKind::Gemini, no_cli.clone())
+            .with_bin(CliAgentKind::OpenCode, no_cli.clone())
+            .with_bin(CliAgentKind::Pi, no_cli)
+            .with_bin(CliAgentKind::Jeo, mock_jeo)
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
+
+        // --- R4-M1 (non-jeo): custom model claude-opus-5-6 is preserved across select, chat, coding, sync, and account switches ---
+        let sel = orch
+            .auth_select(AuthSelectParams {
+                agent: CliAgentKind::Claude,
+                model: Some("claude-opus-5-6".into()),
+                role: AuthSelectRole::Both,
+                account: None,
+                claude_config_dir: None,
+            })
+            .unwrap();
+        assert_eq!(sel.selected_model.as_deref(), Some("claude-opus-5-6"));
+
+        orch.create_bot(CreateBotParams {
+            name: "R4Bot".into(),
+            slug: Some("r4bot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("router".into()),
+            agent: None,
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let chat_custom = orch
+            .ask("r4bot", "hello", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            chat_custom
+                .text
+                .contains("CLAUDE_OK:SYSTEM:claude-opus-5-6"),
+            "{}",
+            chat_custom.text
+        );
+
+        let code_custom = orch
+            .run_coding_agent_task(
+                "edit file",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: None,
+                    managed_account: None,
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(code_custom.plan.model, "claude-opus-5-6");
+        assert!(code_custom.output.contains("claude-opus-5-6"));
+        assert!(
+            code_custom.warnings.is_empty(),
+            "{:?}",
+            code_custom.warnings
+        );
+
+        let synced = orch.auth_sync_router(None).unwrap();
+        assert!(synced.warnings.is_empty(), "{:?}", synced.warnings);
+        let cfg_after_sync = orch.home.load_router_config().unwrap().unwrap();
+        assert_eq!(
+            cfg_after_sync
+                .routes
+                .iter()
+                .find(|r| r.provider == "claude-cli")
+                .unwrap()
+                .model,
+            "claude-opus-5-6"
+        );
+
+        let c_one = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Claude,
+                label: Some("c-one".into()),
+                jeo_provider: None,
+                device_auth: false,
+                select: true,
+                sync_router: true,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert!(c_one.warnings.is_empty(), "{:?}", c_one.warnings);
+        let _c_two = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Claude,
+                label: Some("c-two".into()),
+                jeo_provider: None,
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        let sw_two = orch
+            .account_select(AccountSelectParams {
+                agent: CliAgentKind::Claude,
+                account: "c-two".into(),
+                model: None,
+                role: None,
+                claude_config_dir: None,
+            })
+            .unwrap();
+        assert!(sw_two.warnings.is_empty(), "{:?}", sw_two.warnings);
+        let cfg_after_sw = orch.home.load_router_config().unwrap().unwrap();
+        assert_eq!(
+            cfg_after_sw
+                .routes
+                .iter()
+                .find(|r| r.provider == "claude-cli")
+                .unwrap()
+                .model,
+            "claude-opus-5-6"
+        );
+
+        // --- R4-M1 (jeo): matching custom provider model preserved; incompatible provider replaced with notice ---
+        let j_ant = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("jeo-ant".into()),
+                jeo_provider: Some("anthropic".into()),
+                device_auth: false,
+                select: true,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        let j_oai = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("jeo-oai".into()),
+                jeo_provider: Some("openai".into()),
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        let mut cfg = orch.home.load_router_config().unwrap().unwrap();
+        for r in &mut cfg.routes {
+            if r.provider == "claude-cli" {
+                r.enabled = false;
+            }
+            if r.provider == "jeo-cli" {
+                r.enabled = true;
+                r.model = "anthropic/claude-custom-5".into();
+            }
+        }
+        orch.home.save_router_config(&cfg).unwrap();
+
+        let sync_jeo = orch.auth_sync_router(None).unwrap();
+        assert!(sync_jeo.warnings.is_empty(), "{:?}", sync_jeo.warnings);
+        let cfg_jeo_custom = orch.home.load_router_config().unwrap().unwrap();
+        assert_eq!(
+            cfg_jeo_custom
+                .routes
+                .iter()
+                .find(|r| r.provider == "jeo-cli")
+                .unwrap()
+                .model,
+            "anthropic/claude-custom-5"
+        );
+        let jeo_code_custom = orch
+            .run_coding_agent_task(
+                "edit",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: None,
+                    managed_account: None,
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(jeo_code_custom.plan.model, "anthropic/claude-custom-5");
+        assert!(
+            jeo_code_custom.warnings.is_empty(),
+            "{:?}",
+            jeo_code_custom.warnings
+        );
+
+        // Switching jeo-ant -> jeo-oai replaces incompatible anthropic/... with openai/m-openai and emits a notice.
+        let sw_oai = orch
+            .account_select(AccountSelectParams {
+                agent: CliAgentKind::Jeo,
+                account: "jeo-oai".into(),
+                model: None,
+                role: None,
+                claude_config_dir: None,
+            })
+            .unwrap();
+        assert!(
+            !sw_oai.warnings.is_empty()
+                && sw_oai.warnings[0].contains("anthropic/claude-custom-5")
+                && sw_oai.warnings[0].contains("openai/m-openai"),
+            "expected incompatibility notice, got {:?}",
+            sw_oai.warnings
+        );
+
+        // Coding with a deliberately stale anthropic/... route while jeo-oai is active reconciles with notice.
+        let mut stale_cfg = orch.home.load_router_config().unwrap().unwrap();
+        for r in &mut stale_cfg.routes {
+            if r.provider == "jeo-cli" {
+                r.model = "anthropic/claude-custom-5".into();
+            }
+        }
+        orch.home.save_router_config(&stale_cfg).unwrap();
+        let jeo_code_repaired = orch
+            .run_coding_agent_task(
+                "edit",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: None,
+                    managed_account: None,
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(jeo_code_repaired.plan.model, "openai/m-openai");
+        assert!(
+            !jeo_code_repaired.warnings.is_empty()
+                && jeo_code_repaired.warnings[0].contains("openai/m-openai"),
+            "expected coding repair notice, got {:?}",
+            jeo_code_repaired.warnings
+        );
+
+        // --- R4-L2: Router chat 429 failover across jeo accounts reconciles model for each account ---
+        // Direction 1: jeo-oai active -> 429 -> jeo-ant (anthropic/m-anthropic)
+        let mut fo_cfg = orch.home.load_router_config().unwrap().unwrap();
+        for r in &mut fo_cfg.routes {
+            if r.provider == "jeo-cli" {
+                r.model = "openai/m-openai".into();
+            }
+        }
+        orch.home.save_router_config(&fo_cfg).unwrap();
+        let prof_oai = orch
+            .home
+            .account_profile_dir(CliAgentKind::Jeo, &j_oai.account.id)
+            .unwrap();
+        let prof_ant = orch
+            .home
+            .account_profile_dir(CliAgentKind::Jeo, &j_ant.account.id)
+            .unwrap();
+        fs::write(prof_oai.join("limit.flag"), "1").unwrap();
+        let fo_oai_to_ant = orch
+            .ask("r4bot", "hello", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            fo_oai_to_ant.text.contains("JEO_OK:")
+                && fo_oai_to_ant
+                    .text
+                    .contains(":anthropic:anthropic/m-anthropic"),
+            "expected failover to anthropic/m-anthropic, got {}",
+            fo_oai_to_ant.text
+        );
+        let _ = fs::remove_file(prof_oai.join("limit.flag"));
+
+        // Direction 2: jeo-ant active -> 429 -> jeo-oai (openai/m-openai)
+        orch.account_select(AccountSelectParams {
+            agent: CliAgentKind::Jeo,
+            account: "jeo-ant".into(),
+            model: None,
+            role: None,
+            claude_config_dir: None,
+        })
+        .unwrap();
+        if let Ok(db) = orch.home.open_db() {
+            let _ = db.reset_router_health(None);
+        }
+        fs::write(prof_ant.join("limit.flag"), "1").unwrap();
+        let fo_ant_to_oai = orch
+            .ask("r4bot", "hello", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            fo_ant_to_oai.text.contains(&format!(
+                "JEO_OK:{}:openai:openai/m-openai",
+                j_oai.account.id
+            )),
+            "expected failover to jeo-oai openai/m-openai, got {}",
+            fo_ant_to_oai.text
+        );
+        let _ = fs::remove_file(prof_ant.join("limit.flag"));
+
+        // --- R4-L1: Removing active jeo/openai while system is anthropic repairs route model immediately ---
+        orch.account_select(AccountSelectParams {
+            agent: CliAgentKind::Jeo,
+            account: "jeo-oai".into(),
+            model: None,
+            role: None,
+            claude_config_dir: None,
+        })
+        .unwrap();
+        if let Ok(db) = orch.home.open_db() {
+            let _ = db.reset_router_health(None);
+        }
+        let rm_oai = orch
+            .account_remove(CliAgentKind::Jeo, "jeo-oai", true)
+            .unwrap();
+        assert!(
+            !rm_oai.warnings.is_empty()
+                && rm_oai.warnings[0].contains("openai/m-openai")
+                && rm_oai.warnings[0].contains("anthropic/m-anthropic"),
+            "expected route repair warning on account rm, got {:?}",
+            rm_oai.warnings
+        );
+        let cfg_post_rm = orch.home.load_router_config().unwrap().unwrap();
+        assert_eq!(
+            cfg_post_rm
+                .routes
+                .iter()
+                .find(|r| r.provider == "jeo-cli")
+                .unwrap()
+                .model,
+            "anthropic/m-anthropic"
+        );
+        let post_rm_chat = orch
+            .ask("r4bot", "hello", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            post_rm_chat
+                .text
+                .contains("JEO_OK:SYSTEM:anthropic:anthropic/m-anthropic"),
+            "expected system anthropic reply after rm, got {}",
+            post_rm_chat.text
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
