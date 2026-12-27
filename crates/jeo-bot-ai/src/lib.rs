@@ -531,7 +531,7 @@ fn sweep_stale_prompt_files(dir: &Path, max_age: Duration) {
     }
 }
 
-fn build_claude_args(
+pub(crate) fn build_claude_args(
     use_safe_mode: bool,
     use_setting_sources: bool,
     use_prompt_file: bool,
@@ -1772,8 +1772,37 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
         "unknown option",
         "unrecognized option",
         "invalid option",
-        "usage:",
         "took \"",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Strict retryability check for write-capable coding agents (L-a).
+///
+/// Never retries on generic exit code 2 or broad `"usage:"` substrings (such as
+/// `"Token usage: ..."`), because a coding agent may already have edited files.
+/// Only retries on pre-execution unavailability or unambiguous CLI flag-parse failures.
+pub fn is_pre_exec_coding_retryable_raw(raw: &str) -> bool {
+    let lower = raw
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_ascii_lowercase();
+    [
+        "failed to spawn",
+        "not installed",
+        "command not found",
+        "not logged in",
+        "not authenticated",
+        "authentication required",
+        "login required",
+        "unauthorized",
+        "please login",
+        "please log in",
+        "took \"",
+        "unexpected argument",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1930,17 +1959,70 @@ pub(crate) struct CliOutput {
     pub(crate) stderr_truncated: bool,
 }
 
+#[cfg(unix)]
+fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::ChildStdin>)> {
+    use std::os::unix::process::CommandExt;
+    if child_pgid == 0 {
+        return None;
+    }
+    let mut cmd = Command::new("/bin/sh");
+    // Own process group so terminal SIGINT on jeo-bot's foreground group does not kill
+    // the watchdog before it sees pipe EOF and terminates -<child_pgid>.
+    cmd.process_group(0)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-c",
+            "IFS= read -r line; [ \"$line\" = \"ok\" ] && exit 0; /bin/kill -s TERM -\"$1\" 2>/dev/null || true; sleep 0.2; /bin/kill -s KILL -\"$1\" 2>/dev/null || true",
+            "_",
+            &child_pgid.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut wd = cmd.spawn().ok()?;
+    let wd_stdin = wd.stdin.take();
+    Some((wd, wd_stdin))
+}
+
 struct ChildGuard {
     child: Option<Child>,
+    #[cfg(unix)]
+    watchdog: Option<(Child, Option<std::process::ChildStdin>)>,
 }
 
 impl ChildGuard {
     fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        #[cfg(unix)]
+        let watchdog = spawn_pgid_watchdog(child.id());
+        Self {
+            child: Some(child),
+            #[cfg(unix)]
+            watchdog,
+        }
     }
 
     fn as_mut(&mut self) -> Option<&mut Child> {
         self.child.as_mut()
+    }
+
+    fn disarm_watchdog(&mut self) {
+        #[cfg(unix)]
+        if let Some((mut wd, wd_stdin)) = self.watchdog.take() {
+            if let Some(mut stdin) = wd_stdin {
+                let _ = stdin.write_all(b"ok\n");
+                let _ = stdin.flush();
+                drop(stdin);
+            }
+            for _ in 0..50 {
+                if let Ok(Some(_)) = wd.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = wd.kill();
+            let _ = wd.wait();
+        }
     }
 
     fn kill_and_wait(&mut self) {
@@ -1951,6 +2033,9 @@ impl ChildGuard {
                 if pid > 0 {
                     // Safe zero-`unsafe` process-group termination via `/bin/kill`
                     // (child is spawned with `CommandExt::process_group(0)`).
+                    // Keep the direct child unreaped during the grace period so its
+                    // PID/PGID cannot be reused, and ALWAYS send group SIGKILL so
+                    // `trap '' TERM` grandchildren cannot survive a timeout (L-b).
                     let pgid = format!("-{pid}");
                     let _ = Command::new("/bin/kill")
                         .args(["-s", "TERM", &pgid])
@@ -1958,12 +2043,7 @@ impl ChildGuard {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                    for _ in 0..15 {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    thread::sleep(Duration::from_millis(150));
                     let _ = Command::new("/bin/kill")
                         .args(["-s", "KILL", &pgid])
                         .stdin(Stdio::null())
@@ -1975,10 +2055,12 @@ impl ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.disarm_watchdog();
     }
 
     fn mark_reaped(&mut self) {
         self.child = None;
+        self.disarm_watchdog();
     }
 }
 
@@ -3482,5 +3564,61 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             "orphaned grandchild survived timeout and created sentinel"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_term_ignoring_grandchild_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-lb-term-ignore-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("late_grandchild.txt");
+        let script = dir.join("term_ignore.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n(trap '' TERM; sleep 2; echo LATE > '{}') &\nsleep 10\n",
+                sentinel.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = build_bot_child_env(&std::env::vars().collect(), &BTreeMap::new());
+        let res = run_cli_bounded(
+            "test-cli",
+            &script.to_string_lossy(),
+            &[],
+            &env,
+            Some(&dir),
+            None,
+            1,
+        );
+        assert!(matches!(res, Err(AiError::Timeout { .. })));
+        thread::sleep(Duration::from_millis(2500));
+        assert!(
+            !sentinel.exists(),
+            "TERM-ignoring grandchild survived timeout and created sentinel"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_exec_coding_retryable_rejects_broad_usage_substring() {
+        assert!(!is_retryable_cli_error_raw("Token usage: 1200 tokens"));
+        assert!(!is_pre_exec_coding_retryable_raw(
+            "Token usage: 1200 tokens"
+        ));
+        assert!(!is_pre_exec_coding_retryable_raw("usage: generic error"));
+        assert!(!is_pre_exec_coding_retryable_raw("rate limit exceeded"));
+        assert!(is_pre_exec_coding_retryable_raw(
+            "error: -p took \"--output-format\" as its prompt"
+        ));
+        assert!(is_pre_exec_coding_retryable_raw("unknown option --foo"));
+        assert!(is_pre_exec_coding_retryable_raw("not logged in"));
     }
 }

@@ -106,6 +106,8 @@ pub struct CreateBotParams {
     pub role: Option<AgentRole>,
     #[serde(default)]
     pub orca_account: Option<String>,
+    #[serde(default)]
+    pub coding_workspace: Option<String>,
     pub thinking: Option<ThinkingLevel>,
     pub template_id: Option<String>,
     pub soul: Option<String>,
@@ -146,6 +148,7 @@ pub struct AskOptions {
     pub role: Option<AgentRole>,
     pub workspace_override: Option<PathBuf>,
     pub confirm_owner: bool,
+    pub http_origin: bool,
     pub require_agent_login_even_in_dry_run: bool,
     pub thinking: Option<ThinkingLevel>,
     pub mock_replies: BTreeMap<String, String>,
@@ -557,6 +560,29 @@ impl BotOrchestrator {
                     .to_string(),
             ));
         }
+        let orca_account = match params.orca_account {
+            Some(ref acct) if !acct.trim().is_empty() => {
+                Some(crate::agent_auth::resolve_opaque_orca_account(
+                    &self.binary_overrides,
+                    params.agent,
+                    acct,
+                )?)
+            }
+            _ => None,
+        };
+        let coding_workspace = match params.coding_workspace {
+            Some(ref raw_cw) if !raw_cw.trim().is_empty() => {
+                let forbidden = self.home.forbidden_roots();
+                let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+                let canon = jeo_bot_policy::validate_coding_workspace_path(
+                    Path::new(raw_cw.trim()),
+                    &forbidden_refs,
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                Some(canon.to_string_lossy().to_string())
+            }
+            _ => None,
+        };
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
@@ -569,8 +595,8 @@ impl BotOrchestrator {
             provider,
             agent: params.agent,
             role: params.role,
-            orca_account: params.orca_account,
-            coding_workspace: None,
+            orca_account,
+            coding_workspace,
             thinking: params.thinking,
             tools_allow: params.tools_allow,
             skills_allow: params.skills_allow,
@@ -647,7 +673,11 @@ impl BotOrchestrator {
             bot.orca_account = if acct.trim().is_empty() {
                 None
             } else {
-                Some(acct.trim().to_string())
+                Some(crate::agent_auth::resolve_opaque_orca_account(
+                    &self.binary_overrides,
+                    bot.agent,
+                    &acct,
+                )?)
             };
         }
         if let Some(raw_cw) = params.coding_workspace {
@@ -889,8 +919,12 @@ impl BotOrchestrator {
                     timeout_secs: opts.timeout_secs,
                     parent_task_id: None,
                     dry_run: opts.dry_run,
-                    confirm_owner: opts.confirm_owner,
-                    http_origin: false,
+                    confirm_owner: if opts.http_origin {
+                        false
+                    } else {
+                        opts.confirm_owner
+                    },
+                    http_origin: opts.http_origin,
                     claude_config_dir: opts.claude_config_dir.clone(),
                 },
             )?;
@@ -2412,6 +2446,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -2502,6 +2537,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2594,6 +2630,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2682,6 +2719,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2711,6 +2749,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2799,6 +2838,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -2892,6 +2932,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3016,6 +3057,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3036,6 +3078,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3108,6 +3151,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: Some("Be concise.".into()),
@@ -3213,6 +3257,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -3380,6 +3425,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -3567,6 +3613,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: Some("secretary".into()),
                 soul: None,
@@ -3837,6 +3884,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::Low),
             template_id: Some("secretary".into()),
             soul: None,
@@ -4017,6 +4065,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -4313,6 +4362,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,
@@ -4423,6 +4473,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,

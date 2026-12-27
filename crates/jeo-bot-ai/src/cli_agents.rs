@@ -11,7 +11,8 @@
 //! - Strict input validation for model IDs, workspace paths, and leading-dash prompts.
 
 use crate::{
-    build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress, is_retryable_cli_error_raw,
+    build_claude_args, build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress,
+    is_pre_exec_coding_retryable_raw, is_retryable_cli_error_raw,
     orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
     parse_first_json_object, probe_claude_cli_with_bin, run_cli_bounded, AiError, AiRouter,
     ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
@@ -153,8 +154,13 @@ pub trait CliAgentAdapter: Send + Sync {
         prompt_file: Option<&Path>,
         output_file: Option<&Path>,
     ) -> (Vec<String>, bool);
-    fn chat_argv_for_test(&self, req: &ChatRequest) -> Option<Vec<String>> {
-        let _ = req;
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
+        let _ = (req, model, out_file);
         None
     }
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError>;
@@ -528,7 +534,11 @@ fn parse_ndjson_cli_output(
         } else {
             "CLI exited with non-zero status"
         };
-        let retryable = out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw);
+        let retryable = if is_coding {
+            is_pre_exec_coding_retryable_raw(err_raw)
+        } else {
+            out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw)
+        };
         return Err(AiError::Cli {
             provider: provider_label,
             message: sanitize_output(err_raw),
@@ -1058,9 +1068,15 @@ impl CliAgentAdapter for AgyAdapter {
         vec!["logout".to_string()]
     }
 
-    fn chat_argv_for_test(&self, req: &ChatRequest) -> Option<Vec<String>> {
-        let model = validate_optional_model("agy-cli", req.model.as_deref()).ok()?;
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        _out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        // `agy 1.6.4` parses `-p` as taking the immediately following argv token as its
+        // prompt, so pass all options first and finish with `-p=<prompt>`.
         let mut args = vec![
             "--output-format".to_string(),
             "json".to_string(),
@@ -1069,9 +1085,9 @@ impl CliAgentAdapter for AgyAdapter {
             "--sandbox".to_string(),
             "--disable-slash-commands".to_string(),
         ];
-        if let Some(ref m) = model {
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
             args.push("--model".to_string());
-            args.push(m.clone());
+            args.push(m.to_string());
         }
         if let Some(eff) = map_agy_effort(requested_thinking) {
             args.push("--effort".to_string());
@@ -1094,26 +1110,13 @@ impl CliAgentAdapter for AgyAdapter {
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
             .clamp(1, MAX_CLI_TIMEOUT_SECS);
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
-        // `agy 1.6.4` parses `-p` as taking the immediately following argv token as its
-        // prompt, so pass all options first and finish with `-p=<prompt>`.
-        let mut args = vec![
-            "--output-format".to_string(),
-            "json".to_string(),
-            "--mode".to_string(),
-            "plan".to_string(),
-            "--sandbox".to_string(),
-            "--disable-slash-commands".to_string(),
-        ];
-        if let Some(ref m) = model {
-            args.push("--model".to_string());
-            args.push(m.clone());
-        }
-        if let Some(eff) = map_agy_effort(requested_thinking) {
-            args.push("--effort".to_string());
-            args.push(eff.to_string());
-        }
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
-        args.push(format!("-p={prompt}"));
+        let args = self
+            .build_chat_argv(req, model.as_deref(), None)
+            .ok_or_else(|| AiError::Cli {
+                provider: "agy-cli",
+                message: "failed to construct agy chat argv".to_string(),
+                retryable: false,
+            })?;
         let cwd = req
             .workspace
             .as_deref()
@@ -1268,15 +1271,26 @@ impl CliAgentAdapter for ClaudeAdapter {
         vec!["auth".to_string(), "logout".to_string()]
     }
 
-    fn chat_argv_for_test(&self, _req: &ChatRequest) -> Option<Vec<String>> {
-        Some(vec![
-            "-p".to_string(),
-            "--no-session-persistence".to_string(),
-            "--permission-mode".to_string(),
-            "plan".to_string(),
-            "--tools".to_string(),
-            "".to_string(),
-        ])
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        _out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let effort = match requested_thinking {
+            ThinkingLevel::Auto | ThinkingLevel::Off => None,
+            other => Some(other.as_str()),
+        };
+        Some(build_claude_args(
+            false,
+            true,
+            false,
+            None,
+            &req.system_prompt,
+            model,
+            effort,
+        ))
     }
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
@@ -1553,15 +1567,37 @@ impl CliAgentAdapter for CodexAdapter {
         vec!["logout".to_string()]
     }
 
-    fn chat_argv_for_test(&self, _req: &ChatRequest) -> Option<Vec<String>> {
-        Some(vec![
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
+        let mut args = vec![
             "exec".to_string(),
             "--sandbox".to_string(),
             "read-only".to_string(),
             "--ephemeral".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--color".to_string(),
+            "never".to_string(),
             "--json".to_string(),
-            "-".to_string(),
-        ])
+        ];
+        if let Some(path) = out_file {
+            args.push("-o".to_string());
+            args.push(path.to_string_lossy().to_string());
+        }
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("-m".to_string());
+            args.push(m.to_string());
+        }
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        if let Some(eff) = map_codex_effort(requested_thinking) {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort=\"{eff}\""));
+        }
+        args.push("-".to_string());
+        Some(args)
     }
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
@@ -1572,28 +1608,14 @@ impl CliAgentAdapter for CodexAdapter {
             retryable: false,
         })?;
         let out_file = PrivateOutputFile::create("codex-last")?;
-        let mut args = vec![
-            "exec".to_string(),
-            "--sandbox".to_string(),
-            "read-only".to_string(),
-            "--ephemeral".to_string(),
-            "--skip-git-repo-check".to_string(),
-            "--color".to_string(),
-            "never".to_string(),
-            "--json".to_string(),
-            "-o".to_string(),
-            out_file.path().to_string_lossy().to_string(),
-        ];
-        if let Some(ref m) = model {
-            args.push("-m".to_string());
-            args.push(m.clone());
-        }
+        let args = self
+            .build_chat_argv(req, model.as_deref(), Some(out_file.path()))
+            .ok_or_else(|| AiError::Cli {
+                provider: "codex-cli",
+                message: "failed to construct codex chat argv".to_string(),
+                retryable: false,
+            })?;
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
-        if let Some(eff) = map_codex_effort(requested_thinking) {
-            args.push("-c".to_string());
-            args.push(format!("model_reasoning_effort=\"{eff}\""));
-        }
-        args.push("-".to_string());
         let stdin_prompt =
             compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
         let cwd = req
@@ -1744,7 +1766,7 @@ impl CliAgentAdapter for CodexAdapter {
             return Err(AiError::Cli {
                 provider: "codex-cli",
                 message: sanitize_output(err_raw),
-                retryable: is_retryable_cli_error_raw(err_raw),
+                retryable: is_pre_exec_coding_retryable_raw(err_raw),
             });
         }
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
@@ -1969,8 +1991,25 @@ impl CliAgentAdapter for JeoAdapter {
         vec!["auth".to_string(), "logout".to_string()]
     }
 
-    fn chat_argv_for_test(&self, _req: &ChatRequest) -> Option<Vec<String>> {
-        Some(vec!["chat".to_string()])
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        _out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let mut args = Vec::new();
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        if let Some(th) = map_jeo_thinking(requested_thinking) {
+            args.push("--thinking".to_string());
+            args.push(th.to_string());
+        }
+        // `jeo chat` is single-shot no-tools chat and empirically reads piped stdin.
+        args.push("chat".to_string());
+        Some(args)
     }
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
@@ -1981,17 +2020,13 @@ impl CliAgentAdapter for JeoAdapter {
             retryable: false,
         })?;
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
-        let mut args = Vec::new();
-        if let Some(ref m) = model {
-            args.push("--model".to_string());
-            args.push(m.clone());
-        }
-        if let Some(th) = map_jeo_thinking(requested_thinking) {
-            args.push("--thinking".to_string());
-            args.push(th.to_string());
-        }
-        // `jeo chat` is single-shot no-tools chat and empirically reads piped stdin.
-        args.push("chat".to_string());
+        let args = self
+            .build_chat_argv(req, model.as_deref(), None)
+            .ok_or_else(|| AiError::Cli {
+                provider: "jeo-cli",
+                message: "failed to construct jeo chat argv".to_string(),
+                retryable: false,
+            })?;
         let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
         let cwd = req
             .workspace
@@ -2150,24 +2185,12 @@ impl CliAgentAdapter for GeminiAdapter {
         Vec::new()
     }
 
-    fn chat_argv_for_test(&self, _req: &ChatRequest) -> Option<Vec<String>> {
-        Some(vec![
-            "-p".to_string(),
-            "<prompt>".to_string(),
-            "--output-format".to_string(),
-            "json".to_string(),
-            "--approval-mode".to_string(),
-            "plan".to_string(),
-        ])
-    }
-
-    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
-            provider: "gemini-cli",
-            message: msg,
-            retryable: false,
-        })?;
+    fn build_chat_argv(
+        &self,
+        req: &ChatRequest,
+        model: Option<&str>,
+        _out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
         let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
         let mut args = vec![
             "-p".to_string(),
@@ -2177,10 +2200,27 @@ impl CliAgentAdapter for GeminiAdapter {
             "--approval-mode".to_string(),
             "plan".to_string(),
         ];
-        if let Some(ref m) = model {
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
             args.push("-m".to_string());
-            args.push(m.clone());
+            args.push(m.to_string());
         }
+        Some(args)
+    }
+
+    fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
+        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
+            provider: "gemini-cli",
+            message: msg,
+            retryable: false,
+        })?;
+        let args = self
+            .build_chat_argv(req, model.as_deref(), None)
+            .ok_or_else(|| AiError::Cli {
+                provider: "gemini-cli",
+                message: "failed to construct gemini chat argv".to_string(),
+                retryable: false,
+            })?;
         let out = run_cli_bounded(
             "gemini-cli",
             bin,
@@ -2515,14 +2555,24 @@ impl CliAgentAdapter for PiAdapter {
         Vec::new()
     }
 
-    fn chat_argv_for_test(&self, _req: &ChatRequest) -> Option<Vec<String>> {
-        Some(vec![
+    fn build_chat_argv(
+        &self,
+        _req: &ChatRequest,
+        model: Option<&str>,
+        _out_file: Option<&Path>,
+    ) -> Option<Vec<String>> {
+        let mut args = vec![
             "-p".to_string(),
             "--mode".to_string(),
             "json".to_string(),
             "--no-session".to_string(),
             "--no-tools".to_string(),
-        ])
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        Some(args)
     }
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
@@ -2532,17 +2582,13 @@ impl CliAgentAdapter for PiAdapter {
             message: msg,
             retryable: false,
         })?;
-        let mut args = vec![
-            "-p".to_string(),
-            "--mode".to_string(),
-            "json".to_string(),
-            "--no-session".to_string(),
-            "--no-tools".to_string(),
-        ];
-        if let Some(ref m) = model {
-            args.push("--model".to_string());
-            args.push(m.clone());
-        }
+        let args = self
+            .build_chat_argv(req, model.as_deref(), None)
+            .ok_or_else(|| AiError::Cli {
+                provider: "pi-cli",
+                message: "failed to construct pi chat argv".to_string(),
+                retryable: false,
+            })?;
         // `pi -p --mode json --no-session --no-tools` empirically accepts piped stdin.
         let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
         let out = run_cli_bounded(
@@ -2731,9 +2777,14 @@ fn parse_generic_cli_output_inner(
                     }
                 })
                 .unwrap_or_else(|| format!("{provider_label} exited with status {}", out.status));
-            let retryable = out.status.code() == Some(2)
-                || is_retryable_cli_error_raw(&raw_err)
-                || is_retryable_cli_error_raw(&stderr_s);
+            let retryable = if is_coding {
+                is_pre_exec_coding_retryable_raw(&raw_err)
+                    || is_pre_exec_coding_retryable_raw(&stderr_s)
+            } else {
+                out.status.code() == Some(2)
+                    || is_retryable_cli_error_raw(&raw_err)
+                    || is_retryable_cli_error_raw(&stderr_s)
+            };
             return Err(AiError::Cli {
                 provider: provider_label,
                 message: sanitize_output(&raw_err),
@@ -2799,7 +2850,11 @@ fn parse_generic_cli_output_inner(
     } else {
         "CLI exited without output"
     };
-    let retryable = out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw);
+    let retryable = if is_coding {
+        is_pre_exec_coding_retryable_raw(err_raw)
+    } else {
+        out.status.code() == Some(2) || is_retryable_cli_error_raw(err_raw)
+    };
     Err(AiError::Cli {
         provider: provider_label,
         message: sanitize_output(err_raw),
@@ -2970,10 +3025,20 @@ impl AgentLoginManager {
         via_orca: bool,
         device_auth: bool,
     ) -> Result<i32, AiError> {
+        self.run_login_with_stdio(agent, via_orca, device_auth, false)
+    }
+
+    pub fn run_login_with_stdio(
+        &self,
+        agent: CliAgentKind,
+        via_orca: bool,
+        device_auth: bool,
+        stdout_to_stderr: bool,
+    ) -> Result<i32, AiError> {
         let code = if via_orca {
             self.overrides
                 .orca_bridge()
-                .add_account_interactive(agent)?
+                .add_account_interactive_with_stdio(agent, stdout_to_stderr)?
         } else {
             let adapter = adapter_for(agent);
             let argv = adapter.login_argv(device_auth);
@@ -2993,12 +3058,17 @@ impl AgentLoginManager {
                 message: msg,
                 retryable: false,
             })?;
+            let stdout_cfg = if stdout_to_stderr {
+                Stdio::from(std::io::stderr())
+            } else {
+                Stdio::inherit()
+            };
             let status = Command::new(self.overrides.bin_for(agent))
                 .args(&argv)
                 .env_clear()
                 .envs(&env)
                 .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
+                .stdout(stdout_cfg)
                 .stderr(Stdio::inherit())
                 .status()
                 .map_err(|e| AiError::Cli {
@@ -3013,6 +3083,14 @@ impl AgentLoginManager {
     }
 
     pub fn run_logout(&self, agent: CliAgentKind) -> Result<i32, AiError> {
+        self.run_logout_with_stdio(agent, false)
+    }
+
+    pub fn run_logout_with_stdio(
+        &self,
+        agent: CliAgentKind,
+        stdout_to_stderr: bool,
+    ) -> Result<i32, AiError> {
         let adapter = adapter_for(agent);
         let argv = adapter.logout_argv();
         if argv.is_empty() {
@@ -3030,12 +3108,17 @@ impl AgentLoginManager {
             message: msg,
             retryable: false,
         })?;
+        let stdout_cfg = if stdout_to_stderr {
+            Stdio::from(std::io::stderr())
+        } else {
+            Stdio::inherit()
+        };
         let status = Command::new(self.overrides.bin_for(agent))
             .args(&argv)
             .env_clear()
             .envs(&env)
             .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
+            .stdout(stdout_cfg)
             .stderr(Stdio::inherit())
             .status()
             .map_err(|e| AiError::Cli {
@@ -3594,7 +3677,7 @@ exit 1"#,
             let adapter = adapter_for(kind);
             if kind == CliAgentKind::OpenCode {
                 assert!(
-                    adapter.chat_argv_for_test(&req).is_none(),
+                    adapter.build_chat_argv(&req, None, None).is_none(),
                     "opencode must not expose chat argv"
                 );
                 let err = adapter.chat("missing-opencode", &req).unwrap_err();
@@ -3605,7 +3688,7 @@ exit 1"#,
                 continue;
             }
             let argv = adapter
-                .chat_argv_for_test(&req)
+                .build_chat_argv(&req, None, None)
                 .unwrap_or_else(|| panic!("expected chat argv for {kind}"));
             let joined = argv.join(" ");
             match kind {
@@ -3615,7 +3698,8 @@ exit 1"#,
                 }
                 CliAgentKind::Claude => {
                     assert!(
-                        joined.contains("--permission-mode plan") && joined.contains("--tools")
+                        joined.contains("--permission-mode dontAsk") && joined.contains("--tools"),
+                        "unexpected claude chat argv: {argv:?}"
                     );
                 }
                 CliAgentKind::Codex => assert!(joined.contains("--sandbox read-only")),
@@ -3740,6 +3824,39 @@ esac"#,
                 }
             ),
             "expected retryable exit-2 error, got {err:?}"
+        );
+        // L-a: In coding mode, generic exit 2 or "Token usage:" MUST NOT be marked retryable.
+        let codex_partial = write_exec(
+            &dir,
+            "agy-partial",
+            r#"echo 'Token usage: 1200 tokens' >&2; exit 2"#,
+        );
+        let mgr_partial = AgentLoginManager::new(
+            AgentBinaryOverrides::default().with_bin(CliAgentKind::Agy, &codex_partial),
+        );
+        let coding_err = mgr_partial
+            .execute_coding(
+                CliAgentKind::Agy,
+                &CliCodingRequest {
+                    model: None,
+                    workspace: dir.clone(),
+                    system_prompt: String::new(),
+                    user_prompt: "edit".into(),
+                    thinking: ThinkingLevel::High,
+                    timeout_secs: 5,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                coding_err,
+                AiError::Cli {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "expected non-retryable coding exit-2 error, got {coding_err:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

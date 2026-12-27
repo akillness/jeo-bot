@@ -1356,7 +1356,12 @@ fn handle_connection(
         }
     }
 
-    let orch = BotOrchestrator::new(home.clone());
+    let orch = match runtime.ui {
+        Some(ref ui_state) => {
+            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
+        }
+        None => BotOrchestrator::new(home.clone()),
+    };
     match (method, path) {
         ("GET", "/v1/bots") => match orch.list_bots() {
             Ok(bots) => write_http_json(&stream, 200, "OK", &json!({ "bots": bots }), None),
@@ -1462,14 +1467,34 @@ fn handle_connection(
             let prompt = parsed["prompt"].as_str().unwrap_or("");
             let dry_run = parsed["dry_run"].as_bool().unwrap_or(true);
             let _turn_guard = orch.enter_interactive_turn_guard();
+            // H2-R: `/v1/bots` is HTTP-origin and must never bypass HITL on coding bots.
             match orch.ask(
                 bot,
                 prompt,
                 &AskOptions {
                     dry_run,
+                    http_origin: true,
+                    confirm_owner: false,
                     ..Default::default()
                 },
             ) {
+                Ok(resp) if resp.thinking_note.as_deref() == Some("needs_confirm") => {
+                    write_http_json(
+                        &stream,
+                        202,
+                        "Accepted",
+                        &json!({
+                            "ok": false,
+                            "needs_confirm": true,
+                            "provider": resp.provider,
+                            "model": resp.model,
+                            "text": jeo_bot_types::sanitize_agent_text(&resp.text),
+                            "dry_run": resp.dry_run,
+                            "thinking_note": resp.thinking_note,
+                        }),
+                        None,
+                    )
+                }
                 Ok(resp) => write_http_json(&stream, 200, "OK", &json!(resp), None),
                 Err(e) => write_http_json(
                     &stream,
@@ -2043,7 +2068,12 @@ fn handle_slack_events(
         );
     }
 
-    let orch = BotOrchestrator::new(home.clone());
+    let orch = match runtime.ui {
+        Some(ref ui_state) => {
+            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
+        }
+        None => BotOrchestrator::new(home.clone()),
+    };
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
         return write_http_json_and_close(
@@ -2455,7 +2485,12 @@ fn handle_discord_interactions(
         );
     }
 
-    let orch = BotOrchestrator::new(home.clone());
+    let orch = match runtime.ui {
+        Some(ref ui_state) => {
+            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
+        }
+        None => BotOrchestrator::new(home.clone()),
+    };
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
         return write_http_json_and_close(
@@ -2974,6 +3009,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3170,6 +3206,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -3290,6 +3327,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3465,6 +3503,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -3711,6 +3750,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -3891,6 +3931,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4017,6 +4058,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4037,6 +4079,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4347,6 +4390,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4462,6 +4506,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -4619,6 +4664,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
             soul: None,

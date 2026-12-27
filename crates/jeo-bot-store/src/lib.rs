@@ -14,10 +14,10 @@ use jeo_bot_policy::{
     MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
-    AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryEntry,
-    RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig, RouterHealthRow,
-    ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord, TaskExecutionOptions,
-    TaskRecord, TaskState, ThinkingLevel,
+    redact_workspace_display, AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode,
+    HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig,
+    RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord,
+    TaskExecutionOptions, TaskRecord, TaskState, ThinkingLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -412,13 +412,14 @@ impl BotHome {
         write_private_file(&dir.join("MEMORY.md"), b"")?;
 
         let db = self.open_db()?;
-        let _ = db.append_audit_event(
-            "bot",
-            "create",
-            Some(&normalized.slug),
-            None,
-            json!({ "access_mode": normalized.access_mode.as_str(), "workspace": normalized.workspace }),
-        );
+        let mut audit_detail = json!({
+            "access_mode": normalized.access_mode.as_str(),
+            "workspace": redact_workspace_display(&normalized.workspace),
+        });
+        if let Some(ref cw) = normalized.coding_workspace {
+            audit_detail["coding_workspace"] = json!(redact_workspace_display(cw));
+        }
+        let _ = db.append_audit_event("bot", "create", Some(&normalized.slug), None, audit_detail);
         Ok(normalized)
     }
 

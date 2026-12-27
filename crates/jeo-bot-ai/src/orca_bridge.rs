@@ -229,6 +229,14 @@ impl OrcaAccountBridge {
     }
 
     pub fn add_account_interactive(&self, agent: CliAgentKind) -> Result<i32, AiError> {
+        self.add_account_interactive_with_stdio(agent, false)
+    }
+
+    pub fn add_account_interactive_with_stdio(
+        &self,
+        agent: CliAgentKind,
+        stdout_to_stderr: bool,
+    ) -> Result<i32, AiError> {
         if agent == CliAgentKind::Agy {
             return Err(AiError::Cli {
                 provider: "orca",
@@ -245,12 +253,17 @@ impl OrcaAccountBridge {
             retryable: false,
         })?;
         let env = build_orca_env();
+        let stdout_cfg = if stdout_to_stderr {
+            std::process::Stdio::from(std::io::stderr())
+        } else {
+            std::process::Stdio::inherit()
+        };
         let status = std::process::Command::new(&self.bin)
             .args(["account", "add", "--agent", orca_id])
             .env_clear()
             .envs(&env)
             .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
+            .stdout(stdout_cfg)
             .stderr(std::process::Stdio::inherit())
             .status()
             .map_err(|e| AiError::Cli {

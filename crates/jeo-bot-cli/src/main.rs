@@ -2725,6 +2725,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         router_profile,
         history: Vec::new(),
         progress_tx: None,
+        http_origin: false,
     })
 }
 
@@ -2737,6 +2738,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             "--name",
             "--description",
             "--workspace",
+            "--coding-workspace",
             "--access",
             "--template",
             "--model",
@@ -2750,7 +2752,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         ],
     )?;
     let positional = first_positional(rest)
-        .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
+        .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
     let explicit_name = flag_value(rest, "--name");
     let explicit_slug = flag_value(rest, "--slug");
     let (name, slug) = match (explicit_name, explicit_slug) {
@@ -2776,6 +2778,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         .map(|s| AgentRole::from_str(&s))
         .transpose()?;
     let orca_account = flag_value(rest, "--orca-account");
+    let coding_workspace = flag_value(rest, "--coding-workspace");
     let thinking = flag_value(rest, "--thinking")
         .map(|s| ThinkingLevel::from_str(&s))
         .transpose()?;
@@ -2804,6 +2807,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             agent,
             role,
             orca_account,
+            coding_workspace,
             thinking,
             template_id,
             soul: None,
@@ -2852,7 +2856,12 @@ fn handle_bot_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
     validate_flags(rest, &["--json"], &[])?;
     let slug =
         first_positional(rest).ok_or_else(|| "usage: jeo-bot show <slug> [--json]".to_string())?;
-    let bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
+    let mut bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
+    if let Some(ref acct) = bot.orca_account {
+        if acct.contains('@') {
+            bot.orca_account = Some(jeo_bot_types::mask_email_in_text(acct));
+        }
+    }
     println!("{}", serde_json::to_string_pretty(&bot).unwrap());
     Ok(())
 }
@@ -2866,6 +2875,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             "--description",
             "--access",
             "--workspace",
+            "--coding-workspace",
             "--model",
             "--provider",
             "--agent",
@@ -2878,7 +2888,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
         ],
     )?;
     let slug = first_positional(rest).ok_or_else(|| {
-        "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--pause|--resume] [--model <m>]"
+        "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>]"
             .to_string()
     })?;
     let paused = if has_flag(rest, "--pause") {
@@ -2919,7 +2929,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                 agent,
                 role,
                 orca_account: flag_value(rest, "--orca-account"),
-                coding_workspace: None,
+                coding_workspace: flag_value(rest, "--coding-workspace"),
                 thinking,
                 paused,
                 allow_mcp_in_readonly: if has_flag(rest, "--allow-mcp") {
@@ -3499,6 +3509,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         agent: None,
                         role: None,
                         orca_account: None,
+                        coding_workspace: None,
                         thinking: None,
                         template_id: Some("secretary".to_string()),
                         soul: None,
@@ -3923,6 +3934,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4037,6 +4049,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -4059,6 +4072,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4212,6 +4226,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4276,6 +4291,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -4330,6 +4346,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,

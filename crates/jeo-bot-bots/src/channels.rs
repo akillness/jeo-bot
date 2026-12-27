@@ -386,6 +386,11 @@ pub fn dispatch_channel_prompt(
     ask_opts: &AskOptions,
 ) -> Result<String, BotsError> {
     let _turn_guard = orch.enter_interactive_turn_guard();
+    // H2-R: Remote channel messages (Discord/Slack) must never bypass HITL confirmation
+    // on write-capable coding bots.
+    let mut remote_opts = ask_opts.clone();
+    remote_opts.http_origin = true;
+    remote_opts.confirm_owner = false;
     if let Some(ref room_id) = channel.room_id {
         let needle = format!("@{}", channel.bot_slug.to_ascii_lowercase());
         let routed_prompt = if prompt.to_ascii_lowercase().contains(&needle) {
@@ -393,7 +398,7 @@ pub fn dispatch_channel_prompt(
         } else {
             format!("@{} {prompt}", channel.bot_slug)
         };
-        let out = orch.room_post(room_id, sender, &routed_prompt, ask_opts)?;
+        let out = orch.room_post(room_id, sender, &routed_prompt, &remote_opts)?;
         // Propagate dead-mail handoff failures rather than disguising them as quiet replies.
         let primary_dead = out
             .handoffs
@@ -427,7 +432,7 @@ pub fn dispatch_channel_prompt(
             .join("\n");
         Ok(reply)
     } else {
-        let resp = orch.ask(&channel.bot_slug, prompt, ask_opts)?;
+        let resp = orch.ask(&channel.bot_slug, prompt, &remote_opts)?;
         Ok(resp.text)
     }
 }
@@ -1695,6 +1700,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -2414,6 +2420,94 @@ mod tests {
         assert_eq!(sr.replies_sent, 1);
         assert_eq!(sr.cursor.as_deref(), Some("1700000020.000100"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h2r_channel_dispatch_enforces_http_origin_on_full_coding_bot() {
+        let (base, orch) = setup_orch();
+        let ws = base.join("ws-chan-code");
+        std::fs::create_dir_all(&ws).unwrap();
+        orch.create_bot(crate::CreateBotParams {
+            name: "ChanCoder".into(),
+            slug: Some("chancoder".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("codex-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Codex),
+            role: Some(jeo_bot_types::AgentRole::Coding),
+            orca_account: None,
+            coding_workspace: Some(ws.to_string_lossy().to_string()),
+            thinking: Some(jeo_bot_types::ThinkingLevel::High),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "disc-code".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "chancoder".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        let channel = orch
+            .home
+            .open_db()
+            .unwrap()
+            .get_channel("disc-code")
+            .unwrap();
+        let ask_opts = AskOptions {
+            dry_run: false,
+            confirm_owner: true,
+            ..AskOptions::default()
+        };
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let sentinel = ws.join("CHANNEL_BYPASS_RAN");
+        let mock_codex = bin_dir.join("codex");
+        std::fs::write(
+            &mock_codex,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\necho RAN > '{}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ran\"}}}}'\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                jeo_bot_types::CliAgentKind::Codex,
+                mock_codex.to_string_lossy(),
+            ),
+        );
+        let reply = dispatch_channel_prompt(&orch, &channel, "remote-user", "edit file", &ask_opts)
+            .expect("channel dispatch should return needs_confirm message");
+        assert!(
+            reply.to_ascii_lowercase().contains("confirm"),
+            "expected HITL confirmation message, got: {reply}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "remote channel dispatch bypassed HITL confirmation!"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -131,13 +131,75 @@ fn sanitize_line(s: &str) -> String {
 }
 
 fn is_retryable_coding_error(err: &AiError) -> bool {
-    matches!(
-        err,
+    match err {
         AiError::Cli {
             retryable: true,
+            message,
             ..
-        }
-    )
+        } => jeo_bot_ai::is_pre_exec_coding_retryable_raw(message),
+        _ => false,
+    }
+}
+
+/// Convert an Orca account selector (`system`, non-email ID, `orca-idx:N`, or email)
+/// into a non-PII opaque reference suitable for persisting in `bot.json` (L-d).
+pub(crate) fn resolve_opaque_orca_account(
+    bins: &AgentBinaryOverrides,
+    agent: Option<CliAgentKind>,
+    raw: &str,
+) -> Result<String, BotsError> {
+    let clean =
+        validate_orca_account_selector(raw).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+    if clean.eq_ignore_ascii_case("system") {
+        return Ok("system".to_string());
+    }
+    let real_id = if let Some(idx_str) = clean.strip_prefix("orca-idx:") {
+        let idx: usize = idx_str.parse().map_err(|_| {
+            BotsError::InvalidArg("invalid orca account selector index".to_string())
+        })?;
+        let Some(kind) = agent else {
+            return Err(BotsError::InvalidArg(
+                "orca-idx selector requires --agent".to_string(),
+            ));
+        };
+        let listed = bins.orca_bridge().list_accounts();
+        listed
+            .by_agent
+            .get(&kind)
+            .and_then(|p| p.accounts.get(idx))
+            .map(|a| a.id.clone())
+            .ok_or_else(|| {
+                BotsError::InvalidArg(
+                    "selected Orca account index no longer exists; refresh and retry".to_string(),
+                )
+            })?
+    } else if let Some(kind) = agent {
+        let listed = bins.orca_bridge().list_accounts();
+        listed
+            .by_agent
+            .get(&kind)
+            .and_then(|p| {
+                p.accounts
+                    .iter()
+                    .find(|a| {
+                        a.id == clean
+                            || a.email.as_deref() == Some(clean.as_str())
+                            || a.label.as_deref() == Some(clean.as_str())
+                    })
+                    .map(|a| a.id.clone())
+            })
+            .unwrap_or_else(|| clean.clone())
+    } else {
+        clean.clone()
+    };
+    if real_id.contains('@') {
+        Ok(format!(
+            "orca-ref:{}",
+            &sha256_hex(real_id.as_bytes())[..12]
+        ))
+    } else {
+        Ok(real_id)
+    }
 }
 
 impl BotOrchestrator {
@@ -206,12 +268,24 @@ impl BotOrchestrator {
         device_auth: bool,
         sync_router: bool,
     ) -> Result<AuthLoginResult, BotsError> {
-        self.auth_login_with_bins(
+        self.auth_login_with_stdio(agent, via_orca, device_auth, sync_router, false)
+    }
+
+    pub fn auth_login_with_stdio(
+        &self,
+        agent: CliAgentKind,
+        via_orca: bool,
+        device_auth: bool,
+        sync_router: bool,
+        stdout_to_stderr: bool,
+    ) -> Result<AuthLoginResult, BotsError> {
+        self.auth_login_with_bins_and_stdio(
             &self.binary_overrides,
             agent,
             via_orca,
             device_auth,
             sync_router,
+            stdout_to_stderr,
         )
     }
 
@@ -223,8 +297,20 @@ impl BotOrchestrator {
         device_auth: bool,
         sync_router: bool,
     ) -> Result<AuthLoginResult, BotsError> {
+        self.auth_login_with_bins_and_stdio(bins, agent, via_orca, device_auth, sync_router, false)
+    }
+
+    pub fn auth_login_with_bins_and_stdio(
+        &self,
+        bins: &AgentBinaryOverrides,
+        agent: CliAgentKind,
+        via_orca: bool,
+        device_auth: bool,
+        sync_router: bool,
+        stdout_to_stderr: bool,
+    ) -> Result<AuthLoginResult, BotsError> {
         let mgr = AgentLoginManager::new(bins.clone());
-        let exit_code = mgr.run_login(agent, via_orca, device_auth)?;
+        let exit_code = mgr.run_login_with_stdio(agent, via_orca, device_auth, stdout_to_stderr)?;
         let status = mgr.probe_single(agent, None);
         let synced_router = if sync_router && exit_code == 0 && status.logged_in {
             Some(self.auth_sync_router_with_bins(bins, None)?)
@@ -241,7 +327,15 @@ impl BotOrchestrator {
     }
 
     pub fn auth_logout(&self, agent: CliAgentKind) -> Result<AuthLogoutResult, BotsError> {
-        self.auth_logout_with_bins(&self.binary_overrides, agent)
+        self.auth_logout_with_stdio(agent, false)
+    }
+
+    pub fn auth_logout_with_stdio(
+        &self,
+        agent: CliAgentKind,
+        stdout_to_stderr: bool,
+    ) -> Result<AuthLogoutResult, BotsError> {
+        self.auth_logout_with_bins_and_stdio(&self.binary_overrides, agent, stdout_to_stderr)
     }
 
     pub fn auth_logout_with_bins(
@@ -249,8 +343,17 @@ impl BotOrchestrator {
         bins: &AgentBinaryOverrides,
         agent: CliAgentKind,
     ) -> Result<AuthLogoutResult, BotsError> {
+        self.auth_logout_with_bins_and_stdio(bins, agent, false)
+    }
+
+    pub fn auth_logout_with_bins_and_stdio(
+        &self,
+        bins: &AgentBinaryOverrides,
+        agent: CliAgentKind,
+        stdout_to_stderr: bool,
+    ) -> Result<AuthLogoutResult, BotsError> {
         let mgr = AgentLoginManager::new(bins.clone());
-        let exit_code = mgr.run_logout(agent)?;
+        let exit_code = mgr.run_logout_with_stdio(agent, stdout_to_stderr)?;
         let status = mgr.probe_single(agent, None);
         Ok(AuthLogoutResult {
             agent,
@@ -692,7 +795,9 @@ impl BotOrchestrator {
                 task_id: None,
                 output: format!(
                     "[dry-run] Planned coding run: {} ({}) in {}",
-                    plan.provider, plan.model, plan.workspace
+                    plan.provider,
+                    plan.model,
+                    redact_workspace_display(&plan.workspace)
                 ),
                 plan,
                 exit_code: None,
@@ -1260,6 +1365,7 @@ fi"#,
             agent: Some(CliAgentKind::Agy),
             role: Some(AgentRole::Coding),
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::High),
             template_id: None,
             soul: None,
@@ -1481,14 +1587,29 @@ fi"#,
             .unwrap_err();
         assert!(model_err.to_string().contains("claude"), "{model_err}");
 
-        // 13. M5: is_retryable_coding_error must return false on Timeout.
+        // 13. M5 + L-a: is_retryable_coding_error rejects Timeout, generic exit-2, and "Token usage:".
         assert!(!is_retryable_coding_error(&AiError::Timeout {
             provider: "agy-cli",
             timeout_secs: 5,
         }));
-        assert!(is_retryable_coding_error(&AiError::Cli {
+        assert!(!is_retryable_coding_error(&AiError::Cli {
             provider: "agy-cli",
             message: "usage error".into(),
+            retryable: true,
+        }));
+        assert!(!is_retryable_coding_error(&AiError::Cli {
+            provider: "agy-cli",
+            message: "Token usage: 420 tokens".into(),
+            retryable: true,
+        }));
+        assert!(is_retryable_coding_error(&AiError::Cli {
+            provider: "agy-cli",
+            message: "error: -p took \"--output-format\" as its prompt".into(),
+            retryable: true,
+        }));
+        assert!(is_retryable_coding_error(&AiError::Cli {
+            provider: "agy-cli",
+            message: "not logged in".into(),
             retryable: true,
         }));
 
@@ -1504,6 +1625,7 @@ fi"#,
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::Auto),
             template_id: None,
             soul: None,
@@ -1545,6 +1667,131 @@ fi"#,
                 || err_codex_dry.to_string().contains("Install `codex`"),
             "{err_codex_dry}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn la_coding_exit2_partial_edit_does_not_failover_and_ld_masks_bot_orca_account() {
+        let (base, bins_dir, orch) = temp_setup("la-ld");
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let codex_wrote = ws.join("PARTIAL_CODEX");
+        let agy_wrote = ws.join("PARTIAL_AGY");
+        let agy_bin = write_exec(
+            &bins_dir,
+            "agy",
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo 'agy 1.6.4'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Signed in (OAuth)'; exit 0; fi\nif [ \"$1\" = \"models\" ]; then echo 'gemini-4-neon-high'; exit 0; fi\necho partial > '{}'\necho 'Token usage: 300 tokens' >&2\nexit 2\n",
+                agy_wrote.display()
+            ),
+        );
+        let codex_bin = write_exec(
+            &bins_dir,
+            "codex",
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo 'codex 1.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\nif [ \"$1\" != \"exec\" ]; then exit 0; fi\necho partial > '{}'\necho 'Token usage: 300 tokens' >&2\nexit 2\n",
+                codex_wrote.display()
+            ),
+        );
+        let orca_bin = write_exec(&bins_dir, "orca", "exit 1\n");
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, agy_bin)
+            .with_bin(CliAgentKind::Codex, codex_bin)
+            .with_bin(
+                CliAgentKind::Claude,
+                bins_dir.join("missing").to_string_lossy(),
+            )
+            .with_bin(
+                CliAgentKind::Jeo,
+                bins_dir.join("missing").to_string_lossy(),
+            )
+            .with_bin(
+                CliAgentKind::Gemini,
+                bins_dir.join("missing").to_string_lossy(),
+            )
+            .with_bin(
+                CliAgentKind::OpenCode,
+                bins_dir.join("missing").to_string_lossy(),
+            )
+            .with_bin(CliAgentKind::Pi, bins_dir.join("missing").to_string_lossy())
+            .with_orca_bin(orca_bin);
+        orch.auth_sync_router_with_bins(&bins, None).unwrap();
+        let err = orch
+            .run_coding_agent_task_with_bins(
+                &bins,
+                "edit file",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: None,
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: Some(ThinkingLevel::High),
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Token usage") || err.to_string().contains("cli error"),
+            "{err}"
+        );
+        let ran_count = usize::from(codex_wrote.exists()) + usize::from(agy_wrote.exists());
+        assert_eq!(
+            ran_count, 1,
+            "L-a: exactly one coding agent must run; failover after partial-edit exit 2 / Token usage is forbidden (codex={}, agy={})",
+            codex_wrote.exists(),
+            agy_wrote.exists()
+        );
+
+        // L-d: create_bot & edit_bot persist opaque orca-ref, never raw email.
+        let created = orch
+            .create_bot(crate::CreateBotParams {
+                name: "MailBot".into(),
+                slug: Some("mailbot".into()),
+                description: None,
+                access_mode: jeo_bot_types::AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: None,
+                agent: Some(CliAgentKind::Claude),
+                role: None,
+                orca_account: Some("alice@example.test".into()),
+                coding_workspace: None,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        assert!(created
+            .orca_account
+            .as_deref()
+            .is_some_and(|a| a.starts_with("orca-ref:")));
+        let edited = orch
+            .edit_bot(
+                "mailbot",
+                crate::EditBotParams {
+                    orca_account: Some("bob@example.test".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(edited
+            .orca_account
+            .as_deref()
+            .is_some_and(|a| a.starts_with("orca-ref:")));
+        let raw_json = fs::read_to_string(orch.home.bot_dir("mailbot").join("bot.json")).unwrap();
+        assert!(!raw_json.contains("alice@example.test") && !raw_json.contains("bob@example.test"));
 
         let _ = fs::remove_dir_all(&base);
     }

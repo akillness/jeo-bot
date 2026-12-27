@@ -33,7 +33,7 @@ use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
     AccessMode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
-    RouterProfile, TaskRecord, TaskState, ThinkingLevel,
+    RouterProfile, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2570,7 +2570,119 @@ fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
     BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
 }
 
-fn sanitize_task_for_ui(task: &TaskRecord) -> Value {
+fn scrub_tmp_and_var_paths(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in ["/private/tmp/", "/var/folders/", "/tmp/"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel;
+            let after_marker = start + marker.len();
+            let seg_end = out[after_marker..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                })
+                .map(|r| after_marker + r)
+                .unwrap_or(out.len());
+            if seg_end > after_marker {
+                let path_slice = &out[start..seg_end];
+                let replacement = redact_workspace_display(path_slice);
+                out.replace_range(start..seg_end, &replacement);
+                cursor = start + replacement.len();
+            } else {
+                cursor = after_marker;
+            }
+        }
+    }
+    out
+}
+
+fn scrub_ui_text_with_workspaces(raw: &str, workspaces: &[String]) -> String {
+    let mut out = raw.to_string();
+    let mut sorted: Vec<String> = workspaces
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 2)
+        .collect();
+    // Replace longer paths before shorter prefixes so nested paths redact cleanly.
+    sorted.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    sorted.dedup();
+    for ws in &sorted {
+        let redacted = redact_workspace_display(ws);
+        out = out.replace(ws.as_str(), &redacted);
+        if let Some(rest) = ws.strip_prefix("/private/tmp/") {
+            let alias = format!("/tmp/{rest}");
+            out = out.replace(&alias, &redacted);
+        } else if let Some(rest) = ws.strip_prefix("/tmp/") {
+            let alias = format!("/private/tmp/{rest}");
+            out = out.replace(&alias, &redacted);
+        }
+    }
+    let email_and_home = sanitize_agent_text(&out);
+    scrub_tmp_and_var_paths(&email_and_home)
+}
+
+fn collect_task_workspaces(home: &BotHome, task: &TaskRecord) -> Vec<String> {
+    let mut workspaces = Vec::new();
+    if let Some(ref ws) = task.execution_options.workspace_override {
+        workspaces.push(ws.clone());
+    }
+    for dir in &task.execution_options.skills_dirs {
+        workspaces.push(dir.clone());
+    }
+    if let Ok(bot) = home.load_bot(&task.bot_slug) {
+        if !bot.workspace.trim().is_empty() {
+            workspaces.push(bot.workspace);
+        }
+        if let Some(cw) = bot.coding_workspace {
+            if !cw.trim().is_empty() {
+                workspaces.push(cw);
+            }
+        }
+    }
+    workspaces
+}
+
+fn sanitize_json_strings_with_workspaces(val: &mut Value, workspaces: &[String]) {
+    match val {
+        Value::String(s) => {
+            *s = scrub_ui_text_with_workspaces(s, workspaces);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_strings_with_workspaces(item, workspaces);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                sanitize_json_strings_with_workspaces(v, workspaces);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_task_event_for_ui(ev: &TaskEventRecord, workspaces: &[String]) -> Value {
+    let mut scrubbed = ev.clone();
+    scrubbed.message = scrub_ui_text_with_workspaces(&scrubbed.message, workspaces);
+    if let Some(ref mut payload) = scrubbed.payload_json {
+        sanitize_json_strings_with_workspaces(payload, workspaces);
+    }
+    json!(scrubbed)
+}
+
+fn sanitize_task_for_ui_with_home(home: &BotHome, task: &TaskRecord) -> Value {
+    let workspaces = collect_task_workspaces(home, task);
+    sanitize_task_for_ui_with_workspaces(task, &workspaces)
+}
+
+fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[String]) -> Value {
+    let mut workspaces = extra_workspaces.to_vec();
+    if let Some(ref ws) = task.execution_options.workspace_override {
+        workspaces.push(ws.clone());
+    }
+    for dir in &task.execution_options.skills_dirs {
+        workspaces.push(dir.clone());
+    }
     let mut scrubbed = task.clone();
     scrubbed.execution_options.workspace_override = scrubbed
         .execution_options
@@ -2589,7 +2701,15 @@ fn sanitize_task_for_ui(task: &TaskRecord) -> Value {
     scrubbed.confirm_question = scrubbed
         .confirm_question
         .as_deref()
-        .map(sanitize_agent_text);
+        .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
+    scrubbed.result_text = scrubbed
+        .result_text
+        .as_deref()
+        .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
+    scrubbed.error_text = scrubbed
+        .error_text
+        .as_deref()
+        .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
     json!(scrubbed)
 }
 
@@ -3229,12 +3349,17 @@ fn handle_ui_code(
         home.open_db()
             .ok()
             .and_then(|db| db.get_task(tid).ok().flatten())
-            .map(|t| sanitize_task_for_ui(&t))
+            .map(|t| sanitize_task_for_ui_with_home(home, &t))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
     };
     let scrubbed_ws = redact_workspace_display(&res.plan.workspace);
+    let plan_workspaces = vec![
+        res.plan.workspace.clone(),
+        bot_cfg.workspace.clone(),
+        bot_cfg.coding_workspace.clone().unwrap_or_default(),
+    ];
     let sanitized_plan = json!({
         "agent": res.plan.agent.as_str(),
         "provider": res.plan.provider,
@@ -3243,11 +3368,11 @@ fn handle_ui_code(
         "role": res.plan.role.as_str(),
         "thinking": res.plan.thinking.as_str(),
         "command_preview": res.plan.command_preview.iter().map(|s| {
-            sanitize_agent_text(&s.replace(&res.plan.workspace, &scrubbed_ws))
+            scrub_ui_text_with_workspaces(s, &plan_workspaces)
         }).collect::<Vec<_>>(),
         "requires_confirmation": res.plan.requires_confirmation,
     });
-    let safe_output = sanitize_agent_text(&res.output.replace(&res.plan.workspace, &scrubbed_ws));
+    let safe_output = scrub_ui_text_with_workspaces(&res.output, &plan_workspaces);
     let result_json = json!({
         "ok": res.ok,
         "dry_run": res.dry_run,
@@ -3353,8 +3478,8 @@ fn build_bot_summary(
         "model": bot.model,
         "agent": bot.agent.map(|a| a.as_str()),
         "role": bot.role.map(|r| r.as_str()),
-        "workspace": sanitize_agent_text(&bot.workspace),
-        "coding_workspace": bot.coding_workspace.as_deref().map(sanitize_agent_text),
+        "workspace": redact_workspace_display(&bot.workspace),
+        "coding_workspace": bot.coding_workspace.as_deref().map(redact_workspace_display),
         "thinking": bot.thinking.map(|t| t.as_str()),
         "effective_thinking": effective_thinking.as_str(),
         "thinking_source": thinking_source,
@@ -3482,7 +3607,10 @@ fn read_ui_state_payload(
     obj.insert("schema_version".to_string(), json!(SCHEMA_VERSION));
     obj.insert("latest_event_id".to_string(), json!(latest_event_id));
     if let Some(tasks) = tasks_opt {
-        let safe_tasks: Vec<Value> = tasks.iter().map(sanitize_task_for_ui).collect();
+        let safe_tasks: Vec<Value> = tasks
+            .iter()
+            .map(|t| sanitize_task_for_ui_with_home(home, t))
+            .collect();
         obj.insert("tasks".to_string(), json!(safe_tasks));
     }
     if include_tasks {
@@ -3548,7 +3676,10 @@ fn handle_ui_list_tasks(
     };
     match res {
         Ok((tasks, counts)) => {
-            let safe_tasks: Vec<Value> = tasks.iter().map(sanitize_task_for_ui).collect();
+            let safe_tasks: Vec<Value> = tasks
+                .iter()
+                .map(|t| sanitize_task_for_ui_with_home(home, t))
+                .collect();
             write_ui_json_scrub(
                 stream,
                 200,
@@ -3586,14 +3717,24 @@ fn handle_ui_show_task(
         })
     };
     match res {
-        Ok(Some((task, events))) => write_ui_json_scrub(
-            stream,
-            200,
-            "OK",
-            &json!({ "task": sanitize_task_for_ui(&task), "events": events }),
-            &[],
-            Some(server_token),
-        ),
+        Ok(Some((task, events))) => {
+            let workspaces = collect_task_workspaces(home, &task);
+            let safe_events: Vec<Value> = events
+                .iter()
+                .map(|ev| sanitize_task_event_for_ui(ev, &workspaces))
+                .collect();
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "task": sanitize_task_for_ui_with_workspaces(&task, &workspaces),
+                    "events": safe_events
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
         Ok(None) => write_ui_json_scrub(
             stream,
             404,
@@ -4503,7 +4644,7 @@ fn handle_ui_submit_task(
             stream,
             201,
             "Created",
-            &json!({ "task": sanitize_task_for_ui(&task) }),
+            &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
             &[],
             Some(server_token),
         ),
@@ -4572,7 +4713,7 @@ fn handle_ui_confirm_task(
             stream,
             200,
             "OK",
-            &json!({ "task": sanitize_task_for_ui(&task) }),
+            &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
             &[],
             Some(server_token),
         ),
@@ -4633,7 +4774,7 @@ fn handle_ui_cancel_task(
             stream,
             200,
             "OK",
-            &json!({ "task": sanitize_task_for_ui(&task) }),
+            &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
             &[],
             Some(server_token),
         ),
@@ -4846,6 +4987,16 @@ fn handle_ui_bot_config(
             403,
             "Forbidden",
             &json!({ "error": "setting role=coding on a full-access bot over HTTP is forbidden; configure via CLI" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    if coding_ws_present && existing.access_mode == AccessMode::Full {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "changing coding_workspace on a full-access bot over HTTP is forbidden; configure via CLI (jeo-bot edit <slug> --coding-workspace <dir>)" }),
             &[],
             Some(server_token),
         );
@@ -5348,9 +5499,15 @@ fn handle_ui_sse(
                 }
                 cursor_id = cursor_id.max(ev.id);
                 let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
+                let workspaces = task_opt
+                    .map(|t| collect_task_workspaces(home, t))
+                    .unwrap_or_default();
+                let safe_task =
+                    task_opt.map(|t| sanitize_task_for_ui_with_workspaces(t, &workspaces));
+                let safe_ev = sanitize_task_event_for_ui(&ev, &workspaces);
                 let payload = json!({
-                    "task": task_opt.map(sanitize_task_for_ui),
-                    "event": ev,
+                    "task": safe_task,
+                    "event": safe_ev,
                     "counts": counts,
                 });
                 let is_confirm = ev.event_kind == "needs_confirm"
@@ -5501,6 +5658,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: Some("secretary".into()),
             soul: None,
@@ -6436,6 +6594,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -6579,6 +6738,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -6690,6 +6850,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: None,
             soul: None,
@@ -8268,6 +8429,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: Some("secretary".into()),
                 soul: None,
@@ -8456,6 +8618,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                coding_workspace: None,
                 thinking: None,
                 template_id: None,
                 soul: None,
@@ -8708,6 +8871,7 @@ esac"#,
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::High),
             template_id: None,
             soul: None,
@@ -8728,6 +8892,7 @@ esac"#,
             agent: None,
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: None,
             template_id: None,
             soul: None,
@@ -9026,6 +9191,7 @@ esac"#,
             agent: Some(CliAgentKind::Agy),
             role: None,
             orca_account: None,
+            coding_workspace: None,
             thinking: Some(ThinkingLevel::High),
             template_id: None,
             soul: None,
@@ -9049,7 +9215,25 @@ esac"#,
             "expected 403 setting role=coding on fullbot: {r_atk_cfg}"
         );
 
-        // Even if role=coding + coding_workspace are set via CLI, HTTP /api/ui/code and /api/ui/tasks MUST require HITL!
+        // H2-R: Setting coding_workspace over HTTP on a full-access bot must return 403 Forbidden.
+        let atk_cw_body = serde_json::to_string(&json!({
+            "coding_workspace": ws_code.to_string_lossy(),
+        }))
+        .unwrap();
+        let r_atk_cw = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/fullbot/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{atk_cw_body}",
+                atk_cw_body.len()
+            ),
+        );
+        assert_eq!(
+            http_status(&r_atk_cw),
+            403,
+            "expected 403 setting coding_workspace on fullbot: {r_atk_cw}"
+        );
+
+        // Even if role=coding + coding_workspace are set via CLI, HTTP /v1/bots, /api/ui/code, and /api/ui/tasks MUST require HITL!
         let other_ws = base.join("ws-other");
         fs::create_dir_all(&other_ws).unwrap();
         orch.edit_bot(
@@ -9074,6 +9258,30 @@ esac"#,
             },
         )
         .unwrap();
+        let v1_body = serde_json::to_string(&json!({
+            "bot": "fullbot",
+            "prompt": "v1 path",
+            "dry_run": false,
+        }))
+        .unwrap();
+        let r_v1 = send_http(
+            addr,
+            &format!(
+                "POST /v1/bots HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{v1_body}",
+                v1_body.len()
+            ),
+        );
+        assert_eq!(
+            http_status(&r_v1),
+            202,
+            "expected 202 needs_confirm on POST /v1/bots for full+coding bot: {r_v1}"
+        );
+        let v1_json: Value = serde_json::from_str(http_body(&r_v1)).unwrap();
+        assert_eq!(v1_json["needs_confirm"], true, "{v1_json}");
+        assert!(
+            !ws_code.join("WROTE_BY_AGY").exists() && !other_ws.join("WROTE_BY_AGY").exists(),
+            "POST /v1/bots must not execute coding agent without confirmation"
+        );
         let atk_code = serde_json::to_string(&json!({
             "bot": "fullbot",
             "prompt": "touch other repo",
@@ -9112,6 +9320,141 @@ esac"#,
             serde_json::from_str::<Value>(http_body(&r_atk_task)).unwrap()["task"]["state"],
             "needs_confirm"
         );
+
+        // M2-R: Verify bots[].workspace, dry-run text, result_text, error_text, and bot create audit rows scrub raw host paths.
+        let r_state = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_state), 200);
+        let state_body = http_body(&r_state);
+        assert!(
+            !state_body.contains(&ws_code.to_string_lossy().to_string()),
+            "raw workspace leaked in /api/ui/state: {state_body}"
+        );
+        assert!(!state_body.contains("/private/tmp/"), "{state_body}");
+
+        let dry_confirm_task_id = serde_json::from_str::<Value>(http_body(&r_atk_code)).unwrap()
+            ["task_id"]
+            .as_u64()
+            .unwrap();
+        let dry_conf_body = r#"{"choice_index":1}"#;
+        let r_dry_conf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks/{dry_confirm_task_id}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dry_conf_body}",
+                dry_conf_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_dry_conf), 200, "{r_dry_conf}");
+        let dry_deadline = Instant::now() + Duration::from_secs(10);
+        let dry_final_raw = loop {
+            let get = send_http(
+                addr,
+                &format!(
+                    "GET /api/ui/tasks/{dry_confirm_task_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&get), 200, "{get}");
+            let body = http_body(&get).to_string();
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let st = v["task"]["state"].as_str().unwrap_or("");
+            if st == "done" || st == "failed" || st == "cancelled" {
+                break body;
+            }
+            assert!(Instant::now() < dry_deadline, "dry-run task timed out: {v}");
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert!(
+            !dry_final_raw.contains(&other_ws.to_string_lossy().to_string())
+                && !dry_final_raw.contains("/private/tmp/"),
+            "raw workspace leaked in [2] dry-run result_text: {dry_final_raw}"
+        );
+
+        let leak_task = {
+            let db = home.open_db().unwrap();
+            let t = db
+                .create_task(jeo_bot_store::NewTaskInput {
+                    bot_slug: "fullbot".into(),
+                    title: "leak check".into(),
+                    prompt: "check".into(),
+                    mode: "agent:agy".into(),
+                    requested_thinking: ThinkingLevel::Low,
+                    parent_task_id: None,
+                    execution_options: jeo_bot_types::TaskExecutionOptions {
+                        workspace_override: Some(ws_code.to_string_lossy().to_string()),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            let _ = db.claim_task_running(t.id, std::process::id());
+            let _ = db.fail_task(
+                t.id,
+                &format!(
+                    "failed in /Users/Shared/jbr-ws/a.rs and {}",
+                    ws_code.display()
+                ),
+                Some(5),
+            );
+            let t2 = db
+                .create_task(jeo_bot_store::NewTaskInput {
+                    bot_slug: "fullbot".into(),
+                    title: "result leak".into(),
+                    prompt: "check".into(),
+                    mode: "agent:agy".into(),
+                    requested_thinking: ThinkingLevel::Low,
+                    parent_task_id: None,
+                    execution_options: jeo_bot_types::TaskExecutionOptions::default(),
+                })
+                .unwrap();
+            let _ = db.claim_task_running(t2.id, std::process::id());
+            let _ = db.complete_task(
+                t2.id,
+                jeo_bot_store::CompleteTaskInput {
+                    provider: Some("agy-cli".into()),
+                    model: Some("gemini-4-neon-high".into()),
+                    effective_thinking: Some(ThinkingLevel::Low),
+                    thinking_note: None,
+                    route_summary: None,
+                    fallback_count: 0,
+                    latency_ms: Some(5),
+                    result_text: format!(
+                        "done in /Users/Shared/jbr-ws/a.rs and {}",
+                        ws_code.display()
+                    ),
+                },
+            );
+            let audits = db.list_audit_events(20).unwrap();
+            for ev in audits {
+                if ev.category == "bot" && ev.action == "create" {
+                    let s = serde_json::to_string(&ev.detail).unwrap();
+                    assert!(
+                        !s.contains(&ws_code.to_string_lossy().to_string())
+                            && !s.contains("/private/tmp/"),
+                        "raw workspace leaked in bot create audit row: {s}"
+                    );
+                }
+            }
+            (t.id, t2.id)
+        };
+        for check_id in [leak_task.0, leak_task.1] {
+            let r_chk = send_http(
+                addr,
+                &format!(
+                    "GET /api/ui/tasks/{check_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&r_chk), 200);
+            let raw = http_body(&r_chk);
+            assert!(
+                !raw.contains("/Users/Shared/jbr-ws")
+                    && !raw.contains(&ws_code.to_string_lossy().to_string())
+                    && !raw.contains("/private/tmp/"),
+                "raw path leaked in task {check_id}: {raw}"
+            );
+        }
 
         // Confirm [1] Proceed (choice_index: 0) -> executes fake agy CLI to done!
         let conf_body = r#"{"choice_index":0}"#;

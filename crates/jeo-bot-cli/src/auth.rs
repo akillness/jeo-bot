@@ -98,11 +98,12 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             let via_orca = has_flag(rest, "--via-orca");
             let device_auth = has_flag(rest, "--device-auth");
             let sync_router = !has_flag(rest, "--no-sync");
+            let json_mode = has_flag(rest, "--json");
             let mut res = orch
-                .auth_login(agent, via_orca, device_auth, sync_router)
+                .auth_login_with_stdio(agent, via_orca, device_auth, sync_router, json_mode)
                 .map_err(|e| e.to_string())?;
             res.status = res.status.sanitized();
-            if has_flag(rest, "--json") {
+            if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 println!(
@@ -140,9 +141,12 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 "usage: jeo-bot auth logout <agy|claude|codex|jeo|opencode> [--json]".to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
-            let mut res = orch.auth_logout(agent).map_err(|e| e.to_string())?;
+            let json_mode = has_flag(rest, "--json");
+            let mut res = orch
+                .auth_logout_with_stdio(agent, json_mode)
+                .map_err(|e| e.to_string())?;
             res.status = res.status.sanitized();
-            if has_flag(rest, "--json") {
+            if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 println!(

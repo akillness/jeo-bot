@@ -3336,9 +3336,13 @@
   function syncCodingWorkspaceDefault() {
     const bot = getSelectedBotObj();
     if (!bot) return;
-    if (!dom.codingWorkspaceInput.value.trim()) {
-      dom.codingWorkspaceInput.value = safeStr(bot.coding_workspace || bot.workspace || "");
+    const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+    const curVal = dom.codingWorkspaceInput.value.trim();
+    const prevDefault = safeStr(dom.codingWorkspaceInput.dataset.defaultWs || "").trim();
+    if (!curVal || curVal === prevDefault) {
+      dom.codingWorkspaceInput.value = defaultWs;
     }
+    dom.codingWorkspaceInput.dataset.defaultWs = defaultWs;
   }
 
   function renderCodingPlanCard() {
@@ -4120,7 +4124,8 @@
 
       if (isCoding) {
         const ws = dom.codingWorkspaceInput.value.trim();
-        if (!ws) {
+        const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+        if (!ws && !defaultWs) {
           showToast(t("codingWorkspaceRequired"), "warn");
           dom.codingWorkspaceInput.focus();
           return;
@@ -4128,9 +4133,13 @@
         const codePayload = {
           bot: bot.slug,
           prompt: prompt,
-          workspace: ws,
           dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
         };
+        // Omit `workspace` when the user leaves the scrubbed display placeholder untouched
+        // so the server resolves the bot's real stored canonical workspace.
+        if (ws && ws !== defaultWs) {
+          codePayload.workspace = ws;
+        }
         const parentId = resolveComposerParentId();
         if (parentId !== null) {
           codePayload.parent_task_id = parentId;
