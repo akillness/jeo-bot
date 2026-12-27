@@ -2,17 +2,18 @@
 //! and local BGE cross-encoder reranker with logit calibration and negative-polarity filtering.
 
 use jeo_bot_policy::{
-    is_calibration_valid_bps, redact_secrets, validate_jev_backend_url,
+    is_calibration_valid_bps, redact_secrets, redact_secrets_and_pii, validate_jev_backend_url,
     JEV_PROBABILITY_SUM_TOLERANCE_BPS,
 };
 use jeo_bot_types::{
-    JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient, JevError,
-    JevHealthStatus, JevOperation, JevQuestion, JevRawResponse, JevUsage, RerankClient,
+    EmbeddingProvider, JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient,
+    JevError, JevHealthStatus, JevOperation, JevQuestion, JevRawResponse, JevUsage, RerankClient,
     RerankScore, SystemOneRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LOCAL_QEV_GATEWAY_ENDPOINT: &str = "http://127.0.0.1:8017/v1/systemone";
@@ -22,6 +23,11 @@ pub const DEFAULT_GEMINI_DECISION_ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
 pub const DEFAULT_LM_STUDIO_ENDPOINT: &str = "http://127.0.0.1:1234/v1/chat/completions";
+pub const DEFAULT_BGE_EMBED_ENDPOINT: &str = "http://127.0.0.1:18018/v1/embeddings";
+pub const DEFAULT_BGE_EMBED_MODEL: &str = "bge-m3-Q8_0";
+pub const DEFAULT_BGE_EMBED_DIM: usize = 1024;
+pub const DEFAULT_EMBED_MAX_TOKENS: usize = 3000;
+pub const DEFAULT_BGE_EMBED_MAX_CONCURRENCY: usize = 2;
 pub const DEFAULT_BGE_RERANKER_ENDPOINT: &str = "http://127.0.0.1:18019/v1/rerank";
 pub const DEFAULT_QEV_MODEL: &str = "qev-0.8b";
 pub const DEFAULT_BGE_RERANKER_MODEL: &str = "bge-reranker-v2-m3";
@@ -175,7 +181,8 @@ impl HttpJevClient {
                     JevAttestationTier::Unvalidated
                 }
             }
-            JevBackendKind::LocalBgeReranker
+            JevBackendKind::LocalBgeEmbed
+            | JevBackendKind::LocalBgeReranker
             | JevBackendKind::HarnessSubprocess
             | JevBackendKind::OfflineFallback => JevAttestationTier::Unvalidated,
         }
@@ -302,6 +309,7 @@ impl JevClient for HttpJevClient {
             JevBackendKind::GeminiDecision => "gemini-decision",
             JevBackendKind::Ollama => "ollama",
             JevBackendKind::LmStudio => "lm-studio",
+            JevBackendKind::LocalBgeEmbed => "local-bge-embed",
             JevBackendKind::LocalBgeReranker => "local-bge-reranker",
             JevBackendKind::HarnessSubprocess => "harness-subprocess",
             JevBackendKind::OfflineFallback => "offline-fallback",
@@ -327,7 +335,8 @@ impl JevClient for HttpJevClient {
             | JevBackendKind::Ollama
             | JevBackendKind::LmStudio => 24,
             JevBackendKind::Api | JevBackendKind::GeminiDecision => 255,
-            JevBackendKind::LocalBgeReranker
+            JevBackendKind::LocalBgeEmbed
+            | JevBackendKind::LocalBgeReranker
             | JevBackendKind::HarnessSubprocess
             | JevBackendKind::OfflineFallback => 0,
         }
@@ -341,7 +350,8 @@ impl JevClient for HttpJevClient {
             | JevBackendKind::LmStudio => 36_000,
             JevBackendKind::Api => 100_000,
             JevBackendKind::GeminiDecision => 400_000,
-            JevBackendKind::LocalBgeReranker
+            JevBackendKind::LocalBgeEmbed
+            | JevBackendKind::LocalBgeReranker
             | JevBackendKind::HarnessSubprocess
             | JevBackendKind::OfflineFallback => 0,
         }
@@ -1014,9 +1024,13 @@ impl RerankClient for LocalBgeRerankerClient {
         validate_jev_backend_url(JevBackendKind::LocalBgeReranker, &self.endpoint)
             .map_err(JevError::SsrfRejected)?;
 
+        let redacted_query = redact_secrets_and_pii(query).text;
         let stripped: Vec<(String, Vec<String>)> = documents
             .iter()
-            .map(|doc| strip_negative_clauses(doc))
+            .map(|doc| {
+                let redacted_doc = redact_secrets_and_pii(doc).text;
+                strip_negative_clauses(&redacted_doc)
+            })
             .collect();
 
         let mut q_budget = self.query_token_budget;
@@ -1027,7 +1041,7 @@ impl RerankClient for LocalBgeRerankerClient {
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or(JevError::DeadlineExceeded { timeout_ms: 0 })?;
-            let q_compact = compact_text_head_tail(query, q_budget);
+            let q_compact = compact_text_head_tail(&redacted_query, q_budget);
             let d_compacts: Vec<String> = stripped
                 .iter()
                 .map(|(pos, _)| compact_text_head_tail(pos, d_budget))
@@ -1049,7 +1063,7 @@ impl RerankClient for LocalBgeRerankerClient {
                     let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         JevError::MalformedResponse(format!("invalid rerank JSON: {e}"))
                     })?;
-                    return parse_rerank_response(&payload, query, &stripped);
+                    return parse_rerank_response(&payload, &redacted_query, &stripped);
                 }
                 Err(ureq::Error::Status(status, resp)) => {
                     let body_text = read_error_excerpt(resp, None);
@@ -1082,6 +1096,275 @@ impl RerankClient for LocalBgeRerankerClient {
             "reranker retry loop exhausted".into(),
         ))
     }
+}
+
+/// Independent local BGE-M3 embedding HTTP client (`-np 2` bounded concurrency,
+/// pre-redaction, head-65%/tail-35% compression, HTTP 400 half-budget single retry).
+#[derive(Debug, Clone)]
+pub struct LocalBgeM3Http {
+    endpoint: String,
+    model: String,
+    dim: usize,
+    max_tokens: usize,
+    max_concurrency: usize,
+    sem: Arc<(Mutex<usize>, Condvar)>,
+}
+
+struct EmbedSlotGuard {
+    sem: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for EmbedSlotGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.sem;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+impl LocalBgeM3Http {
+    pub fn default_local() -> Result<Self, JevError> {
+        Self::new(DEFAULT_BGE_EMBED_ENDPOINT, DEFAULT_BGE_EMBED_MODEL)
+    }
+
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Result<Self, JevError> {
+        Self::with_options(
+            endpoint,
+            model,
+            DEFAULT_BGE_EMBED_DIM,
+            DEFAULT_EMBED_MAX_TOKENS,
+            DEFAULT_BGE_EMBED_MAX_CONCURRENCY,
+        )
+    }
+
+    pub fn with_options(
+        endpoint: impl Into<String>,
+        model: impl Into<String>,
+        dim: usize,
+        max_tokens: usize,
+        max_concurrency: usize,
+    ) -> Result<Self, JevError> {
+        let endpoint = endpoint.into();
+        let model = model.into();
+        validate_jev_backend_url(JevBackendKind::LocalBgeEmbed, &endpoint)
+            .map_err(JevError::SsrfRejected)?;
+        if model.trim().is_empty() {
+            return Err(JevError::InvalidConfig(
+                "embedding model name must not be empty".into(),
+            ));
+        }
+        if dim == 0 || dim > 4096 {
+            return Err(JevError::InvalidConfig(
+                "embedding dim must be between 1 and 4096".into(),
+            ));
+        }
+        Ok(Self {
+            endpoint,
+            model,
+            dim,
+            max_tokens: max_tokens.max(MIN_RETRY_TOKEN_BUDGET),
+            max_concurrency: max_concurrency.max(1),
+            sem: Arc::new((Mutex::new(0), Condvar::new())),
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn acquire_slot(&self, deadline: Instant) -> Result<EmbedSlotGuard, JevError> {
+        let (lock, cv) = &*self.sem;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.max_concurrency {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(JevError::DeadlineExceeded { timeout_ms: 0 })?;
+            let (guard, timeout) = cv
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+            if timeout.timed_out() && *active >= self.max_concurrency {
+                return Err(JevError::BulkheadShed {
+                    lane: jeo_bot_types::JevPriorityLane::P1,
+                    reason: format!(
+                        "bge-m3 embedding pool full (max_concurrency={})",
+                        self.max_concurrency
+                    ),
+                });
+            }
+        }
+        *active += 1;
+        Ok(EmbedSlotGuard {
+            sem: Arc::clone(&self.sem),
+        })
+    }
+
+    pub fn probe_health(&self, timeout: Duration) -> JevHealthStatus {
+        let start = Instant::now();
+        let Some(origin) = url_origin(&self.endpoint) else {
+            return JevHealthStatus {
+                ok: false,
+                backend: JevBackendKind::LocalBgeEmbed,
+                served_model: None,
+                latency_ms: 0,
+                detail: Some("invalid endpoint origin".into()),
+            };
+        };
+        let health_url = format!("{origin}/health");
+        if let Err(reason) = validate_jev_backend_url(JevBackendKind::LocalBgeEmbed, &health_url) {
+            return JevHealthStatus {
+                ok: false,
+                backend: JevBackendKind::LocalBgeEmbed,
+                served_model: None,
+                latency_ms: 0,
+                detail: Some(reason),
+            };
+        }
+        let agent = build_agent(timeout);
+        match agent.get(&health_url).call() {
+            Ok(_) => JevHealthStatus {
+                ok: true,
+                backend: JevBackendKind::LocalBgeEmbed,
+                served_model: Some(self.model.clone()),
+                latency_ms: start.elapsed().as_millis() as u64,
+                detail: None,
+            },
+            Err(err) => JevHealthStatus {
+                ok: false,
+                backend: JevBackendKind::LocalBgeEmbed,
+                served_model: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                detail: Some(
+                    redact_secrets(&err.to_string())
+                        .text
+                        .chars()
+                        .take(240)
+                        .collect(),
+                ),
+            },
+        }
+    }
+}
+
+impl EmbeddingProvider for LocalBgeM3Http {
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&self, text: &str, deadline: Instant) -> Result<Vec<f32>, JevError> {
+        validate_jev_backend_url(JevBackendKind::LocalBgeEmbed, &self.endpoint)
+            .map_err(JevError::SsrfRejected)?;
+        let _slot = self.acquire_slot(deadline)?;
+        // Never send unredacted secrets or PII over HTTP to local embedding daemon.
+        let redacted = redact_secrets_and_pii(text).text;
+        let mut token_budget = self.max_tokens;
+
+        for attempt in 0..2 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(JevError::DeadlineExceeded { timeout_ms: 0 })?;
+            let compacted = compact_text_head_tail(&redacted, token_budget);
+            let body = json!({
+                "model": self.model,
+                "input": compacted,
+            });
+            let agent = build_agent(remaining);
+            match agent
+                .post(&self.endpoint)
+                .set("Content-Type", "application/json")
+                .send_json(body)
+            {
+                Ok(resp) => {
+                    let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
+                    let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        JevError::MalformedResponse(format!("invalid embedding JSON: {e}"))
+                    })?;
+                    return parse_embedding_response(&payload);
+                }
+                Err(ureq::Error::Status(status, resp)) => {
+                    let body_text = read_error_excerpt(resp, None);
+                    if status == 400
+                        && attempt == 0
+                        && is_state_too_large_body(&body_text.to_ascii_lowercase())
+                    {
+                        token_budget = (token_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
+                        continue;
+                    }
+                    return Err(JevError::HttpStatus {
+                        status,
+                        body_excerpt: body_text,
+                    });
+                }
+                Err(err) => {
+                    return Err(map_jev_ureq_error(
+                        err,
+                        None,
+                        remaining.as_millis() as u64,
+                        redacted.chars().count(),
+                        token_budget * 4,
+                    ));
+                }
+            }
+        }
+
+        Err(JevError::Unavailable(
+            "embedding retry loop exhausted".into(),
+        ))
+    }
+}
+
+fn parse_embedding_response(payload: &Value) -> Result<Vec<f32>, JevError> {
+    let arr = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("embedding"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            payload
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("embedding"))
+                .and_then(Value::as_array)
+        })
+        .ok_or_else(|| {
+            JevError::MalformedResponse(
+                "embedding response missing data[0].embedding or [0].embedding".into(),
+            )
+        })?;
+    if arr.is_empty() || arr.len() > 4096 {
+        return Err(JevError::MalformedResponse(format!(
+            "embedding vector length {} outside 1..=4096",
+            arr.len()
+        )));
+    }
+    let mut vec = Vec::with_capacity(arr.len());
+    let mut norm_sq = 0.0f64;
+    for val in arr {
+        let Some(f) = val.as_f64().filter(|x| x.is_finite()) else {
+            return Err(JevError::MalformedResponse(
+                "embedding vector contains non-finite value".into(),
+            ));
+        };
+        let f32_val = f as f32;
+        norm_sq += f * f;
+        vec.push(f32_val);
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        let inv = (1.0 / norm) as f32;
+        for x in &mut vec {
+            *x *= inv;
+        }
+    }
+    Ok(vec)
 }
 
 /// Calibrate raw BGE cross-encoder logit to probability via `1 / (1 + exp(-(logit + 0.5) / 1.8))`.
@@ -1466,6 +1749,7 @@ fn is_state_too_large_body(lower: &str) -> bool {
         "context size",
         "context_length_exceeded",
         "exceeds context",
+        "exceed_context_size",
         "too many tokens",
         "prompt is too long",
         "maximum context",
@@ -1970,6 +2254,132 @@ mod tests {
                 .resolve_tier(Some("qev-0.8b")),
             JevAttestationTier::Unvalidated
         );
+    }
+
+    #[test]
+    fn local_bge_m3_redacts_compacts_retries_400_and_normalizes() {
+        use std::sync::Mutex as StdMutex;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock embedder");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read_n) => {
+                            req.extend_from_slice(&tmp[..read_n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr_end = pos + 4;
+                                    header_end = Some(hdr_end);
+                                    let hdr_str = String::from_utf8_lossy(&req[..hdr_end]);
+                                    for line in hdr_str.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(hdr_end) = header_end {
+                                if req.len() >= hdr_end + content_len {
+                                    captured_bg.lock().unwrap().push(
+                                        String::from_utf8_lossy(
+                                            &req[hdr_end..hdr_end + content_len],
+                                        )
+                                        .to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let (status, body) = if idx == 0 {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"code":400,"message":"exceed_context_size"}}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"data":[{"embedding":[3.0,4.0]}]}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = LocalBgeM3Http::with_options(
+            format!("http://{addr}/v1/embeddings"),
+            DEFAULT_BGE_EMBED_MODEL,
+            2,
+            200,
+            2,
+        )
+        .expect("embed client");
+        let text = format!(
+            "HEAD\nsecret sk-ant-api03-TESTSECRET999999\n{}\nTAIL",
+            "x".repeat(4000)
+        );
+        let vec = client
+            .embed(&text, Instant::now() + Duration::from_secs(2))
+            .expect("retry embedding ok");
+        server.join().expect("join mock embedder");
+
+        assert_eq!(vec.len(), 2);
+        assert!((vec[0] - 0.6).abs() < 1e-5);
+        assert!((vec[1] - 0.8).abs() < 1e-5);
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[0].contains("TESTSECRET999999"));
+        assert!(!bodies[1].contains("TESTSECRET999999"));
+        assert!(bodies[1].len() < bodies[0].len());
+        assert!(bodies[0].contains("\\n...\\n"));
+    }
+
+    #[test]
+    #[ignore = "requires live local bge-m3 (:18018), bge-reranker (:18019), and qev-gateway (:8017) daemons"]
+    fn live_local_services_bge_m3_reranker_and_qev_gateway_smoke() {
+        let embedder = LocalBgeM3Http::default_local().expect("bge-m3");
+        let e_health = embedder.probe_health(Duration::from_secs(2));
+        assert!(e_health.ok, "bge-m3 :18018 health failed: {e_health:?}");
+        let vec = embedder
+            .embed(
+                "knowledge graph hybrid retrieval test",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("live bge-m3 embed ok");
+        assert!(!vec.is_empty());
+
+        let reranker = LocalBgeRerankerClient::default_local().expect("reranker");
+        let scores = reranker
+            .rerank(
+                "hybrid retrieval",
+                &[
+                    "hybrid retrieval using BM25 and vectors".to_string(),
+                    "baked chocolate cake recipe".to_string(),
+                ],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("live reranker :18019 ok");
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].probability > scores[1].probability);
+
+        let qev = HttpJevClient::new(HttpJevConfig::local_qev_gateway()).expect("qev-gateway");
+        let q_health = qev.probe_health(Duration::from_secs(2));
+        assert!(q_health.ok, "qev-gateway :8017 health failed: {q_health:?}");
     }
 
     #[test]

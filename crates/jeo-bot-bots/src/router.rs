@@ -119,7 +119,21 @@ impl BotOrchestrator {
             false
         };
         if should_use_router {
-            let router = SmartRouterProvider::new(self.home.clone());
+            let mut router = SmartRouterProvider::new(self.home.clone());
+            if let Ok(jev_cfg) = self.load_jev_config() {
+                if jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel)
+                    != jeo_bot_types::JevRuntimeMode::Off
+                {
+                    if let Some(jev) = self.build_jev_router(&jev_cfg) {
+                        router = router.with_jev_router(std::sync::Arc::new(jev));
+                    }
+                }
+            }
+            if let Ok(bot) = self.home.load_bot(&req.bot_slug) {
+                if let Some(cap) = bot.thinking {
+                    router = router.with_thinking_cap(cap);
+                }
+            }
             let (resp, _decision) = router.complete(req)?;
             Ok(resp)
         } else {

@@ -1,8 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub mod code_search;
+pub mod hooks;
 pub mod skill_router;
+pub use code_search::*;
+pub use hooks::*;
 pub use skill_router::*;
 
+use jeo_bot_jev::{jev_decide_cua_action, jev_gate_tool, JevRouter};
+use jeo_bot_kg::KgPackedContext;
 use jeo_bot_policy::{
     escape_prompt_fence, escape_xml_attr, is_tool_allowed, CuaRiskEvaluator, CuaSecurityContext,
     DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
@@ -10,9 +16,13 @@ use jeo_bot_policy::{
     DEFAULT_SKILL_TOP_K, NO_REPLY_SENTINEL,
 };
 use jeo_bot_store::{normalize_memory_fact, BotHome, SkillDocument, SkillFormat, StoreError};
-use jeo_bot_types::{BotConfig, CuaRiskDecision, MemoryEntry, PromptBudgetStats, RoomMessage};
+use jeo_bot_types::{
+    BotConfig, CuaRiskDecision, CuaRiskTier, JevGateVerdict, MemoryEntry, PromptBudgetStats,
+    RoomMessage,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_STEPS: u32 = 16;
@@ -130,6 +140,16 @@ pub fn assemble_secretary_prompt_with_budget(
     bot: &BotConfig,
     ctx: PromptAssemblyContext<'_>,
 ) -> Result<AssembledPrompt, AgentError> {
+    assemble_secretary_prompt_with_kg(home, bot, ctx, None)
+}
+
+/// Assemble a prompt ordered strictly from static to dynamic (`persona -> core -> skills -> kg -> recall -> room`).
+pub fn assemble_secretary_prompt_with_kg(
+    home: &BotHome,
+    bot: &BotConfig,
+    ctx: PromptAssemblyContext<'_>,
+    kg_context: Option<&KgPackedContext>,
+) -> Result<AssembledPrompt, AgentError> {
     let soul = escape_prompt_fence(&home.read_soul(&bot.slug)?);
     let raw_core_lines = home.read_memory_md_lines(&bot.slug)?;
     // Defense in depth (H1 + L3): filter Core memory against active 14-day tombstones; fail closed on corrupt file.
@@ -236,6 +256,20 @@ pub fn assemble_secretary_prompt_with_budget(
         }
         prompt.push_str("</bot-skills>\n");
     }
+
+    // 3b. <bot-memory tier="kg"> (6-stage hybrid KG context packed inside DEFAULT_KG_MEMORY_BUDGET_CHARS)
+    let kg_hits = if let Some(kg) = kg_context {
+        if !kg.prompt_block.trim().is_empty() {
+            prompt.push('\n');
+            prompt.push_str(kg.prompt_block.trim());
+            prompt.push('\n');
+            kg.hits.len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
 
     // 4. <bot-memory tier="recall"> (FTS5 query-matched hits, deduped against Core, tombstone-checked)
     let mut chosen_recall: Vec<String> = Vec::new();
@@ -368,6 +402,7 @@ pub fn assemble_secretary_prompt_with_budget(
             skills_selected,
             toon_skills_used,
             core_memory_lines,
+            kg_hits,
             recall_hits,
             room_messages_omitted,
         },
@@ -461,6 +496,93 @@ impl ToolGate {
     ) -> CuaRiskDecision {
         self.cua.evaluate(action, chord, text, ctx)
     }
+
+    /// Gate a tool call with hard static policy FIRST, then optional JEV `gate-tool` (`P0`).
+    /// Never weakens fail-closed static checks.
+    pub fn check_tool_with_jev(
+        &self,
+        bot: &BotConfig,
+        tool: &str,
+        args_summary: &str,
+        jev: Option<&JevRouter>,
+        enforce_mode: bool,
+    ) -> Result<JevGateVerdict, AgentError> {
+        self.check_tool(bot, tool)?;
+        let Some(router) = jev else {
+            return Ok(JevGateVerdict::Permit);
+        };
+        let outcome = jeo_bot_jev::jev_gate_tool(
+            router,
+            tool,
+            args_summary,
+            &bot.slug,
+            enforce_mode,
+            Instant::now() + Duration::from_millis(300),
+        );
+        match outcome.verdict {
+            JevGateVerdict::Reject => Err(AgentError::ToolDenied(
+                tool.to_string(),
+                bot.slug.clone(),
+                "rejected by JEV gate-tool".to_string(),
+            )),
+            other => Ok(other),
+        }
+    }
+
+    /// Evaluate a CUA action with hard `CuaRiskEvaluator` FIRST, then optional JEV `decide-action` (`P0`).
+    /// Blocked actions never call JEV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_cua_with_jev(
+        &mut self,
+        action: &str,
+        chord: Option<&str>,
+        text: Option<&str>,
+        ctx: &CuaSecurityContext,
+        jev: Option<&JevRouter>,
+        session_id: &str,
+        enforce_mode: bool,
+    ) -> CuaRiskDecision {
+        let mut decision = self.check_cua(action, chord, text, ctx);
+        if !decision.allowed || decision.tier == CuaRiskTier::Blocked {
+            return decision;
+        }
+        let Some(router) = jev else {
+            return decision;
+        };
+        let summary = format!(
+            "action={action} chord={} text={}",
+            chord.unwrap_or(""),
+            text.unwrap_or("")
+        );
+        let outcome = jev_decide_cua_action(
+            router,
+            action,
+            &summary,
+            session_id,
+            enforce_mode,
+            Instant::now() + Duration::from_millis(300),
+        );
+        match outcome.verdict {
+            JevGateVerdict::Permit => decision,
+            JevGateVerdict::Reject => {
+                decision.allowed = false;
+                decision.needs_confirm = false;
+                decision.reason = Some("rejected by JEV decide-action".to_string());
+                decision
+            }
+            _ => {
+                decision.needs_confirm = true;
+                decision.reason = Some("JEV decide-action requires confirmation".to_string());
+                decision
+            }
+        }
+    }
+}
+
+/// Keep unused import lint clean if `jev_gate_tool` is called directly via module path.
+#[allow(dead_code)]
+fn _jev_gate_tool_marker() {
+    let _ = jev_gate_tool;
 }
 
 #[derive(Debug, Default)]

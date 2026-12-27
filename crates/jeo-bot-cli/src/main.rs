@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod evolve;
 mod tui;
 
 use jeo_bot_bots::{
@@ -506,6 +507,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "schedule" => handle_schedule(&orch, rest),
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
+        "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(
@@ -2919,6 +2921,7 @@ COMMANDS:
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
+  evolve kg|skill|jev|code <subcmd>          Self-evolving KG, ontology, skill ledger, JEV status, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress

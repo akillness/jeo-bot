@@ -48,6 +48,7 @@ fn is_local_jev_backend(kind: JevBackendKind) -> bool {
         kind,
         JevBackendKind::LocalQevGateway
             | JevBackendKind::LocalDirectLlama
+            | JevBackendKind::LocalBgeEmbed
             | JevBackendKind::LocalBgeReranker
             | JevBackendKind::Ollama
             | JevBackendKind::LmStudio

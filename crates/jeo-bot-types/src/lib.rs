@@ -385,6 +385,8 @@ pub struct PromptBudgetStats {
     pub skills_selected: usize,
     pub toon_skills_used: usize,
     pub core_memory_lines: usize,
+    #[serde(default)]
+    pub kg_hits: usize,
     pub recall_hits: usize,
     pub room_messages_omitted: usize,
 }

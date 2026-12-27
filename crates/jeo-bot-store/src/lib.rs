@@ -30,7 +30,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -201,6 +201,14 @@ impl BotHome {
 
     pub fn db_path(&self) -> PathBuf {
         self.root.join("state.db")
+    }
+
+    pub fn kg_db_path(&self) -> PathBuf {
+        self.root.join("kg.db")
+    }
+
+    pub fn jev_config_path(&self) -> PathBuf {
+        self.root.join("jev.json")
     }
 
     pub fn token_path(&self) -> PathBuf {
@@ -1865,21 +1873,55 @@ impl StateDb {
                 Ok(())
             })?;
         }
-        // Keep SCHEMA_VERSION = 4 backward-compatible: add `options_json` idempotently
-        // to existing v4 DBs without bumping `user_version`.
+        // Keep v4 backward-compatible: ensure `options_json` exists idempotently
+        // on existing v4 DBs before migrating to v5.
         self.with_savepoint("sp_ensure_v4_task_options", |conn| {
-            let has_options_col = {
-                let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-                let names = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                names.iter().any(|n| n == "options_json")
-            };
+            let has_options_col = table_has_column(conn, "tasks", "options_json")?;
             if !has_options_col {
                 conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
             }
             Ok(())
         })?;
+        if version < 5 {
+            self.with_savepoint("sp_migrate_v5", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 5 {
+                    return Ok(());
+                }
+                if table_exists(conn, "bot_leases")?
+                    && !table_has_column(conn, "bot_leases", "lease_epoch")?
+                {
+                    conn.execute_batch(
+                        "ALTER TABLE bot_leases ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 1;",
+                    )?;
+                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS state_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );",
+                )?;
+                let ts = now_iso();
+                conn.execute(
+                    "INSERT OR IGNORE INTO state_meta(key, value, updated_at)
+                     VALUES ('pending_wal_scrub', '0', ?1)",
+                    params![ts],
+                )?;
+                if table_exists(conn, "bot_audit_events")?
+                    && !table_has_column(conn, "bot_audit_events", "task_id")?
+                {
+                    conn.execute_batch("ALTER TABLE bot_audit_events ADD COLUMN task_id INTEGER;")?;
+                }
+                if table_exists(conn, "tasks")?
+                    && !table_has_column(conn, "tasks", "kg_episode_id")?
+                {
+                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN kg_episode_id TEXT;")?;
+                }
+                conn.execute_batch("PRAGMA user_version = 5;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -1998,6 +2040,10 @@ impl StateDb {
                 let next = map.get(lease_key).copied().unwrap_or(0).saturating_add(1);
                 map.insert(lease_key.to_string(), next);
                 write_private_file(&epochs_path, &serde_json::to_vec_pretty(&map)?)?;
+                let _ = self.conn.execute(
+                    "UPDATE bot_leases SET lease_epoch = ?1 WHERE lease_key = ?2",
+                    params![i64::try_from(next).unwrap_or(i64::MAX), lease_key],
+                );
                 Ok(Some(next))
             })
         } else {
@@ -2010,6 +2056,10 @@ impl StateDb {
                 let key = (self.instance_key.clone(), lease_key.to_string());
                 let next = map.get(&key).copied().unwrap_or(0).saturating_add(1);
                 map.insert(key, next);
+                let _ = self.conn.execute(
+                    "UPDATE bot_leases SET lease_epoch = ?1 WHERE lease_key = ?2",
+                    params![i64::try_from(next).unwrap_or(i64::MAX), lease_key],
+                );
                 Ok(Some(next))
             }
         };
@@ -2071,8 +2121,31 @@ impl StateDb {
     }
 
     pub fn has_pending_wal_scrub(&self) -> bool {
-        self.pending_wal_scrub_path()
-            .is_some_and(|p| fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()))
+        let sidecar = self
+            .pending_wal_scrub_path()
+            .is_some_and(|p| fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()));
+        if sidecar {
+            return true;
+        }
+        self.conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'pending_wal_scrub'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|v| v == "1")
+    }
+
+    pub fn set_pending_wal_scrub_flag(&self, pending: bool) -> Result<(), StoreError> {
+        let val = if pending { "1" } else { "0" };
+        let ts = now_iso();
+        self.conn.execute(
+            "INSERT INTO state_meta(key, value, updated_at) VALUES ('pending_wal_scrub', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![val, ts],
+        )?;
+        Ok(())
     }
 
     pub fn retry_pending_wal_scrub(&self) -> Result<bool, StoreError> {
@@ -2104,6 +2177,7 @@ impl StateDb {
                 if fs::symlink_metadata(&marker_path).is_ok() {
                     let _ = fs::remove_file(&marker_path);
                 }
+                let _ = self.set_pending_wal_scrub_flag(false);
                 Ok(true)
             }
             Ok((_busy, _log, _checkpointed)) => {
@@ -2112,6 +2186,7 @@ impl StateDb {
                     "ts": now_iso(),
                 }))?;
                 write_private_file(&marker_path, &payload)?;
+                let _ = self.set_pending_wal_scrub_flag(true);
                 Ok(false)
             }
             Err(e) if is_sqlite_busy(&e) => {
@@ -2120,6 +2195,7 @@ impl StateDb {
                     "ts": now_iso(),
                 }))?;
                 write_private_file(&marker_path, &payload)?;
+                let _ = self.set_pending_wal_scrub_flag(true);
                 Ok(false)
             }
             Err(e) => Err(e.into()),
@@ -5320,7 +5396,7 @@ fn reserve_handoffs_in_conn(
     Ok(out)
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+pub fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(e, _)
@@ -5331,11 +5407,36 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    if !table
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(StoreError::InvalidArg("invalid table name".into()));
+    }
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|n| n == column))
+}
+
 fn tombstone_hash_key(normalized_key: &str) -> String {
     format!("sha256:{}", sha256_hex(normalized_key.as_bytes()))
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut name = db_path
         .file_name()
         .map(|s| s.to_os_string())
@@ -6234,7 +6335,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // Existing row preserved with thinking_level = None
         let before = db.list_router_audit(10).unwrap();
@@ -6746,7 +6847,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_ver, 4);
+        assert_eq!(user_ver, 5);
 
         let mut mocks = BTreeMap::new();
         mocks.insert(
@@ -7472,6 +7573,135 @@ mod tests {
         // Release reader snapshot and retry pending WAL scrub.
         reader.execute_batch("COMMIT;").unwrap();
         drop(reader);
+        assert!(db.retry_pending_wal_scrub().unwrap());
+        assert!(!db.has_pending_wal_scrub());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_db_v4_to_v5_migration_preserves_stage1_tasks_and_options_json() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-v4v5-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bot_leases (
+                    lease_key TEXT PRIMARY KEY,
+                    owner_pid INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE bot_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    bot_slug TEXT,
+                    room_id TEXT,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bot_slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    requested_thinking TEXT NOT NULL DEFAULT 'auto',
+                    effective_thinking TEXT,
+                    thinking_note TEXT,
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    route_summary TEXT,
+                    fallback_count INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER,
+                    result_text TEXT,
+                    error_text TEXT,
+                    confirm_question TEXT,
+                    confirm_options_json TEXT NOT NULL DEFAULT '[]',
+                    confirm_choice_index INTEGER,
+                    confirm_choice_label TEXT,
+                    parent_task_id INTEGER,
+                    owner_pid INTEGER,
+                    options_json TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE TABLE task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    event_kind TEXT NOT NULL,
+                    stage TEXT,
+                    message TEXT NOT NULL,
+                    payload_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO tasks(
+                    id, bot_slug, title, prompt, state, mode, requested_thinking,
+                    stage, confirm_options_json, options_json, created_at, updated_at
+                ) VALUES (
+                    42, 'sec', 'Stage 1 Task', 'Summarize plan', 'needs_confirm', 'router:coding',
+                    'high', 'waiting_confirm', '[\"Proceed\",\"Cancel\"]',
+                    '{\"dry_run\":true,\"timeout_secs\":45}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                );
+                INSERT INTO task_events(task_id, event_kind, stage, message, created_at)
+                VALUES (42, 'stage', 'waiting_confirm', 'Awaiting owner confirmation', '2026-12-01T00:00:00Z');
+                INSERT INTO bot_leases(lease_key, owner_pid, expires_at)
+                VALUES ('memory:sec', 0, 1);
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&db_path).unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+
+        let task = db.get_task(42).unwrap().expect("stage1 task preserved");
+        assert_eq!(task.title, "Stage 1 Task");
+        assert_eq!(task.state, TaskState::NeedsConfirm);
+        assert_eq!(task.requested_thinking, ThinkingLevel::High);
+        assert_eq!(task.confirm_options, vec!["Proceed", "Cancel"]);
+        assert!(task.execution_options.dry_run);
+        assert_eq!(task.execution_options.timeout_secs, Some(45));
+
+        let events = db.list_task_events(42, 0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "Awaiting owner confirmation");
+
+        let epoch: i64 = db
+            .conn
+            .query_row(
+                "SELECT lease_epoch FROM bot_leases WHERE lease_key = 'memory:sec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, 1);
+
+        let scrub_flag: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'pending_wal_scrub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scrub_flag, "0");
+
+        let acquired = db.try_acquire_lease_fenced("memory:sec", 30_000).unwrap();
+        assert_eq!(acquired, Some(1));
+        db.set_pending_wal_scrub_flag(true).unwrap();
+        assert!(db.has_pending_wal_scrub());
         assert!(db.retry_pending_wal_scrub().unwrap());
         assert!(!db.has_pending_wal_scrub());
 

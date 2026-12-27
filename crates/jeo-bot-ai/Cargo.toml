@@ -17,6 +17,7 @@ test-loopback = []
 [dependencies]
 chrono.workspace = true
 getrandom.workspace = true
+jeo-bot-jev.workspace = true
 jeo-bot-policy.workspace = true
 jeo-bot-store.workspace = true
 jeo-bot-types.workspace = true

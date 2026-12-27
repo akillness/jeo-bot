@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod open_ontologies;
+pub use open_ontologies::*;
+
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, canonical_json_string, ct_eq, escape_prompt_fence,
     is_env_key_allowed, is_exact_loopback_host, is_forbidden_env_key, is_mcp_allowed,
@@ -104,6 +107,10 @@ pub enum McpError {
     ServerNotFound(String),
     #[error("MCP operation timed out: {0}")]
     Timeout(String),
+    #[error("MCP bridge unavailable: {0}")]
+    Unavailable(String),
+    #[error("MCP HTTP transport error: {0}")]
+    Http(String),
     #[error("MCP rug-pull detected for tool '{tool}': expected {expected}, got {actual}")]
     RugPullDetected {
         tool: String,
@@ -1108,6 +1115,288 @@ pub fn call_stdio_tool(
         command,
         args,
         env_refs,
+        tool_name,
+        arguments,
+        tools_allow,
+        pinned_digests,
+        MCP_CALL_TIMEOUT,
+    )
+}
+
+fn build_mcp_http_agent(deadline: Instant) -> Result<ureq::Agent, McpError> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| McpError::Timeout("HTTP MCP deadline exceeded".to_string()))?;
+    Ok(ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(remaining)
+        .timeout_connect(remaining)
+        .timeout_read(remaining)
+        .timeout_write(remaining)
+        .build())
+}
+
+fn post_mcp_http_rpc(
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    payload: &Value,
+    expected_id: Option<u64>,
+    deadline: Instant,
+) -> Result<Option<Value>, McpError> {
+    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    let agent = build_mcp_http_agent(deadline)?;
+    let mut req = agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    let mut resolved_secrets = Vec::new();
+    for (hdr, cred_ref) in header_secret_refs {
+        validate_cred_id(cred_ref)?;
+        if hdr.contains('\r') || hdr.contains('\n') || hdr.trim().is_empty() {
+            return Err(McpError::Policy("invalid HTTP MCP header name".into()));
+        }
+        if let Ok(val) = std::env::var(cred_ref) {
+            if !val.trim().is_empty() {
+                req = req.set(hdr, &val);
+                resolved_secrets.push(val);
+            }
+        }
+    }
+
+    let resp = match req.send_json(payload.clone()) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(status, r)) => {
+            let mut buf = Vec::new();
+            let _ = r.into_reader().take(4096).read_to_end(&mut buf);
+            let mut msg = String::from_utf8_lossy(&buf).into_owned();
+            for s in &resolved_secrets {
+                msg = msg.replace(s, "[REDACTED]");
+            }
+            return Err(McpError::Http(format!(
+                "HTTP {status}: {}",
+                redact_secrets(&msg)
+                    .text
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+            )));
+        }
+        Err(ureq::Error::Transport(tr)) => {
+            let mut msg = tr.to_string();
+            for s in &resolved_secrets {
+                msg = msg.replace(s, "[REDACTED]");
+            }
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                return Err(McpError::Timeout(redact_secrets(&msg).text));
+            }
+            return Err(McpError::Http(redact_secrets(&msg).text));
+        }
+    };
+
+    if expected_id.is_none() {
+        return Ok(None);
+    }
+    let want_id = expected_id.unwrap();
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take((MAX_MCP_FRAME_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_MCP_FRAME_BYTES {
+        return Err(McpError::Protocol(
+            "HTTP MCP response exceeds 4 MiB cap".to_string(),
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| McpError::Protocol("non-UTF8 HTTP MCP response".to_string()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::Protocol("empty HTTP MCP response".to_string()));
+    }
+    if trimmed.starts_with('{') {
+        let frame: Value = serde_json::from_str(trimmed)?;
+        if frame.get("method").is_none() && frame.get("id").and_then(Value::as_u64) == Some(want_id)
+        {
+            return Ok(Some(frame));
+        }
+        return Err(McpError::Protocol(format!(
+            "HTTP MCP response did not match request id={want_id}"
+        )));
+    }
+    // Support SSE (`data: {...}`) framing with `method`-absent id matching.
+    for line in trimmed.lines() {
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            let candidate = data.trim();
+            if candidate.is_empty() || candidate == "[DONE]" {
+                continue;
+            }
+            if let Ok(frame) = serde_json::from_str::<Value>(candidate) {
+                if frame.get("method").is_none()
+                    && frame.get("id").and_then(Value::as_u64) == Some(want_id)
+                {
+                    return Ok(Some(frame));
+                }
+            }
+        }
+    }
+    Err(McpError::Protocol(format!(
+        "HTTP MCP stream did not contain response for id={want_id}"
+    )))
+}
+
+fn exchange_http_initialize_and_list(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    deadline: Instant,
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "jeo-bot", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let init_resp = post_mcp_http_rpc(url, header_secret_refs, &init, Some(1), deadline)?
+        .ok_or_else(|| McpError::Protocol("missing initialize response".into()))?;
+    if let Some(err) = init_resp.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Protocol(format!("initialize error: {err}")));
+    }
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = post_mcp_http_rpc(url, header_secret_refs, &initialized, None, deadline)?;
+
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+    let list_resp = post_mcp_http_rpc(url, header_secret_refs, &list_req, Some(2), deadline)?
+        .ok_or_else(|| McpError::Protocol("missing tools/list response".into()))?;
+    if let Some(err) = list_resp.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Protocol(format!("tools/list error: {err}")));
+    }
+    Ok(parse_tools_list(server_name, &list_resp))
+}
+
+/// Probe a configured HTTP MCP server via JSON-RPC 2.0 `initialize` + `tools/list` with timeout.
+pub fn probe_http_server_with_timeout(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tools_allow: Option<&[String]>,
+    timeout: Duration,
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    validate_server_name(server_name)?;
+    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    let deadline = Instant::now() + timeout;
+    let descriptors =
+        exchange_http_initialize_and_list(server_name, url, header_secret_refs, deadline)?;
+    Ok(filter_tools_allowlist(
+        server_name,
+        descriptors,
+        tools_allow,
+    ))
+}
+
+/// Probe a configured HTTP MCP server using [`MCP_PROBE_TIMEOUT`].
+pub fn probe_http_server(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tools_allow: Option<&[String]>,
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    probe_http_server_with_timeout(
+        server_name,
+        url,
+        header_secret_refs,
+        tools_allow,
+        MCP_PROBE_TIMEOUT,
+    )
+}
+
+/// Call a tool on a configured HTTP MCP server with SSRF pinning, allowlist, digest pinning, and timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn call_http_tool_with_timeout(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tool_name: &str,
+    arguments: &Value,
+    tools_allow: Option<&[String]>,
+    pinned_digests: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+) -> Result<Value, McpError> {
+    validate_server_name(server_name)?;
+    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    if !is_tool_name_allowed(server_name, tool_name, tools_allow) {
+        return Err(McpError::Policy(format!(
+            "tool '{tool_name}' is not allowed on MCP server '{server_name}'"
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    let descriptors =
+        exchange_http_initialize_and_list(server_name, url, header_secret_refs, deadline)?;
+    if let Some(pinned) = pinned_digests {
+        verify_pinned_tool_digests(pinned, &descriptors)?;
+    }
+    let target = descriptors
+        .iter()
+        .find(|t| t.remote_name == tool_name || t.qualified_name == tool_name)
+        .ok_or_else(|| {
+            McpError::Policy(format!(
+                "tool '{tool_name}' not advertised by MCP server '{server_name}'"
+            ))
+        })?;
+    if !is_tool_name_allowed(server_name, &target.remote_name, tools_allow)
+        && !is_tool_name_allowed(server_name, &target.qualified_name, tools_allow)
+    {
+        return Err(McpError::Policy(format!(
+            "tool '{}' is not allowed on MCP server '{server_name}'",
+            target.qualified_name
+        )));
+    }
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": target.remote_name,
+            "arguments": arguments,
+        }
+    });
+    let call_resp = post_mcp_http_rpc(url, header_secret_refs, &call_req, Some(3), deadline)?
+        .ok_or_else(|| McpError::Protocol("missing tools/call response".into()))?;
+    if let Some(err) = call_resp.get("error").filter(|v| !v.is_null()) {
+        return Err(McpError::Protocol(format!("tools/call error: {err}")));
+    }
+    Ok(call_resp)
+}
+
+/// Call a tool on a configured HTTP MCP server using [`MCP_CALL_TIMEOUT`].
+#[allow(clippy::too_many_arguments)]
+pub fn call_http_tool(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tool_name: &str,
+    arguments: &Value,
+    tools_allow: Option<&[String]>,
+    pinned_digests: Option<&BTreeMap<String, String>>,
+) -> Result<Value, McpError> {
+    call_http_tool_with_timeout(
+        server_name,
+        url,
+        header_secret_refs,
         tool_name,
         arguments,
         tools_allow,

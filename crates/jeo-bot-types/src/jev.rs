@@ -14,6 +14,7 @@ pub enum JevBackendKind {
     GeminiDecision,
     Ollama,
     LmStudio,
+    LocalBgeEmbed,
     LocalBgeReranker,
     HarnessSubprocess,
     OfflineFallback,
@@ -28,6 +29,7 @@ impl JevBackendKind {
             Self::GeminiDecision => "gemini_decision",
             Self::Ollama => "ollama",
             Self::LmStudio => "lm_studio",
+            Self::LocalBgeEmbed => "local_bge_embed",
             Self::LocalBgeReranker => "local_bge_reranker",
             Self::HarnessSubprocess => "harness_subprocess",
             Self::OfflineFallback => "offline_fallback",
@@ -375,6 +377,115 @@ pub trait RerankClient: Send + Sync {
         documents: &[String],
         deadline: Instant,
     ) -> Result<Vec<RerankScore>, JevError>;
+}
+
+pub trait EmbeddingProvider: Send + Sync {
+    fn model_id(&self) -> &str;
+    fn dim(&self) -> usize;
+    fn embed(&self, text: &str, deadline: Instant) -> Result<Vec<f32>, JevError>;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JevRuntimeMode {
+    #[default]
+    Off,
+    Shadow,
+    Advisory,
+    Enforce,
+}
+
+impl JevRuntimeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::Advisory => "advisory",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+impl fmt::Display for JevRuntimeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for JevRuntimeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "advisory" => Ok(Self::Advisory),
+            "enforce" => Ok(Self::Enforce),
+            other => Err(format!(
+                "invalid JEV mode '{other}' (expected: off, shadow, advisory, enforce)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevConfigFile {
+    #[serde(default = "default_jev_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub mode: JevRuntimeMode,
+    #[serde(default)]
+    pub op_modes: BTreeMap<String, JevRuntimeMode>,
+    #[serde(default = "default_qev_gateway_url")]
+    pub qev_gateway_url: String,
+    #[serde(default = "default_bge_embed_url")]
+    pub bge_embed_url: String,
+    #[serde(default = "default_bge_reranker_url")]
+    pub bge_reranker_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tpr_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tnr_bps: Option<u32>,
+}
+
+const fn default_jev_config_version() -> u32 {
+    1
+}
+
+fn default_qev_gateway_url() -> String {
+    "http://127.0.0.1:8017/v1/systemone".to_string()
+}
+
+fn default_bge_embed_url() -> String {
+    "http://127.0.0.1:18018/v1/embeddings".to_string()
+}
+
+fn default_bge_reranker_url() -> String {
+    "http://127.0.0.1:18019/v1/rerank".to_string()
+}
+
+impl Default for JevConfigFile {
+    fn default() -> Self {
+        Self {
+            version: default_jev_config_version(),
+            mode: JevRuntimeMode::Off,
+            op_modes: BTreeMap::new(),
+            qev_gateway_url: default_qev_gateway_url(),
+            bge_embed_url: default_bge_embed_url(),
+            bge_reranker_url: default_bge_reranker_url(),
+            attested_model: None,
+            calibrated_tpr_bps: None,
+            calibrated_tnr_bps: None,
+        }
+    }
+}
+
+impl JevConfigFile {
+    pub fn mode_for_op(&self, op: JevOperation) -> JevRuntimeMode {
+        self.op_modes.get(op.as_str()).copied().unwrap_or(self.mode)
+    }
 }
 
 #[cfg(test)]

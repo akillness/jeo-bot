@@ -1,0 +1,595 @@
+//! CLI subcommands for Phase B self-evolving features:
+//! `jeo-bot evolve kg|skill|jev|code ...`
+//!
+//! `skill approve` and `skill retire` fail closed without explicit `--confirm-owner`.
+
+use jeo_bot_bots::BotOrchestrator;
+use jeo_bot_jev::{
+    HttpJevClient, HttpJevConfig, LocalBgeM3Http, LocalBgeRerankerClient, DEFAULT_BGE_EMBED_MODEL,
+};
+use jeo_bot_kg::KgDb;
+use jeo_bot_policy::DEFAULT_KG_MEMORY_BUDGET_CHARS;
+use jeo_bot_types::{JevClient, RerankClient};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+struct ParsedArgs {
+    flags: BTreeSet<String>,
+    values: BTreeMap<String, String>,
+    positionals: Vec<String>,
+}
+
+impl ParsedArgs {
+    fn has(&self, flag: &str) -> bool {
+        self.flags.contains(flag)
+    }
+
+    fn get(&self, flag: &str) -> Option<&str> {
+        self.values.get(flag).map(String::as_str)
+    }
+}
+
+fn parse_args(
+    args: &[String],
+    allowed_bool: &[&str],
+    allowed_val: &[&str],
+) -> Result<ParsedArgs, String> {
+    let mut flags = BTreeSet::new();
+    let mut values = BTreeMap::new();
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    let mut after_dd = false;
+
+    while i < args.len() {
+        let a = &args[i];
+        if !after_dd && a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a != "-" {
+            if let Some((flag, val)) = a.split_once('=') {
+                if allowed_val.contains(&flag) {
+                    values.insert(flag.to_string(), val.to_string());
+                    i += 1;
+                    continue;
+                }
+                if allowed_bool.contains(&flag) {
+                    return Err(format!("flag '{flag}' does not accept a value"));
+                }
+                return Err(format!("unknown option '{flag}'"));
+            }
+            if allowed_val.contains(&a.as_str()) {
+                let next = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for '{a}'"))?;
+                values.insert(a.clone(), next.clone());
+                i += 2;
+                continue;
+            }
+            if allowed_bool.contains(&a.as_str()) {
+                flags.insert(a.clone());
+                i += 1;
+                continue;
+            }
+            return Err(format!("unknown option '{a}'"));
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+
+    Ok(ParsedArgs {
+        flags,
+        values,
+        positionals,
+    })
+}
+
+pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let Some(group) = args.first().map(String::as_str) else {
+        return Err("usage: jeo-bot evolve <kg|skill|jev|code> <subcommand> [options]".to_string());
+    };
+    let rest = &args[1..];
+    match group {
+        "kg" => handle_kg(orch, rest),
+        "skill" => handle_skill(orch, rest),
+        "jev" => handle_jev(orch, rest),
+        "code" => handle_code(orch, rest),
+        other => Err(format!(
+            "unknown evolve group '{other}' (expected: kg, skill, jev, code)"
+        )),
+    }
+}
+
+fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "usage: jeo-bot evolve kg <stats|search|ontology|rollback|export-turtle> [options]"
+                .to_string(),
+        );
+    };
+    let rest = &args[1..];
+    let kg = orch.open_kg().map_err(|e| e.to_string())?;
+    match sub {
+        "stats" => {
+            let p = parse_args(rest, &["--json"], &["--bot"])?;
+            let stats = kg.stats(p.get("--bot")).map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "kg.db v{}: entities={} relations={} vectors={} episodes={} pages={}/{} db={}B wal={}B",
+                    stats.schema_version,
+                    stats.entities,
+                    stats.relations,
+                    stats.vectors,
+                    stats.episodes,
+                    stats.page_count,
+                    stats.max_page_count,
+                    stats.db_bytes,
+                    stats.wal_bytes
+                );
+            }
+            Ok(())
+        }
+        "search" => {
+            let p = parse_args(rest, &["--json"], &["--budget"])?;
+            if p.positionals.len() < 2 {
+                return Err(
+                    "usage: jeo-bot evolve kg search <bot> <query> [--budget <chars>] [--json]"
+                        .to_string(),
+                );
+            }
+            let bot = &p.positionals[0];
+            let query = p.positionals[1..].join(" ");
+            let budget = p
+                .get("--budget")
+                .map(|s| s.parse::<usize>().map_err(|_| "invalid --budget value"))
+                .transpose()?
+                .unwrap_or(DEFAULT_KG_MEMORY_BUDGET_CHARS);
+            let packed = kg
+                .hybrid_search_and_pack(bot, &query, None, None, None, &[], budget)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&packed).map_err(|e| e.to_string())?
+                );
+            } else if packed.hits.is_empty() {
+                println!("No KG hits.");
+            } else {
+                println!("{}", packed.prompt_block);
+            }
+            Ok(())
+        }
+        "ontology" => {
+            let p = parse_args(rest, &["--json"], &[])?;
+            let bot = p
+                .positionals
+                .first()
+                .ok_or_else(|| "usage: jeo-bot evolve kg ontology <bot> [--json]".to_string())?;
+            let _ = kg
+                .ensure_bootstrap_ontology(bot)
+                .map_err(|e| e.to_string())?;
+            let versions = kg.list_ontology_versions(bot).map_err(|e| e.to_string())?;
+            let violations = kg
+                .validate_ontology_invariants(bot)
+                .map_err(|e| e.to_string())?;
+            let snap = kg
+                .current_ontology_snapshot(bot)
+                .map_err(|e| e.to_string())?;
+            let out = json!({
+                "bot": bot,
+                "types": snap.types.len(),
+                "predicates": snap.predicates.len(),
+                "versions": versions,
+                "violations": violations,
+            });
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Ontology @{bot}: {} types, {} predicates, {} version(s), {} violation(s)",
+                    snap.types.len(),
+                    snap.predicates.len(),
+                    versions.len(),
+                    violations.len()
+                );
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let p = parse_args(rest, &["--json"], &["--version"])?;
+            let bot = p.positionals.first().ok_or_else(|| {
+                "usage: jeo-bot evolve kg rollback <bot> --version <n> [--json]".to_string()
+            })?;
+            let target_ver: i64 = p
+                .get("--version")
+                .ok_or_else(|| "missing required --version <n>".to_string())?
+                .parse()
+                .map_err(|_| "invalid --version integer".to_string())?;
+            let rolled = kg
+                .rollback_ontology(bot, target_ver)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rolled).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Rolled back @{bot} ontology to snapshot v{target_ver} as new version v{} (hash={})",
+                    rolled.version, rolled.schema_hash
+                );
+            }
+            Ok(())
+        }
+        "export-turtle" => {
+            let p = parse_args(rest, &["--json"], &[])?;
+            let bot = p.positionals.first().ok_or_else(|| {
+                "usage: jeo-bot evolve kg export-turtle <bot> [--json]".to_string()
+            })?;
+            let turtle = kg.export_turtle(bot).map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "bot": bot, "turtle": turtle }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{turtle}");
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown kg subcommand '{other}' (expected: stats, search, ontology, rollback, export-turtle)"
+        )),
+    }
+}
+
+fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "usage: jeo-bot evolve skill <list|quarantine|restore|approve|retire> [options]"
+                .to_string(),
+        );
+    };
+    let rest = &args[1..];
+    let kg = orch.open_kg().map_err(|e| e.to_string())?;
+    match sub {
+        "list" => {
+            let p = parse_args(rest, &["--json"], &["--bot"])?;
+            let skills = kg.list_skills(p.get("--bot")).map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "skills": skills }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else if skills.is_empty() {
+                println!("No registered skills.");
+            } else {
+                for s in skills {
+                    println!(
+                        "{}/{} state={} origin={} protected={} ok={} qfail={} ifail={}",
+                        s.bot_slug,
+                        s.name,
+                        s.state,
+                        s.origin,
+                        s.is_protected,
+                        s.total_succeeded,
+                        s.quality_failed,
+                        s.infra_failed
+                    );
+                }
+            }
+            Ok(())
+        }
+        "quarantine" => {
+            let p = parse_args(rest, &["--json"], &["--reason"])?;
+            if p.positionals.len() < 2 {
+                return Err(
+                    "usage: jeo-bot evolve skill quarantine <bot> <skill> [--reason <text>] [--json]"
+                        .to_string(),
+                );
+            }
+            let bot = &p.positionals[0];
+            let skill = &p.positionals[1];
+            let reason = p.get("--reason").unwrap_or("manual_quarantine");
+            let skills_root = orch.home.bot_dir(bot).join("skills");
+            let manifest = kg
+                .quarantine_skill(bot, &skills_root, skill, reason)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Quarantined @{bot}/{skill} into batch '{}' (sha256={})",
+                    manifest.batch_id, manifest.content_sha256
+                );
+            }
+            Ok(())
+        }
+        "restore" => {
+            let p = parse_args(rest, &["--json"], &["--batch"])?;
+            let bot = p.positionals.first().ok_or_else(|| {
+                "usage: jeo-bot evolve skill restore <bot> --batch <id> [--json]".to_string()
+            })?;
+            let batch_id = p
+                .get("--batch")
+                .ok_or_else(|| "missing required --batch <id>".to_string())?;
+            let skills_root = orch.home.bot_dir(bot).join("skills");
+            let restored = kg
+                .restore_quarantined_skill(bot, &skills_root, batch_id)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&restored).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Restored @{bot}/{} from batch '{batch_id}' (hash verified)",
+                    restored.skill_name
+                );
+            }
+            Ok(())
+        }
+        "approve" => {
+            let p = parse_args(rest, &["--json", "--confirm-owner"], &[])?;
+            if p.positionals.len() < 2 {
+                return Err(
+                    "usage: jeo-bot evolve skill approve <bot> <skill> --confirm-owner [--json]"
+                        .to_string(),
+                );
+            }
+            if !p.has("--confirm-owner") {
+                return Err(
+                    "refused: skill promotion requires explicit --confirm-owner HITL confirmation"
+                        .to_string(),
+                );
+            }
+            let bot = &p.positionals[0];
+            let skill = &p.positionals[1];
+            let skills_root = orch.home.bot_dir(bot).join("skills");
+            let skill_dir = skills_root.join(skill);
+            let (declarative_only, lint_findings) = if skill_dir.is_dir() {
+                match jeo_bot_kg::verify_and_hash_declarative_skill_tree(
+                    &skill_dir,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                ) {
+                    Ok(_) => (true, 0),
+                    Err(_) => (false, 1),
+                }
+            } else {
+                (true, 0)
+            };
+            let rec = kg
+                .approve_skill_promote(bot, skill, true, declarative_only, lint_findings)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Approved @{bot}/{skill} -> state={}", rec.state);
+            }
+            Ok(())
+        }
+        "retire" => {
+            let p = parse_args(rest, &["--json", "--confirm-owner"], &["--quarantine-days"])?;
+            if p.positionals.len() < 2 {
+                return Err(
+                    "usage: jeo-bot evolve skill retire <bot> <skill> --confirm-owner --quarantine-days <n> [--json]"
+                        .to_string(),
+                );
+            }
+            if !p.has("--confirm-owner") {
+                return Err(
+                    "refused: permanent skill retirement requires explicit --confirm-owner HITL confirmation"
+                        .to_string(),
+                );
+            }
+            let bot = &p.positionals[0];
+            let skill = &p.positionals[1];
+            let quarantine_days: u32 = p
+                .get("--quarantine-days")
+                .ok_or_else(|| "missing required --quarantine-days <n>".to_string())?
+                .parse()
+                .map_err(|_| "invalid --quarantine-days integer".to_string())?;
+            let rec = kg
+                .retire_skill(bot, skill, true, quarantine_days)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Retired @{bot}/{skill} -> state={}", rec.state);
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown skill subcommand '{other}' (expected: list, quarantine, restore, approve, retire)"
+        )),
+    }
+}
+
+fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("usage: jeo-bot evolve jev <status|shadow-report> [options]".to_string());
+    };
+    let rest = &args[1..];
+    match sub {
+        "status" => {
+            let p = parse_args(rest, &["--json", "--probe"], &[])?;
+            let cfg = orch.load_jev_config().map_err(|e| e.to_string())?;
+            let probe_result = if p.has("--probe") {
+                let timeout = Duration::from_millis(800);
+                let mut qev_cfg = HttpJevConfig::local_qev_gateway();
+                qev_cfg.endpoint = cfg.qev_gateway_url.clone();
+                let qev_ok = HttpJevClient::new(qev_cfg)
+                    .map(|c| c.probe_health(timeout).ok)
+                    .unwrap_or(false);
+                let embed_ok =
+                    LocalBgeM3Http::new(cfg.bge_embed_url.clone(), DEFAULT_BGE_EMBED_MODEL)
+                        .map(|c| c.probe_health(timeout).ok)
+                        .unwrap_or(false);
+                let rerank_ok = LocalBgeRerankerClient::new(
+                    cfg.bge_reranker_url.clone(),
+                    jeo_bot_jev::DEFAULT_BGE_RERANKER_MODEL,
+                )
+                .map(|c| {
+                    c.rerank("ping", &["ping".to_string()], Instant::now() + timeout)
+                        .is_ok()
+                })
+                .unwrap_or(false);
+                Some(json!({
+                    "qev_gateway": qev_ok,
+                    "bge_m3_embed": embed_ok,
+                    "bge_reranker": rerank_ok,
+                }))
+            } else {
+                None
+            };
+            let out = json!({
+                "mode": cfg.mode.as_str(),
+                "config_path": orch.home.jev_config_path().to_string_lossy(),
+                "qev_gateway_url": cfg.qev_gateway_url,
+                "bge_embed_url": cfg.bge_embed_url,
+                "bge_reranker_url": cfg.bge_reranker_url,
+                "op_modes": cfg.op_modes,
+                "probe": probe_result,
+                "rattle_compiler_executed": false,
+            });
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "JEV mode={} qev={} embed={} reranker={} (rattleCompilerExecuted=false)",
+                    cfg.mode.as_str(),
+                    cfg.qev_gateway_url,
+                    cfg.bge_embed_url,
+                    cfg.bge_reranker_url
+                );
+                if let Some(pr) = probe_result {
+                    println!("Probe: {pr}");
+                }
+            }
+            Ok(())
+        }
+        "shadow-report" => {
+            let p = parse_args(rest, &["--json"], &[])?;
+            let kg: KgDb = orch.open_kg().map_err(|e| e.to_string())?;
+            let report = kg.jev_shadow_report().map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "JEV shadow report: total={} agree={} ({:.1}%) avg_base={:.1}ms avg_jev={:.1}ms avg_conf={:.2}",
+                    report.total_rows,
+                    report.agreements,
+                    report.agreement_rate * 100.0,
+                    report.avg_baseline_latency_ms,
+                    report.avg_jev_latency_ms,
+                    report.avg_confidence
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown jev subcommand '{other}' (expected: status, shadow-report)"
+        )),
+    }
+}
+
+fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("usage: jeo-bot evolve code <index|search> [options]".to_string());
+    };
+    let rest = &args[1..];
+    let kg = orch.open_kg().map_err(|e| e.to_string())?;
+    match sub {
+        "index" => {
+            let p = parse_args(rest, &["--json"], &[])?;
+            let bot_slug = p
+                .positionals
+                .first()
+                .ok_or_else(|| "usage: jeo-bot evolve code index <bot> [--json]".to_string())?;
+            let bot = orch.home.load_bot(bot_slug).map_err(|e| e.to_string())?;
+            let report = kg
+                .index_workspace_code(Path::new(&bot.workspace), &bot.slug, None)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Indexed @{}: {} file(s), {} chunk(s), {} skipped",
+                    bot.slug, report.files_indexed, report.chunks_indexed, report.files_skipped
+                );
+            }
+            Ok(())
+        }
+        "search" => {
+            let p = parse_args(rest, &["--json"], &["--limit"])?;
+            if p.positionals.len() < 2 {
+                return Err(
+                    "usage: jeo-bot evolve code search <bot> <query> [--limit <n>] [--json]"
+                        .to_string(),
+                );
+            }
+            let bot_slug = &p.positionals[0];
+            let query = p.positionals[1..].join(" ");
+            let limit = p
+                .get("--limit")
+                .map(|s| s.parse::<usize>().map_err(|_| "invalid --limit value"))
+                .transpose()?
+                .unwrap_or(8);
+            let hits = kg
+                .search_code_chunks(bot_slug, &query, None, limit)
+                .map_err(|e| e.to_string())?;
+            if p.has("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "hits": hits }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else if hits.is_empty() {
+                println!("No code hits.");
+            } else {
+                for h in hits {
+                    println!(
+                        "{}:{}-{} [{}] score={:.4}\n{}",
+                        h.file_path, h.start_line, h.end_line, h.symbol_name, h.score, h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown code subcommand '{other}' (expected: index, search)"
+        )),
+    }
+}

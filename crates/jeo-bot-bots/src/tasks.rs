@@ -6,7 +6,7 @@ use jeo_bot_policy::{clamp_task_title, is_terminal_state, redact_secrets, MAX_CO
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
     BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts, TaskExecutionOptions,
-    TaskProgressSignal, TaskRecord, TaskState,
+    TaskProgressSignal, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -968,7 +968,77 @@ fn run_claimed_task(
     });
 
     let start = Instant::now();
-    let ask_result = shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts);
+    let mut ask_result = shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts);
+    // Optional JEV `evaluate-run` (P2) with bounded 1-step ThinkingLevel escalation on NeedsWork.
+    let mut eval_event_payload: Option<(String, serde_json::Value)> = None;
+    if !ask_opts.dry_run {
+        if let Ok(ref resp) = ask_result {
+            if let Ok(jev_cfg) = shared.orch.load_jev_config() {
+                if jev_cfg.mode_for_op(jeo_bot_types::JevOperation::EvaluateRun)
+                    != jeo_bot_types::JevRuntimeMode::Off
+                {
+                    if let Some(jev) = shared.orch.build_jev_router(&jev_cfg) {
+                        let verdict = jeo_bot_jev::jev_evaluate_run(
+                            &jev,
+                            &task.prompt,
+                            &resp.text,
+                            true,
+                            true,
+                            &format!("task-{task_id}"),
+                            Instant::now() + Duration::from_secs(3),
+                        );
+                        eval_event_payload = Some((
+                            verdict.summary.clone(),
+                            json!({
+                                "status": verdict.status,
+                                "min_score": verdict.min_score,
+                                "fallback_used": verdict.fallback_used,
+                                "tier": verdict.tier.as_str(),
+                                "receipt_sha256": verdict.receipt_sha256,
+                            }),
+                        ));
+                        if verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
+                            && verdict.escalate_thinking
+                        {
+                            let cur_lvl = resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
+                            let bumped = match cur_lvl {
+                                ThinkingLevel::Off => ThinkingLevel::Low,
+                                ThinkingLevel::Low => ThinkingLevel::Medium,
+                                ThinkingLevel::Medium => ThinkingLevel::High,
+                                ThinkingLevel::High | ThinkingLevel::Max | ThinkingLevel::Auto => {
+                                    ThinkingLevel::Max
+                                }
+                            };
+                            let capped = match bot.thinking {
+                                Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
+                                None => bumped,
+                            };
+                            if capped != cur_lvl {
+                                let mut retry_opts = ask_opts.clone();
+                                retry_opts.thinking = Some(capped);
+                                if let Ok(retry_resp) =
+                                    shared.orch.ask(&task.bot_slug, &task.prompt, &retry_opts)
+                                {
+                                    ask_result = Ok(retry_resp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((msg, payload)) = eval_event_payload {
+        let _ = db.update_task_stage(
+            task_id,
+            "verifying",
+            None,
+            None,
+            "eval_run",
+            &msg,
+            Some(&payload),
+        );
+    }
     // Drop sender so the progress bridge thread drains and terminates before finalizing.
     drop(ask_opts.progress_tx.take());
     let _ = bridge_handle.join();

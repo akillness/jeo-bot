@@ -645,6 +645,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jeo-bot-agent"
 version = "0.3.0"
 dependencies = [
+ "jeo-bot-jev",
+ "jeo-bot-kg",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -658,6 +660,7 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
+ "jeo-bot-jev",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -674,6 +677,8 @@ dependencies = [
  "chrono",
  "jeo-bot-agent",
  "jeo-bot-ai",
+ "jeo-bot-jev",
+ "jeo-bot-kg",
  "jeo-bot-mcp",
  "jeo-bot-policy",
  "jeo-bot-store",
@@ -690,6 +695,8 @@ version = "0.3.0"
 dependencies = [
  "crossterm",
  "jeo-bot-bots",
+ "jeo-bot-jev",
+ "jeo-bot-kg",
  "jeo-bot-orch",
  "jeo-bot-policy",
  "jeo-bot-store",
@@ -712,6 +719,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jeo-bot-kg"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "jeo-bot-policy",
+ "jeo-bot-store",
+ "jeo-bot-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "jeo-bot-mcp"
 version = "0.3.0"
 dependencies = [
@@ -721,6 +743,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "ureq",
 ]
 
 [[package]]

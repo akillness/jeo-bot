@@ -8,6 +8,7 @@ use crate::{
     MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
+use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
 use jeo_bot_policy::{
     clamp_fallback_hops, classify_prompt_task, default_api_key_env_for_provider, redact_secrets,
     validate_provider_base_url, validate_router_config, validate_router_provider_name,
@@ -22,6 +23,7 @@ use jeo_bot_types::{
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
@@ -210,10 +212,12 @@ pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
     agent.get(&url).call().is_ok_and(|resp| resp.status() < 500)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmartRouterProvider {
     home: BotHome,
     claude_bin: String,
+    jev_router: Option<Arc<JevRouter>>,
+    jev_thinking_cap: Option<ThinkingLevel>,
     #[cfg(any(test, feature = "test-loopback"))]
     test_loopback: bool,
     #[cfg(any(test, feature = "test-loopback"))]
@@ -224,11 +228,24 @@ pub struct SmartRouterProvider {
     test_ollama_reachable: Option<bool>,
 }
 
+impl std::fmt::Debug for SmartRouterProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartRouterProvider")
+            .field("home", &self.home)
+            .field("claude_bin", &self.claude_bin)
+            .field("has_jev_router", &self.jev_router.is_some())
+            .field("jev_thinking_cap", &self.jev_thinking_cap)
+            .finish()
+    }
+}
+
 impl SmartRouterProvider {
     pub fn new(home: BotHome) -> Self {
         Self {
             home,
             claude_bin: DEFAULT_CLAUDE_BIN.to_string(),
+            jev_router: None,
+            jev_thinking_cap: None,
             #[cfg(any(test, feature = "test-loopback"))]
             test_loopback: false,
             #[cfg(any(test, feature = "test-loopback"))]
@@ -238,6 +255,16 @@ impl SmartRouterProvider {
             #[cfg(any(test, feature = "test-loopback"))]
             test_ollama_reachable: None,
         }
+    }
+
+    pub fn with_jev_router(mut self, router: Arc<JevRouter>) -> Self {
+        self.jev_router = Some(router);
+        self
+    }
+
+    pub fn with_thinking_cap(mut self, cap: ThinkingLevel) -> Self {
+        self.jev_thinking_cap = Some(cap);
+        self
     }
 
     pub fn with_claude_bin(mut self, bin: impl Into<String>) -> Self {
@@ -664,10 +691,25 @@ impl SmartRouterProvider {
         req: &ChatRequest,
     ) -> Result<(ChatResponse, RouteDecision), AiError> {
         self.validate_config_for_runtime(cfg)?;
+        let (jev_profile, jev_thinking_hint) = if req.router_profile.is_none() {
+            if let Some(ref jev) = self.jev_router {
+                let advice = jev_route_model(
+                    jev,
+                    &req.user_prompt,
+                    &req.bot_slug,
+                    Instant::now() + Duration::from_millis(300),
+                );
+                (Some(advice.profile), Some(advice.thinking))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let (decision, candidates) = self.plan_routes(
             cfg,
             &req.user_prompt,
-            req.router_profile,
+            req.router_profile.or(jev_profile),
             req.dry_run,
             req.claude_config_dir.as_deref(),
         )?;
@@ -677,13 +719,17 @@ impl SmartRouterProvider {
             Some(_) => false,
             None => cfg.default_thinking == ThinkingLevel::Auto,
         };
-        let resolved_thinking = match req.thinking {
-            Some(ThinkingLevel::Auto) => {
-                resolve_auto_thinking(decision.profile, decision.task_kind)
-            }
+        let raw_resolved_thinking = match req.thinking {
+            Some(ThinkingLevel::Auto) => jev_thinking_hint
+                .unwrap_or_else(|| resolve_auto_thinking(decision.profile, decision.task_kind)),
             Some(level) => level,
             None if cfg.default_thinking != ThinkingLevel::Auto => cfg.default_thinking,
-            None => resolve_auto_thinking(decision.profile, decision.task_kind),
+            None => jev_thinking_hint
+                .unwrap_or_else(|| resolve_auto_thinking(decision.profile, decision.task_kind)),
+        };
+        let resolved_thinking = match self.jev_thinking_cap {
+            Some(cap) => cap_thinking_level(raw_resolved_thinking, cap),
+            None => raw_resolved_thinking,
         };
         let candidate_thinking = |provider: &str| {
             if requested_is_auto && provider.eq_ignore_ascii_case("anthropic") {
