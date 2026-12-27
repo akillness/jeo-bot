@@ -6,6 +6,7 @@ use crate::vectors::{OfflineDeterministicHash, HASH_NGRAM_MODEL_ID};
 use crate::{fts_escape_query, KgDb, KgError};
 use jeo_bot_policy::{
     is_never_read_import_path, redact_secrets_and_pii, sha256_hex, NEVER_READ_FOLDERS,
+    REDACTED_LINE_MARKER,
 };
 use jeo_bot_store::{now_iso, random_hex};
 use jeo_bot_types::EmbeddingProvider;
@@ -91,6 +92,10 @@ pub fn is_excluded_code_path(rel_path: &str) -> bool {
         || file_name.starts_with("id_rsa")
         || file_name.starts_with("id_ed25519")
         || file_name.starts_with("id_ecdsa")
+        || (file_name.starts_with("service-account") && file_name.ends_with(".json"))
+        || (file_name.contains("service_account") && file_name.ends_with(".json"))
+        || file_name.ends_with(".tfstate")
+        || file_name.contains(".tfstate.")
 }
 
 pub fn path_penalty(rel_path: &str) -> f64 {
@@ -175,8 +180,114 @@ fn detect_definition_symbol(line: &str) -> Option<String> {
     None
 }
 
+fn is_code_pem_begin(line: &str) -> bool {
+    let Some(pos) = line.find("-----BEGIN ") else {
+        return false;
+    };
+    let rest = &line[pos + "-----BEGIN ".len()..];
+    rest.contains("KEY-----")
+        || rest.contains("PRIVATE KEY BLOCK-----")
+        || rest.contains("CERTIFICATE-----")
+}
+
+fn is_code_pem_end(line: &str) -> bool {
+    let Some(pos) = line.find("-----END ") else {
+        return false;
+    };
+    let rest = &line[pos + "-----END ".len()..];
+    rest.contains("KEY-----")
+        || rest.contains("PRIVATE KEY BLOCK-----")
+        || rest.contains("CERTIFICATE-----")
+}
+
+fn is_code_secret_continuation_header(trimmed_line: &str) -> bool {
+    let lower = trimmed_line.to_lowercase();
+    if lower == "bearer" || lower == "authorization: bearer" {
+        return true;
+    }
+    const HEADERS: &[&str] = &[
+        "password:",
+        "passwd:",
+        "pwd:",
+        "authorization:",
+        "api_key:",
+        "apikey:",
+        "token:",
+        "secret:",
+        "password=",
+        "api_key=",
+        "token=",
+        "secret=",
+        "비밀번호:",
+        "암호:",
+        "비밀키:",
+        "시크릿:",
+        "인증키:",
+    ];
+    HEADERS.iter().any(|h| lower == *h)
+}
+
+/// R2-L6: Redact whole-file secrets/PEM blocks while keeping exact 1:1 line counts
+/// so reported chunk `start_line`/`end_line` match the original source file.
+fn redact_code_preserving_lines(text: &str) -> String {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::with_capacity(raw_lines.len());
+    let mut in_pem = false;
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let line = raw_lines[i].strip_suffix('\r').unwrap_or(raw_lines[i]);
+        if in_pem {
+            out.push(String::new());
+            if is_code_pem_end(line) {
+                in_pem = false;
+            }
+            i += 1;
+            continue;
+        }
+        if is_code_pem_begin(line) {
+            in_pem = !is_code_pem_end(line);
+            out.push(REDACTED_LINE_MARKER.to_string());
+            i += 1;
+            continue;
+        }
+        if is_code_secret_continuation_header(line.trim()) {
+            let mut joined = line.trim().to_string();
+            let mut end_idx = i;
+            let mut steps = 0usize;
+            while end_idx + 1 < raw_lines.len() && steps < 4 {
+                let nxt = raw_lines[end_idx + 1]
+                    .strip_suffix('\r')
+                    .unwrap_or(raw_lines[end_idx + 1]);
+                if is_code_pem_begin(nxt) {
+                    break;
+                }
+                end_idx += 1;
+                let trimmed_nxt = nxt.trim();
+                if !trimmed_nxt.is_empty() {
+                    joined.push(' ');
+                    joined.push_str(trimmed_nxt);
+                    steps += 1;
+                }
+            }
+            let report = redact_secrets_and_pii(&joined);
+            if report.redacted_lines > 0 || report.dropped_key_blocks > 0 || report.redacted_pii > 0
+            {
+                out.push(REDACTED_LINE_MARKER.to_string());
+                for _ in (i + 1)..=end_idx {
+                    out.push(String::new());
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        out.push(redact_secrets_and_pii(line).text);
+        i += 1;
+    }
+    out.join("\n")
+}
+
 fn chunk_source(redacted_text: &str) -> Vec<RawChunk> {
-    let lines: Vec<&str> = redacted_text.lines().collect();
+    let lines: Vec<&str> = redacted_text.split('\n').collect();
     if lines.is_empty() {
         return Vec::new();
     }
@@ -189,7 +300,8 @@ fn chunk_source(redacted_text: &str) -> Vec<RawChunk> {
     for (idx, line) in lines.iter().enumerate() {
         let def_sym = detect_definition_symbol(line);
         let should_flush = !buf.is_empty()
-            && ((def_sym.is_some() && buf.len() >= 180)
+            && ((def_sym.is_some()
+                && (buf.len() >= 180 || (!buf.trim().is_empty() && idx > start + 2)))
                 || (buf.len() + line.len() > CODE_CHUNK_TARGET_CHARS && buf.len() >= 250));
         if should_flush {
             chunks.push(RawChunk {
@@ -383,9 +495,8 @@ impl KgDb {
             }
 
             let _ = self.ensure_quota_headroom()?;
-            // H4: Redact the ENTIRE file BEFORE chunking so multi-line secrets / PEM keys
-            // cannot leak across chunk boundaries.
-            let redacted_text = redact_secrets_and_pii(&text).text;
+            // H4 + R2-L6: Redact the ENTIRE file BEFORE chunking while preserving 1:1 line numbers.
+            let redacted_text = redact_code_preserving_lines(&text);
             let chunks = chunk_source(&redacted_text);
             let lang = detect_language(&canon_file);
             let ts = now_iso();
@@ -801,9 +912,28 @@ mod tests {
             "pub fn vanish_soon() -> i32 { 7 }\n",
         )
         .unwrap();
-        for bad in [".npmrc", ".netrc", "credentials.json", "prod.env", ".envrc"] {
+        for bad in [
+            ".npmrc",
+            ".netrc",
+            "credentials.json",
+            "prod.env",
+            ".envrc",
+            "service-account.json",
+            "gcp-service_account_prod.json",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+        ] {
             fs::write(ws_sec.join(bad), format!("SECRET_FILE_MARKER_{bad}=123\n")).unwrap();
         }
+        // R2-L6: Function on exact line 36 after a PEM block must keep start_line == 36.
+        let line_pem_body = (0..30)
+            .map(|i| format!("LINEPEMSECRET{i:02}ZZZZZZZZZZ"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_test_src = format!(
+            "pub fn before_pem() {{}}\n// -----BEGIN RSA PRIVATE KEY-----\n{line_pem_body}\n// -----END RSA PRIVATE KEY-----\n// pad 34\n// pad 35\npub fn target_line_36() -> i32 {{ 36 }}\n"
+        );
+        fs::write(ws_sec.join("src/line_numbers.rs"), line_test_src).unwrap();
         fs::write(
             ws_other.join("src/private.rs"),
             "pub fn other_bot_secret_symbol() -> i32 { 999 }\n",
@@ -818,13 +948,34 @@ mod tests {
         let pem_hits: i64 = db
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM code_chunks WHERE content_redacted LIKE '%PEMBODYSECRET%'",
+                "SELECT COUNT(*) FROM code_chunks WHERE content_redacted LIKE '%PEMBODYSECRET%' OR content_redacted LIKE '%LINEPEMSECRET%'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(pem_hits, 0);
-        for bad in [".npmrc", ".netrc", "credentials.json", "prod.env", ".envrc"] {
+        let target_hits = db
+            .search_code_chunks("sec", "target_line_36", None, 5)
+            .unwrap();
+        let target_hit = target_hits
+            .iter()
+            .find(|h| h.symbol_name == "target_line_36")
+            .expect("target_line_36 chunk missing");
+        assert_eq!(
+            target_hit.start_line, 36,
+            "redaction shifted line numbers: {target_hit:?}"
+        );
+        for bad in [
+            ".npmrc",
+            ".netrc",
+            "credentials.json",
+            "prod.env",
+            ".envrc",
+            "service-account.json",
+            "gcp-service_account_prod.json",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+        ] {
             let cnt: i64 = db
                 .conn
                 .query_row(

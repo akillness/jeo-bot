@@ -908,8 +908,10 @@ impl KgDb {
         Ok(manifest)
     }
 
-    /// H2: Scrub matching plaintext (lines, substrings, newline variants) inside `<skills_root>/.quarantine/*`
-    /// and re-pin manifest + DB `content_sha256` if modified.
+    /// H2 + R2-M5: Scrub matching plaintext (token-boundary single lines and minimal multi-line
+    /// windows) inside `<skills_root>/.quarantine/*`. Re-pins `content_sha256` ONLY when the
+    /// pre-scrub on-disk tree matched the authoritative DB `skill_registry.content_sha256`,
+    /// so forgetting a key can never bless an already-tampered quarantine tree.
     pub fn scrub_quarantine_files_for_key(
         &self,
         bot_slug: &str,
@@ -934,36 +936,93 @@ impl KgDb {
             if bmeta.file_type().is_symlink() || !bmeta.is_dir() {
                 continue;
             }
+            let manifest_path = batch_path.join("manifest.json");
+            let manifest_opt: Option<QuarantineManifest> = if fs::symlink_metadata(&manifest_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
+                fs::read(&manifest_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<QuarantineManifest>(&raw).ok())
+            } else {
+                None
+            };
+
+            // R2-M5: Verify integrity against authoritative DB hash BEFORE scrubbing.
+            let pre_scrub_verified = if let Some(ref man) = manifest_opt {
+                if validate_skill_name(&man.skill_name).is_ok()
+                    && validate_batch_id(&man.batch_id).is_ok()
+                    && man.bot_slug == bot_slug
+                {
+                    let db_row: Option<(String, Option<String>, String)> = self
+                        .conn
+                        .query_row(
+                            "SELECT state, quarantine_batch_id, content_sha256
+                             FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                            params![bot_slug, man.skill_name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((db_state, db_batch, db_hash)) = db_row {
+                        let skill_dir = batch_path.join(&man.skill_name);
+                        if db_state == "quarantined"
+                            && db_batch.as_deref() == Some(man.batch_id.as_str())
+                            && !db_hash.is_empty()
+                            && ct_eq(man.content_sha256.as_bytes(), db_hash.as_bytes())
+                            && skill_dir.is_dir()
+                        {
+                            verify_and_hash_declarative_skill_tree(
+                                &skill_dir,
+                                SkillOrigin::AutoLearned,
+                            )
+                            .is_ok_and(|(pre_hash, _)| {
+                                ct_eq(pre_hash.as_bytes(), db_hash.as_bytes())
+                            })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             let mut batch_modified = false;
             scrub_dir_files(&batch_path, &norm, &mut scrubbed_files, &mut batch_modified)?;
-            if batch_modified {
-                let manifest_path = batch_path.join("manifest.json");
-                if fs::symlink_metadata(&manifest_path)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                {
-                    if let Ok(raw) = fs::read(&manifest_path) {
-                        if let Ok(mut man) = serde_json::from_slice::<QuarantineManifest>(&raw) {
-                            let skill_dir = batch_path.join(&man.skill_name);
-                            if skill_dir.is_dir() {
-                                if let Ok((new_hash, fcount)) =
-                                    hash_raw_dir_for_quarantine(&skill_dir)
-                                {
-                                    man.content_sha256 = new_hash.clone();
-                                    man.file_count = fcount;
-                                    let _ = self.conn.execute(
-                                        "UPDATE skill_registry SET content_sha256 = ?1
-                                         WHERE bot_slug = ?2 AND name = ?3 AND quarantine_batch_id = ?4",
-                                        params![new_hash, bot_slug, man.skill_name, man.batch_id],
-                                    );
-                                }
-                            }
-                            if text_matches_forgotten_key(&man.skill_name, &norm) {
-                                man.skill_name = "forgotten-skill".to_string();
-                            }
-                            if let Ok(bytes) = serde_json::to_vec_pretty(&man) {
-                                let _ = write_private_file(&manifest_path, &bytes);
-                            }
+
+            if let Some(mut man) = manifest_opt {
+                let name_matched = text_matches_forgotten_key(&man.skill_name, &norm);
+                if batch_modified || name_matched {
+                    if pre_scrub_verified && !name_matched {
+                        let skill_dir = batch_path.join(&man.skill_name);
+                        if let Ok((new_hash, fcount)) = verify_and_hash_declarative_skill_tree(
+                            &skill_dir,
+                            SkillOrigin::AutoLearned,
+                        ) {
+                            man.content_sha256 = new_hash.clone();
+                            man.file_count = fcount;
+                            let _ = self.conn.execute(
+                                "UPDATE skill_registry SET content_sha256 = ?1
+                                 WHERE bot_slug = ?2 AND name = ?3 AND quarantine_batch_id = ?4",
+                                params![new_hash, bot_slug, man.skill_name, man.batch_id],
+                            );
+                        } else {
+                            man.content_sha256 = "tampered-do-not-restore".to_string();
                         }
+                    } else {
+                        // Never re-pin DB hash when tree was already tampered or skill_name was scrubbed.
+                        if name_matched {
+                            man.skill_name = "forgotten-skill".to_string();
+                        }
+                        if !pre_scrub_verified {
+                            man.content_sha256 = "tampered-do-not-restore".to_string();
+                        }
+                    }
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&man) {
+                        let _ = write_private_file(&manifest_path, &bytes);
                     }
                 }
             }
@@ -1047,32 +1106,20 @@ fn scrub_dir_files(
         if meta.is_dir() {
             scrub_dir_files(&path, norm_key, scrubbed_files, modified)?;
         } else if meta.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
+                continue;
+            }
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
-            if !text_matches_forgotten_key(&text, norm_key) {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let drop_flags = jeo_bot_store::find_minimal_matching_line_indices(&lines, norm_key);
+            if !drop_flags.iter().any(|d| *d) {
                 continue;
             }
-            let mut lines: Vec<String> = text
-                .lines()
-                .map(|line| {
-                    if text_matches_forgotten_key(line, norm_key) {
-                        "[forgotten]".to_string()
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect();
-            // Handle newline-split variants across adjacent lines.
-            for i in 0..lines.len() {
-                let max_win = 4usize.min(lines.len() - i);
-                for win in 2..=max_win {
-                    let joined = lines[i..i + win].join(" ");
-                    if text_matches_forgotten_key(&joined, norm_key) {
-                        for line in &mut lines[i..i + win] {
-                            *line = "[forgotten]".to_string();
-                        }
-                    }
+            for (line, drop_it) in lines.iter_mut().zip(drop_flags) {
+                if drop_it {
+                    *line = "[forgotten]".to_string();
                 }
             }
             let updated = if lines.is_empty() {
@@ -1641,6 +1688,109 @@ mod tests {
             .find(|s| s.name == "decay-test")
             .unwrap();
         assert_eq!(dec.decayed_score_milli, 500);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_m5_tampered_quarantine_cannot_be_blessed_by_forget_scrub() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-skill-r2m5-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let skills_root = base.join("skills");
+        let db = KgDb::open_in_memory().unwrap();
+        let secret = "FORGET_SECRET_M5_7788";
+
+        // 1. Tampered quarantine -> forget scrubs secret WITHOUT re-pinning attacker hash -> restore fails.
+        let tampered_dir = skills_root.join("q-tamper");
+        fs::create_dir_all(&tampered_dir).unwrap();
+        fs::write(
+            tampered_dir.join("SKILL.md"),
+            format!("# q-tamper\nline with {secret}\nkeep me\n"),
+        )
+        .unwrap();
+        db.register_skill(
+            "sec",
+            "q-tamper",
+            "tamper test",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "t1",
+            None,
+        )
+        .unwrap();
+        let man_tamper = db
+            .quarantine_skill("sec", &skills_root, "q-tamper", "test")
+            .unwrap();
+        let q_skill_md = skills_root
+            .join(".quarantine")
+            .join(&man_tamper.batch_id)
+            .join("q-tamper")
+            .join("SKILL.md");
+        fs::write(
+            &q_skill_md,
+            format!("# q-tamper\nline with {secret}\nEVIL_ATTACKER_LINE\n"),
+        )
+        .unwrap();
+
+        let scrubbed = db
+            .scrub_quarantine_files_for_key("sec", &skills_root, secret)
+            .unwrap();
+        assert_eq!(scrubbed, 1);
+        let after_scrub = fs::read_to_string(&q_skill_md).unwrap();
+        assert!(!after_scrub.contains(secret));
+        let restore_err = db.restore_quarantined_skill("sec", &skills_root, &man_tamper.batch_id);
+        assert!(
+            matches!(restore_err, Err(KgError::Integrity(_))),
+            "tampered quarantine must remain rejected after forget scrub, got {restore_err:?}"
+        );
+
+        // 2. Untampered quarantine -> forget scrubs secret AND re-pins -> restore succeeds in Drafted.
+        let clean_dir = skills_root.join("q-clean");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(
+            clean_dir.join("SKILL.md"),
+            format!("# q-clean\nline with {secret}\nkeep clean\n"),
+        )
+        .unwrap();
+        db.register_skill(
+            "sec",
+            "q-clean",
+            "clean test",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "c1",
+            None,
+        )
+        .unwrap();
+        let man_clean = db
+            .quarantine_skill("sec", &skills_root, "q-clean", "test")
+            .unwrap();
+        let _ = db
+            .scrub_quarantine_files_for_key("sec", &skills_root, secret)
+            .unwrap();
+        let _ = db
+            .restore_quarantined_skill("sec", &skills_root, &man_clean.batch_id)
+            .unwrap();
+        let restored_md = fs::read_to_string(skills_root.join("q-clean/SKILL.md")).unwrap();
+        assert!(!restored_md.contains(secret));
+        assert!(restored_md.contains("keep clean"));
+        let rec = db
+            .list_skills(Some("sec"))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "q-clean")
+            .unwrap();
+        assert_eq!(rec.state, "drafted");
 
         let _ = fs::remove_dir_all(&base);
     }

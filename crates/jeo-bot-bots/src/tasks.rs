@@ -1,4 +1,4 @@
-//! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite v4
+//! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite v5
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::{AskOptions, BotOrchestrator, BotsError, ChatMessage};

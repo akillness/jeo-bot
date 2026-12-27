@@ -366,6 +366,21 @@ impl KgDb {
                 "last_evaluated_at",
                 "ALTER TABLE skill_usage_rollup ADD COLUMN last_evaluated_at TEXT;",
             ),
+            (
+                "kg_tombstones",
+                "token_hash",
+                "ALTER TABLE kg_tombstones ADD COLUMN token_hash TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "kg_tombstones",
+                "token_count",
+                "ALTER TABLE kg_tombstones ADD COLUMN token_count INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "kg_tombstones",
+                "allow_subspan_match",
+                "ALTER TABLE kg_tombstones ADD COLUMN allow_subspan_match INTEGER NOT NULL DEFAULT 1;",
+            ),
         ];
         self.with_immediate("sp_kg_v1_cols", |conn| {
             for &(table, col, ddl) in migrations {
@@ -526,9 +541,9 @@ impl KgDb {
     }
 
     /// At 80% of `max_page_count` (or within 10 pages of cap), LRU-evict low-confidence
-    /// `model_inferred` entities, then oldest `episodic_turns` / `jev_cache` / `jev_shadow_log`,
-    /// run incremental vacuum, and reject non-forget writes at 90% (or within 8 pages of cap)
-    /// so `memory_forget` always has headroom to delete and write tombstones.
+    /// `model_inferred` entities and oldest ephemeral rows (including assistant-reply
+    /// `model_inferred` `kg_episodes`), run incremental vacuum, and reject non-forget writes
+    /// at 90% (or within 8 pages of cap) so `memory_forget` always has headroom.
     pub fn ensure_quota_headroom(&self) -> Result<usize, KgError> {
         let (used, _total, _free) = self.used_pages()?;
         let evict_trigger = used.saturating_mul(100)
@@ -537,15 +552,20 @@ impl KgDb {
         if !evict_trigger {
             return Ok(0);
         }
-        let mut evicted = self.evict_low_confidence_model_inferred(64)?;
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
-        let (mut used_after, _, _) = self.used_pages()?;
-        if used_after.saturating_mul(100) >= self.max_page_count.saturating_mul(KG_QUOTA_EVICT_PCT)
-            || used_after.saturating_add(KG_QUOTA_RESERVE_PAGES + 2) >= self.max_page_count
-        {
-            evicted += self.evict_oldest_ephemeral_rows(64)?;
-            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(128);");
+        let mut evicted = 0usize;
+        let mut used_after = used;
+        for _ in 0..8 {
+            let mut round = self.evict_low_confidence_model_inferred(64)?;
+            round += self.evict_oldest_ephemeral_rows(128)?;
+            evicted += round;
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
             (used_after, _, _) = self.used_pages()?;
+            let still_pressure = used_after.saturating_mul(100)
+                >= self.max_page_count.saturating_mul(KG_QUOTA_EVICT_PCT)
+                || used_after.saturating_add(KG_QUOTA_RESERVE_PAGES + 2) >= self.max_page_count;
+            if !still_pressure || round == 0 {
+                break;
+            }
         }
         if used_after.saturating_mul(100)
             >= self.max_page_count.saturating_mul(KG_QUOTA_HARD_REJECT_PCT)
@@ -563,9 +583,31 @@ impl KgDb {
         self.with_immediate("sp_kg_ephemeral_evict", |conn| {
             let lim = limit as i64;
             let mut total = 0usize;
-            total += conn.execute(
+            let turns_deleted = conn.execute(
                 "DELETE FROM episodic_turns WHERE id IN (
                     SELECT id FROM episodic_turns ORDER BY id ASC LIMIT ?1
+                 )",
+                params![lim],
+            )?;
+            if turns_deleted > 0 {
+                conn.execute_batch("INSERT INTO episodic_fts(episodic_fts) VALUES('optimize');")?;
+            }
+            total += turns_deleted;
+            // R2-M4: Evict oldest model_inferred assistant-reply episodes not backing higher-trust rows.
+            total += conn.execute(
+                "DELETE FROM kg_episodes WHERE id IN (
+                    SELECT ep.id FROM kg_episodes ep
+                    WHERE ep.provenance_tier = 'model_inferred'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM kg_entities e
+                          WHERE e.provenance_id = ep.id AND e.provenance_tier != 'model_inferred'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM kg_relations r
+                          WHERE r.provenance_id = ep.id AND r.provenance_tier != 'model_inferred'
+                      )
+                    ORDER BY ep.created_at ASC, ep.rowid ASC
+                    LIMIT ?1
                  )",
                 params![lim],
             )?;
@@ -901,6 +943,9 @@ END;
 CREATE TABLE IF NOT EXISTS kg_tombstones (
     bot_slug TEXT NOT NULL,
     key_hash TEXT NOT NULL,
+    token_hash TEXT NOT NULL DEFAULT '',
+    token_count INTEGER NOT NULL DEFAULT 0,
+    allow_subspan_match INTEGER NOT NULL DEFAULT 1,
     expires_at_ms INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (bot_slug, key_hash)

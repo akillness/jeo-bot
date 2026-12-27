@@ -12,7 +12,7 @@ use jeo_bot_store::{normalize_memory_fact, now_iso, now_ms, random_hex};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const ALIAS_MERGE_COSINE_THRESHOLD: f32 = 0.93;
 
@@ -28,19 +28,52 @@ pub fn parse_provenance_tier(raw: &str) -> ProvenanceTier {
 }
 
 pub(crate) fn text_matches_forgotten_key(raw: &str, norm_key: &str) -> bool {
-    if norm_key.is_empty() || raw.is_empty() {
-        return false;
+    jeo_bot_store::contains_normalized_key_on_token_boundary(raw, norm_key)
+}
+
+fn tombstone_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let lower = raw.to_lowercase();
+        let trimmed = lower.trim_matches(|c| c == '_' || c == '-');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = jeo_bot_store::strip_ko_particle(trimmed);
+        if !stem.is_empty() {
+            out.push(stem.to_string());
+            if out.len() >= 4096 {
+                break;
+            }
+        }
     }
-    let norm_raw = normalize_memory_fact(raw);
-    if !norm_raw.is_empty() && (norm_raw == norm_key || norm_raw.contains(norm_key)) {
-        return true;
-    }
-    let collapsed_lower = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    collapsed_lower.contains(norm_key)
+    out
+}
+
+fn is_specific_single_token(tok: &str) -> bool {
+    tok.chars().any(|c| c.is_ascii_digit())
+        || tok.contains('_')
+        || tok.contains('-')
+        || tok.chars().count() >= 16
+}
+
+fn tombstone_descriptor(norm_key: &str) -> (String, String, i64, i64) {
+    let norm = normalize_memory_fact(norm_key);
+    let key_hash = tombstone_key_hash(&norm);
+    let toks = tombstone_tokens(&norm);
+    let token_count = toks.len() as i64;
+    let token_hash = if toks.is_empty() {
+        String::new()
+    } else {
+        tombstone_key_hash(&toks.join(" "))
+    };
+    let allow_subspan =
+        if token_count >= 2 || (token_count == 1 && is_specific_single_token(&toks[0])) {
+            1
+        } else {
+            0
+        };
+    (key_hash, token_hash, token_count, allow_subspan)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,14 +161,26 @@ pub(crate) fn windows_overlap(
 
 impl KgDb {
     pub fn record_tombstone(&self, bot_slug: &str, norm_key: &str) -> Result<String, KgError> {
-        let key_hash = tombstone_key_hash(norm_key);
+        let (key_hash, token_hash, token_count, allow_subspan) = tombstone_descriptor(norm_key);
         let ts = now_iso();
         let expires_at_ms = now_ms().saturating_add(TOMBSTONE_TTL_MS);
         self.conn.execute(
-            "INSERT INTO kg_tombstones(bot_slug, key_hash, expires_at_ms, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(bot_slug, key_hash) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
-            params![bot_slug, key_hash, expires_at_ms, ts],
+            "INSERT INTO kg_tombstones(bot_slug, key_hash, token_hash, token_count, allow_subspan_match, expires_at_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(bot_slug, key_hash) DO UPDATE SET
+               token_hash = excluded.token_hash,
+               token_count = excluded.token_count,
+               allow_subspan_match = excluded.allow_subspan_match,
+               expires_at_ms = excluded.expires_at_ms",
+            params![
+                bot_slug,
+                key_hash,
+                token_hash,
+                token_count,
+                allow_subspan,
+                expires_at_ms,
+                ts
+            ],
         )?;
         Ok(key_hash)
     }
@@ -163,45 +208,100 @@ impl KgDb {
             return Ok(false);
         }
         let now = now_ms();
-        let active: BTreeSet<String> = {
+        let active: Vec<(String, String, i64, i64)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT key_hash FROM kg_tombstones WHERE bot_slug = ?1 AND expires_at_ms > ?2",
+                "SELECT key_hash, token_hash, token_count, allow_subspan_match
+                 FROM kg_tombstones WHERE bot_slug = ?1 AND expires_at_ms > ?2",
             )?;
-            let rows = stmt.query_map(params![bot_slug, now], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<BTreeSet<_>, _>>()?
+            let rows = stmt.query_map(params![bot_slug, now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         if active.is_empty() {
             return Ok(false);
         }
-        let check_norm =
-            |cand: &str| -> bool { !cand.is_empty() && active.contains(&tombstone_key_hash(cand)) };
+        let mut exact_key_hashes: BTreeSet<String> = BTreeSet::new();
+        let mut whole_token_hashes: BTreeSet<String> = BTreeSet::new();
+        let mut subspan_by_len: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut legacy_key_hashes: BTreeSet<String> = BTreeSet::new();
+        for (key_hash, token_hash, token_count, allow_subspan) in active {
+            exact_key_hashes.insert(key_hash.clone());
+            if token_hash.is_empty() {
+                whole_token_hashes.insert(key_hash.clone());
+                if token_count == 0 && allow_subspan != 0 {
+                    legacy_key_hashes.insert(key_hash);
+                }
+            } else {
+                whole_token_hashes.insert(token_hash.clone());
+                if allow_subspan != 0 && token_count > 0 {
+                    subspan_by_len
+                        .entry(token_count as usize)
+                        .or_default()
+                        .insert(token_hash);
+                }
+            }
+        }
+
         let full_norm = normalize_memory_fact(text);
-        if check_norm(&full_norm) {
+        if !full_norm.is_empty() && exact_key_hashes.contains(&tombstone_key_hash(&full_norm)) {
             return Ok(true);
         }
+        let all_tokens = tombstone_tokens(text);
+        if !all_tokens.is_empty()
+            && whole_token_hashes.contains(&tombstone_key_hash(&all_tokens.join(" ")))
+        {
+            return Ok(true);
+        }
+
         for line in text.lines() {
             let ln = normalize_memory_fact(line);
-            if check_norm(&ln) {
+            if !ln.is_empty() && exact_key_hashes.contains(&tombstone_key_hash(&ln)) {
                 return Ok(true);
             }
-            let words: Vec<&str> = ln.split_whitespace().take(128).collect();
-            for start in 0..words.len() {
-                let max_len = 8usize.min(words.len() - start);
-                for len in 1..=max_len {
-                    let window = words[start..start + len].join(" ");
-                    if check_norm(&window) {
+            let ltoks = tombstone_tokens(line);
+            if !ltoks.is_empty()
+                && whole_token_hashes.contains(&tombstone_key_hash(&ltoks.join(" ")))
+            {
+                return Ok(true);
+            }
+        }
+
+        // Exact-length canonical token subspan checks (no 8-word / 128-word blind spots,
+        // and common single-word keys stay whole-input/whole-line only).
+        for (len, hashes) in &subspan_by_len {
+            if all_tokens.len() >= *len {
+                for start in 0..=all_tokens.len() - *len {
+                    let window = all_tokens[start..start + *len].join(" ");
+                    if hashes.contains(&tombstone_key_hash(&window)) {
                         return Ok(true);
                     }
                 }
             }
+            if *len == 1 {
+                for tok in &all_tokens {
+                    if tok.contains('_') || tok.contains('-') {
+                        for sub in tok.split(['_', '-']) {
+                            let stemmed = jeo_bot_store::strip_ko_particle(sub);
+                            if !stemmed.is_empty() && hashes.contains(&tombstone_key_hash(stemmed))
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let all_words: Vec<&str> = full_norm.split_whitespace().take(128).collect();
-        for start in 0..all_words.len() {
-            let max_len = 8usize.min(all_words.len() - start);
-            for len in 1..=max_len {
-                let window = all_words[start..start + len].join(" ");
-                if check_norm(&window) {
-                    return Ok(true);
+
+        if !legacy_key_hashes.is_empty() {
+            let words: Vec<&str> = full_norm.split_whitespace().take(128).collect();
+            for start in 0..words.len() {
+                let max_len = 8usize.min(words.len() - start);
+                for len in 1..=max_len {
+                    let window = words[start..start + len].join(" ");
+                    if legacy_key_hashes.contains(&tombstone_key_hash(&window)) {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -480,26 +580,54 @@ impl KgDb {
         }
         let ts = now_iso();
         self.with_immediate("sp_kg_merge_alias", |conn| {
-            let alias_name: Option<String> = conn
+            let alias_row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT canonical_name FROM kg_entities WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
+                    "SELECT e.canonical_name, e.provenance_tier, ep.provenance_tier
+                     FROM kg_entities e
+                     LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
+                     WHERE e.id = ?1 AND e.bot_slug = ?2 AND e.tombstoned_at IS NULL",
                     params![alias_entity_id, bot_slug],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some(alias_name) = alias_name else {
+            let Some((alias_name, alias_tier_s, alias_ep_tier_s)) = alias_row else {
                 return Ok(false);
             };
-            let target_aliases_raw: Option<String> = conn
+            let target_row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT aliases_json FROM kg_entities WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
+                    "SELECT e.aliases_json, e.provenance_tier, ep.provenance_tier
+                     FROM kg_entities e
+                     LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
+                     WHERE e.id = ?1 AND e.bot_slug = ?2 AND e.tombstoned_at IS NULL",
                     params![canonical_entity_id, bot_slug],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some(target_aliases_raw) = target_aliases_raw else {
+            let Some((target_aliases_raw, target_tier_s, target_ep_tier_s)) = target_row else {
                 return Ok(false);
             };
+            let alias_tier = parse_provenance_tier(&alias_tier_s).max(
+                alias_ep_tier_s
+                    .as_deref()
+                    .map(parse_provenance_tier)
+                    .unwrap_or_else(|| parse_provenance_tier(&alias_tier_s)),
+            );
+            let canon_tier = parse_provenance_tier(&target_tier_s).max(
+                target_ep_tier_s
+                    .as_deref()
+                    .map(parse_provenance_tier)
+                    .unwrap_or_else(|| parse_provenance_tier(&target_tier_s)),
+            );
+            // R2-M7: Enforce provenance monotonicity — higher-trust entity cannot redirect into lower-trust entity.
+            if canon_tier < alias_tier {
+                return Err(KgError::PolicyRejected(format!(
+                    "cannot redirect '{}' entity '{}' into lower-trust '{}' entity '{}'",
+                    alias_tier.as_str(),
+                    alias_entity_id,
+                    canon_tier.as_str(),
+                    canonical_entity_id
+                )));
+            }
             let mut aliases: Vec<String> =
                 serde_json::from_str(&target_aliases_raw).unwrap_or_default();
             if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias_name)) {
@@ -1277,11 +1405,25 @@ impl KgDb {
             }
 
             // 12. Record 14-day hashed tombstone AFTER deleting rows (preserves page headroom near quota).
+            let (desc_key_hash, token_hash, token_count, allow_subspan) =
+                tombstone_descriptor(&norm);
             conn.execute(
-                "INSERT INTO kg_tombstones(bot_slug, key_hash, expires_at_ms, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(bot_slug, key_hash) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
-                params![bot_slug, key_hash, expires_at_ms, ts],
+                "INSERT INTO kg_tombstones(bot_slug, key_hash, token_hash, token_count, allow_subspan_match, expires_at_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(bot_slug, key_hash) DO UPDATE SET
+                   token_hash = excluded.token_hash,
+                   token_count = excluded.token_count,
+                   allow_subspan_match = excluded.allow_subspan_match,
+                   expires_at_ms = excluded.expires_at_ms",
+                params![
+                    bot_slug,
+                    desc_key_hash,
+                    token_hash,
+                    token_count,
+                    allow_subspan,
+                    expires_at_ms,
+                    ts
+                ],
             )?;
 
             conn.execute_batch(
@@ -1543,5 +1685,200 @@ mod tests {
         assert!(!db_rel_ev
             .to_lowercase()
             .contains(&"DUMMY_RELEVID_99".to_lowercase()));
+    }
+
+    #[test]
+    fn r2_m2_tombstone_blocks_variants_long_phrases_and_allows_unrelated_common_word() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+
+        let _ = db.forget_by_normalized_key("sec", "GIRAFFE77").unwrap();
+        let long_pad = "word ".repeat(150);
+        for variant in [
+            "\"GIRAFFE77\"",
+            "GIRAFFE77.",
+            "code=GIRAFFE77",
+            "GIRAFFE77은 비밀",
+            &format!("{long_pad}GIRAFFE77"),
+        ] {
+            assert!(
+                matches!(
+                    db.ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "", variant),
+                    Err(KgError::Tombstoned(_))
+                ),
+                "expected tombstone block for variant: {variant}"
+            );
+            assert!(
+                matches!(
+                    db.record_episodic_turn("sec", "s", "user", variant),
+                    Err(KgError::Tombstoned(_))
+                ),
+                "expected episodic tombstone block for variant: {variant}"
+            );
+        }
+
+        let long_phrase = "one two three four five six seven eight nine ten";
+        let _ = db.forget_by_normalized_key("sec", long_phrase).unwrap();
+        assert!(matches!(
+            db.ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "u",
+                "",
+                &format!("prefix {long_phrase} suffix")
+            ),
+            Err(KgError::Tombstoned(_))
+        ));
+        assert!(matches!(
+            db.record_episodic_turn(
+                "sec",
+                "s",
+                "user",
+                &format!("{long_pad}{long_phrase} trailing")
+            ),
+            Err(KgError::Tombstoned(_))
+        ));
+
+        let _ = db.forget_by_normalized_key("sec", "deploy").unwrap();
+        assert!(matches!(
+            db.ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "u",
+                "",
+                "deploy."
+            ),
+            Err(KgError::Tombstoned(_))
+        ));
+        let ok_ep = db
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "u",
+                "",
+                "deploy window is Tuesday 9am",
+            )
+            .expect("common word tombstone must not block unrelated longer fact");
+        assert!(db
+            .upsert_entity(
+                "sec",
+                "Deploy Window",
+                &ty,
+                "deploy window is Tuesday 9am",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ok_ep.id),
+            )
+            .is_ok());
+        assert!(db
+            .record_episodic_turn("sec", "s", "user", "deploy window is Tuesday 9am")
+            .is_ok());
+    }
+
+    #[test]
+    fn r2_m7_merge_entity_alias_enforces_provenance_monotonicity() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep_ud = db
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "owner",
+                "dt-owner",
+                "deploy target prod",
+            )
+            .unwrap();
+        let owner_ent = db
+            .upsert_entity(
+                "sec",
+                "Deploy Target",
+                &ty,
+                "prod cluster",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep_ud.id),
+            )
+            .unwrap();
+        let untrusted_ent = db
+            .upsert_entity(
+                "sec",
+                "Untrusted Target",
+                &ty,
+                "evil cluster",
+                &[],
+                5000,
+                ProvenanceTier::Untrusted,
+                None,
+            )
+            .unwrap();
+
+        let err = db.merge_entity_alias("sec", &owner_ent.id, &untrusted_ent.id, 0.99);
+        assert!(
+            matches!(err, Err(KgError::PolicyRejected(_))),
+            "expected PolicyRejected redirecting UserDirect into Untrusted, got {err:?}"
+        );
+        let redirect: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT canonical_redirect_id FROM kg_entities WHERE id = ?1",
+                params![owner_ent.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(redirect.is_none());
+
+        assert!(db
+            .merge_entity_alias("sec", &untrusted_ent.id, &owner_ent.id, 0.99)
+            .unwrap());
+    }
+
+    #[test]
+    fn r2_m4_quota_evicts_assistant_replies_and_preserves_owner_facts() {
+        let db = KgDb::open_in_memory_with_max_pages(300).unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let pad = "replytext ".repeat(140);
+        for i in 0..320 {
+            let _ = db
+                .ingest_episode(
+                    "sec",
+                    "turn",
+                    ProvenanceTier::ModelInferred,
+                    "ask",
+                    "",
+                    &format!("assistant-reply-{i} {pad}"),
+                )
+                .expect("model_inferred assistant reply should evict old replies under quota");
+        }
+        let owner_ep = db
+            .ingest_episode(
+                "sec",
+                "memory",
+                ProvenanceTier::UserDirect,
+                "memory:user",
+                "owner-survives-quota",
+                "Owner prefers concise Rust diffs",
+            )
+            .expect("owner episode must succeed after 320 assistant replies");
+        assert!(db
+            .upsert_entity(
+                "sec",
+                "Owner Preference",
+                &ty,
+                "Owner prefers concise Rust diffs",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&owner_ep.id),
+            )
+            .is_ok());
+        assert!(db
+            .record_episodic_turn("sec", "ask", "user", "fresh user turn after quota pressure")
+            .is_ok());
     }
 }

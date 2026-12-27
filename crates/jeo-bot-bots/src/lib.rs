@@ -9,9 +9,10 @@ pub use tasks::*;
 
 use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
-    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg, estimate_tokens,
-    AgentError, HookPipeline, LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent,
-    TurnHookPhase, TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
+    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentError,
+    HookPipeline, LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent, TurnHookPhase,
+    TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
     default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatMessage,
@@ -41,7 +42,7 @@ use jeo_bot_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -558,7 +559,13 @@ impl BotOrchestrator {
         let kg_db_opt = self.open_kg().ok();
         // L4: Surface corrupt jev.json instead of silently running as Off.
         let jev_cfg = self.load_jev_config()?;
-        let embedder_opt = if jev_cfg.mode != jeo_bot_types::JevRuntimeMode::Off {
+        // R2-M3: Shadow mode must stay strictly passive for KG retrieval (only Advisory/Enforce enable neural embed/rerank).
+        let rerank_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::Rerank);
+        let use_neural_retrieval = matches!(
+            rerank_mode,
+            jeo_bot_types::JevRuntimeMode::Advisory | jeo_bot_types::JevRuntimeMode::Enforce
+        );
+        let embedder_opt = if use_neural_retrieval {
             LocalBgeM3Http::new(
                 jev_cfg.bge_embed_url.clone(),
                 jeo_bot_jev::DEFAULT_BGE_EMBED_MODEL,
@@ -567,7 +574,7 @@ impl BotOrchestrator {
         } else {
             None
         };
-        let reranker_opt = if jev_cfg.mode != jeo_bot_types::JevRuntimeMode::Off {
+        let reranker_opt = if use_neural_retrieval {
             LocalBgeRerankerClient::new(
                 jev_cfg.bge_reranker_url.clone(),
                 jeo_bot_jev::DEFAULT_BGE_RERANKER_MODEL,
@@ -593,7 +600,18 @@ impl BotOrchestrator {
             )
             .ok()
         });
-        let assembled = assemble_secretary_prompt_with_kg(
+        // R2-M6: Block any skill registered in a non-active lifecycle state from prompt injection.
+        let blocked_skills: BTreeSet<String> = kg_db_opt
+            .as_ref()
+            .and_then(|kg| kg.list_skills(Some(&bot.slug)).ok())
+            .map(|list| {
+                list.into_iter()
+                    .filter(|s| s.state != "active")
+                    .map(|s| s.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
             &self.home,
             &bot,
             PromptAssemblyContext {
@@ -604,6 +622,7 @@ impl BotOrchestrator {
                 room_total_messages: None,
             },
             kg_packed.as_ref(),
+            Some(&blocked_skills),
         )?;
         let provider = match opts.provider {
             Some(p) => Some(p),
@@ -652,32 +671,6 @@ impl BotOrchestrator {
             progress_tx: opts.progress_tx.clone(),
         };
         let turn_start = std::time::Instant::now();
-        // M15: Ensure selected local skills are registered in skill_registry so SkillOutcomeHook records outcomes.
-        if let Some(ref kg) = kg_db_opt {
-            for skill_name in &assembled.selected_skill_names {
-                if jeo_bot_kg::validate_skill_name(skill_name).is_ok() {
-                    let already_exists = kg
-                        .list_skills(Some(&bot.slug))
-                        .ok()
-                        .is_some_and(|list| list.iter().any(|s| s.name == *skill_name));
-                    if !already_exists {
-                        let _ = kg.register_skill(
-                            &bot.slug,
-                            skill_name,
-                            "Loaded workspace/local skill",
-                            jeo_bot_policy::SkillState::Active,
-                            jeo_bot_policy::ConfirmIntent::NoConfirm,
-                            jeo_bot_policy::SkillOrigin::HumanAuthored,
-                            "local_loaded",
-                            true,
-                            false,
-                            "",
-                            None,
-                        );
-                    }
-                }
-            }
-        }
         let mut resp = match self.complete_chat(&req) {
             Ok(r) => r,
             Err(err) => {
@@ -915,7 +908,18 @@ impl BotOrchestrator {
                             DEFAULT_RECALL_TOP_K as usize,
                         )
                         .unwrap_or_default();
-                    let sys = assemble_secretary_prompt_with_budget(
+                    let blocked_skills: BTreeSet<String> = self
+                        .open_kg()
+                        .ok()
+                        .and_then(|kg| kg.list_skills(Some(&bot.slug)).ok())
+                        .map(|list| {
+                            list.into_iter()
+                                .filter(|s| s.state != "active")
+                                .map(|s| s.name)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let sys = assemble_secretary_prompt_with_kg_and_blocked_skills(
                         &self.home,
                         &bot,
                         PromptAssemblyContext {
@@ -931,6 +935,8 @@ impl BotOrchestrator {
                             )),
                             room_total_messages: total_messages,
                         },
+                        None,
+                        Some(&blocked_skills),
                     );
                     match sys {
                         Err(e) => Err(e.to_string()),
@@ -1388,7 +1394,15 @@ impl BotOrchestrator {
                     &entry.normalized_key,
                     &clean_content,
                 ) {
-                    let short_name: String = clean_content.chars().take(64).collect();
+                    // R2-L1: Append a short content-hash suffix when truncating > 64 chars so distinct
+                    // facts sharing a long opening prefix never collide on normalized_name.
+                    let short_name: String = if clean_content.chars().count() > 64 {
+                        let prefix: String = clean_content.chars().take(55).collect();
+                        let h = jeo_bot_policy::sha256_hex(entry.normalized_key.as_bytes());
+                        format!("{}#{}", prefix.trim_end(), &h[..8])
+                    } else {
+                        clean_content.clone()
+                    };
                     if let Ok(ent) = kg.upsert_entity(
                         slug,
                         &short_name,
@@ -1435,8 +1449,9 @@ impl BotOrchestrator {
         Ok(db.search_memories(query, slug, limit)?)
     }
 
-    /// H1: Drain any durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.
-    /// Propagates errors so callers never treat an incomplete KG forget as finished.
+    /// H1 + R2-M1: Drain durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.
+    /// Completes the ENTIRE cross-tier forget (`kg.db` + `.quarantine` + `state.db` + `.forgotten.json`
+    /// + `MEMORY.md`/`memory/*.md`) BEFORE clearing each marker, propagating errors on failure.
     pub fn drain_pending_kg_forgets(&self, bot_slug: Option<&str>) -> Result<usize, BotsError> {
         let db = self.home.open_db()?;
         let pending = db.list_pending_kg_forgets(bot_slug)?;
@@ -1446,6 +1461,14 @@ impl BotOrchestrator {
         let kg = self.open_kg()?;
         let mut drained = 0usize;
         for (meta_key, entry) in pending {
+            let mem_lease = format!("memory:{}", entry.bot_slug);
+            if db.try_acquire_lease_fenced(&mem_lease, 30_000)?.is_none() {
+                return Err(BotsError::InvalidArg(format!(
+                    "memory operation already in progress for bot '{}'",
+                    entry.bot_slug
+                )));
+            }
+            let _guard = LeaseGuard::new(&db, mem_lease);
             let report = kg.forget_by_normalized_key(&entry.bot_slug, &entry.normalized_key)?;
             let raw_norm = jeo_bot_store::normalize_memory_fact(&entry.raw_content);
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
@@ -1471,10 +1494,26 @@ impl BotOrchestrator {
                     )?;
                 }
             }
+            if let Some(ref mid) = entry.memory_id {
+                let _ = db.forget_memory(mid)?;
+            }
+            let _ = db.forget_memories_by_normalized_key(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = db.forget_memories_by_normalized_key(&entry.bot_slug, &raw_norm)?;
+            }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                self.home
+                    .record_forgotten_tombstone(&entry.bot_slug, &raw_norm)?;
+            }
             self.home
                 .remove_memory_lines_matching(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                self.home
+                    .remove_memory_lines_matching(&entry.bot_slug, &raw_norm)?;
+            }
+            let _ = db.try_checkpoint_truncate_or_mark_pending();
             db.clear_pending_kg_forget(&meta_key)?;
             drained += 1;
         }
@@ -1496,7 +1535,7 @@ impl BotOrchestrator {
         let _guard = LeaseGuard::new(&db, mem_lease);
         // H1: Persist durable pending KG-forget marker BEFORE touching kg.db, and execute
         // kg.db + .quarantine scrub FIRST so any lock/IO error propagates with bot_memories intact.
-        let pending_key = db.record_pending_kg_forget(&slug, &norm_key, &raw_content)?;
+        let pending_key = db.record_pending_kg_forget(&slug, &norm_key, &raw_content, Some(id))?;
         let kg = self.open_kg()?;
         let report = kg.forget_by_normalized_key(&slug, &norm_key)?;
         let raw_norm = jeo_bot_store::normalize_memory_fact(&raw_content);
@@ -3431,7 +3470,7 @@ mod tests {
         })
         .unwrap();
 
-        // Seed a bot-local skill so M15 skill outcome recording fires during ask().
+        // Seed and explicitly register an Active skill so M15 skill outcome recording fires during ask().
         let sk_dir = home.bot_dir("sec").join("skills").join("alpha-ops");
         fs::create_dir_all(&sk_dir).unwrap();
         fs::write(
@@ -3439,6 +3478,23 @@ mod tests {
             "# alpha-ops\nHandle alpha-ops deployment checklist.\n",
         )
         .unwrap();
+        let kg_seed = orch.open_kg().unwrap();
+        kg_seed
+            .register_skill(
+                "sec",
+                "alpha-ops",
+                "Handle alpha-ops deployment checklist.",
+                jeo_bot_policy::SkillState::Active,
+                jeo_bot_policy::ConfirmIntent::NoConfirm,
+                jeo_bot_policy::SkillOrigin::HumanAuthored,
+                "manual_seed",
+                true,
+                false,
+                "seedhash",
+                None,
+            )
+            .unwrap();
+        drop(kg_seed);
 
         // Configure SmartRouter with mock route.
         let rcfg = jeo_bot_types::RouterConfig {
@@ -3547,6 +3603,306 @@ mod tests {
         fs::write(home.jev_config_path(), "{corrupt json").unwrap();
         assert!(orch.ask("sec", "hello", &off_opts).is_err());
         assert!(orch.authorize_tool_guarded("sec", "read", "test").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_h1_m1_m3_m6_l1_pass3_regressions() {
+        use jeo_bot_policy::{ConfirmIntent, SkillOrigin, SkillState};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-p3-r2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // R2-H1 exact Round 2 repro: forgetting "tea" must NOT delete steak/Team/Instead,
+        // and forgetting two-line "alpha beta" must NOT delete KEEP1-KEEP4.
+        let m_tea = orch.memory_add("sec", "user", "tea", &[], false).unwrap();
+        let _ = orch
+            .memory_add(
+                "sec",
+                "user",
+                "Owner is allergic to peanuts; steak only",
+                &[],
+                false,
+            )
+            .unwrap();
+        let _ = orch
+            .memory_add("sec", "user", "Team lead is Kim", &[], false)
+            .unwrap();
+        let _ = orch
+            .memory_add("sec", "user", "Release train leaves Friday", &[], false)
+            .unwrap();
+        let mem_dir = home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("notes.md"),
+            "# Team\nInstead of X use Y\nKEEP1\nKEEP2\nalpha\nbeta\nKEEP3\nKEEP4\n",
+        )
+        .unwrap();
+        assert!(orch.memory_forget(&m_tea.id).unwrap());
+
+        let state_db = home.open_db().unwrap();
+        let rem_state: Vec<String> = state_db
+            .list_memories(Some("sec"), 20)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(rem_state.len(), 3);
+        assert!(rem_state.iter().any(|c| c.contains("steak only")));
+        assert!(rem_state.iter().any(|c| c.contains("Team lead is Kim")));
+        assert!(rem_state
+            .iter()
+            .any(|c| c.contains("Release train leaves Friday")));
+
+        let core_after = home.read_memory_md("sec").unwrap();
+        assert!(!core_after.contains("] tea"));
+        assert!(core_after.contains("steak only"));
+        assert!(core_after.contains("Team lead is Kim"));
+        assert!(core_after.contains("Release train leaves Friday"));
+        let kg = orch.open_kg().unwrap();
+        assert!(kg.stats(Some("sec")).unwrap().entities >= 3);
+        drop(kg);
+        let notes_after = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        assert!(notes_after.contains("# Team"));
+        assert!(notes_after.contains("Instead of X use Y"));
+
+        let removed_alpha = home
+            .remove_memory_lines_matching("sec", "alpha beta")
+            .unwrap();
+        assert_eq!(removed_alpha, 2);
+        let notes_alpha = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        for keep in [
+            "# Team",
+            "Instead of X use Y",
+            "KEEP1",
+            "KEEP2",
+            "KEEP3",
+            "KEEP4",
+        ] {
+            assert!(notes_alpha.contains(keep), "missing survivor '{keep}'");
+        }
+
+        // R2-L1: Two >64-char facts with identical opening must stay distinct entities in kg.db.
+        let prefix = "Production deployment runbook step for database migration and rollback ";
+        let long_a = format!("{prefix}alpha-region-only");
+        let long_b = format!("{prefix}beta-region-only");
+        let _ = orch.memory_add("sec", "user", &long_a, &[], false).unwrap();
+        let _ = orch.memory_add("sec", "user", &long_b, &[], false).unwrap();
+        let kg = orch.open_kg().unwrap();
+        let packed_long = kg
+            .hybrid_search_and_pack(
+                "sec",
+                "alpha-region-only beta-region-only",
+                None,
+                None,
+                None,
+                &[],
+                3072,
+            )
+            .unwrap();
+        assert!(packed_long.prompt_block.contains("alpha-region-only"));
+        assert!(packed_long.prompt_block.contains("beta-region-only"));
+        drop(kg);
+
+        // R2-M1: Locked kg.db -> memory_forget returns Err + keeps marker & state.db row ->
+        // next ask() after unlock completes FULL forget (0 state.db rows, 0 recall, 0 marker).
+        let m_drain = orch
+            .memory_add("sec", "user", "DRAIN_COMPLETE_KEY_9911", &[], false)
+            .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let kg_lock_path = home.kg_db_path();
+        let lock_thread = thread::spawn(move || {
+            let lock_kg = KgDb::open(&kg_lock_path).unwrap();
+            lock_kg
+                .with_immediate("sp_hold_r2m1", |_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        assert!(orch.memory_forget(&m_drain.id).is_err());
+        assert!(!state_db
+            .list_pending_kg_forgets(Some("sec"))
+            .unwrap()
+            .is_empty());
+        assert!(state_db.find_memory_slug(&m_drain.id).unwrap().is_some());
+        let _ = release_tx.send(());
+        lock_thread.join().unwrap();
+
+        let dry = AskOptions {
+            dry_run: true,
+            ..AskOptions::default()
+        };
+        let _ = orch.ask("sec", "DRAIN_COMPLETE_KEY_9911", &dry).unwrap();
+        assert!(state_db
+            .list_pending_kg_forgets(Some("sec"))
+            .unwrap()
+            .is_empty());
+        assert!(state_db.find_memory_slug(&m_drain.id).unwrap().is_none());
+        assert!(state_db
+            .search_memories_recall("DRAIN_COMPLETE_KEY_9911", "sec", 5)
+            .unwrap()
+            .is_empty());
+        assert!(!home
+            .read_memory_md("sec")
+            .unwrap()
+            .contains("DRAIN_COMPLETE_KEY_9911"));
+
+        // R2-M3: Shadow mode must make 0 calls to bge embedder / reranker and match Off kg_hits.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hit_counter = Arc::new(AtomicUsize::new(0));
+        let hit_bg = Arc::clone(&hit_counter);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hit_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf);
+                        let body = "{}";
+                        let _ = s.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let off_resp = orch.ask("sec", "steak", &dry).unwrap();
+        let shadow_cfg = jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Shadow,
+            qev_gateway_url: "http://127.0.0.1:1/v1/systemone".to_string(),
+            bge_embed_url: format!("http://{addr}/v1/embeddings"),
+            bge_reranker_url: format!("http://{addr}/v1/rerank"),
+            ..jeo_bot_types::JevConfigFile::default()
+        };
+        orch.save_jev_config(&shadow_cfg).unwrap();
+        let shadow_resp = orch.ask("sec", "steak", &dry).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        assert_eq!(hit_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            shadow_resp.budget.as_ref().map(|b| b.kg_hits),
+            off_resp.budget.as_ref().map(|b| b.kg_hits)
+        );
+        orch.save_jev_config(&jeo_bot_types::JevConfigFile::default())
+            .unwrap();
+
+        // R2-M6: Unregistered skill is NOT auto-registered as active/human_authored/protected,
+        // and Drafted skill is excluded from prompt injection.
+        let skills_root = home.bot_dir("sec").join("skills");
+        let unreg_dir = skills_root.join("unreg-skill");
+        let draft_dir = skills_root.join("draft-skill");
+        fs::create_dir_all(&unreg_dir).unwrap();
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(
+            unreg_dir.join("SKILL.md"),
+            "# unreg-skill\nHandle unreg-skill verification flow.\n",
+        )
+        .unwrap();
+        fs::write(
+            draft_dir.join("SKILL.md"),
+            "# draft-skill\nHandle draft-skill secret draft instructions.\n",
+        )
+        .unwrap();
+        let kg = orch.open_kg().unwrap();
+        kg.register_skill(
+            "sec",
+            "draft-skill",
+            "draft skill",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "dhash",
+            None,
+        )
+        .unwrap();
+        drop(kg);
+        let _ = orch
+            .ask("sec", "run unreg-skill and draft-skill", &dry)
+            .unwrap();
+        let kg = orch.open_kg().unwrap();
+        let all_skills = kg.list_skills(Some("sec")).unwrap();
+        assert!(
+            all_skills.iter().all(|s| s.name != "unreg-skill"),
+            "ask() must not auto-register unregistered skills"
+        );
+        let bot_cfg = home.load_bot("sec").unwrap();
+        let blocked: BTreeSet<String> = all_skills
+            .iter()
+            .filter(|s| s.state != "active")
+            .map(|s| s.name.clone())
+            .collect();
+        let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
+            &home,
+            &bot_cfg,
+            PromptAssemblyContext {
+                user_prompt: "run draft-skill secret draft instructions",
+                extra_skills_dirs: &[],
+                recall_hits: &[],
+                room_context: None,
+                room_total_messages: None,
+            },
+            None,
+            Some(&blocked),
+        )
+        .unwrap();
+        assert!(assembled
+            .selected_skill_names
+            .iter()
+            .all(|n| n != "draft-skill"));
+        assert!(!assembled
+            .system_prompt
+            .contains("secret draft instructions"));
 
         let _ = fs::remove_dir_all(&base);
     }

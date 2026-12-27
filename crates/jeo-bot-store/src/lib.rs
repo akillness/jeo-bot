@@ -58,6 +58,8 @@ pub struct PendingKgForget {
     pub bot_slug: String,
     pub normalized_key: String,
     pub raw_content: String,
+    #[serde(default)]
+    pub memory_id: Option<String>,
     pub created_at: String,
 }
 
@@ -658,8 +660,8 @@ impl BotHome {
             .is_some_and(|ts| now - *ts < BOT_READD_GUARD_MS))
     }
 
-    /// Atomically remove all lines (and 2..=4-line consecutive windows) matching or containing
-    /// `normalized_key` from Core `MEMORY.md` and every regular `*.md` file under `memory/`,
+    /// Atomically remove all lines (and minimal multi-line windows) matching `normalized_key`
+    /// on token boundaries from Core `MEMORY.md` and every regular `*.md` file under `memory/`,
     /// returning total removed lines.
     pub fn remove_memory_lines_matching(
         &self,
@@ -672,27 +674,8 @@ impl BotHome {
             return Ok(0);
         }
         let filter_lines = |lines: Vec<String>| -> Vec<String> {
-            let single: Vec<String> = lines
-                .into_iter()
-                .filter(|line| {
-                    let nl = normalize_memory_fact(line);
-                    nl != target && !nl.contains(&target)
-                })
-                .collect();
-            let mut drop_flags = vec![false; single.len()];
-            for i in 0..single.len() {
-                let max_win = 4usize.min(single.len() - i);
-                for win in 2..=max_win {
-                    let joined = single[i..i + win].join(" ");
-                    let nj = normalize_memory_fact(&joined);
-                    if nj == target || nj.contains(&target) {
-                        for flag in &mut drop_flags[i..i + win] {
-                            *flag = true;
-                        }
-                    }
-                }
-            }
-            single
+            let drop_flags = find_minimal_matching_line_indices(&lines, &target);
+            lines
                 .into_iter()
                 .zip(drop_flags)
                 .filter_map(|(line, drop_it)| if drop_it { None } else { Some(line) })
@@ -723,16 +706,12 @@ impl BotHome {
                 md_paths.sort();
                 for md_path in md_paths {
                     let raw = fs::read_to_string(&md_path)?;
-                    let lines: Vec<String> = raw
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(str::to_string)
-                        .collect();
+                    let lines: Vec<String> = raw.lines().map(str::to_string).collect();
                     let before = lines.len();
                     let kept = filter_lines(lines);
                     let diff = before - kept.len();
                     if diff > 0 {
-                        let body = if kept.is_empty() {
+                        let body = if kept.iter().all(|l| l.trim().is_empty()) {
                             String::new()
                         } else {
                             format!("{}\n", kept.join("\n"))
@@ -1410,6 +1389,105 @@ pub fn strip_ko_particle(token: &str) -> &str {
         }
     }
     token
+}
+
+/// R2-H1: Match `norm_key` inside `raw` strictly on alphanumeric token boundaries
+/// (allowing Korean particles on the right boundary so e.g. `"tea"` never matches
+/// `"steak"`, `"Team"`, or `"Instead"`, while `"GIRAFFE77은"` matches `"GIRAFFE77"`).
+pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> bool {
+    let target = normalize_memory_fact(norm_key);
+    if target.is_empty() || raw.is_empty() {
+        return false;
+    }
+    let is_word_char = |c: char| c.is_alphanumeric();
+    let has_ko_particle_right_boundary = |after: &str| -> bool {
+        const PARTICLES: &[&str] = &[
+            "으로", "에서", "에게", "은", "는", "이", "가", "을", "를", "에", "의", "로", "도",
+            "만", "과", "와",
+        ];
+        PARTICLES.iter().any(|p| {
+            after
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_word_char(c)))
+        })
+    };
+    let matches_boundary = |hay: &str, needle: &str| -> bool {
+        let need_left = needle.chars().next().is_some_and(is_word_char);
+        let need_right = needle.chars().last().is_some_and(is_word_char);
+        let mut cursor = 0usize;
+        while cursor <= hay.len() {
+            let Some(rel) = hay[cursor..].find(needle) else {
+                break;
+            };
+            let start = cursor + rel;
+            let end = start + needle.len();
+            let left_ok = !need_left
+                || hay[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_word_char(c));
+            let right_ok = !need_right
+                || hay[end..].chars().next().is_none_or(|c| !is_word_char(c))
+                || has_ko_particle_right_boundary(&hay[end..]);
+            if left_ok && right_ok {
+                return true;
+            }
+            let Some(ch) = hay[start..].chars().next() else {
+                break;
+            };
+            cursor = start + ch.len_utf8();
+        }
+        false
+    };
+    let norm_raw = normalize_memory_fact(raw);
+    if !norm_raw.is_empty() && matches_boundary(&norm_raw, &target) {
+        return true;
+    }
+    let collapsed_lower = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches_boundary(&collapsed_lower, &target)
+}
+
+/// R2-H1: Identify the minimal set of single lines and minimal contiguous multi-line
+/// windows containing `norm_key` on token boundaries, leaving unrelated neighboring lines intact.
+pub fn find_minimal_matching_line_indices(lines: &[String], norm_key: &str) -> Vec<bool> {
+    let target = normalize_memory_fact(norm_key);
+    let mut drop_flags = vec![false; lines.len()];
+    if target.is_empty() || lines.is_empty() {
+        return drop_flags;
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if contains_normalized_key_on_token_boundary(line, &target) {
+            drop_flags[i] = true;
+        }
+    }
+    let max_win = target
+        .split_whitespace()
+        .count()
+        .clamp(2, 16)
+        .min(lines.len());
+    for win in 2..=max_win {
+        for start in 0..=lines.len() - win {
+            let end = start + win;
+            let joined = lines[start..end].join(" ");
+            if !contains_normalized_key_on_token_boundary(&joined, &target) {
+                continue;
+            }
+            let drop_left = lines[start + 1..end].join(" ");
+            let drop_right = lines[start..end - 1].join(" ");
+            if !contains_normalized_key_on_token_boundary(&drop_left, &target)
+                && !contains_normalized_key_on_token_boundary(&drop_right, &target)
+            {
+                for flag in &mut drop_flags[start..end] {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    drop_flags
 }
 
 pub fn sanitize_fts_query(query: &str) -> String {
@@ -3467,6 +3545,7 @@ impl StateDb {
         bot_slug: &str,
         normalized_key: &str,
         raw_content: &str,
+        memory_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let key_hash = sha256_hex(normalized_key.as_bytes());
         let meta_key = format!("pending_kg_forget:{bot_slug}:{key_hash}");
@@ -3475,6 +3554,7 @@ impl StateDb {
             bot_slug: bot_slug.to_string(),
             normalized_key: normalized_key.to_string(),
             raw_content: raw_content.to_string(),
+            memory_id: memory_id.map(str::to_string),
             created_at: ts.clone(),
         };
         let payload = serde_json::to_string(&entry)?;
@@ -3520,6 +3600,44 @@ impl StateDb {
         self.conn
             .execute("DELETE FROM state_meta WHERE key = ?1", params![meta_key])?;
         Ok(())
+    }
+
+    /// Delete every `bot_memories` + `bot_memories_fts` row for `(slug, normalized_key)`.
+    pub fn forget_memories_by_normalized_key(
+        &self,
+        slug: &str,
+        normalized_key: &str,
+    ) -> Result<usize, StoreError> {
+        let norm = normalize_memory_fact(normalized_key);
+        if norm.is_empty() {
+            return Ok(0);
+        }
+        let deleted = self.with_savepoint("sp_forget_mem_key", |conn| {
+            let ids_to_delete: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM bot_memories WHERE bot_slug = ?1 AND normalized_key = ?2",
+                )?;
+                let rows = stmt.query_map(params![slug, norm], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for del_id in &ids_to_delete {
+                conn.execute("DELETE FROM bot_memories WHERE id = ?1", params![del_id])?;
+                conn.execute(
+                    "DELETE FROM bot_memories_fts WHERE id = ?1",
+                    params![del_id],
+                )?;
+            }
+            if !ids_to_delete.is_empty() {
+                conn.execute_batch(
+                    "INSERT INTO bot_memories_fts(bot_memories_fts) VALUES('optimize');",
+                )?;
+            }
+            Ok(ids_to_delete.len())
+        })?;
+        if deleted > 0 && self.db_path.is_some() {
+            let _ = self.try_checkpoint_truncate_or_mark_pending();
+        }
+        Ok(deleted)
     }
 
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
@@ -7990,6 +8108,87 @@ mod tests {
             skipped.len(),
             by_reason
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_h1_token_boundary_and_minimal_multiline_window() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-r2h1-{}", random_hex(6).unwrap()));
+        let ws = dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let bot = BotConfig {
+            version: 1,
+            slug: "sec".into(),
+            name: "Sec".into(),
+            description: "R2-H1 test".into(),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: Some("secretary".into()),
+            imported_from: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        home.create_bot(&bot, "Be concise.").unwrap();
+
+        home.append_memory_md_line("sec", "user", "tea").unwrap();
+        home.append_memory_md_line("sec", "user", "Owner is allergic to peanuts; steak only")
+            .unwrap();
+        home.append_memory_md_line("sec", "user", "Team lead is Kim")
+            .unwrap();
+        home.append_memory_md_line("sec", "user", "Release train leaves Friday")
+            .unwrap();
+
+        let mem_dir = home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("notes.md"),
+            "# Team\nInstead of X use Y\nKEEP1\nKEEP2\nalpha\nbeta\nKEEP3\nKEEP4\n",
+        )
+        .unwrap();
+
+        assert_eq!(home.remove_memory_lines_matching("sec", "tea").unwrap(), 1);
+        let core = home.read_memory_md("sec").unwrap();
+        assert!(!core.contains("] tea"));
+        assert!(core.contains("steak only"));
+        assert!(core.contains("Team lead is Kim"));
+        assert!(core.contains("Release train leaves Friday"));
+        let notes_after_tea = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        assert!(notes_after_tea.contains("# Team"));
+        assert!(notes_after_tea.contains("Instead of X use Y"));
+
+        assert_eq!(
+            home.remove_memory_lines_matching("sec", "alpha beta")
+                .unwrap(),
+            2
+        );
+        let notes_after_alpha = fs::read_to_string(mem_dir.join("notes.md")).unwrap();
+        assert!(!notes_after_alpha.contains("\nalpha\n"));
+        assert!(!notes_after_alpha.contains("\nbeta\n"));
+        for keep in [
+            "# Team",
+            "Instead of X use Y",
+            "KEEP1",
+            "KEEP2",
+            "KEEP3",
+            "KEEP4",
+        ] {
+            assert!(
+                notes_after_alpha.contains(keep),
+                "expected '{keep}' to survive, got:\n{notes_after_alpha}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

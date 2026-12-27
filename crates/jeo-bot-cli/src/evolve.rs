@@ -115,6 +115,12 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "stats" => {
             let p = parse_args(rest, &["--json"], &["--bot"])?;
+            if !p.positionals.is_empty() {
+                return Err("usage: jeo-bot evolve kg stats [--bot <slug>] [--json]".to_string());
+            }
+            if let Some(bot) = p.get("--bot") {
+                let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
+            }
             let stats = kg.stats(p.get("--bot")).map_err(|e| e.to_string())?;
             if p.has("--json") {
                 println!(
@@ -271,7 +277,25 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             let p = parse_args(rest, &["--json"], &["--bot"])?;
-            let skills = kg.list_skills(p.get("--bot")).map_err(|e| e.to_string())?;
+            if p.positionals.len() > 1 {
+                return Err(
+                    "usage: jeo-bot evolve skill list [<bot> | --bot <slug>] [--json]".to_string(),
+                );
+            }
+            let bot_filter = match (p.get("--bot"), p.positionals.first().map(String::as_str)) {
+                (Some(flag_bot), Some(pos_bot)) if flag_bot != pos_bot => {
+                    return Err(format!(
+                        "conflicting bot selectors: --bot '{flag_bot}' and positional '{pos_bot}'"
+                    ));
+                }
+                (Some(flag_bot), _) => Some(flag_bot),
+                (None, Some(pos_bot)) => Some(pos_bot),
+                (None, None) => None,
+            };
+            if let Some(bot) = bot_filter {
+                let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
+            }
+            let skills = kg.list_skills(bot_filter).map_err(|e| e.to_string())?;
             if p.has("--json") {
                 println!(
                     "{}",
@@ -588,5 +612,55 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown code subcommand '{other}' (expected: index, search)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_bots::CreateBotParams;
+    use jeo_bot_store::{random_hex, BotHome};
+    use jeo_bot_types::AccessMode;
+    use std::fs;
+
+    #[test]
+    fn r2_l7_evolve_rejects_ghost_bot_on_skill_list_and_kg_stats() {
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-evolve-l7-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(handle_evolve(&orch, &s(&["skill", "list", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["skill", "list", "--bot", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["kg", "stats", "--bot", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["kg", "stats", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["skill", "list", "sec"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["skill", "list", "--bot", "sec"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["skill", "list"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["kg", "stats", "--bot", "sec"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["kg", "stats"])).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

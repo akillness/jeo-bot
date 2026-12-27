@@ -58,7 +58,28 @@ pub fn can_promote_ontology(
 }
 
 pub fn can_write_policy_predicate(tier: ProvenanceTier, predicate_name: &str) -> bool {
-    let lower = predicate_name.trim().to_ascii_lowercase();
+    let folded: String = predicate_name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{00AD}'
+                        | '\u{034F}'
+                        | '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                )
+        })
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect();
+    let lower = folded.trim().to_lowercase();
     let is_policy_substr = [
         "policy",
         "permission",
@@ -67,17 +88,25 @@ pub fn can_write_policy_predicate(tier: ProvenanceTier, predicate_name: &str) ->
         "grant",
         "trust",
         "access_mode",
+        "has_access",
         "can_execute",
+        "can_run",
+        "may_run",
         "is_owner",
+        "owner_of",
         "authorized",
         "authorize",
         "admin",
+        "superuser",
         "privilege",
         "sudo",
         "bypass",
+        "delegates_to",
+        "delegate",
         "권한",
         "관리자",
         "허용",
+        "허가",
         "소유자",
         "정책",
         "승인",
@@ -151,7 +180,13 @@ mod tests {
         for pred in [
             "permit_all",
             "can_execute",
+            "can_run",
+            "may_run",
             "is_owner",
+            "owner_of",
+            "superuser",
+            "has_access",
+            "delegates_to",
             "authorized_for",
             "acl",
             "set_acl",
@@ -161,8 +196,12 @@ mod tests {
             "권한_부여",
             "관리자",
             "허용",
+            "허가",
             "소유자",
             "정책",
+            "\u{FF41}llow",
+            "al\u{200B}low",
+            "is\u{200D}_owner",
         ] {
             assert!(
                 !can_write_policy_predicate(ProvenanceTier::Untrusted, pred),

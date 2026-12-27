@@ -151,6 +151,18 @@ pub fn assemble_secretary_prompt_with_kg(
     ctx: PromptAssemblyContext<'_>,
     kg_context: Option<&KgPackedContext>,
 ) -> Result<AssembledPrompt, AgentError> {
+    assemble_secretary_prompt_with_kg_and_blocked_skills(home, bot, ctx, kg_context, None)
+}
+
+/// Same as [`assemble_secretary_prompt_with_kg`], excluding any skill names registered in
+/// non-`active` lifecycle states (e.g. `drafted`, `linted`, `quarantined`, `retired`).
+pub fn assemble_secretary_prompt_with_kg_and_blocked_skills(
+    home: &BotHome,
+    bot: &BotConfig,
+    ctx: PromptAssemblyContext<'_>,
+    kg_context: Option<&KgPackedContext>,
+    blocked_skills: Option<&BTreeSet<String>>,
+) -> Result<AssembledPrompt, AgentError> {
     let soul = escape_prompt_fence(&home.read_soul(&bot.slug)?);
     let raw_core_lines = home.read_memory_md_lines(&bot.slug)?;
     // Defense in depth (H1 + L3): filter Core memory against active 14-day tombstones; fail closed on corrupt file.
@@ -177,6 +189,7 @@ pub fn assemble_secretary_prompt_with_kg(
             Some(allow) => allow.iter().any(|a| a == &doc.name),
             None => true,
         })
+        .filter(|doc| blocked_skills.is_none_or(|blocked| !blocked.contains(&doc.name)))
         .collect();
     let skills_total = allowed_skills.len();
     let full_skills_weight: usize = allowed_skills.iter().map(|d| d.full_token_weight).sum();
