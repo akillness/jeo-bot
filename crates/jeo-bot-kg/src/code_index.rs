@@ -4,10 +4,12 @@
 
 use crate::vectors::{OfflineDeterministicHash, HASH_NGRAM_MODEL_ID};
 use crate::{fts_escape_query, KgDb, KgError};
-use jeo_bot_policy::{redact_secrets_and_pii, sha256_hex, NEVER_READ_FOLDERS};
+use jeo_bot_policy::{
+    is_never_read_import_path, redact_secrets_and_pii, sha256_hex, NEVER_READ_FOLDERS,
+};
 use jeo_bot_store::{now_iso, random_hex};
 use jeo_bot_types::EmbeddingProvider;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -49,6 +51,9 @@ struct RawChunk {
 }
 
 pub fn is_excluded_code_path(rel_path: &str) -> bool {
+    if is_never_read_import_path(Path::new(rel_path)) {
+        return true;
+    }
     let lower = rel_path.to_ascii_lowercase();
     for seg in lower.split('/') {
         if NEVER_READ_FOLDERS
@@ -64,12 +69,18 @@ pub fn is_excluded_code_path(rel_path: &str) -> bool {
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     file_name == ".env"
         || file_name.starts_with(".env.")
+        || file_name == ".envrc"
+        || file_name.ends_with(".env")
         || file_name == "daemon.token"
         || file_name == "bot.json"
         || file_name == "tools.json"
         || file_name == "router.json"
+        || file_name == "jev.json"
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
+        || file_name.ends_with(".crt")
+        || file_name.ends_with(".der")
+        || file_name.ends_with(".keystore")
         || file_name.ends_with(".p12")
         || file_name.ends_with(".pfx")
         || file_name.ends_with(".db")
@@ -164,8 +175,8 @@ fn detect_definition_symbol(line: &str) -> Option<String> {
     None
 }
 
-fn chunk_source(text: &str) -> Vec<RawChunk> {
-    let lines: Vec<&str> = text.lines().collect();
+fn chunk_source(redacted_text: &str) -> Vec<RawChunk> {
+    let lines: Vec<&str> = redacted_text.lines().collect();
     if lines.is_empty() {
         return Vec::new();
     }
@@ -186,7 +197,7 @@ fn chunk_source(text: &str) -> Vec<RawChunk> {
                 is_definition: is_def,
                 start_line: start + 1,
                 end_line: idx,
-                content_redacted: redact_secrets_and_pii(&buf).text,
+                content_redacted: buf.clone(),
             });
             buf.clear();
             start = idx;
@@ -208,7 +219,7 @@ fn chunk_source(text: &str) -> Vec<RawChunk> {
             is_definition: is_def,
             start_line: start + 1,
             end_line: lines.len(),
-            content_redacted: redact_secrets_and_pii(&buf).text,
+            content_redacted: buf,
         });
     }
     chunks
@@ -289,9 +300,31 @@ impl KgDb {
 
         let fallback = OfflineDeterministicHash::new();
         let active_emb: &dyn EmbeddingProvider = embedder.unwrap_or(&fallback);
+        let model_id = active_emb.model_id().to_string();
         let root_str = canonical_root.to_string_lossy().to_string();
         let mut files_indexed = 0usize;
         let mut chunks_indexed = 0usize;
+
+        // M6: Track existing indexed files for `(bot_slug, workspace_root)` to skip unchanged
+        // files (keeping chunk IDs stable) and prune deleted/newly-excluded files.
+        let existing_files: BTreeMap<String, (String, i64, usize)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT path, content_hash, mtime_secs, chunk_count
+                 FROM code_files WHERE bot_slug = ?1 AND workspace_root = ?2",
+            )?;
+            let rows = stmt.query_map(params![bot_slug, root_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?.max(0) as usize,
+                    ),
+                ))
+            })?;
+            rows.collect::<Result<BTreeMap<_, _>, _>>()?
+        };
+        let mut seen_stored_paths: BTreeSet<String> = BTreeSet::new();
 
         for (full_path, rel_path) in files {
             let Ok(canon_file) = fs::canonicalize(&full_path) else {
@@ -315,16 +348,47 @@ impl KgDb {
                 continue;
             };
             let file_hash = sha256_hex(text.as_bytes());
-            let chunks = chunk_source(&text);
-            let lang = detect_language(&canon_file);
             let mtime_secs = fs::metadata(&canon_file)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            let stored_path = format!("{bot_slug}::{root_str}::{rel_path}");
+            seen_stored_paths.insert(stored_path.clone());
+
+            if let Some((prev_hash, prev_mtime, prev_chunks)) = existing_files.get(&stored_path) {
+                if *prev_hash == file_hash && *prev_mtime == mtime_secs {
+                    let has_chunks_and_vecs: bool = self
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM code_chunks c
+                             WHERE c.bot_slug = ?1 AND c.file_path = ?2
+                               AND EXISTS (
+                                   SELECT 1 FROM kg_vectors v
+                                   WHERE v.target_kind = 'code_chunk' AND v.target_id = c.id
+                                     AND v.bot_slug = ?1 AND v.model_id = ?3
+                               )",
+                            params![bot_slug, stored_path, model_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0) as usize
+                        == *prev_chunks;
+                    if has_chunks_and_vecs || *prev_chunks == 0 {
+                        files_indexed += 1;
+                        chunks_indexed += *prev_chunks;
+                        continue;
+                    }
+                }
+            }
+
+            let _ = self.ensure_quota_headroom()?;
+            // H4: Redact the ENTIRE file BEFORE chunking so multi-line secrets / PEM keys
+            // cannot leak across chunk boundaries.
+            let redacted_text = redact_secrets_and_pii(&text).text;
+            let chunks = chunk_source(&redacted_text);
+            let lang = detect_language(&canon_file);
             let ts = now_iso();
-            let stored_path = format!("{root_str}::{rel_path}");
 
             // Embed chunks outside any SQLite write transaction.
             let mut prepared: Vec<(String, RawChunk, String, Option<Vec<f32>>)> =
@@ -345,33 +409,36 @@ impl KgDb {
                 // Clean old vectors for replaced chunks before CASCADE deletes code_chunks.
                 let old_ids: Vec<String> = {
                     let mut stmt =
-                        conn.prepare("SELECT id FROM code_chunks WHERE file_path = ?1")?;
-                    let rows = stmt.query_map(params![stored_path], |r| r.get(0))?;
+                        conn.prepare("SELECT id FROM code_chunks WHERE bot_slug = ?1 AND file_path = ?2")?;
+                    let rows = stmt.query_map(params![bot_slug, stored_path], |r| r.get(0))?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
                 for oid in old_ids {
                     conn.execute(
-                        "DELETE FROM kg_vectors WHERE target_kind = 'code_chunk' AND target_id = ?1",
-                        params![oid],
+                        "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'code_chunk' AND target_id = ?2",
+                        params![bot_slug, oid],
                     )?;
                 }
-                conn.execute("DELETE FROM code_files WHERE path = ?1", params![stored_path])?;
                 conn.execute(
-                    "INSERT INTO code_files(path, workspace_root, content_hash, language, mtime_secs, chunk_count, indexed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![stored_path, root_str, file_hash, lang, mtime_secs, prepared.len() as i64, ts],
+                    "DELETE FROM code_files WHERE bot_slug = ?1 AND path = ?2",
+                    params![bot_slug, stored_path],
+                )?;
+                conn.execute(
+                    "INSERT INTO code_files(path, bot_slug, workspace_root, content_hash, language, mtime_secs, chunk_count, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![stored_path, bot_slug, root_str, file_hash, lang, mtime_secs, prepared.len() as i64, ts],
                 )?;
                 Ok(())
             })?;
 
-            let model_id = active_emb.model_id().to_string();
             for (cid, ch, ch_hash, vec_opt) in prepared {
                 self.with_immediate("sp_code_index_chunk", |conn| {
                     conn.execute(
-                        "INSERT INTO code_chunks(id, file_path, symbol_name, is_definition, start_line, end_line, content_redacted, content_hash)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO code_chunks(id, bot_slug, file_path, symbol_name, is_definition, start_line, end_line, content_redacted, content_hash)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             cid,
+                            bot_slug,
                             stored_path,
                             ch.symbol_name,
                             i64::from(ch.is_definition),
@@ -392,6 +459,33 @@ impl KgDb {
             files_indexed += 1;
         }
 
+        // M6: Prune files deleted or newly excluded since the last index pass.
+        for stale_path in existing_files.keys() {
+            if seen_stored_paths.contains(stale_path) {
+                continue;
+            }
+            self.with_immediate("sp_code_prune_file", |conn| {
+                let old_ids: Vec<String> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id FROM code_chunks WHERE bot_slug = ?1 AND file_path = ?2",
+                    )?;
+                    let rows = stmt.query_map(params![bot_slug, stale_path], |r| r.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for oid in old_ids {
+                    conn.execute(
+                        "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'code_chunk' AND target_id = ?2",
+                        params![bot_slug, oid],
+                    )?;
+                }
+                conn.execute(
+                    "DELETE FROM code_files WHERE bot_slug = ?1 AND path = ?2",
+                    params![bot_slug, stale_path],
+                )?;
+                Ok(())
+            })?;
+        }
+
         Ok(CodeIndexReport {
             workspace_root: root_str,
             files_indexed,
@@ -407,23 +501,58 @@ impl KgDb {
         embedder: Option<&dyn EmbeddingProvider>,
         top_k: usize,
     ) -> Result<Vec<CodeSearchHit>, KgError> {
+        self.search_code_chunks_in_workspace(bot_slug, None, query, embedder, top_k)
+    }
+
+    pub fn search_code_chunks_in_workspace(
+        &self,
+        bot_slug: &str,
+        workspace_root: Option<&Path>,
+        query: &str,
+        embedder: Option<&dyn EmbeddingProvider>,
+        top_k: usize,
+    ) -> Result<Vec<CodeSearchHit>, KgError> {
         if query.trim().is_empty() || top_k == 0 {
             return Ok(Vec::new());
         }
+        let ws_filter = workspace_root.map(|p| {
+            fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .to_string()
+        });
         let mut lex_ranks: BTreeMap<String, usize> = BTreeMap::new();
         let fts_q = fts_escape_query(query);
         if !fts_q.is_empty() {
-            let mut stmt = self.conn.prepare(
-                "SELECT c.id
-                 FROM code_chunks_fts f
-                 JOIN code_chunks c ON c.rowid_id = f.rowid
-                 WHERE code_chunks_fts MATCH ?1
-                 ORDER BY bm25(code_chunks_fts)
-                 LIMIT 40",
-            )?;
-            let rows = stmt.query_map(params![fts_q], |r| r.get::<_, String>(0))?;
-            for (rank, row) in rows.enumerate() {
-                lex_ranks.entry(row?).or_insert(rank + 1);
+            // H5: Strictly scope lexical FTS5 results by bot_slug (and optional workspace_root).
+            if let Some(ref ws) = ws_filter {
+                let mut stmt = self.conn.prepare(
+                    "SELECT c.id
+                     FROM code_chunks_fts f
+                     JOIN code_chunks c ON c.rowid_id = f.rowid
+                     JOIN code_files cf ON cf.path = c.file_path
+                     WHERE code_chunks_fts MATCH ?1 AND c.bot_slug = ?2 AND cf.workspace_root = ?3
+                     ORDER BY bm25(code_chunks_fts)
+                     LIMIT 40",
+                )?;
+                let rows =
+                    stmt.query_map(params![fts_q, bot_slug, ws], |r| r.get::<_, String>(0))?;
+                for (rank, row) in rows.enumerate() {
+                    lex_ranks.entry(row?).or_insert(rank + 1);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT c.id
+                     FROM code_chunks_fts f
+                     JOIN code_chunks c ON c.rowid_id = f.rowid
+                     WHERE code_chunks_fts MATCH ?1 AND c.bot_slug = ?2
+                     ORDER BY bm25(code_chunks_fts)
+                     LIMIT 40",
+                )?;
+                let rows = stmt.query_map(params![fts_q, bot_slug], |r| r.get::<_, String>(0))?;
+                for (rank, row) in rows.enumerate() {
+                    lex_ranks.entry(row?).or_insert(rank + 1);
+                }
             }
         }
 
@@ -453,12 +582,15 @@ impl KgDb {
 
         let mut scored = Vec::new();
         for cid in all_ids {
-            let row: Option<(String, String, i64, i64, i64, String)> = self
+            let row: Option<(String, String, i64, i64, i64, String, String)> = self
                 .conn
                 .query_row(
-                    "SELECT file_path, symbol_name, is_definition, start_line, end_line, content_redacted
-                     FROM code_chunks WHERE id = ?1",
-                    params![cid],
+                    "SELECT c.file_path, c.symbol_name, c.is_definition, c.start_line, c.end_line,
+                            c.content_redacted, cf.workspace_root
+                     FROM code_chunks c
+                     JOIN code_files cf ON cf.path = c.file_path
+                     WHERE c.id = ?1 AND c.bot_slug = ?2",
+                    params![cid, bot_slug],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -467,17 +599,32 @@ impl KgDb {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )
-                .ok();
-            let Some((raw_path, symbol_name, is_def_i, start_line, end_line, content)) = row else {
+                .optional()?;
+            let Some((raw_path, symbol_name, is_def_i, start_line, end_line, content, ws_root)) =
+                row
+            else {
                 continue;
             };
-            let rel_path = raw_path
-                .split_once("::")
-                .map_or(raw_path.as_str(), |(_, rel)| rel)
-                .to_string();
+            if let Some(ref want_ws) = ws_filter {
+                if ws_root != *want_ws {
+                    continue;
+                }
+            }
+            let rel_path = {
+                let mut parts = raw_path.splitn(3, "::");
+                let p0 = parts.next();
+                let p1 = parts.next();
+                let p2 = parts.next();
+                match (p0, p1, p2) {
+                    (_, _, Some(rel)) => rel.to_string(),
+                    (_, Some(rel), None) => rel.to_string(),
+                    _ => raw_path.clone(),
+                }
+            };
             let is_definition = is_def_i != 0;
             let mut rrf = 0.0_f64;
             if let Some(r) = lex_ranks.get(&cid) {
@@ -620,6 +767,121 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexed_bad_files, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h4_h5_m6_whole_file_pem_redaction_deny_list_bot_isolation_and_prune() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-codeidx-p2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws_sec = base.join("ws_sec");
+        let ws_other = base.join("ws_other");
+        fs::create_dir_all(ws_sec.join("src")).unwrap();
+        fs::create_dir_all(ws_other.join("src")).unwrap();
+
+        // H4: PEM key spanning > 1,200 chars across multiple chunks must be redacted before chunking.
+        let pem_lines = (0..30)
+            .map(|i| format!("PEMBODYSECRET{i:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pem_file = format!(
+            "pub fn safe_before() {{}}\n// -----BEGIN RSA PRIVATE KEY-----\n{pem_lines}\n// -----END RSA PRIVATE KEY-----\npub fn safe_after() {{}}\n"
+        );
+        fs::write(ws_sec.join("src/pem_holder.rs"), pem_file).unwrap();
+        fs::write(
+            ws_sec.join("src/keep_me.rs"),
+            "pub fn stable_keep() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_sec.join("src/remove_me.rs"),
+            "pub fn vanish_soon() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        for bad in [".npmrc", ".netrc", "credentials.json", "prod.env", ".envrc"] {
+            fs::write(ws_sec.join(bad), format!("SECRET_FILE_MARKER_{bad}=123\n")).unwrap();
+        }
+        fs::write(
+            ws_other.join("src/private.rs"),
+            "pub fn other_bot_secret_symbol() -> i32 { 999 }\n",
+        )
+        .unwrap();
+
+        let db = KgDb::open_in_memory().unwrap();
+        let _ = db.index_workspace_code(&ws_sec, "sec", None).unwrap();
+        let _ = db.index_workspace_code(&ws_other, "other", None).unwrap();
+
+        // H4 assertions: zero PEM body bytes in any chunk, zero denied files in code_files.
+        let pem_hits: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM code_chunks WHERE content_redacted LIKE '%PEMBODYSECRET%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pem_hits, 0);
+        for bad in [".npmrc", ".netrc", "credentials.json", "prod.env", ".envrc"] {
+            let cnt: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM code_files WHERE path LIKE ?1",
+                    params![format!("%{bad}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 0, "denied file '{bad}' must not be indexed");
+        }
+
+        // H5 assertion: bot `sec` never sees bot `other`'s private chunk.
+        let cross = db
+            .search_code_chunks("sec", "other_bot_secret_symbol", None, 5)
+            .unwrap();
+        assert!(
+            cross
+                .iter()
+                .all(|h| !h.snippet.contains("other_bot_secret_symbol")),
+            "cross-bot code chunk leaked: {cross:?}"
+        );
+        let own = db
+            .search_code_chunks("other", "other_bot_secret_symbol", None, 5)
+            .unwrap();
+        assert!(own
+            .iter()
+            .any(|h| h.symbol_name == "other_bot_secret_symbol"));
+
+        // M6 assertion: unchanged file keeps exact chunk IDs; deleted file disappears from DB & FTS5.
+        let keep_id_before: String = db
+            .conn
+            .query_row(
+                "SELECT id FROM code_chunks WHERE bot_slug = 'sec' AND symbol_name = 'stable_keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        fs::remove_file(ws_sec.join("src/remove_me.rs")).unwrap();
+        let _ = db.index_workspace_code(&ws_sec, "sec", None).unwrap();
+        let keep_id_after: String = db
+            .conn
+            .query_row(
+                "SELECT id FROM code_chunks WHERE bot_slug = 'sec' AND symbol_name = 'stable_keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(keep_id_before, keep_id_after);
+        let removed_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM code_chunks_fts WHERE code_chunks_fts MATCH 'vanish_soon'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(removed_cnt, 0);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -146,6 +146,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 );
             }
             let bot = &p.positionals[0];
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let query = p.positionals[1..].join(" ");
             let budget = p
                 .get("--budget")
@@ -173,6 +174,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .positionals
                 .first()
                 .ok_or_else(|| "usage: jeo-bot evolve kg ontology <bot> [--json]".to_string())?;
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let _ = kg
                 .ensure_bootstrap_ontology(bot)
                 .map_err(|e| e.to_string())?;
@@ -211,6 +213,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let bot = p.positionals.first().ok_or_else(|| {
                 "usage: jeo-bot evolve kg rollback <bot> --version <n> [--json]".to_string()
             })?;
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let target_ver: i64 = p
                 .get("--version")
                 .ok_or_else(|| "missing required --version <n>".to_string())?
@@ -237,6 +240,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let bot = p.positionals.first().ok_or_else(|| {
                 "usage: jeo-bot evolve kg export-turtle <bot> [--json]".to_string()
             })?;
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let turtle = kg.export_turtle(bot).map_err(|e| e.to_string())?;
             if p.has("--json") {
                 println!(
@@ -302,6 +306,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 );
             }
             let bot = &p.positionals[0];
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let skill = &p.positionals[1];
             let reason = p.get("--reason").unwrap_or("manual_quarantine");
             let skills_root = orch.home.bot_dir(bot).join("skills");
@@ -326,6 +331,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let bot = p.positionals.first().ok_or_else(|| {
                 "usage: jeo-bot evolve skill restore <bot> --batch <id> [--json]".to_string()
             })?;
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let batch_id = p
                 .get("--batch")
                 .ok_or_else(|| "missing required --batch <id>".to_string())?;
@@ -361,22 +367,11 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 );
             }
             let bot = &p.positionals[0];
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let skill = &p.positionals[1];
             let skills_root = orch.home.bot_dir(bot).join("skills");
-            let skill_dir = skills_root.join(skill);
-            let (declarative_only, lint_findings) = if skill_dir.is_dir() {
-                match jeo_bot_kg::verify_and_hash_declarative_skill_tree(
-                    &skill_dir,
-                    jeo_bot_policy::SkillOrigin::AutoLearned,
-                ) {
-                    Ok(_) => (true, 0),
-                    Err(_) => (false, 1),
-                }
-            } else {
-                (true, 0)
-            };
             let rec = kg
-                .approve_skill_promote(bot, skill, true, declarative_only, lint_findings)
+                .approve_skill_promote_from_dir(bot, &skills_root, skill, true)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
                 println!(
@@ -392,7 +387,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json", "--confirm-owner"], &["--quarantine-days"])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve skill retire <bot> <skill> --confirm-owner --quarantine-days <n> [--json]"
+                    "usage: jeo-bot evolve skill retire <bot> <skill> --confirm-owner [--json]"
                         .to_string(),
                 );
             }
@@ -402,15 +397,16 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
+            if p.get("--quarantine-days").is_some() {
+                eprintln!(
+                    "note: ignoring caller-supplied --quarantine-days; elapsed quarantine time is computed strictly from DB quarantined_at"
+                );
+            }
             let bot = &p.positionals[0];
+            let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let skill = &p.positionals[1];
-            let quarantine_days: u32 = p
-                .get("--quarantine-days")
-                .ok_or_else(|| "missing required --quarantine-days <n>".to_string())?
-                .parse()
-                .map_err(|_| "invalid --quarantine-days integer".to_string())?;
             let rec = kg
-                .retire_skill(bot, skill, true, quarantine_days)
+                .retire_skill(bot, skill, true)
                 .map_err(|e| e.to_string())?;
             if p.has("--json") {
                 println!(
@@ -561,6 +557,7 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 );
             }
             let bot_slug = &p.positionals[0];
+            let _ = orch.home.load_bot(bot_slug).map_err(|e| e.to_string())?;
             let query = p.positionals[1..].join(" ");
             let limit = p
                 .get("--limit")

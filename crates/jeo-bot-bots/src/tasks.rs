@@ -973,57 +973,86 @@ fn run_claimed_task(
     let mut eval_event_payload: Option<(String, serde_json::Value)> = None;
     if !ask_opts.dry_run {
         if let Ok(ref resp) = ask_result {
-            if let Ok(jev_cfg) = shared.orch.load_jev_config() {
-                if jev_cfg.mode_for_op(jeo_bot_types::JevOperation::EvaluateRun)
-                    != jeo_bot_types::JevRuntimeMode::Off
-                {
-                    if let Some(jev) = shared.orch.build_jev_router(&jev_cfg) {
-                        let verdict = jeo_bot_jev::jev_evaluate_run(
-                            &jev,
-                            &task.prompt,
-                            &resp.text,
-                            true,
-                            true,
-                            &format!("task-{task_id}"),
-                            Instant::now() + Duration::from_secs(3),
-                        );
-                        eval_event_payload = Some((
-                            verdict.summary.clone(),
-                            json!({
-                                "status": verdict.status,
-                                "min_score": verdict.min_score,
-                                "fallback_used": verdict.fallback_used,
-                                "tier": verdict.tier.as_str(),
-                                "receipt_sha256": verdict.receipt_sha256,
-                            }),
-                        ));
-                        if verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
-                            && verdict.escalate_thinking
-                        {
-                            let cur_lvl = resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
-                            let bumped = match cur_lvl {
-                                ThinkingLevel::Off => ThinkingLevel::Low,
-                                ThinkingLevel::Low => ThinkingLevel::Medium,
-                                ThinkingLevel::Medium => ThinkingLevel::High,
-                                ThinkingLevel::High | ThinkingLevel::Max | ThinkingLevel::Auto => {
-                                    ThinkingLevel::Max
+            match shared.orch.load_jev_config() {
+                Ok(jev_cfg) => {
+                    let eval_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::EvaluateRun);
+                    if eval_mode != jeo_bot_types::JevRuntimeMode::Off {
+                        if let Some(jev) = shared.orch.build_jev_router(&jev_cfg) {
+                            let eval_start = Instant::now();
+                            let verdict = jeo_bot_jev::jev_evaluate_run(
+                                &jev,
+                                &task.prompt,
+                                &resp.text,
+                                true,
+                                true,
+                                &format!("task-{task_id}"),
+                                Instant::now() + Duration::from_secs(3),
+                            );
+                            let eval_ms = eval_start.elapsed().as_millis() as u64;
+                            if eval_mode == jeo_bot_types::JevRuntimeMode::Shadow {
+                                // M4: Shadow logs comparison only — NEVER triggers retry/escalation.
+                                let jev_choice = match verdict.status {
+                                    jeo_bot_jev::JevEvalStatus::Pass => "pass",
+                                    jeo_bot_jev::JevEvalStatus::NeedsWork => "needs_work",
+                                    jeo_bot_jev::JevEvalStatus::Fail => "fail",
+                                };
+                                if let Ok(kg) = shared.orch.open_kg() {
+                                    let _ = kg.record_jev_shadow(
+                                        &task.bot_slug,
+                                        "evaluate_run",
+                                        "accept",
+                                        jev_choice,
+                                        verdict.status == jeo_bot_jev::JevEvalStatus::Pass,
+                                        0,
+                                        eval_ms,
+                                        verdict.min_score,
+                                        verdict.tier.as_str(),
+                                    );
                                 }
-                            };
-                            let capped = match bot.thinking {
-                                Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
-                                None => bumped,
-                            };
-                            if capped != cur_lvl {
-                                let mut retry_opts = ask_opts.clone();
-                                retry_opts.thinking = Some(capped);
-                                if let Ok(retry_resp) =
-                                    shared.orch.ask(&task.bot_slug, &task.prompt, &retry_opts)
-                                {
-                                    ask_result = Ok(retry_resp);
+                            }
+                            eval_event_payload = Some((
+                                verdict.summary.clone(),
+                                json!({
+                                    "status": verdict.status,
+                                    "mode": eval_mode.as_str(),
+                                    "min_score": verdict.min_score,
+                                    "fallback_used": verdict.fallback_used,
+                                    "tier": verdict.tier.as_str(),
+                                    "receipt_sha256": verdict.receipt_sha256,
+                                }),
+                            ));
+                            if eval_mode != jeo_bot_types::JevRuntimeMode::Shadow
+                                && verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
+                                && verdict.escalate_thinking
+                            {
+                                let cur_lvl = resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
+                                let bumped = match cur_lvl {
+                                    ThinkingLevel::Off => ThinkingLevel::Low,
+                                    ThinkingLevel::Low => ThinkingLevel::Medium,
+                                    ThinkingLevel::Medium => ThinkingLevel::High,
+                                    ThinkingLevel::High
+                                    | ThinkingLevel::Max
+                                    | ThinkingLevel::Auto => ThinkingLevel::Max,
+                                };
+                                let capped = match bot.thinking {
+                                    Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
+                                    None => bumped,
+                                };
+                                if capped != cur_lvl {
+                                    let mut retry_opts = ask_opts.clone();
+                                    retry_opts.thinking = Some(capped);
+                                    if let Ok(retry_resp) =
+                                        shared.orch.ask(&task.bot_slug, &task.prompt, &retry_opts)
+                                    {
+                                        ask_result = Ok(retry_resp);
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                Err(err) => {
+                    eprintln!("warning: corrupt jev.json skipped during task evaluate_run: {err}");
                 }
             }
         }

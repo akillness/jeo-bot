@@ -236,8 +236,8 @@ jeo-bot policy verify
 | `jeo-bot setup` | 스마트 라우터, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, Claude CLI 로그인(`--effort`), 오케스트레이션, 정책 미러 점검 |
 | `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | TTY에서 `ratatui` + `crossterm` 전체 TUI 실행(비-TTY 자동 plain 폴백); `Ctrl+M` 모드, `Ctrl+T` 사고수준, `NeedsConfirm` 수신함 |
-| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 웹 대시보드(SSE 실시간 동기화, 쿠키/Bearer 인증, `state.db` v4 공유; `jeo-bot serve --ui` 지원) |
-| `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | SQLite v4 다중 작업 큐 및 원자적 `NeedsConfirm` 수신함 (`MAX_CONCURRENT_TASKS = 4`) |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 웹 대시보드(SSE 실시간 동기화, 쿠키/Bearer 인증, `state.db` v5 공유; `jeo-bot serve --ui` 지원) |
+| `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | SQLite v5 다중 작업 큐 및 원자적 `NeedsConfirm` 수신함 (`MAX_CONCURRENT_TASKS = 4`) |
 | `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | 향상된 plain 비서 REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
@@ -258,7 +258,7 @@ jeo-bot policy verify
 
 ![jeo-bot Architecture](./docs/assets/jeo-bot-architecture.png)
 
-- **경량 9-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
+- **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v5 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
 - **토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)**: `SKILL.toon`(`1536 B` 상한) 우선 로드, 상위 `3`개 어휘 라우팅(`6144`자) 및 일상 대화 기권(`0`개 주입), 정적→동적 프롬프트 캐시 순서(`persona → core → skills → recall → group-room`), `ask --json`의 `PromptBudgetStats` 텔레메트리.
 - **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` CSRF 차단, CUA 위험 정책.
 - **Rattle 정책 패리티 현황 (정직한 고지)**: `rattle/`의 5개 명세 크레이트(`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`)는 [`anthropics/rattle`](https://github.com/anthropics/rattle) 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(`Apache-2.0`, 리서치 프리뷰)에 고정되어 있습니다. 업스트림 Rattle 컴파일러는 **x86-64 Linux, AVX2, 32 GiB RAM, Bazel**이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **`rattle`/`antt` 컴파일러로 증명을 실행하지 않았습니다**(`rattleCompilerExecuted: false`). 대신 `node scripts/check-rattle-parity.mjs`(`74`개 정적 패리티 검사)와 `cargo test --workspace`, `jeo-bot policy verify`를 통과합니다. 상세 절차: [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).

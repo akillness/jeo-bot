@@ -276,7 +276,7 @@ impl BotOrchestrator {
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
-        let jev_cfg = self.load_jev_config().unwrap_or_default();
+        let jev_cfg = self.load_jev_config()?;
         let mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::GateTool);
         let jev_router = if mode != jeo_bot_types::JevRuntimeMode::Off {
             self.build_jev_router(&jev_cfg)
@@ -285,6 +285,36 @@ impl BotOrchestrator {
         };
         let enforce = mode == jeo_bot_types::JevRuntimeMode::Enforce;
         let guard = TurnRuntimeGuard::default();
+        // M4: In Shadow mode, do NOT let JEV alter gate outcome — evaluate hard checks only and log shadow decision.
+        if mode == jeo_bot_types::JevRuntimeMode::Shadow {
+            let base_verdict =
+                guard
+                    .tool_gate
+                    .check_tool_with_jev(&bot, tool, args_summary, None, false)?;
+            let shadow_verdict = guard.tool_gate.check_tool_with_jev(
+                &bot,
+                tool,
+                args_summary,
+                jev_router.as_ref(),
+                false,
+            )?;
+            if let Ok(kg) = self.open_kg() {
+                let b_str = base_verdict.as_str();
+                let s_str = shadow_verdict.as_str();
+                let _ = kg.record_jev_shadow(
+                    slug,
+                    "gate_tool",
+                    b_str,
+                    s_str,
+                    base_verdict == shadow_verdict,
+                    0,
+                    0,
+                    0.5,
+                    "shadow",
+                );
+            }
+            return Ok(base_verdict);
+        }
         Ok(guard.tool_gate.check_tool_with_jev(
             &bot,
             tool,
@@ -520,11 +550,14 @@ impl BotOrchestrator {
             });
         }
         let db = self.home.open_db()?;
+        // Best-effort drain of any pending KG forgets before reading KG context.
+        let _ = self.drain_pending_kg_forgets(Some(&bot.slug));
         let recall_hits = db
             .search_memories_recall(prompt, &bot.slug, DEFAULT_RECALL_TOP_K as usize)
             .unwrap_or_default();
         let kg_db_opt = self.open_kg().ok();
-        let jev_cfg = self.load_jev_config().unwrap_or_default();
+        // L4: Surface corrupt jev.json instead of silently running as Off.
+        let jev_cfg = self.load_jev_config()?;
         let embedder_opt = if jev_cfg.mode != jeo_bot_types::JevRuntimeMode::Off {
             LocalBgeM3Http::new(
                 jev_cfg.bge_embed_url.clone(),
@@ -544,7 +577,7 @@ impl BotOrchestrator {
             None
         };
         let kg_packed = kg_db_opt.as_ref().and_then(|kg| {
-            let caller_ids: Vec<String> = recall_hits.iter().map(|m| m.id.clone()).collect();
+            // M15: Do not pass state.db memory IDs as KG entity IDs.
             kg.hybrid_search_and_pack(
                 &bot.slug,
                 prompt,
@@ -555,7 +588,7 @@ impl BotOrchestrator {
                     .as_ref()
                     .map(|r| r as &dyn jeo_bot_types::RerankClient),
                 None,
-                &caller_ids,
+                &[],
                 jeo_bot_policy::DEFAULT_KG_MEMORY_BUDGET_CHARS,
             )
             .ok()
@@ -619,6 +652,32 @@ impl BotOrchestrator {
             progress_tx: opts.progress_tx.clone(),
         };
         let turn_start = std::time::Instant::now();
+        // M15: Ensure selected local skills are registered in skill_registry so SkillOutcomeHook records outcomes.
+        if let Some(ref kg) = kg_db_opt {
+            for skill_name in &assembled.selected_skill_names {
+                if jeo_bot_kg::validate_skill_name(skill_name).is_ok() {
+                    let already_exists = kg
+                        .list_skills(Some(&bot.slug))
+                        .ok()
+                        .is_some_and(|list| list.iter().any(|s| s.name == *skill_name));
+                    if !already_exists {
+                        let _ = kg.register_skill(
+                            &bot.slug,
+                            skill_name,
+                            "Loaded workspace/local skill",
+                            jeo_bot_policy::SkillState::Active,
+                            jeo_bot_policy::ConfirmIntent::NoConfirm,
+                            jeo_bot_policy::SkillOrigin::HumanAuthored,
+                            "local_loaded",
+                            true,
+                            false,
+                            "",
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         let mut resp = match self.complete_chat(&req) {
             Ok(r) => r,
             Err(err) => {
@@ -633,7 +692,7 @@ impl BotOrchestrator {
                             session_id: "ask",
                             role: "user",
                             text: prompt,
-                            selected_skills: &[],
+                            selected_skills: &assembled.selected_skill_names,
                             succeeded: false,
                             error_text: Some(&err_s),
                             latency_ms: turn_start.elapsed().as_millis() as u64,
@@ -655,13 +714,21 @@ impl BotOrchestrator {
                     session_id: "ask",
                     role: "assistant",
                     text: &resp.text,
-                    selected_skills: &[],
+                    selected_skills: &assembled.selected_skill_names,
                     succeeded: true,
                     error_text: None,
                     latency_ms: turn_start.elapsed().as_millis() as u64,
                     tokens_injected: assembled.stats.estimated_injected_tokens as u32,
                     tokens_saved: assembled.stats.estimated_tokens_saved as u32,
                 },
+            );
+            let _ = kg.ingest_episode(
+                &bot.slug,
+                "turn",
+                jeo_bot_policy::ProvenanceTier::ModelInferred,
+                "ask",
+                "",
+                &resp.text,
             );
         }
         if let Some(ref tx) = opts.progress_tx {
@@ -1305,6 +1372,47 @@ impl BotOrchestrator {
         let entry = db.add_memory(slug, source, &clean_content, &clean_tags)?;
         self.home
             .append_memory_md_line(slug, source, &clean_content)?;
+        // M15: Mirror UserDirect memory entries into kg.db episodes/entities/vectors (best-effort).
+        if let Ok(kg) = self.open_kg() {
+            if let Ok((_, root_type_id, _)) = kg.ensure_bootstrap_ontology(slug) {
+                let tier = if source.eq_ignore_ascii_case("user") {
+                    jeo_bot_policy::ProvenanceTier::UserDirect
+                } else {
+                    jeo_bot_policy::ProvenanceTier::LocalWorkspace
+                };
+                if let Ok(ep) = kg.ingest_episode(
+                    slug,
+                    "memory",
+                    tier,
+                    &format!("memory:{source}"),
+                    &entry.normalized_key,
+                    &clean_content,
+                ) {
+                    let short_name: String = clean_content.chars().take(64).collect();
+                    if let Ok(ent) = kg.upsert_entity(
+                        slug,
+                        &short_name,
+                        &root_type_id,
+                        &clean_content,
+                        &clean_tags,
+                        9000,
+                        tier,
+                        Some(&ep.id),
+                    ) {
+                        let vec =
+                            jeo_bot_kg::OfflineDeterministicHash::new().embed_sync(&clean_content);
+                        let _ = kg.upsert_vector(
+                            "entity",
+                            &ent.id,
+                            slug,
+                            jeo_bot_kg::HASH_NGRAM_MODEL_ID,
+                            &vec,
+                            &jeo_bot_policy::sha256_hex(clean_content.as_bytes()),
+                        );
+                    }
+                }
+            }
+        }
         Ok(entry)
     }
 
@@ -1327,9 +1435,56 @@ impl BotOrchestrator {
         Ok(db.search_memories(query, slug, limit)?)
     }
 
+    /// H1: Drain any durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.
+    /// Propagates errors so callers never treat an incomplete KG forget as finished.
+    pub fn drain_pending_kg_forgets(&self, bot_slug: Option<&str>) -> Result<usize, BotsError> {
+        let db = self.home.open_db()?;
+        let pending = db.list_pending_kg_forgets(bot_slug)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let kg = self.open_kg()?;
+        let mut drained = 0usize;
+        for (meta_key, entry) in pending {
+            let report = kg.forget_by_normalized_key(&entry.bot_slug, &entry.normalized_key)?;
+            let raw_norm = jeo_bot_store::normalize_memory_fact(&entry.raw_content);
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = kg.forget_by_normalized_key(&entry.bot_slug, &raw_norm)?;
+            }
+            let skills_root = self.home.bot_dir(&entry.bot_slug).join("skills");
+            if skills_root.is_dir() {
+                let _ = kg.quarantine_derived_drafts_for_key(
+                    &entry.bot_slug,
+                    &report.tombstone_key_hash,
+                    &skills_root,
+                )?;
+                let _ = kg.scrub_quarantine_files_for_key(
+                    &entry.bot_slug,
+                    &skills_root,
+                    &entry.normalized_key,
+                )?;
+                if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                    let _ = kg.scrub_quarantine_files_for_key(
+                        &entry.bot_slug,
+                        &skills_root,
+                        &raw_norm,
+                    )?;
+                }
+            }
+            self.home
+                .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
+            self.home
+                .remove_memory_lines_matching(&entry.bot_slug, &entry.normalized_key)?;
+            db.clear_pending_kg_forget(&meta_key)?;
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
     pub fn memory_forget(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
-        let Some(slug) = db.find_memory_slug(id)? else {
+        let Some((slug, norm_key, raw_content)) = db.find_memory_entry_for_forget(id)? else {
+            let _ = self.drain_pending_kg_forgets(None)?;
             return Ok(false);
         };
         let mem_lease = format!("memory:{slug}");
@@ -1339,26 +1494,38 @@ impl BotOrchestrator {
             )));
         }
         let _guard = LeaseGuard::new(&db, mem_lease);
-        if let Some((slug, norm_key)) = db.forget_memory(id)? {
-            self.home.record_forgotten_tombstone(&slug, &norm_key)?;
-            self.home.remove_memory_lines_matching(&slug, &norm_key)?;
-            // Cross-tier cascade into isolated kg.db + derived Draft skill quarantine.
-            if let Ok(kg) = self.open_kg() {
-                if let Ok(report) = kg.forget_by_normalized_key(&slug, &norm_key) {
-                    let skills_root = self.home.bot_dir(&slug).join("skills");
-                    if skills_root.is_dir() {
-                        let _ = kg.quarantine_derived_drafts_for_key(
-                            &slug,
-                            &report.tombstone_key_hash,
-                            &skills_root,
-                        );
-                    }
-                }
-            }
-            Ok(true)
-        } else {
-            Ok(false)
+        // H1: Persist durable pending KG-forget marker BEFORE touching kg.db, and execute
+        // kg.db + .quarantine scrub FIRST so any lock/IO error propagates with bot_memories intact.
+        let pending_key = db.record_pending_kg_forget(&slug, &norm_key, &raw_content)?;
+        let kg = self.open_kg()?;
+        let report = kg.forget_by_normalized_key(&slug, &norm_key)?;
+        let raw_norm = jeo_bot_store::normalize_memory_fact(&raw_content);
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            let _ = kg.forget_by_normalized_key(&slug, &raw_norm)?;
         }
+        let skills_root = self.home.bot_dir(&slug).join("skills");
+        if skills_root.is_dir() {
+            let _ = kg.quarantine_derived_drafts_for_key(
+                &slug,
+                &report.tombstone_key_hash,
+                &skills_root,
+            )?;
+            let _ = kg.scrub_quarantine_files_for_key(&slug, &skills_root, &norm_key)?;
+            if !raw_norm.is_empty() && raw_norm != norm_key {
+                let _ = kg.scrub_quarantine_files_for_key(&slug, &skills_root, &raw_norm)?;
+            }
+        }
+        // Only after kg.db & .quarantine succeed, delete from state.db, write .forgotten.json,
+        // scrub MEMORY.md + memory/*.md, and clear the durable pending marker.
+        let _ = db.forget_memory(id)?;
+        self.home.record_forgotten_tombstone(&slug, &norm_key)?;
+        self.home.remove_memory_lines_matching(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            self.home.remove_memory_lines_matching(&slug, &raw_norm)?;
+        }
+        db.clear_pending_kg_forget(&pending_key)?;
+        let _ = db.try_checkpoint_truncate_or_mark_pending();
+        Ok(true)
     }
 
     pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {
@@ -2961,6 +3128,425 @@ mod tests {
         let _ = dead_pid;
         assert!(kg.try_checkpoint_truncate_or_mark_pending().unwrap());
         assert!(!kg.has_pending_wal_scrub());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h1_h2_h3_forget_fail_closed_locked_kg_complete_scrub_and_bot_isolation() {
+        use jeo_bot_policy::{ConfirmIntent, ProvenanceTier, SkillOrigin, SkillState};
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-p2-h123-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        for slug in ["sec", "other"] {
+            orch.create_bot(CreateBotParams {
+                name: slug.into(),
+                slug: Some(slug.into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: Some("mock".into()),
+                thinking: None,
+                template_id: Some("secretary".into()),
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+        }
+
+        let marker = "COMPLETE_FORGET_OMEGA_5544";
+        let mem = orch.memory_add("sec", "user", marker, &[], false).unwrap();
+        let mem_dir = home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("prose.md"),
+            format!("Prose mentioning {marker} inline.\nKeep unrelated line.\n"),
+        )
+        .unwrap();
+
+        let kg = orch.open_kg().unwrap();
+        let (ver, ty, pr) = kg.ensure_bootstrap_ontology("sec").unwrap();
+        let bad_ty = kg
+            .add_ontology_type("sec", &format!("Type_{marker}"), Some(&ty), &[])
+            .unwrap();
+        let _ = kg
+            .record_ontology_snapshot("sec", &format!("snap-{marker}"), Some(ver), "owner")
+            .unwrap();
+        let ep = kg
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                &format!("ref-{marker}"),
+                "different-key",
+                &format!("multiline variant\n{marker}"),
+            )
+            .unwrap();
+        let ent = kg
+            .upsert_entity(
+                "sec",
+                &format!("Note about {marker}"),
+                &bad_ty,
+                "entity summary",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let _ = kg
+            .upsert_relation(
+                "sec",
+                &ent.id,
+                &pr,
+                &ent.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "link",
+            )
+            .unwrap();
+        let _ = kg
+            .put_tool_output_recall("sec", &format!("echo {marker}"), Some(0), "ok")
+            .unwrap();
+        let _ = kg
+            .put_tool_output_recall("other", &format!("echo {marker}"), Some(0), "keep-other")
+            .unwrap();
+        let _ = kg
+            .put_jev_cache(
+                "ck-sec",
+                "sec",
+                "route_model",
+                jeo_bot_types::JevPriorityLane::P2,
+                false,
+                "offline",
+                "m",
+                &format!("{{\"note\":\"{marker}\"}}"),
+                60,
+            )
+            .unwrap();
+        let _ = kg
+            .put_jev_cache(
+                "ck-other",
+                "other",
+                "route_model",
+                jeo_bot_types::JevPriorityLane::P2,
+                false,
+                "offline",
+                "m",
+                &format!("{{\"note\":\"{marker}\"}}"),
+                60,
+            )
+            .unwrap();
+        kg.record_jev_shadow(
+            "sec",
+            "route_model",
+            marker,
+            "fast",
+            false,
+            1,
+            1,
+            0.5,
+            "fast",
+        )
+        .unwrap();
+        kg.record_jev_shadow(
+            "other",
+            "route_model",
+            marker,
+            "fast",
+            false,
+            1,
+            1,
+            0.5,
+            "fast",
+        )
+        .unwrap();
+
+        // Pre-quarantine a skill file containing marker (H2).
+        let skills_root = home.bot_dir("sec").join("skills");
+        let qskill = skills_root.join("q-leak");
+        fs::create_dir_all(&qskill).unwrap();
+        fs::write(qskill.join("SKILL.md"), format!("# q-leak\n{marker}\n")).unwrap();
+        kg.register_skill(
+            "sec",
+            "q-leak",
+            "quarantine leak",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "tmp",
+            None,
+        )
+        .unwrap();
+        let _ = kg
+            .quarantine_skill("sec", &skills_root, "q-leak", "test")
+            .unwrap();
+        drop(kg);
+
+        // H1: Hold an exclusive write lock on kg.db via a second connection on a background thread.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let kg_lock_path = home.kg_db_path();
+        let lock_thread = std::thread::spawn(move || {
+            let lock_kg = KgDb::open(&kg_lock_path).unwrap();
+            lock_kg
+                .with_immediate("sp_hold_lock", |_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let forget_err = orch.memory_forget(&mem.id);
+        assert!(forget_err.is_err(), "locked kg.db must fail forget closed");
+        let state_db = home.open_db().unwrap();
+        assert!(!state_db
+            .list_pending_kg_forgets(Some("sec"))
+            .unwrap()
+            .is_empty());
+        assert!(state_db.find_memory_slug(&mem.id).unwrap().is_some());
+        let _ = release_tx.send(());
+        lock_thread.join().unwrap();
+
+        // Retry after releasing lock -> succeeds and clears pending marker!
+        assert!(orch.memory_forget(&mem.id).unwrap());
+        assert!(state_db
+            .list_pending_kg_forgets(Some("sec"))
+            .unwrap()
+            .is_empty());
+        assert!(state_db.find_memory_slug(&mem.id).unwrap().is_none());
+
+        // Checkpoint both DBs and verify 0 residue across the entire `sec` bot home (including .quarantine).
+        let _ = state_db.try_checkpoint_truncate_or_mark_pending();
+        let kg_after = orch.open_kg().unwrap();
+        assert!(kg_after.try_checkpoint_truncate_or_mark_pending().unwrap());
+        let packed = kg_after
+            .hybrid_search_and_pack("sec", marker, None, None, None, &[], 3072)
+            .unwrap();
+        assert!(!packed.prompt_block.contains(marker));
+
+        // H3: Other bot's recall/cache/shadow rows MUST survive sec's forget.
+        assert_eq!(kg_after.stats(Some("other")).unwrap().tool_recalls, 1);
+        assert!(kg_after.get_jev_cache("ck-other").unwrap().is_some());
+        assert!(kg_after.get_jev_cache("ck-sec").unwrap().is_none());
+
+        // H3: LIKE wildcard safety (`x_y` and `%` must NOT delete unrelated turns).
+        let _ = kg_after
+            .record_episodic_turn("sec", "s", "user", "keep xAy safe")
+            .unwrap();
+        let _ = kg_after
+            .record_episodic_turn("sec", "s", "user", "keep hello safe")
+            .unwrap();
+        let _ = kg_after
+            .record_episodic_turn("sec", "s", "user", "delete literal x_y here")
+            .unwrap();
+        let _ = kg_after.forget_by_normalized_key("sec", "x_y").unwrap();
+        let _ = kg_after.forget_by_normalized_key("sec", "%").unwrap();
+        assert_eq!(
+            kg_after
+                .search_episodic_turns("sec", "xAy", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            kg_after
+                .search_episodic_turns("sec", "hello", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(kg_after);
+
+        // Scan entire `sec` bot home directory recursively (including `.quarantine/`).
+        fn scan_dir(dir: &Path, needle: &[u8]) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        scan_dir(&p, needle);
+                    } else if let Ok(bytes) = fs::read(&p) {
+                        assert!(
+                            !bytes.windows(needle.len()).any(|w| w == needle),
+                            "residue found in {}",
+                            p.display()
+                        );
+                    }
+                }
+            }
+        }
+        scan_dir(&home.bot_dir("sec"), marker.as_bytes());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m4_m5_m15_l4_shadow_mode_thinking_precedence_runtime_wiring_and_corrupt_jev() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-p2-m45-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("router".into()),
+            thinking: Some(ThinkingLevel::Low),
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // Seed a bot-local skill so M15 skill outcome recording fires during ask().
+        let sk_dir = home.bot_dir("sec").join("skills").join("alpha-ops");
+        fs::create_dir_all(&sk_dir).unwrap();
+        fs::write(
+            sk_dir.join("SKILL.md"),
+            "# alpha-ops\nHandle alpha-ops deployment checklist.\n",
+        )
+        .unwrap();
+
+        // Configure SmartRouter with mock route.
+        let rcfg = jeo_bot_types::RouterConfig {
+            version: 1,
+            strategy: jeo_bot_types::RoutingStrategy::Priority,
+            default_profile: jeo_bot_types::RouterProfile::Default,
+            default_thinking: ThinkingLevel::High,
+            max_fallback_hops: 2,
+            default_timeout_secs: None,
+            routes: vec![jeo_bot_types::ProviderRouteEntry {
+                provider: "mock".to_string(),
+                model: "mock-v1".to_string(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: jeo_bot_types::CostTier::Free,
+                max_context_tokens: 32_768,
+                priority: 1,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: jeo_bot_types::RouterProfile::ALL.to_vec(),
+            }],
+            updated_at: now_iso(),
+        };
+        home.save_router_config(&rcfg).unwrap();
+
+        // M5: Explicit session `--thinking max` overrides bot `low`.
+        let max_opts = AskOptions {
+            dry_run: true,
+            thinking: Some(ThinkingLevel::Max),
+            ..AskOptions::default()
+        };
+        let max_resp = orch.ask("sec", "hello", &max_opts).unwrap();
+        assert_eq!(max_resp.thinking_level, Some(ThinkingLevel::Max));
+
+        // Baseline Off mode response.
+        let off_opts = AskOptions {
+            dry_run: true,
+            ..AskOptions::default()
+        };
+        let off_resp = orch
+            .ask("sec", "run alpha-ops deployment checklist", &off_opts)
+            .unwrap();
+
+        // M4: Mock JEV server recommending fast/low in Shadow mode MUST NOT alter route/thinking,
+        // and MUST increment jev_shadow_log.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop_srv);
+        let srv = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"ok":true,"choice":"fast","label":"fast","confidence":0.99,"scores":{"fast":0.99}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let jcfg = jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Shadow,
+            qev_gateway_url: format!("http://{addr}/v1/systemone"),
+            ..jeo_bot_types::JevConfigFile::default()
+        };
+        orch.save_jev_config(&jcfg).unwrap();
+        let shadow_resp = orch
+            .ask("sec", "run alpha-ops deployment checklist", &off_opts)
+            .unwrap();
+        stop_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv.join();
+        assert_eq!(shadow_resp.thinking_level, off_resp.thinking_level);
+        assert_eq!(
+            shadow_resp.router_trace.as_ref().map(|t| t.profile),
+            off_resp.router_trace.as_ref().map(|t| t.profile)
+        );
+        let kg = orch.open_kg().unwrap();
+        assert!(kg.jev_shadow_report().unwrap().total_rows >= 1);
+
+        // M15: memory_add populated KG entity/episode/vector, and ask recorded skill_usage_events.
+        let _ = orch
+            .memory_add("sec", "user", "owner likes rust kg", &[], false)
+            .unwrap();
+        let st = kg.stats(Some("sec")).unwrap();
+        assert!(st.entities >= 1 && st.episodes >= 1 && st.vectors >= 1);
+        let skill_ev: i64 = kg.stats(Some("sec")).unwrap().skills as i64;
+        assert!(skill_ev >= 1);
+        drop(kg);
+
+        // L4: Corrupt jev.json MUST surface an error instead of silently running as Off.
+        fs::write(home.jev_config_path(), "{corrupt json").unwrap();
+        assert!(orch.ask("sec", "hello", &off_opts).is_err());
+        assert!(orch.authorize_tool_guarded("sec", "read", "test").is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

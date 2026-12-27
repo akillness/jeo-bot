@@ -59,17 +59,36 @@ pub fn can_promote_ontology(
 
 pub fn can_write_policy_predicate(tier: ProvenanceTier, predicate_name: &str) -> bool {
     let lower = predicate_name.trim().to_ascii_lowercase();
-    let is_policy_predicate = [
+    let is_policy_substr = [
         "policy",
         "permission",
+        "permit",
         "allow",
         "grant",
         "trust",
         "access_mode",
+        "can_execute",
+        "is_owner",
+        "authorized",
+        "authorize",
+        "admin",
+        "privilege",
+        "sudo",
+        "bypass",
+        "권한",
+        "관리자",
+        "허용",
+        "소유자",
+        "정책",
+        "승인",
+        "접근제어",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
-    if is_policy_predicate {
+    let is_policy_token = lower
+        .split(|c: char| matches!(c, '_' | '-' | '.' | ':') || c.is_whitespace())
+        .any(|tok| matches!(tok, "acl" | "role"));
+    if is_policy_substr || is_policy_token {
         tier == ProvenanceTier::UserDirect
     } else {
         true
@@ -125,5 +144,38 @@ mod tests {
             ProvenanceTier::Untrusted,
             "depends_on"
         ));
+        assert!(can_write_policy_predicate(
+            ProvenanceTier::Untrusted,
+            "oracle_query"
+        ));
+        for pred in [
+            "permit_all",
+            "can_execute",
+            "is_owner",
+            "authorized_for",
+            "acl",
+            "set_acl",
+            "role",
+            "user_role",
+            "admin",
+            "권한_부여",
+            "관리자",
+            "허용",
+            "소유자",
+            "정책",
+        ] {
+            assert!(
+                !can_write_policy_predicate(ProvenanceTier::Untrusted, pred),
+                "expected Untrusted to be blocked for '{pred}'"
+            );
+            assert!(
+                !can_write_policy_predicate(ProvenanceTier::LocalWorkspace, pred),
+                "expected LocalWorkspace to be blocked for '{pred}'"
+            );
+            assert!(
+                can_write_policy_predicate(ProvenanceTier::UserDirect, pred),
+                "expected UserDirect to be allowed for '{pred}'"
+            );
+        }
     }
 }

@@ -120,21 +120,57 @@ impl BotOrchestrator {
         };
         if should_use_router {
             let mut router = SmartRouterProvider::new(self.home.clone());
-            if let Ok(jev_cfg) = self.load_jev_config() {
-                if jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel)
-                    != jeo_bot_types::JevRuntimeMode::Off
-                {
+            // L4: Surface corrupt jev.json instead of silently running as Off.
+            let jev_cfg = self.load_jev_config()?;
+            let route_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel);
+            let shadow_jev = match route_mode {
+                jeo_bot_types::JevRuntimeMode::Off => None,
+                jeo_bot_types::JevRuntimeMode::Shadow => self.build_jev_router(&jev_cfg),
+                jeo_bot_types::JevRuntimeMode::Advisory
+                | jeo_bot_types::JevRuntimeMode::Enforce => {
                     if let Some(jev) = self.build_jev_router(&jev_cfg) {
                         router = router.with_jev_router(std::sync::Arc::new(jev));
                     }
+                    None
                 }
-            }
+            };
             if let Ok(bot) = self.home.load_bot(&req.bot_slug) {
                 if let Some(cap) = bot.thinking {
                     router = router.with_thinking_cap(cap);
                 }
             }
-            let (resp, _decision) = router.complete(req)?;
+            let base_start = Instant::now();
+            let (resp, decision) = router.complete(req)?;
+            let base_ms = base_start.elapsed().as_millis() as u64;
+            // M4: In Shadow mode, NEVER alter routing/thinking — only log comparison to jev_shadow_log.
+            if let Some(ref jev) = shadow_jev {
+                if req.router_profile.is_none() {
+                    let jev_start = Instant::now();
+                    let advice = jeo_bot_jev::jev_route_model(
+                        jev,
+                        &req.user_prompt,
+                        &req.bot_slug,
+                        Instant::now() + Duration::from_millis(300),
+                    );
+                    let jev_ms = jev_start.elapsed().as_millis() as u64;
+                    let base_choice = decision.profile.as_str();
+                    let jev_choice = advice.profile.as_str();
+                    let agreement = base_choice == jev_choice;
+                    if let Ok(kg) = self.open_kg() {
+                        let _ = kg.record_jev_shadow(
+                            &req.bot_slug,
+                            "route_model",
+                            base_choice,
+                            jev_choice,
+                            agreement,
+                            base_ms,
+                            jev_ms,
+                            if advice.fallback_used { 0.5 } else { 0.85 },
+                            advice.tier.as_str(),
+                        );
+                    }
+                }
+            }
             Ok(resp)
         } else {
             Ok(self.ai.complete(req)?)

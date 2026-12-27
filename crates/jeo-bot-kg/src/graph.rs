@@ -1,17 +1,47 @@
 //! Episode ingestion, entity/relation CRUD with provenance & policy guards, alias merging,
 //! bounded turn fact induction, and cross-tier `forget_by_normalized_key` cascade.
 
+use crate::ontology::{is_subtype_of, load_type_parents};
 use crate::{tombstone_key_hash, KgDb, KgError, TOMBSTONE_TTL_MS};
 use jeo_bot_policy::{
-    can_write_policy_predicate, cap_confidence_bps, redact_secrets_and_pii, sha256_hex,
-    ProvenanceTier, MAX_INDUCTION_PER_TURN, MAX_KG_EDGES_PER_BOT, MAX_KG_NODES_PER_BOT,
+    can_write_policy_predicate, cap_confidence_bps, redact_and_collapse_single_line,
+    redact_secrets_and_pii, sha256_hex, ProvenanceTier, MAX_INDUCTION_PER_TURN,
+    MAX_KG_EDGES_PER_BOT, MAX_KG_NODES_PER_BOT,
 };
 use jeo_bot_store::{normalize_memory_fact, now_iso, now_ms, random_hex};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeSet, VecDeque};
 
 pub const ALIAS_MERGE_COSINE_THRESHOLD: f32 = 0.93;
+
+pub fn parse_provenance_tier(raw: &str) -> ProvenanceTier {
+    match raw {
+        "user_direct" => ProvenanceTier::UserDirect,
+        "local_workspace" => ProvenanceTier::LocalWorkspace,
+        "channel_verified" => ProvenanceTier::ChannelVerified,
+        "external_tool" => ProvenanceTier::ExternalTool,
+        "model_inferred" => ProvenanceTier::ModelInferred,
+        _ => ProvenanceTier::Untrusted,
+    }
+}
+
+pub(crate) fn text_matches_forgotten_key(raw: &str, norm_key: &str) -> bool {
+    if norm_key.is_empty() || raw.is_empty() {
+        return false;
+    }
+    let norm_raw = normalize_memory_fact(raw);
+    if !norm_raw.is_empty() && (norm_raw == norm_key || norm_raw.contains(norm_key)) {
+        return true;
+    }
+    let collapsed_lower = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    collapsed_lower.contains(norm_key)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KgEpisode {
@@ -111,10 +141,11 @@ impl KgDb {
     }
 
     pub fn is_tombstoned(&self, bot_slug: &str, norm_key: &str) -> Result<bool, KgError> {
-        if norm_key.trim().is_empty() {
+        let norm = normalize_memory_fact(norm_key);
+        if norm.is_empty() {
             return Ok(false);
         }
-        let key_hash = tombstone_key_hash(norm_key);
+        let key_hash = tombstone_key_hash(&norm);
         let now = now_ms();
         let found: Option<i64> = self
             .conn
@@ -127,6 +158,56 @@ impl KgDb {
         Ok(found.is_some())
     }
 
+    pub fn contains_active_tombstone(&self, bot_slug: &str, text: &str) -> Result<bool, KgError> {
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let active: BTreeSet<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT key_hash FROM kg_tombstones WHERE bot_slug = ?1 AND expires_at_ms > ?2",
+            )?;
+            let rows = stmt.query_map(params![bot_slug, now], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<BTreeSet<_>, _>>()?
+        };
+        if active.is_empty() {
+            return Ok(false);
+        }
+        let check_norm =
+            |cand: &str| -> bool { !cand.is_empty() && active.contains(&tombstone_key_hash(cand)) };
+        let full_norm = normalize_memory_fact(text);
+        if check_norm(&full_norm) {
+            return Ok(true);
+        }
+        for line in text.lines() {
+            let ln = normalize_memory_fact(line);
+            if check_norm(&ln) {
+                return Ok(true);
+            }
+            let words: Vec<&str> = ln.split_whitespace().take(128).collect();
+            for start in 0..words.len() {
+                let max_len = 8usize.min(words.len() - start);
+                for len in 1..=max_len {
+                    let window = words[start..start + len].join(" ");
+                    if check_norm(&window) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let all_words: Vec<&str> = full_norm.split_whitespace().take(128).collect();
+        for start in 0..all_words.len() {
+            let max_len = 8usize.min(all_words.len() - start);
+            for len in 1..=max_len {
+                let window = all_words[start..start + len].join(" ");
+                if check_norm(&window) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn ingest_episode(
         &self,
         bot_slug: &str,
@@ -136,14 +217,18 @@ impl KgDb {
         normalized_key: &str,
         raw_excerpt: &str,
     ) -> Result<KgEpisode, KgError> {
+        let _ = self.ensure_quota_headroom()?;
         let red_report = redact_secrets_and_pii(raw_excerpt);
         let excerpt: String = red_report.text.chars().take(2048).collect();
         let norm = if normalized_key.trim().is_empty() {
             normalize_memory_fact(&excerpt)
         } else {
-            normalize_memory_fact(normalized_key)
+            // L3: Always redact caller-supplied normalized_key before normalizing/storing.
+            normalize_memory_fact(&redact_and_collapse_single_line(normalized_key))
         };
-        if self.is_tombstoned(bot_slug, &norm)? {
+        if self.contains_active_tombstone(bot_slug, &norm)?
+            || self.contains_active_tombstone(bot_slug, &excerpt)?
+        {
             return Err(KgError::Tombstoned(norm));
         }
         let content_hash = format!("sha256:{}", sha256_hex(excerpt.as_bytes()));
@@ -154,8 +239,7 @@ impl KgDb {
             "redacted_pii": red_report.redacted_pii,
         })
         .to_string();
-        let clean_ref: String = redact_secrets_and_pii(source_ref)
-            .text
+        let clean_ref: String = redact_and_collapse_single_line(source_ref)
             .chars()
             .take(256)
             .collect();
@@ -233,9 +317,7 @@ impl KgDb {
         provenance_id: Option<&str>,
     ) -> Result<KgEntity, KgError> {
         let _ = self.ensure_quota_headroom()?;
-        let clean_name: String = redact_secrets_and_pii(canonical_name)
-            .text
-            .trim()
+        let clean_name: String = redact_and_collapse_single_line(canonical_name)
             .chars()
             .take(160)
             .collect();
@@ -248,14 +330,14 @@ impl KgDb {
             .chars()
             .take(1024)
             .collect();
-        if self.is_tombstoned(bot_slug, &norm_name)?
-            || self.is_tombstoned(bot_slug, &normalize_memory_fact(&clean_summary))?
+        if self.contains_active_tombstone(bot_slug, &clean_name)?
+            || self.contains_active_tombstone(bot_slug, &clean_summary)?
         {
             return Err(KgError::Tombstoned(norm_name));
         }
         let clean_aliases: Vec<String> = aliases
             .iter()
-            .map(|a| redact_secrets_and_pii(a).text.trim().to_string())
+            .map(|a| redact_and_collapse_single_line(a))
             .filter(|a| !a.is_empty())
             .collect();
         let aliases_json = serde_json::to_string(&clean_aliases)?;
@@ -266,21 +348,61 @@ impl KgDb {
         let new_id = format!("ent-{}", random_hex(6)?);
 
         self.with_immediate("sp_kg_entity", |conn| {
-            let existing: Option<String> = conn
+            let valid_type: Option<String> = conn
                 .query_row(
-                    "SELECT id FROM kg_entities WHERE bot_slug = ?1 AND normalized_name = ?2 AND tombstoned_at IS NULL AND canonical_redirect_id IS NULL",
-                    params![bot_slug, norm_name],
+                    "SELECT id FROM ontology_types WHERE id = ?1 AND bot_slug = ?2 AND status != 'deprecated'",
+                    params![entity_type_id, bot_slug],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(eid) = existing {
+            if valid_type.is_none() {
+                return Err(KgError::PolicyRejected(format!(
+                    "entity type '{entity_type_id}' does not exist for bot '{bot_slug}'"
+                )));
+            }
+            let existing: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT e.id, e.provenance_tier, ep.provenance_tier
+                     FROM kg_entities e
+                     LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
+                     WHERE e.bot_slug = ?1 AND e.normalized_name = ?2
+                       AND e.tombstoned_at IS NULL AND e.canonical_redirect_id IS NULL",
+                    params![bot_slug, norm_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((eid, stored_tier_s, ep_tier_s)) = existing {
+                let stored_tier = parse_provenance_tier(&stored_tier_s);
+                let ep_tier = ep_tier_s
+                    .as_deref()
+                    .map(parse_provenance_tier)
+                    .unwrap_or(stored_tier);
+                let existing_tier = stored_tier.max(ep_tier);
+                // H7: Enforce provenance monotonicity — lower-trust sources cannot overwrite higher-trust entities.
+                if tier < existing_tier {
+                    return Err(KgError::PolicyRejected(format!(
+                        "provenance tier '{}' cannot overwrite existing '{}' entity '{clean_name}'",
+                        tier.as_str(),
+                        existing_tier.as_str()
+                    )));
+                }
                 conn.execute(
                     "UPDATE kg_entities
                      SET summary = ?1, aliases_json = ?2, aliases_text = ?3,
-                         confidence = ?4, access_count = access_count + 1,
-                         updated_at = ?5, last_accessed_at = ?5
-                     WHERE id = ?6",
-                    params![clean_summary, aliases_json, aliases_text, confidence, ts, eid],
+                         confidence = ?4, provenance_id = COALESCE(?5, provenance_id),
+                         provenance_tier = ?6, access_count = access_count + 1,
+                         updated_at = ?7, last_accessed_at = ?7
+                     WHERE id = ?8",
+                    params![
+                        clean_summary,
+                        aliases_json,
+                        aliases_text,
+                        confidence,
+                        provenance_id,
+                        tier.as_str(),
+                        ts,
+                        eid
+                    ],
                 )?;
                 return Ok(KgEntity {
                     id: eid,
@@ -311,8 +433,8 @@ impl KgDb {
                 "INSERT INTO kg_entities(
                     id, bot_slug, canonical_name, normalized_name, entity_type_id,
                     aliases_json, aliases_text, summary, attributes_json, confidence,
-                    salience, access_count, provenance_id, created_at, updated_at, last_accessed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, 1.0, 1, ?10, ?11, ?11, ?11)",
+                    salience, access_count, provenance_id, provenance_tier, created_at, updated_at, last_accessed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, 1.0, 1, ?10, ?11, ?12, ?12, ?12)",
                 params![
                     new_id,
                     bot_slug,
@@ -324,6 +446,7 @@ impl KgDb {
                     clean_summary,
                     confidence,
                     provenance_id,
+                    tier.as_str(),
                     ts
                 ],
             )?;
@@ -411,12 +534,19 @@ impl KgDb {
         evidence: &str,
     ) -> Result<KgRelation, KgError> {
         let _ = self.ensure_quota_headroom()?;
-        let (pred_name, is_functional): (String, i64) = self
+        let (pred_name, dom_type, rng_type, is_functional, is_acyclic): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        ) = self
             .conn
             .query_row(
-                "SELECT name, is_functional FROM ontology_predicates WHERE id = ?1 AND bot_slug = ?2",
+                "SELECT name, domain_type_id, range_type_id, is_functional, is_acyclic
+                 FROM ontology_predicates WHERE id = ?1 AND bot_slug = ?2 AND status != 'deprecated'",
                 params![predicate_id, bot_slug],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or_else(|| KgError::NotFound(format!("predicate '{predicate_id}'")))?;
@@ -426,17 +556,96 @@ impl KgDb {
                 tier.as_str()
             )));
         }
-        let clean_evidence: String = redact_secrets_and_pii(evidence)
-            .text
+        let clean_evidence: String = redact_and_collapse_single_line(evidence)
             .chars()
             .take(512)
             .collect();
+        if self.contains_active_tombstone(bot_slug, &clean_evidence)? {
+            return Err(KgError::Tombstoned(
+                "relation evidence matches tombstone".into(),
+            ));
+        }
         let conf_bps = cap_confidence_bps(tier, raw_confidence_bps);
         let confidence = f64::from(conf_bps) / 10_000.0;
         let ts = now_iso();
         let rel_id = format!("rel-{}", random_hex(6)?);
 
         self.with_immediate("sp_kg_relation", |conn| {
+            // M16: Enforce strict bot isolation on src and dst entities.
+            let (src_bot, src_type): (String, String) = conn
+                .query_row(
+                    "SELECT bot_slug, entity_type_id FROM kg_entities WHERE id = ?1 AND tombstoned_at IS NULL",
+                    params![src_entity_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| KgError::NotFound(format!("source entity '{src_entity_id}'")))?;
+            let (dst_bot, dst_type): (String, String) = conn
+                .query_row(
+                    "SELECT bot_slug, entity_type_id FROM kg_entities WHERE id = ?1 AND tombstoned_at IS NULL",
+                    params![dst_entity_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| KgError::NotFound(format!("target entity '{dst_entity_id}'")))?;
+            if src_bot != bot_slug || dst_bot != bot_slug {
+                return Err(KgError::PolicyRejected(format!(
+                    "cross-bot relation forbidden (bot='{bot_slug}', src='{src_bot}', dst='{dst_bot}')"
+                )));
+            }
+
+            // M7: Enforce predicate domain/range on write.
+            if dom_type.is_some() || rng_type.is_some() {
+                let parents = load_type_parents(conn, bot_slug)?;
+                if let Some(want_dom) = dom_type.as_deref() {
+                    if !is_subtype_of(&src_type, want_dom, &parents) {
+                        return Err(KgError::PolicyRejected(format!(
+                            "predicate '{pred_name}' domain violation: src type '{src_type}' not subtype of '{want_dom}'"
+                        )));
+                    }
+                }
+                if let Some(want_rng) = rng_type.as_deref() {
+                    if !is_subtype_of(&dst_type, want_rng, &parents) {
+                        return Err(KgError::PolicyRejected(format!(
+                            "predicate '{pred_name}' range violation: dst type '{dst_type}' not subtype of '{want_rng}'"
+                        )));
+                    }
+                }
+            }
+
+            // M7: Enforce `is_acyclic` on write via BFS from dst -> src.
+            if is_acyclic != 0 {
+                if src_entity_id == dst_entity_id {
+                    return Err(KgError::CycleDetected(format!(
+                        "self-loop forbidden on acyclic predicate '{pred_name}'"
+                    )));
+                }
+                let mut visited = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                queue.push_back(dst_entity_id.to_string());
+                visited.insert(dst_entity_id.to_string());
+                while let Some(cur) = queue.pop_front() {
+                    let mut stmt = conn.prepare(
+                        "SELECT dst_entity_id FROM kg_relations
+                         WHERE bot_slug = ?1 AND predicate_id = ?2 AND src_entity_id = ?3
+                           AND tombstoned_at IS NULL AND retracted_at IS NULL",
+                    )?;
+                    let nexts: Vec<String> = stmt
+                        .query_map(params![bot_slug, predicate_id, cur], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for nxt in nexts {
+                        if nxt == src_entity_id {
+                            return Err(KgError::CycleDetected(format!(
+                                "adding relation creates cycle on acyclic predicate '{pred_name}'"
+                            )));
+                        }
+                        if visited.insert(nxt.clone()) {
+                            queue.push_back(nxt);
+                        }
+                    }
+                }
+            }
+
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM kg_relations WHERE bot_slug = ?1 AND tombstoned_at IS NULL",
                 params![bot_slug],
@@ -452,7 +661,7 @@ impl KgDb {
             let mut supersedes_rel_id: Option<String> = None;
             if is_functional != 0 {
                 let mut stmt = conn.prepare(
-                    "SELECT id, dst_entity_id, valid_from, valid_to, contradiction_group
+                    "SELECT id, dst_entity_id, valid_from, valid_to, contradiction_group, provenance_tier
                      FROM kg_relations
                      WHERE bot_slug = ?1 AND src_entity_id = ?2 AND predicate_id = ?3
                        AND tombstoned_at IS NULL AND retracted_at IS NULL",
@@ -465,14 +674,23 @@ impl KgDb {
                             r.get::<_, Option<String>>(2)?,
                             r.get::<_, Option<String>>(3)?,
                             r.get::<_, Option<String>>(4)?,
+                            r.get::<_, String>(5)?,
                         ))
                     })?;
                 for item in existing {
-                    let (eid, edst, evf, evt, ecg) = item?;
+                    let (eid, edst, evf, evt, ecg, etier_s) = item?;
                     if edst == dst_entity_id {
                         continue;
                     }
                     if windows_overlap(valid_from, valid_to, evf.as_deref(), evt.as_deref()) {
+                        let existing_tier = parse_provenance_tier(&etier_s);
+                        if tier < existing_tier {
+                            return Err(KgError::PolicyRejected(format!(
+                                "provenance tier '{}' cannot contradict higher-trust '{}' relation on functional predicate '{pred_name}'",
+                                tier.as_str(),
+                                existing_tier.as_str()
+                            )));
+                        }
                         let grp =
                             ecg.unwrap_or_else(|| format!("cg-{src_entity_id}-{predicate_id}"));
                         conn.execute(
@@ -490,8 +708,8 @@ impl KgDb {
                 "INSERT INTO kg_relations(
                     id, bot_slug, src_entity_id, predicate_id, dst_entity_id,
                     valid_from, valid_to, recorded_at, supersedes_rel_id, provenance_id,
-                    confidence, weight, contradiction_group, evidence_snippet
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
+                    provenance_tier, confidence, weight, contradiction_group, evidence_snippet
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)",
                 params![
                     rel_id,
                     bot_slug,
@@ -503,6 +721,7 @@ impl KgDb {
                     ts,
                     supersedes_rel_id,
                     provenance_id,
+                    tier.as_str(),
                     confidence,
                     contradiction_group,
                     clean_evidence
@@ -550,10 +769,12 @@ impl KgDb {
         Ok(out)
     }
 
-    /// Cross-tier cascade forget inside `kg.db`: records 14-day hashed tombstone, deletes
-    /// matching episodes/relations/entities (trigger syncs `kg_fts`), vectors, episodic turns
-    /// (trigger syncs `episodic_fts`), tool recall rows, and L2 cache; runs FTS5 `'optimize'`;
-    /// checks `PRAGMA wal_checkpoint(TRUNCATE)` `(busy, log, checkpointed)`.
+    /// Cross-tier cascade forget inside `kg.db`: deletes matching episodes, relations,
+    /// entities (trigger syncs `kg_fts`), vectors, ontology types/predicates/snapshots,
+    /// episodic turns (trigger syncs `episodic_fts`), tool recall (`cmd` & `raw_blob`),
+    /// L2 cache, shadow log, skill descriptions/transitions, and code chunks STRICTLY
+    /// scoped to `bot_slug` using exact Rust matching (zero unescaped SQL LIKE wildcards).
+    /// Records the 14-day hashed tombstone after freeing rows so forget succeeds near quota.
     pub fn forget_by_normalized_key(
         &self,
         bot_slug: &str,
@@ -563,130 +784,505 @@ impl KgDb {
         if norm.is_empty() {
             return Err(KgError::InvalidArg("normalized key cannot be empty".into()));
         }
-        let pattern = format!("%{norm}%");
         let mut report = ForgetKgReport::default();
 
         self.with_immediate("sp_kg_forget_cascade", |conn| {
             let key_hash = tombstone_key_hash(&norm);
             let ts = now_iso();
             let expires_at_ms = now_ms().saturating_add(TOMBSTONE_TTL_MS);
+            report.tombstone_key_hash = key_hash.clone();
+
+            // 1. Episodes matching normalized_key, source_ref, or excerpt (strict bot_slug scope).
+            let ep_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, normalized_key, source_ref, excerpt FROM kg_episodes WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, nk, sref, ex) = row?;
+                    if nk == norm
+                        || text_matches_forgotten_key(&nk, &norm)
+                        || text_matches_forgotten_key(&sref, &norm)
+                        || text_matches_forgotten_key(&ex, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            let ep_set: BTreeSet<&str> = ep_ids.iter().map(String::as_str).collect();
+
+            // 2. Entities matching canonical_name, normalized_name, aliases, summary, attributes, or matched episode.
+            let all_ent_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, canonical_name, normalized_name, aliases_text, summary, attributes_json, provenance_id
+                     FROM kg_entities WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, cname, nname, atext, summ, attr, prov) = row?;
+                    if nname == norm
+                        || text_matches_forgotten_key(&cname, &norm)
+                        || text_matches_forgotten_key(&nname, &norm)
+                        || text_matches_forgotten_key(&atext, &norm)
+                        || text_matches_forgotten_key(&summ, &norm)
+                        || text_matches_forgotten_key(&attr, &norm)
+                        || prov.as_deref().is_some_and(|p| ep_set.contains(p))
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            let ent_set: BTreeSet<&str> = all_ent_ids.iter().map(String::as_str).collect();
+
+            // 3. Matching ontology types and predicates for this bot.
+            let bad_type_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, aliases_json FROM ontology_types WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, name, aliases) = row?;
+                    if text_matches_forgotten_key(&name, &norm)
+                        || text_matches_forgotten_key(&aliases, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            let bad_pred_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, aliases_json FROM ontology_predicates WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, name, aliases) = row?;
+                    if text_matches_forgotten_key(&name, &norm)
+                        || text_matches_forgotten_key(&aliases, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            let bad_pred_set: BTreeSet<&str> = bad_pred_ids.iter().map(String::as_str).collect();
+
+            // 4. Delete matching relations (by episode, entity, predicate, evidence, or contradiction_group).
+            let rel_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, src_entity_id, dst_entity_id, predicate_id, provenance_id, contradiction_group, evidence_snippet
+                     FROM kg_relations WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, src, dst, pid, prov, cg, ev) = row?;
+                    if ent_set.contains(src.as_str())
+                        || ent_set.contains(dst.as_str())
+                        || bad_pred_set.contains(pid.as_str())
+                        || prov.as_deref().is_some_and(|p| ep_set.contains(p))
+                        || cg.as_deref().is_some_and(|c| text_matches_forgotten_key(c, &norm))
+                        || text_matches_forgotten_key(&ev, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            for rid in &rel_ids {
+                report.vectors_deleted += conn.execute(
+                    "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'relation' AND target_id = ?2",
+                    params![bot_slug, rid],
+                )?;
+                report.relations_deleted += conn.execute(
+                    "DELETE FROM kg_relations WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, rid],
+                )?;
+            }
+
+            // 5. Delete matching entities (trigger `trg_kg_entities_ad` removes from `kg_fts`).
+            for ent_id in &all_ent_ids {
+                report.vectors_deleted += conn.execute(
+                    "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'entity' AND target_id = ?2",
+                    params![bot_slug, ent_id],
+                )?;
+                report.entities_deleted += conn.execute(
+                    "DELETE FROM kg_entities WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, ent_id],
+                )?;
+            }
+
+            // 6. Delete matching ontology types, predicates, snapshots, and scrub version labels.
+            if !bad_type_ids.is_empty() {
+                let fallback_type: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM ontology_types WHERE bot_slug = ?1 AND name = 'Entity' LIMIT 1",
+                        params![bot_slug],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                for tid in &bad_type_ids {
+                    if let Some(ref ft) = fallback_type {
+                        if ft != tid {
+                            conn.execute(
+                                "UPDATE kg_entities SET entity_type_id = ?1 WHERE bot_slug = ?2 AND entity_type_id = ?3",
+                                params![ft, bot_slug, tid],
+                            )?;
+                        } else {
+                            conn.execute(
+                                "DELETE FROM kg_entities WHERE bot_slug = ?1 AND entity_type_id = ?2",
+                                params![bot_slug, tid],
+                            )?;
+                        }
+                    } else {
+                        conn.execute(
+                            "DELETE FROM kg_entities WHERE bot_slug = ?1 AND entity_type_id = ?2",
+                            params![bot_slug, tid],
+                        )?;
+                    }
+                    conn.execute(
+                        "UPDATE ontology_types SET parent_type_id = NULL WHERE bot_slug = ?1 AND parent_type_id = ?2",
+                        params![bot_slug, tid],
+                    )?;
+                    conn.execute(
+                        "UPDATE ontology_types SET merged_into_id = NULL WHERE bot_slug = ?1 AND merged_into_id = ?2",
+                        params![bot_slug, tid],
+                    )?;
+                    conn.execute(
+                        "UPDATE ontology_predicates SET domain_type_id = NULL WHERE bot_slug = ?1 AND domain_type_id = ?2",
+                        params![bot_slug, tid],
+                    )?;
+                    conn.execute(
+                        "UPDATE ontology_predicates SET range_type_id = NULL WHERE bot_slug = ?1 AND range_type_id = ?2",
+                        params![bot_slug, tid],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM ontology_types WHERE bot_slug = ?1 AND id = ?2",
+                        params![bot_slug, tid],
+                    )?;
+                }
+            }
+            for pid in &bad_pred_ids {
+                conn.execute(
+                    "UPDATE ontology_predicates SET parent_pred_id = NULL WHERE bot_slug = ?1 AND parent_pred_id = ?2",
+                    params![bot_slug, pid],
+                )?;
+                conn.execute(
+                    "UPDATE ontology_predicates SET inverse_pred_id = NULL WHERE bot_slug = ?1 AND inverse_pred_id = ?2",
+                    params![bot_slug, pid],
+                )?;
+                conn.execute(
+                    "UPDATE ontology_predicates SET merged_into_id = NULL WHERE bot_slug = ?1 AND merged_into_id = ?2",
+                    params![bot_slug, pid],
+                )?;
+                conn.execute(
+                    "DELETE FROM ontology_predicates WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, pid],
+                )?;
+            }
+            let snap_vers: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT version, snapshot_json, diff_from_parent_json, COALESCE(turtle_projection, '')
+                     FROM ontology_snapshots WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (ver, sj, dj, tp) = row?;
+                    if text_matches_forgotten_key(&sj, &norm)
+                        || text_matches_forgotten_key(&dj, &norm)
+                        || text_matches_forgotten_key(&tp, &norm)
+                    {
+                        matched.push(ver);
+                    }
+                }
+                matched
+            };
+            for ver in snap_vers {
+                conn.execute(
+                    "DELETE FROM ontology_snapshots WHERE bot_slug = ?1 AND version = ?2",
+                    params![bot_slug, ver],
+                )?;
+            }
+            let label_vers: Vec<(i64, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT version, label FROM ontology_versions WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (ver, lbl) = row?;
+                    if text_matches_forgotten_key(&lbl, &norm) {
+                        matched.push((ver, lbl));
+                    }
+                }
+                matched
+            };
+            for (ver, _) in label_vers {
+                conn.execute(
+                    "UPDATE ontology_versions SET label = ?1 WHERE bot_slug = ?2 AND version = ?3",
+                    params![format!("forgotten-v{ver}"), bot_slug, ver],
+                )?;
+            }
+
+            // 7. Delete matching episodes.
+            for eid in &ep_ids {
+                report.vectors_deleted += conn.execute(
+                    "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'episode' AND target_id = ?2",
+                    params![bot_slug, eid],
+                )?;
+                report.episodes_deleted += conn.execute(
+                    "DELETE FROM kg_episodes WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, eid],
+                )?;
+            }
+
+            // 8. Episodic turns (trigger `trg_episodic_turns_ad` cleans `episodic_fts`), strictly scoped.
+            let turn_ids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, content_redacted FROM episodic_turns WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, txt) = row?;
+                    if text_matches_forgotten_key(&txt, &norm) {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            for tid in turn_ids {
+                report.episodic_turns_deleted += conn.execute(
+                    "DELETE FROM episodic_turns WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, tid],
+                )?;
+            }
+
+            // 9. Tool recall (`cmd` + `raw_blob`), L2 cache, shadow log — strictly scoped to `bot_slug`.
+            let recall_hashes: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT hash, cmd, raw_blob FROM tool_output_recall WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (h, cmd, blob) = row?;
+                    let body = String::from_utf8_lossy(&blob);
+                    if text_matches_forgotten_key(&cmd, &norm)
+                        || text_matches_forgotten_key(&body, &norm)
+                    {
+                        matched.push(h);
+                    }
+                }
+                matched
+            };
+            for h in recall_hashes {
+                report.tool_recalls_deleted += conn.execute(
+                    "DELETE FROM tool_output_recall WHERE bot_slug = ?1 AND hash = ?2",
+                    params![bot_slug, h],
+                )?;
+            }
+
+            let cache_keys: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT cache_key, response_json FROM jev_cache WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (ck, rj) = row?;
+                    if text_matches_forgotten_key(&rj, &norm) {
+                        matched.push(ck);
+                    }
+                }
+                matched
+            };
+            for ck in cache_keys {
+                report.cache_entries_deleted += conn.execute(
+                    "DELETE FROM jev_cache WHERE bot_slug = ?1 AND cache_key = ?2",
+                    params![bot_slug, ck],
+                )?;
+            }
+
+            let shadow_ids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, baseline_choice, jev_choice FROM jev_shadow_log WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, bc, jc) = row?;
+                    if text_matches_forgotten_key(&bc, &norm)
+                        || text_matches_forgotten_key(&jc, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            for sid in shadow_ids {
+                conn.execute(
+                    "DELETE FROM jev_shadow_log WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, sid],
+                )?;
+            }
+
+            // 10. Skill registry description (trigger `trg_skill_registry_au` scrubs `skill_catalog_fts`) + transitions.
+            let skill_rows: Vec<(String, String, String, Option<String>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, description, derived_from_key_hash FROM skill_registry WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (sid, sname, sdesc, dhash) in skill_rows {
+                if dhash.as_deref() == Some(key_hash.as_str())
+                    || text_matches_forgotten_key(&sdesc, &norm)
+                    || text_matches_forgotten_key(&sname, &norm)
+                {
+                    conn.execute(
+                        "UPDATE skill_registry SET description = '[forgotten]' WHERE bot_slug = ?1 AND id = ?2",
+                        params![bot_slug, sid],
+                    )?;
+                }
+                let bad_tr: Vec<i64> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, reason FROM skill_transitions WHERE skill_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![sid], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    let mut m = Vec::new();
+                    for r in rows {
+                        let (tr_id, reason) = r?;
+                        if text_matches_forgotten_key(&reason, &norm) {
+                            m.push(tr_id);
+                        }
+                    }
+                    m
+                };
+                for tr_id in bad_tr {
+                    conn.execute(
+                        "UPDATE skill_transitions SET reason = '[forgotten]' WHERE id = ?1",
+                        params![tr_id],
+                    )?;
+                }
+            }
+
+            // 11. Code chunks (trigger `trg_code_chunks_ad` scrubs `code_chunks_fts`), strictly scoped to `bot_slug`.
+            let chunk_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, symbol_name, content_redacted FROM code_chunks WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, sym, body) = row?;
+                    if text_matches_forgotten_key(&sym, &norm)
+                        || text_matches_forgotten_key(&body, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            for cid in chunk_ids {
+                report.vectors_deleted += conn.execute(
+                    "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'code_chunk' AND target_id = ?2",
+                    params![bot_slug, cid],
+                )?;
+                conn.execute(
+                    "DELETE FROM code_chunks WHERE bot_slug = ?1 AND id = ?2",
+                    params![bot_slug, cid],
+                )?;
+            }
+
+            // 12. Record 14-day hashed tombstone AFTER deleting rows (preserves page headroom near quota).
             conn.execute(
                 "INSERT INTO kg_tombstones(bot_slug, key_hash, expires_at_ms, created_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(bot_slug, key_hash) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
                 params![bot_slug, key_hash, expires_at_ms, ts],
             )?;
-            report.tombstone_key_hash = key_hash;
-
-            let ep_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM kg_episodes
-                     WHERE bot_slug = ?1 AND (normalized_key = ?2 OR lower(excerpt) LIKE ?3)",
-                )?;
-                let rows = stmt.query_map(params![bot_slug, norm, pattern], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            let ent_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM kg_entities
-                     WHERE bot_slug = ?1 AND (
-                         normalized_name = ?2 OR lower(summary) LIKE ?3 OR lower(aliases_text) LIKE ?3
-                     )",
-                )?;
-                let rows = stmt.query_map(params![bot_slug, norm, pattern], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-
-            let mut all_ent_ids = ent_ids;
-            for eid in &ep_ids {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM kg_entities WHERE bot_slug = ?1 AND provenance_id = ?2",
-                )?;
-                let rows = stmt.query_map(params![bot_slug, eid], |r| r.get::<_, String>(0))?;
-                for row in rows {
-                    let id = row?;
-                    if !all_ent_ids.contains(&id) {
-                        all_ent_ids.push(id);
-                    }
-                }
-            }
-
-            // Delete relations referencing episodes, entities, or matching evidence text.
-            for eid in &ep_ids {
-                report.relations_deleted += conn.execute(
-                    "DELETE FROM kg_relations WHERE bot_slug = ?1 AND provenance_id = ?2",
-                    params![bot_slug, eid],
-                )?;
-            }
-            for ent_id in &all_ent_ids {
-                report.relations_deleted += conn.execute(
-                    "DELETE FROM kg_relations WHERE bot_slug = ?1 AND (src_entity_id = ?2 OR dst_entity_id = ?2)",
-                    params![bot_slug, ent_id],
-                )?;
-                report.vectors_deleted += conn.execute(
-                    "DELETE FROM kg_vectors WHERE target_kind = 'entity' AND target_id = ?1",
-                    params![ent_id],
-                )?;
-                // Trigger `trg_kg_entities_ad` removes row from `kg_fts` — ZERO direct DELETE FROM kg_fts!
-                report.entities_deleted += conn.execute(
-                    "DELETE FROM kg_entities WHERE id = ?1",
-                    params![ent_id],
-                )?;
-            }
-            report.relations_deleted += conn.execute(
-                "DELETE FROM kg_relations WHERE bot_slug = ?1 AND lower(evidence_snippet) LIKE ?2",
-                params![bot_slug, pattern],
-            )?;
-            for eid in &ep_ids {
-                report.vectors_deleted += conn.execute(
-                    "DELETE FROM kg_vectors WHERE target_kind = 'episode' AND target_id = ?1",
-                    params![eid],
-                )?;
-                report.episodes_deleted += conn.execute(
-                    "DELETE FROM kg_episodes WHERE id = ?1",
-                    params![eid],
-                )?;
-            }
-
-            // Trigger `trg_episodic_turns_ad` removes rows from `episodic_fts`.
-            report.episodic_turns_deleted += conn.execute(
-                "DELETE FROM episodic_turns WHERE bot_slug = ?1 AND lower(content_redacted) LIKE ?2",
-                params![bot_slug, pattern],
-            )?;
-
-            report.tool_recalls_deleted += conn.execute(
-                "DELETE FROM tool_output_recall WHERE lower(CAST(raw_blob AS TEXT)) LIKE ?1",
-                params![pattern],
-            )?;
-            report.cache_entries_deleted += conn.execute(
-                "DELETE FROM jev_cache WHERE lower(response_json) LIKE ?1",
-                params![pattern],
-            )?;
-            conn.execute(
-                "DELETE FROM jev_shadow_log WHERE lower(baseline_choice) LIKE ?1 OR lower(jev_choice) LIKE ?1",
-                params![pattern],
-            )?;
-            // Trigger `trg_skill_registry_au` scrubs `skill_catalog_fts` — ZERO direct DELETE on FTS5!
-            conn.execute(
-                "UPDATE skill_registry SET description = '[forgotten]'
-                 WHERE bot_slug = ?1 AND (derived_from_key_hash = ?2 OR lower(description) LIKE ?3)",
-                params![bot_slug, report.tombstone_key_hash, pattern],
-            )?;
-            // Trigger `trg_code_chunks_ad` scrubs `code_chunks_fts` — ZERO direct DELETE on FTS5!
-            let chunk_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM code_chunks WHERE lower(content_redacted) LIKE ?1",
-                )?;
-                let rows = stmt.query_map(params![pattern], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            for cid in chunk_ids {
-                report.vectors_deleted += conn.execute(
-                    "DELETE FROM kg_vectors WHERE target_kind = 'code_chunk' AND target_id = ?1",
-                    params![cid],
-                )?;
-                conn.execute("DELETE FROM code_chunks WHERE id = ?1", params![cid])?;
-            }
 
             conn.execute_batch(
                 "INSERT INTO kg_fts(kg_fts) VALUES('optimize');
@@ -697,7 +1293,255 @@ impl KgDb {
             Ok(())
         })?;
 
+        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
         report.wal_checkpoint_clean = self.try_checkpoint_truncate_or_mark_pending()?;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h7_m1_l3_provenance_monotonicity_and_multiline_secret_redaction() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, rel_pred) = db.ensure_bootstrap_ontology("sec").unwrap();
+
+        // H7: entity provenance monotonicity.
+        let ep_ud = db
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "owner",
+                "owner-fact",
+                "owner truth",
+            )
+            .unwrap();
+        let owner_entity = db
+            .upsert_entity(
+                "sec",
+                "OwnerFact",
+                &ty,
+                "owner truth",
+                &["primary".into()],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep_ud.id),
+            )
+            .unwrap();
+
+        for lower in [
+            ProvenanceTier::Untrusted,
+            ProvenanceTier::ModelInferred,
+            ProvenanceTier::ExternalTool,
+            ProvenanceTier::ChannelVerified,
+            ProvenanceTier::LocalWorkspace,
+        ] {
+            let res = db.upsert_entity(
+                "sec",
+                "OwnerFact",
+                &ty,
+                "forged lower summary",
+                &[],
+                9500,
+                lower,
+                None,
+            );
+            assert!(
+                matches!(res, Err(KgError::PolicyRejected(_))),
+                "expected PolicyRejected for tier {lower:?}, got {res:?}"
+            );
+        }
+
+        let (stored_summary, stored_tier): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT summary, provenance_tier FROM kg_entities WHERE id = ?1",
+                params![owner_entity.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_summary, "owner truth");
+        assert_eq!(stored_tier, "user_direct");
+
+        // H7: functional relation provenance monotonicity.
+        let func_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "primary_region",
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        let seoul = db
+            .upsert_entity(
+                "sec",
+                "Seoul",
+                &ty,
+                "primary region",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep_ud.id),
+            )
+            .unwrap();
+        let evil_region = db
+            .upsert_entity(
+                "sec",
+                "EvilRegion",
+                &ty,
+                "untrusted region",
+                &[],
+                5000,
+                ProvenanceTier::Untrusted,
+                None,
+            )
+            .unwrap();
+        db.upsert_relation(
+            "sec",
+            &owner_entity.id,
+            &func_pred,
+            &seoul.id,
+            Some("2026-01-01T00:00:00Z"),
+            None,
+            9500,
+            ProvenanceTier::UserDirect,
+            Some(&ep_ud.id),
+            "owner set region",
+        )
+        .unwrap();
+        let rel_res = db.upsert_relation(
+            "sec",
+            &owner_entity.id,
+            &func_pred,
+            &evil_region.id,
+            Some("2026-02-01T00:00:00Z"),
+            None,
+            5000,
+            ProvenanceTier::Untrusted,
+            None,
+            "untrusted override",
+        );
+        assert!(matches!(rel_res, Err(KgError::PolicyRejected(_))));
+
+        // M1 + L3: multiline and Korean secret redaction across episode, entity, and relation.
+        let ep_secret = db
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "password:\nDUMMY_SRCREF_99",
+                "password=DUMMY_NORMKEY_99",
+                "Authorization:\nBearer\nDUMMY_BEARER_99\n비밀번호:\nDUMMY_KOPASS_99\n암호=DUMMY_KOENC_99\nsafe line",
+            )
+            .unwrap();
+        for needle in [
+            "DUMMY_NORMKEY_99",
+            "DUMMY_SRCREF_99",
+            "DUMMY_BEARER_99",
+            "DUMMY_KOPASS_99",
+            "DUMMY_KOENC_99",
+        ] {
+            let needle_lc = needle.to_lowercase();
+            assert!(!ep_secret.normalized_key.to_lowercase().contains(&needle_lc));
+            assert!(!ep_secret.source_ref.to_lowercase().contains(&needle_lc));
+            assert!(!ep_secret.excerpt.to_lowercase().contains(&needle_lc));
+        }
+        assert!(ep_secret.excerpt.contains("safe line"));
+
+        let (db_norm, db_ref, db_excerpt): (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT normalized_key, source_ref, excerpt FROM kg_episodes WHERE id = ?1",
+                params![ep_secret.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        for needle in [
+            "DUMMY_NORMKEY_99",
+            "DUMMY_SRCREF_99",
+            "DUMMY_BEARER_99",
+            "DUMMY_KOPASS_99",
+            "DUMMY_KOENC_99",
+        ] {
+            let needle_lc = needle.to_lowercase();
+            assert!(!db_norm.to_lowercase().contains(&needle_lc));
+            assert!(!db_ref.to_lowercase().contains(&needle_lc));
+            assert!(!db_excerpt.to_lowercase().contains(&needle_lc));
+        }
+
+        let ent_secret = db
+            .upsert_entity(
+                "sec",
+                "SecretEnt",
+                &ty,
+                "password:\nDUMMY_ENTSUM_99\nkept note",
+                &["비밀번호: DUMMY_KOPASS_99".into()],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep_secret.id),
+            )
+            .unwrap();
+        assert!(!ent_secret
+            .summary
+            .to_lowercase()
+            .contains(&"DUMMY_ENTSUM_99".to_lowercase()));
+        assert!(ent_secret.summary.contains("kept note"));
+        assert!(ent_secret
+            .aliases
+            .iter()
+            .all(|a| !a.to_lowercase().contains(&"DUMMY_KOPASS_99".to_lowercase())));
+
+        let (db_ent_name, db_ent_aliases, db_ent_summary): (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT canonical_name, aliases_json, summary FROM kg_entities WHERE id = ?1",
+                params![ent_secret.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        for needle in ["DUMMY_ENTSUM_99", "DUMMY_KOPASS_99"] {
+            let needle_lc = needle.to_lowercase();
+            assert!(!db_ent_name.to_lowercase().contains(&needle_lc));
+            assert!(!db_ent_aliases.to_lowercase().contains(&needle_lc));
+            assert!(!db_ent_summary.to_lowercase().contains(&needle_lc));
+        }
+
+        let rel_secret = db
+            .upsert_relation(
+                "sec",
+                &owner_entity.id,
+                &rel_pred,
+                &ent_secret.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep_secret.id),
+                "Authorization:\nBearer\nDUMMY_RELEVID_99",
+            )
+            .unwrap();
+        assert!(!rel_secret
+            .evidence_snippet
+            .to_lowercase()
+            .contains(&"DUMMY_RELEVID_99".to_lowercase()));
+        let db_rel_ev: String = db
+            .conn
+            .query_row(
+                "SELECT evidence_snippet FROM kg_relations WHERE id = ?1",
+                params![rel_secret.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!db_rel_ev
+            .to_lowercase()
+            .contains(&"DUMMY_RELEVID_99".to_lowercase()));
     }
 }

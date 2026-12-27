@@ -53,6 +53,14 @@ impl SkillFormat {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingKgForget {
+    pub bot_slug: String,
+    pub normalized_key: String,
+    pub raw_content: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillDocument {
     pub name: String,
@@ -650,27 +658,53 @@ impl BotHome {
             .is_some_and(|ts| now - *ts < BOT_READD_GUARD_MS))
     }
 
-    /// Atomically remove all lines matching `normalized_key` from Core `MEMORY.md`
-    /// and every regular `*.md` file under `memory/`, returning total removed lines.
+    /// Atomically remove all lines (and 2..=4-line consecutive windows) matching or containing
+    /// `normalized_key` from Core `MEMORY.md` and every regular `*.md` file under `memory/`,
+    /// returning total removed lines.
     pub fn remove_memory_lines_matching(
         &self,
         slug: &str,
         normalized_key: &str,
     ) -> Result<usize, StoreError> {
         validate_bot_slug(slug)?;
-        if normalized_key.is_empty() {
+        let target = normalize_memory_fact(normalized_key);
+        if target.is_empty() {
             return Ok(0);
         }
+        let filter_lines = |lines: Vec<String>| -> Vec<String> {
+            let single: Vec<String> = lines
+                .into_iter()
+                .filter(|line| {
+                    let nl = normalize_memory_fact(line);
+                    nl != target && !nl.contains(&target)
+                })
+                .collect();
+            let mut drop_flags = vec![false; single.len()];
+            for i in 0..single.len() {
+                let max_win = 4usize.min(single.len() - i);
+                for win in 2..=max_win {
+                    let joined = single[i..i + win].join(" ");
+                    let nj = normalize_memory_fact(&joined);
+                    if nj == target || nj.contains(&target) {
+                        for flag in &mut drop_flags[i..i + win] {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            single
+                .into_iter()
+                .zip(drop_flags)
+                .filter_map(|(line, drop_it)| if drop_it { None } else { Some(line) })
+                .collect()
+        };
         let mut removed = 0usize;
 
         let core_path = self.bot_dir(slug).join("MEMORY.md");
         if core_path.exists() {
             let core_lines = self.read_memory_md_lines(slug)?;
             let before = core_lines.len();
-            let kept: Vec<String> = core_lines
-                .into_iter()
-                .filter(|line| normalize_memory_fact(line) != normalized_key)
-                .collect();
+            let kept = filter_lines(core_lines);
             let diff = before - kept.len();
             if diff > 0 {
                 self.write_memory_md_lines(slug, &kept)?;
@@ -695,10 +729,7 @@ impl BotHome {
                         .map(str::to_string)
                         .collect();
                     let before = lines.len();
-                    let kept: Vec<String> = lines
-                        .into_iter()
-                        .filter(|line| normalize_memory_fact(line) != normalized_key)
-                        .collect();
+                    let kept = filter_lines(lines);
                     let diff = before - kept.len();
                     if diff > 0 {
                         let body = if kept.is_empty() {
@@ -2155,7 +2186,7 @@ impl StateDb {
         self.try_checkpoint_truncate_or_mark_pending()
     }
 
-    fn try_checkpoint_truncate_or_mark_pending(&self) -> Result<bool, StoreError> {
+    pub fn try_checkpoint_truncate_or_mark_pending(&self) -> Result<bool, StoreError> {
         let Some(marker_path) = self.pending_wal_scrub_path() else {
             return Ok(true);
         };
@@ -3415,6 +3446,80 @@ impl StateDb {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    pub fn find_memory_entry_for_forget(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bot_slug, normalized_key, content FROM bot_memories WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn record_pending_kg_forget(
+        &self,
+        bot_slug: &str,
+        normalized_key: &str,
+        raw_content: &str,
+    ) -> Result<String, StoreError> {
+        let key_hash = sha256_hex(normalized_key.as_bytes());
+        let meta_key = format!("pending_kg_forget:{bot_slug}:{key_hash}");
+        let ts = now_iso();
+        let entry = PendingKgForget {
+            bot_slug: bot_slug.to_string(),
+            normalized_key: normalized_key.to_string(),
+            raw_content: raw_content.to_string(),
+            created_at: ts.clone(),
+        };
+        let payload = serde_json::to_string(&entry)?;
+        self.conn.execute(
+            "INSERT INTO state_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![meta_key, payload, ts],
+        )?;
+        Ok(meta_key)
+    }
+
+    pub fn list_pending_kg_forgets(
+        &self,
+        bot_slug: Option<&str>,
+    ) -> Result<Vec<(String, PendingKgForget)>, StoreError> {
+        let prefix = match bot_slug {
+            Some(slug) => {
+                let escaped = slug
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("pending_kg_forget:{escaped}:%")
+            }
+            None => "pending_kg_forget:%".to_string(),
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM state_meta WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![prefix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, val) = row?;
+            if let Ok(entry) = serde_json::from_str::<PendingKgForget>(&val) {
+                out.push((key, entry));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_pending_kg_forget(&self, meta_key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM state_meta WHERE key = ?1", params![meta_key])?;
+        Ok(())
     }
 
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {

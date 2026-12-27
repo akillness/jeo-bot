@@ -6,8 +6,8 @@
 use crate::graph::windows_overlap;
 use crate::{KgDb, KgError};
 use jeo_bot_policy::{
-    can_promote_ontology, sha256_hex, ProvenanceTier, MAX_ONTOLOGY_CLASSES, MAX_ONTOLOGY_DEPTH,
-    MAX_ONTOLOGY_PREDICATES, ONTOLOGY_SNAPSHOT_RING,
+    can_promote_ontology, ct_eq, sha256_hex, ProvenanceTier, MAX_ONTOLOGY_CLASSES,
+    MAX_ONTOLOGY_DEPTH, MAX_ONTOLOGY_PREDICATES, ONTOLOGY_SNAPSHOT_RING,
 };
 use jeo_bot_store::{now_iso, random_hex};
 use rusqlite::{params, OptionalExtension};
@@ -246,7 +246,9 @@ pub fn check_conservative_extension(
 ) -> ConservativeVerdict {
     let base_sub_set: BTreeSet<&(String, String)> = base_subclass.iter().collect();
     let ext_sub_set: BTreeSet<&(String, String)> = ext_subclass.iter().collect();
-    if !base_sub_set.is_subset(&ext_sub_set) {
+    let base_edge_set: BTreeSet<&(String, String, String)> = base_edges.iter().collect();
+    let ext_edge_set: BTreeSet<&(String, String, String)> = ext_edges.iter().collect();
+    if !base_sub_set.is_subset(&ext_sub_set) || !base_edge_set.is_subset(&ext_edge_set) {
         return ConservativeVerdict::UndecidedNotExtension;
     }
 
@@ -261,10 +263,18 @@ pub fn check_conservative_extension(
     };
 
     for (sub, sup) in ext_closure {
-        if query_types.contains(&sub)
-            && query_types.contains(&sup)
-            && !base_closure.contains(&(sub, sup))
-        {
+        if base_closure.contains(&(sub.clone(), sup.clone())) {
+            continue;
+        }
+        let target_term = sup
+            .strip_prefix("__domain__:")
+            .or_else(|| sup.strip_prefix("__range__:"));
+        let is_new_query_entailment = if let Some(dom_rng_cls) = target_term {
+            query_types.contains(&sub) || query_types.contains(dom_rng_cls)
+        } else {
+            query_types.contains(&sub) && query_types.contains(&sup)
+        };
+        if is_new_query_entailment {
             return ConservativeVerdict::NonConservative;
         }
     }
@@ -277,6 +287,10 @@ fn compute_rdfs_closure(
     max_rows: usize,
 ) -> Result<BTreeSet<(String, String)>, ()> {
     let mut closure: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut domains: Vec<(String, String)> = Vec::new();
+    let mut ranges: Vec<(String, String)> = Vec::new();
+    let mut subprops: BTreeSet<(String, String)> = BTreeSet::new();
+
     for (s, p) in subclass {
         closure.insert((s.clone(), p.clone()));
         if closure.len() > max_rows {
@@ -284,16 +298,82 @@ fn compute_rdfs_closure(
         }
     }
     for (s, pred, o) in edges {
-        if pred == "subClassOf" || pred == "rdf:type" {
-            closure.insert((s.clone(), o.clone()));
-            if closure.len() > max_rows {
-                return Err(());
+        match pred.as_str() {
+            "subClassOf" | "rdfs:subClassOf" | "rdf:type" => {
+                closure.insert((s.clone(), o.clone()));
+            }
+            "subPropertyOf" | "rdfs:subPropertyOf" => {
+                subprops.insert((s.clone(), o.clone()));
+            }
+            "domain" | "rdfs:domain" => {
+                domains.push((s.clone(), o.clone()));
+                closure.insert((s.clone(), format!("__domain__:{o}")));
+            }
+            "range" | "rdfs:range" => {
+                ranges.push((s.clone(), o.clone()));
+                closure.insert((s.clone(), format!("__range__:{o}")));
+            }
+            _ => {}
+        }
+        if closure.len() > max_rows {
+            return Err(());
+        }
+    }
+    // Apply domain/range entailments to instance edges (including subPropertyOf expansion).
+    for (s, pred, o) in edges {
+        if matches!(
+            pred.as_str(),
+            "subClassOf"
+                | "rdfs:subClassOf"
+                | "rdf:type"
+                | "subPropertyOf"
+                | "rdfs:subPropertyOf"
+                | "domain"
+                | "rdfs:domain"
+                | "range"
+                | "rdfs:range"
+        ) {
+            continue;
+        }
+        let mut active_preds: BTreeSet<String> = BTreeSet::new();
+        active_preds.insert(pred.clone());
+        loop {
+            let mut more = Vec::new();
+            for (sp, sup) in &subprops {
+                if active_preds.contains(sp) && !active_preds.contains(sup) {
+                    more.push(sup.clone());
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            for p in more {
+                active_preds.insert(p);
+            }
+        }
+        for (dp, dcls) in &domains {
+            if active_preds.contains(dp) {
+                closure.insert((s.clone(), dcls.clone()));
+                if closure.len() > max_rows {
+                    return Err(());
+                }
+            }
+        }
+        for (rp, rcls) in &ranges {
+            if active_preds.contains(rp) {
+                closure.insert((o.clone(), rcls.clone()));
+                if closure.len() > max_rows {
+                    return Err(());
+                }
             }
         }
     }
     loop {
         let mut added = Vec::new();
         for (a, b) in &closure {
+            if b.starts_with("__domain__:") || b.starts_with("__range__:") {
+                continue;
+            }
             for (c, d) in &closure {
                 if b == c && !closure.contains(&(a.clone(), d.clone())) {
                     added.push((a.clone(), d.clone()));
@@ -318,6 +398,21 @@ fn snapshot_hash(payload: &OntologySnapshotPayload) -> String {
     sha256_hex(json.as_bytes())
 }
 
+fn escape_ttl_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn render_turtle(bot_slug: &str, payload: &OntologySnapshotPayload) -> String {
     let mut out = format!(
         "@prefix jb: <urn:jeo-bot:{bot_slug}:> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\n"
@@ -332,7 +427,10 @@ fn render_turtle(bot_slug: &str, payload: &OntologySnapshotPayload) -> String {
             continue;
         }
         let safe = sanitize_ttl_local(&t.name);
-        out.push_str(&format!("jb:{safe} a owl:Class"));
+        out.push_str(&format!(
+            "jb:{safe} a owl:Class ;\n  rdfs:label \"{}\"",
+            escape_ttl_literal(&t.name)
+        ));
         if let Some(pid) = t.parent_type_id.as_deref() {
             if let Some(pname) = id_to_name.get(pid) {
                 out.push_str(&format!(
@@ -356,7 +454,10 @@ fn render_turtle(bot_slug: &str, payload: &OntologySnapshotPayload) -> String {
             continue;
         }
         let safe = sanitize_ttl_local(&p.name);
-        out.push_str(&format!("jb:{safe} a owl:ObjectProperty"));
+        out.push_str(&format!(
+            "jb:{safe} a owl:ObjectProperty ;\n  rdfs:label \"{}\"",
+            escape_ttl_literal(&p.name)
+        ));
         if let Some(dom) = p
             .domain_type_id
             .as_deref()
@@ -382,15 +483,29 @@ fn render_turtle(bot_slug: &str, payload: &OntologySnapshotPayload) -> String {
 }
 
 fn sanitize_ttl_local(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let is_clean_ascii = !raw.is_empty()
+        && raw
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if is_clean_ascii {
+        return raw.to_string();
+    }
+    let stem: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let short_hash = &sha256_hex(raw.as_bytes())[..8];
+    if stem.is_empty() {
+        format!("n_{short_hash}")
+    } else if stem.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+        format!("{stem}_{short_hash}")
+    } else {
+        format!("n_{stem}_{short_hash}")
+    }
 }
 
 impl KgDb {
@@ -603,25 +718,73 @@ impl KgDb {
         support_count: u32,
         unique_episodes: u32,
     ) -> Result<(), KgError> {
-        if !can_promote_ontology(tier, support_count, unique_episodes) {
-            return Err(KgError::PolicyRejected(format!(
-                "cannot promote ontology type with tier={} support={} unique_episodes={}",
-                tier.as_str(),
-                support_count,
-                unique_episodes
-            )));
-        }
         let ts = now_iso();
         self.with_immediate("sp_onto_promote", |conn| {
             let parents = load_type_parents(conn, bot_slug)?;
             if !parents.contains_key(type_id) {
                 return Err(KgError::NotFound(format!("candidate type '{type_id}'")));
             }
+            // M7: Verify support against actual distinct DB episodes (never trust caller-inflated counts).
+            let (db_support_i, db_unique_i): (i64, i64) = conn.query_row(
+                "SELECT COUNT(e.id), COUNT(DISTINCT e.provenance_id)
+                 FROM kg_entities e
+                 JOIN kg_episodes ep ON ep.id = e.provenance_id
+                 WHERE e.bot_slug = ?1 AND e.entity_type_id = ?2
+                   AND e.tombstoned_at IS NULL AND ep.tombstoned_at IS NULL
+                   AND ep.provenance_tier IN ('user_direct', 'local_workspace')",
+                params![bot_slug, type_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let eff_support = support_count.min(db_support_i.max(0) as u32);
+            let eff_episodes = unique_episodes.min(db_unique_i.max(0) as u32);
+            if !can_promote_ontology(tier, eff_support, eff_episodes) {
+                return Err(KgError::PolicyRejected(format!(
+                    "cannot promote ontology type with tier={} eff_support={eff_support} (db={db_support_i}) eff_unique_episodes={eff_episodes} (db={db_unique_i})",
+                    tier.as_str(),
+                )));
+            }
             let _depth = compute_hierarchy_depth_and_cycles(&parents)?;
+
+            // M7: Check drift against latest snapshot and raise DriftHalted when threshold breached.
+            let latest_snap_raw: Option<String> = conn
+                .query_row(
+                    "SELECT snapshot_json FROM ontology_snapshots WHERE bot_slug = ?1 ORDER BY version DESC LIMIT 1",
+                    params![bot_slug],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = latest_snap_raw {
+                if let Ok(prev_snap) = serde_json::from_str::<OntologySnapshotPayload>(&raw) {
+                    let mut next_snap = load_ontology_snapshot_conn(conn, bot_slug)?;
+                    for t in &mut next_snap.types {
+                        if t.id == type_id {
+                            t.status = "active".to_string();
+                        }
+                    }
+                    let total_ents: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM kg_entities WHERE bot_slug = ?1 AND tombstoned_at IS NULL",
+                        params![bot_slug],
+                        |r| r.get(0),
+                    )?;
+                    let drift = compute_drift_report(
+                        &prev_snap,
+                        &next_snap,
+                        0,
+                        total_ents.max(0) as usize,
+                    );
+                    if drift.halted {
+                        return Err(KgError::DriftHalted(format!(
+                            "drift_score={:.3} (limit {ONTOLOGY_DRIFT_HALT_THRESHOLD:.2}) promoting '{type_id}'",
+                            drift.drift_score
+                        )));
+                    }
+                }
+            }
+
             conn.execute(
                 "UPDATE ontology_types SET status = 'active', support_count = ?1, updated_at = ?2
                  WHERE id = ?3 AND bot_slug = ?4",
-                params![support_count as i64, ts, type_id, bot_slug],
+                params![eff_support as i64, ts, type_id, bot_slug],
             )?;
             Ok(())
         })
@@ -797,53 +960,7 @@ impl KgDb {
         &self,
         bot_slug: &str,
     ) -> Result<OntologySnapshotPayload, KgError> {
-        let mut types = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, name, parent_type_id, disjoint_with_json, status
-                 FROM ontology_types WHERE bot_slug = ?1 ORDER BY name",
-            )?;
-            let rows = stmt.query_map(params![bot_slug], |r| {
-                let dj_raw: String = r.get(3)?;
-                Ok(OntologyTypeSnap {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    parent_type_id: r.get(2)?,
-                    disjoint_with: serde_json::from_str(&dj_raw).unwrap_or_default(),
-                    status: r.get(4)?,
-                })
-            })?;
-            for row in rows {
-                types.push(row?);
-            }
-        }
-        let mut predicates = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, name, parent_pred_id, domain_type_id, range_type_id,
-                        is_symmetric, is_transitive, is_functional, is_acyclic, max_cardinality, status
-                 FROM ontology_predicates WHERE bot_slug = ?1 ORDER BY name",
-            )?;
-            let rows = stmt.query_map(params![bot_slug], |r| {
-                Ok(OntologyPredSnap {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    parent_pred_id: r.get(2)?,
-                    domain_type_id: r.get(3)?,
-                    range_type_id: r.get(4)?,
-                    is_symmetric: r.get::<_, i64>(5)? != 0,
-                    is_transitive: r.get::<_, i64>(6)? != 0,
-                    is_functional: r.get::<_, i64>(7)? != 0,
-                    is_acyclic: r.get::<_, i64>(8)? != 0,
-                    max_cardinality: r.get(9)?,
-                    status: r.get(10)?,
-                })
-            })?;
-            for row in rows {
-                predicates.push(row?);
-            }
-        }
-        Ok(OntologySnapshotPayload { types, predicates })
+        load_ontology_snapshot_conn(&self.conn, bot_slug)
     }
 
     pub fn record_ontology_snapshot(
@@ -855,7 +972,8 @@ impl KgDb {
     ) -> Result<OntologyVersionSummary, KgError> {
         let payload = self.current_ontology_snapshot(bot_slug)?;
         let prev_payload = if let Some(pv) = parent_version {
-            self.load_ontology_snapshot_payload(pv).ok()
+            self.load_ontology_snapshot_payload_verified(bot_slug, pv)
+                .ok()
         } else {
             None
         };
@@ -888,22 +1006,7 @@ impl KgDb {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![ver, bot_slug, snap_json, diff_json, turtle, ts],
             )?;
-            // Enforce ring-16 snapshot cap per bot.
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = ?1",
-                params![bot_slug],
-                |r| r.get(0),
-            )?;
-            if count as usize > ONTOLOGY_SNAPSHOT_RING {
-                let excess = count - (ONTOLOGY_SNAPSHOT_RING as i64);
-                conn.execute(
-                    "DELETE FROM ontology_snapshots WHERE version IN (
-                        SELECT version FROM ontology_snapshots WHERE bot_slug = ?1
-                        ORDER BY version ASC LIMIT ?2
-                     )",
-                    params![bot_slug, excess],
-                )?;
-            }
+            prune_ontology_snapshots_ring(conn, bot_slug)?;
             Ok(ver)
         })?;
 
@@ -936,6 +1039,37 @@ impl KgDb {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    pub fn load_ontology_snapshot_payload_verified(
+        &self,
+        bot_slug: &str,
+        version: i64,
+    ) -> Result<OntologySnapshotPayload, KgError> {
+        let (raw, recorded_hash): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT s.snapshot_json, v.schema_hash
+                 FROM ontology_snapshots s
+                 JOIN ontology_versions v ON v.version = s.version
+                 WHERE s.version = ?1 AND s.bot_slug = ?2 AND v.bot_slug = ?2",
+                params![version, bot_slug],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                KgError::NotFound(format!(
+                    "ontology snapshot version {version} for bot '{bot_slug}'"
+                ))
+            })?;
+        let snap: OntologySnapshotPayload = serde_json::from_str(&raw)?;
+        let computed = snapshot_hash(&snap);
+        if !ct_eq(computed.as_bytes(), recorded_hash.as_bytes()) {
+            return Err(KgError::Integrity(format!(
+                "ontology snapshot v{version} hash mismatch (expected {recorded_hash}, got {computed})"
+            )));
+        }
+        Ok(snap)
+    }
+
     pub fn list_ontology_versions(
         &self,
         bot_slug: &str,
@@ -961,13 +1095,15 @@ impl KgDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Atomically restore an earlier snapshot as a NEW monotonic ontology version (audit trail preserved).
+    /// Atomically restore an earlier snapshot belonging to `bot_slug` as a NEW monotonic
+    /// ontology version (audit trail preserved, integrity verified, ring-16 enforced,
+    /// `conservative_verdict = 'unchecked'`).
     pub fn rollback_ontology(
         &self,
         bot_slug: &str,
         target_version: i64,
     ) -> Result<OntologyVersionSummary, KgError> {
-        let snap = self.load_ontology_snapshot_payload(target_version)?;
+        let snap = self.load_ontology_snapshot_payload_verified(bot_slug, target_version)?;
         let target_hash = snapshot_hash(&snap);
         let ts = now_iso();
         let label = format!("rollback-to-v{target_version}-{}", random_hex(3)?);
@@ -984,7 +1120,7 @@ impl KgDb {
                 .optional()?;
             conn.execute(
                 "INSERT INTO ontology_versions(bot_slug, label, parent_version, schema_hash, drift_score, conservative_verdict, created_by, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 0.0, 'conservative', 'rollback', ?5)",
+                 VALUES (?1, ?2, ?3, ?4, 0.0, 'unchecked', 'rollback', ?5)",
                 params![bot_slug, label, parent_ver, target_hash, ts],
             )?;
             let new_ver = conn.last_insert_rowid();
@@ -1000,8 +1136,8 @@ impl KgDb {
             for tid in current_type_ids {
                 if !target_type_ids.contains(tid.as_str()) {
                     conn.execute(
-                        "UPDATE ontology_types SET status = 'deprecated', parent_type_id = NULL, updated_at = ?1 WHERE id = ?2",
-                        params![ts, tid],
+                        "UPDATE ontology_types SET status = 'deprecated', parent_type_id = NULL, updated_at = ?1 WHERE id = ?2 AND bot_slug = ?3",
+                        params![ts, tid, bot_slug],
                     )?;
                 }
             }
@@ -1015,7 +1151,8 @@ impl KgDb {
                        parent_type_id = excluded.parent_type_id,
                        disjoint_with_json = excluded.disjoint_with_json,
                        status = excluded.status,
-                       updated_at = excluded.updated_at",
+                       updated_at = excluded.updated_at
+                     WHERE ontology_types.bot_slug = excluded.bot_slug",
                     params![t.id, bot_slug, t.name, t.parent_type_id, dj, t.status, new_ver, ts],
                 )?;
             }
@@ -1031,8 +1168,8 @@ impl KgDb {
             for pid in current_pred_ids {
                 if !target_pred_ids.contains(pid.as_str()) {
                     conn.execute(
-                        "UPDATE ontology_predicates SET status = 'deprecated', updated_at = ?1 WHERE id = ?2",
-                        params![ts, pid],
+                        "UPDATE ontology_predicates SET status = 'deprecated', updated_at = ?1 WHERE id = ?2 AND bot_slug = ?3",
+                        params![ts, pid, bot_slug],
                     )?;
                 }
             }
@@ -1054,7 +1191,8 @@ impl KgDb {
                        is_acyclic = excluded.is_acyclic,
                        max_cardinality = excluded.max_cardinality,
                        status = excluded.status,
-                       updated_at = excluded.updated_at",
+                       updated_at = excluded.updated_at
+                     WHERE ontology_predicates.bot_slug = excluded.bot_slug",
                     params![
                         p.id,
                         bot_slug,
@@ -1086,6 +1224,7 @@ impl KgDb {
                     ts
                 ],
             )?;
+            prune_ontology_snapshots_ring(conn, bot_slug)?;
             Ok(new_ver)
         })?;
 
@@ -1096,7 +1235,7 @@ impl KgDb {
             parent_version: Some(target_version),
             schema_hash: target_hash,
             drift_score: 0.0,
-            conservative_verdict: "conservative".to_string(),
+            conservative_verdict: "unchecked".to_string(),
             created_by: "rollback".to_string(),
             created_at: ts,
         })
@@ -1108,7 +1247,82 @@ impl KgDb {
     }
 }
 
-fn load_type_parents(
+fn load_ontology_snapshot_conn(
+    conn: &rusqlite::Connection,
+    bot_slug: &str,
+) -> Result<OntologySnapshotPayload, KgError> {
+    let mut types = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, parent_type_id, disjoint_with_json, status
+             FROM ontology_types WHERE bot_slug = ?1 AND status != 'deprecated' ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![bot_slug], |r| {
+            let dj_raw: String = r.get(3)?;
+            Ok(OntologyTypeSnap {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                parent_type_id: r.get(2)?,
+                disjoint_with: serde_json::from_str(&dj_raw).unwrap_or_default(),
+                status: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            types.push(row?);
+        }
+    }
+    let mut predicates = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, parent_pred_id, domain_type_id, range_type_id,
+                    is_symmetric, is_transitive, is_functional, is_acyclic, max_cardinality, status
+             FROM ontology_predicates WHERE bot_slug = ?1 AND status != 'deprecated' ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![bot_slug], |r| {
+            Ok(OntologyPredSnap {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                parent_pred_id: r.get(2)?,
+                domain_type_id: r.get(3)?,
+                range_type_id: r.get(4)?,
+                is_symmetric: r.get::<_, i64>(5)? != 0,
+                is_transitive: r.get::<_, i64>(6)? != 0,
+                is_functional: r.get::<_, i64>(7)? != 0,
+                is_acyclic: r.get::<_, i64>(8)? != 0,
+                max_cardinality: r.get(9)?,
+                status: r.get(10)?,
+            })
+        })?;
+        for row in rows {
+            predicates.push(row?);
+        }
+    }
+    Ok(OntologySnapshotPayload { types, predicates })
+}
+
+fn prune_ontology_snapshots_ring(
+    conn: &rusqlite::Connection,
+    bot_slug: &str,
+) -> Result<(), KgError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = ?1",
+        params![bot_slug],
+        |r| r.get(0),
+    )?;
+    if count as usize > ONTOLOGY_SNAPSHOT_RING {
+        let excess = count - (ONTOLOGY_SNAPSHOT_RING as i64);
+        conn.execute(
+            "DELETE FROM ontology_snapshots WHERE version IN (
+                SELECT version FROM ontology_snapshots WHERE bot_slug = ?1
+                ORDER BY version ASC LIMIT ?2
+             )",
+            params![bot_slug, excess],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_type_parents(
     conn: &rusqlite::Connection,
     bot_slug: &str,
 ) -> Result<BTreeMap<String, Option<String>>, KgError> {
@@ -1126,7 +1340,11 @@ fn load_type_parents(
     Ok(parents)
 }
 
-fn is_subtype_of(actual: &str, expected: &str, parents: &BTreeMap<String, Option<String>>) -> bool {
+pub(crate) fn is_subtype_of(
+    actual: &str,
+    expected: &str,
+    parents: &BTreeMap<String, Option<String>>,
+) -> bool {
     let mut cur = Some(actual);
     for _ in 0..=MAX_ONTOLOGY_DEPTH {
         let Some(node) = cur else {
@@ -1342,5 +1560,301 @@ mod tests {
 
         let ttl = db.export_turtle("sec").unwrap();
         assert!(ttl.contains("owl:Class"));
+    }
+
+    #[test]
+    fn m7_m8_m16_l2_ontology_drift_rollback_cross_bot_and_turtle() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, root_a, _) = db.ensure_bootstrap_ontology("a").unwrap();
+        let (_, root_b, _) = db.ensure_bootstrap_ontology("b").unwrap();
+
+        // M7: Caller-inflated support (99/99) must be rejected when DB lacks >=3 entities / >=2 episodes.
+        let cand = db
+            .propose_candidate_type("a", "FakeType", Some(&root_a), 99)
+            .unwrap();
+        assert!(matches!(
+            db.promote_candidate_type("a", &cand, ProvenanceTier::UserDirect, 99, 99),
+            Err(KgError::PolicyRejected(_))
+        ));
+
+        // Seed 3 entities across 2 distinct UserDirect episodes -> promotion exceeds 25% drift -> DriftHalted!
+        let ep1 = db
+            .ingest_episode("a", "turn", ProvenanceTier::UserDirect, "s1", "k1", "e1")
+            .unwrap();
+        let ep2 = db
+            .ingest_episode("a", "turn", ProvenanceTier::UserDirect, "s2", "k2", "e2")
+            .unwrap();
+        for i in 0..3 {
+            let ep_id = if i == 0 { &ep1.id } else { &ep2.id };
+            db.upsert_entity(
+                "a",
+                &format!("Seed{i}"),
+                &cand,
+                "seed",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(ep_id),
+            )
+            .unwrap();
+        }
+        let _base_snap = db
+            .record_ontology_snapshot("a", "base-only-entity", None, "owner")
+            .unwrap();
+        assert!(matches!(
+            db.promote_candidate_type("a", &cand, ProvenanceTier::UserDirect, 99, 99),
+            Err(KgError::DriftHalted(_))
+        ));
+
+        // M7: Conservative check detects removed base edge and added domain axiom.
+        let qt: BTreeSet<String> = ["owns", "Person", "Asset"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let base_e = vec![("p1".to_string(), "owns".to_string(), "a1".to_string())];
+        assert_eq!(
+            check_conservative_extension(&base_e, &[], &[], &[], &qt),
+            ConservativeVerdict::UndecidedNotExtension
+        );
+        let ext_e = vec![
+            ("p1".to_string(), "owns".to_string(), "a1".to_string()),
+            (
+                "owns".to_string(),
+                "domain".to_string(),
+                "Person".to_string(),
+            ),
+        ];
+        assert_eq!(
+            check_conservative_extension(&base_e, &ext_e, &[], &[], &qt),
+            ConservativeVerdict::NonConservative
+        );
+
+        // M7: Enforce domain/range and is_acyclic on upsert_relation.
+        let t_person = db
+            .add_ontology_type("a", "Person", Some(&root_a), &[])
+            .unwrap();
+        let t_svc = db
+            .add_ontology_type("a", "Service", Some(&root_a), &[])
+            .unwrap();
+        let p_owns = db
+            .add_ontology_predicate(
+                "a",
+                "owns",
+                Some(&t_person),
+                Some(&t_svc),
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let p_dep = db
+            .add_ontology_predicate(
+                "a",
+                "depends_on",
+                None,
+                None,
+                false,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let ent_p = db
+            .upsert_entity(
+                "a",
+                "Alice",
+                &t_person,
+                "person",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+            )
+            .unwrap();
+        let ent_s = db
+            .upsert_entity(
+                "a",
+                "Gateway",
+                &t_svc,
+                "svc",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+            )
+            .unwrap();
+        assert!(matches!(
+            db.upsert_relation(
+                "a",
+                &ent_s.id,
+                &p_owns,
+                &ent_p.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+                "bad domain"
+            ),
+            Err(KgError::PolicyRejected(_))
+        ));
+        assert!(db
+            .upsert_relation(
+                "a",
+                &ent_p.id,
+                &p_owns,
+                &ent_s.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+                "ok"
+            )
+            .is_ok());
+        assert!(matches!(
+            db.upsert_relation(
+                "a",
+                &ent_s.id,
+                &p_dep,
+                &ent_s.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+                "self loop"
+            ),
+            Err(KgError::CycleDetected(_))
+        ));
+        db.upsert_relation(
+            "a",
+            &ent_p.id,
+            &p_dep,
+            &ent_s.id,
+            None,
+            None,
+            9000,
+            ProvenanceTier::UserDirect,
+            Some(&ep1.id),
+            "a->b",
+        )
+        .unwrap();
+        assert!(matches!(
+            db.upsert_relation(
+                "a",
+                &ent_s.id,
+                &p_dep,
+                &ent_p.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+                "b->a cycle"
+            ),
+            Err(KgError::CycleDetected(_))
+        ));
+
+        // M16: Cross-bot relation rejected.
+        let ep_b = db
+            .ingest_episode("b", "turn", ProvenanceTier::UserDirect, "sb", "kb", "eb")
+            .unwrap();
+        let ent_b = db
+            .upsert_entity(
+                "b",
+                "BotBNode",
+                &root_b,
+                "b node",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep_b.id),
+            )
+            .unwrap();
+        assert!(matches!(
+            db.upsert_relation(
+                "a",
+                &ent_p.id,
+                &p_dep,
+                &ent_b.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep1.id),
+                "cross bot"
+            ),
+            Err(KgError::PolicyRejected(_))
+        ));
+
+        // M8: Rollback rejects another bot's version, rejects tampered snapshot, matches live hash, caps at 16, records unchecked.
+        let snap_b = db
+            .record_ontology_snapshot("b", "b-v1", None, "owner")
+            .unwrap();
+        assert!(matches!(
+            db.rollback_ontology("a", snap_b.version),
+            Err(KgError::NotFound(_))
+        ));
+        let snap_a = db
+            .record_ontology_snapshot("a", "a-v1", None, "owner")
+            .unwrap();
+        let _extra = db
+            .add_ontology_type("a", "ExtraLater", Some(&root_a), &[])
+            .unwrap();
+        let rolled = db.rollback_ontology("a", snap_a.version).unwrap();
+        assert_eq!(rolled.conservative_verdict, "unchecked");
+        let live_after = db.current_ontology_snapshot("a").unwrap();
+        assert_eq!(snapshot_hash(&live_after), rolled.schema_hash);
+        // 40 rollbacks must stay capped at ring-16 (rolling off oldest snap_a as newer versions arrive).
+        let mut latest_ver = snap_a.version;
+        for _ in 0..40 {
+            latest_ver = db.rollback_ontology("a", latest_ver).unwrap().version;
+        }
+        let snap_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(snap_cnt <= ONTOLOGY_SNAPSHOT_RING as i64);
+        // Tamper a surviving snapshot JSON -> rollback must fail Integrity.
+        db.conn
+            .execute(
+                "UPDATE ontology_snapshots SET snapshot_json = '{\"types\":[],\"predicates\":[]}' WHERE version = ?1",
+                params![latest_ver],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.rollback_ontology("a", latest_ver),
+            Err(KgError::Integrity(_))
+        ));
+
+        // L2: Korean names & leading `-` export distinct valid Turtle IRIs with rdfs:label.
+        let _ = db
+            .add_ontology_type("b", "사람", Some(&root_b), &[])
+            .unwrap();
+        let _ = db
+            .add_ontology_type("b", "장소", Some(&root_b), &[])
+            .unwrap();
+        let _ = db
+            .add_ontology_type("b", "-weird", Some(&root_b), &[])
+            .unwrap();
+        let ttl = db.export_turtle("b").unwrap();
+        let k1 = sanitize_ttl_local("사람");
+        let k2 = sanitize_ttl_local("장소");
+        let kw = sanitize_ttl_local("-weird");
+        assert_ne!(k1, k2);
+        assert!(!kw.starts_with('-'));
+        assert!(ttl.contains("rdfs:label \"사람\""));
+        assert!(ttl.contains("rdfs:label \"장소\""));
+        assert!(ttl.contains(&format!("jb:{k1}")));
+        assert!(ttl.contains(&format!("jb:{k2}")));
+        assert!(ttl.contains(&format!("jb:{kw}")));
     }
 }

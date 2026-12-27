@@ -2,7 +2,9 @@
 //! telemetry separation, 14-day fixed-point half-life decay, HITL approve/retire gating,
 //! and atomic declarative-only `.quarantine/<batch-id>/` with `0600` write-ahead manifest.
 
+use crate::graph::text_matches_forgotten_key;
 use crate::{KgDb, KgError};
+use chrono::{DateTime, Utc};
 use jeo_bot_policy::{
     can_activate_from_confirm, can_mark_stale, can_permanently_retire, ct_eq,
     decay_score_14d_milli, has_binary_magic_bytes, is_declarative_skill_path,
@@ -14,7 +16,69 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub fn validate_skill_name(name: &str) -> Result<(), KgError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || !bytes[0].is_ascii_alphanumeric() {
+        return Err(KgError::InvalidArg(format!("invalid skill name '{name}'")));
+    }
+    if name.contains("..")
+        || name.contains(['/', '\\', '\0'])
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+    {
+        return Err(KgError::InvalidArg(format!(
+            "invalid characters or traversal in skill name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_batch_id(batch_id: &str) -> Result<(), KgError> {
+    let bytes = batch_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || !bytes[0].is_ascii_alphanumeric() {
+        return Err(KgError::InvalidArg(format!(
+            "invalid quarantine batch id '{batch_id}'"
+        )));
+    }
+    if batch_id.contains("..")
+        || batch_id.contains(['/', '\\', '\0'])
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+    {
+        return Err(KgError::InvalidArg(format!(
+            "invalid characters or traversal in batch id '{batch_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_direct_child_real_dir(root: &Path, name: &str) -> Result<PathBuf, KgError> {
+    let canon_root = fs::canonicalize(root)?;
+    let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(KgError::PolicyRejected(
+            "skills root must be a real directory (symlinks forbidden)".into(),
+        ));
+    }
+    let child = canon_root.join(name);
+    let meta = fs::symlink_metadata(&child)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(KgError::PolicyRejected(format!(
+            "skill path '{name}' must be a real directory (symlinks forbidden)"
+        )));
+    }
+    let canon_child = fs::canonicalize(&child)?;
+    if canon_child.parent() != Some(canon_root.as_path()) {
+        return Err(KgError::PolicyRejected(format!(
+            "path traversal blocked: '{name}' escapes root"
+        )));
+    }
+    Ok(canon_child)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRegistryRecord {
@@ -45,6 +109,8 @@ pub struct QuarantineManifest {
     pub skill_name: String,
     pub content_sha256: String,
     pub file_count: usize,
+    #[serde(default)]
+    pub pre_quarantine_state: Option<String>,
     pub created_at: String,
 }
 
@@ -221,9 +287,7 @@ impl KgDb {
         derived_from_key_hash: Option<&str>,
     ) -> Result<SkillRegistryRecord, KgError> {
         let clean_name = name.trim();
-        if clean_name.is_empty() {
-            return Err(KgError::InvalidArg("skill name cannot be empty".into()));
-        }
+        validate_skill_name(clean_name)?;
         let clean_desc = redact_secrets_and_pii(description).text;
         let ts = now_iso();
         let id = format!("skl-{}", random_hex(5)?);
@@ -233,6 +297,24 @@ impl KgDb {
         let eff_protected = is_protected || origin == SkillOrigin::HumanAuthored;
 
         self.with_immediate("sp_skill_reg", |conn| {
+            // H8: AutoLearned re-registration must NEVER overwrite or strip protection from
+            // HumanAuthored / ExternalReadonly / protected skills.
+            let existing: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT id, origin, is_protected FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                    params![bot_slug, clean_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((_, ex_origin, ex_prot)) = &existing {
+                let ex_protected = *ex_prot != 0
+                    || matches!(ex_origin.as_str(), "human_authored" | "external_readonly");
+                if ex_protected && origin == SkillOrigin::AutoLearned {
+                    return Err(KgError::PolicyRejected(format!(
+                        "auto_learned skill cannot overwrite protected/{ex_origin} skill '{clean_name}'"
+                    )));
+                }
+            }
             conn.execute(
                 "INSERT INTO skill_registry(
                     id, bot_slug, name, description, state, confirm_intent, origin,
@@ -243,7 +325,7 @@ impl KgDb {
                    description = excluded.description,
                    state = excluded.state,
                    confirm_intent = excluded.confirm_intent,
-                   is_protected = excluded.is_protected,
+                   is_protected = CASE WHEN skill_registry.is_protected = 1 THEN 1 ELSE excluded.is_protected END,
                    has_live_refs = excluded.has_live_refs,
                    content_sha256 = excluded.content_sha256,
                    derived_from_key_hash = COALESCE(excluded.derived_from_key_hash, skill_registry.derived_from_key_hash),
@@ -270,8 +352,8 @@ impl KgDb {
                 |r| r.get(0),
             )?;
             conn.execute(
-                "INSERT OR IGNORE INTO skill_usage_rollup(skill_id, decayed_score_milli, updated_at)
-                 VALUES (?1, 1000, ?2)",
+                "INSERT OR IGNORE INTO skill_usage_rollup(skill_id, decayed_score_milli, base_score_milli, updated_at)
+                 VALUES (?1, 1000, 1000, ?2)",
                 params![actual_id, ts],
             )?;
             Ok(actual_id)
@@ -371,13 +453,14 @@ impl KgDb {
                 ],
             )?;
             conn.execute(
-                "INSERT INTO skill_usage_rollup(skill_id, total_succeeded, quality_failed, infra_failed, decayed_score_milli, last_used_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1000, ?5, ?5)
+                "INSERT INTO skill_usage_rollup(skill_id, total_succeeded, quality_failed, infra_failed, decayed_score_milli, base_score_milli, last_used_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1000, 1000, ?5, ?5)
                  ON CONFLICT(skill_id) DO UPDATE SET
                    total_succeeded = total_succeeded + excluded.total_succeeded,
                    quality_failed = quality_failed + excluded.quality_failed,
                    infra_failed = infra_failed + excluded.infra_failed,
                    decayed_score_milli = CASE WHEN excluded.total_succeeded > 0 THEN 1000 ELSE decayed_score_milli END,
+                   base_score_milli = CASE WHEN excluded.total_succeeded > 0 THEN 1000 ELSE base_score_milli END,
                    last_used_at = CASE WHEN excluded.total_succeeded > 0 THEN excluded.last_used_at ELSE last_used_at END,
                    updated_at = excluded.updated_at",
                 params![
@@ -392,8 +475,8 @@ impl KgDb {
         })
     }
 
-    /// Evaluate staleness using 14-day fixed-point half-life decay and `can_mark_stale`.
-    /// Protected/human/live-ref skills and infra-only failures are never marked stale.
+    /// Evaluate staleness using idempotent 14-day fixed-point half-life decay from
+    /// `base_score_milli` (never compounding across repeated calls).
     pub fn evaluate_skill_staleness(
         &self,
         bot_slug: &str,
@@ -402,23 +485,25 @@ impl KgDb {
     ) -> Result<SkillState, KgError> {
         let ts = now_iso();
         self.with_immediate("sp_skill_stale", |conn| {
-            let rec: SkillRegistryRecord = conn
+            let (rec, base_score_milli): (SkillRegistryRecord, u32) = conn
                 .query_row(
                     "SELECT s.id, s.bot_slug, s.name, s.description, s.state, s.confirm_intent,
                             s.origin, s.protection_class, s.is_protected, s.has_live_refs, s.revision,
                             s.content_sha256, s.quarantine_batch_id, s.quarantined_at,
                             COALESCE(u.total_succeeded, 0), COALESCE(u.quality_failed, 0),
-                            COALESCE(u.infra_failed, 0), COALESCE(u.decayed_score_milli, 1000)
+                            COALESCE(u.infra_failed, 0), COALESCE(u.decayed_score_milli, 1000),
+                            COALESCE(u.base_score_milli, 1000)
                      FROM skill_registry s
                      LEFT JOIN skill_usage_rollup u ON u.skill_id = s.id
                      WHERE s.bot_slug = ?1 AND s.name = ?2",
                     params![bot_slug, skill_name],
-                    map_skill_row,
+                    |r| Ok((map_skill_row(r)?, r.get::<_, i64>(18)?.max(0) as u32)),
                 )
                 .optional()?
                 .ok_or_else(|| KgError::NotFound(format!("skill '{skill_name}'")))?;
 
-            let decayed = decay_score_14d_milli(rec.decayed_score_milli, idle_days);
+            // M14: Decay idempotently from `base_score_milli`, never compounding previous decayed value.
+            let decayed = decay_score_14d_milli(base_score_milli, idle_days);
             let quality_samples = rec.total_succeeded.saturating_add(rec.quality_failed);
             let quality_fail_bps = if quality_samples == 0 {
                 0
@@ -426,7 +511,9 @@ impl KgDb {
                 ((u64::from(rec.quality_failed) * 10_000) / u64::from(quality_samples)) as u32
             };
             conn.execute(
-                "UPDATE skill_usage_rollup SET decayed_score_milli = ?1, updated_at = ?2 WHERE skill_id = ?3",
+                "UPDATE skill_usage_rollup
+                 SET decayed_score_milli = ?1, last_evaluated_at = ?2, updated_at = ?2
+                 WHERE skill_id = ?3",
                 params![decayed as i64, ts, rec.id],
             )?;
             let current = parse_skill_state(&rec.state)?;
@@ -464,6 +551,7 @@ impl KgDb {
         owner_confirmed: bool,
         declarative_only: bool,
         lint_findings: u32,
+        observed_content_sha256: Option<&str>,
     ) -> Result<SkillRegistryRecord, KgError> {
         let ts = now_iso();
         let id = self.with_immediate("sp_skill_approve", |conn| {
@@ -481,6 +569,16 @@ impl KgDb {
                     "skill promotion requires NeedsConfirm+PromoteToActive, --confirm-owner, declarative-only, and 0 lint findings".into(),
                 ));
             }
+            if let Some(obs_hash) = observed_content_sha256 {
+                if rec.content_sha256.is_empty()
+                    || !ct_eq(obs_hash.as_bytes(), rec.content_sha256.as_bytes())
+                {
+                    return Err(KgError::Integrity(format!(
+                        "skill '{skill_name}' content changed since evaluation (expected {}, got {obs_hash})",
+                        rec.content_sha256
+                    )));
+                }
+            }
             transition_skill_inner(
                 conn,
                 &rec.id,
@@ -497,18 +595,56 @@ impl KgDb {
         self.get_skill_by_id(&id)
     }
 
+    /// H8: Fail-closed promotion from disk: verifies skill directory exists inside `skills_root`,
+    /// passes declarative-only lint, and matches the evaluated `content_sha256` in `skill_registry`.
+    pub fn approve_skill_promote_from_dir(
+        &self,
+        bot_slug: &str,
+        skills_root: &Path,
+        skill_name: &str,
+        owner_confirmed: bool,
+    ) -> Result<SkillRegistryRecord, KgError> {
+        validate_skill_name(skill_name)?;
+        if !owner_confirmed {
+            return Err(KgError::PolicyRejected(
+                "skill promotion requires explicit --confirm-owner confirmation".into(),
+            ));
+        }
+        let skill_dir = ensure_direct_child_real_dir(skills_root, skill_name).map_err(|e| {
+            KgError::PolicyRejected(format!(
+                "cannot approve missing or unsafe skill directory '{skill_name}': {e}"
+            ))
+        })?;
+        let (actual_hash, _) =
+            verify_and_hash_declarative_skill_tree(&skill_dir, SkillOrigin::AutoLearned)?;
+        self.approve_skill_promote(
+            bot_slug,
+            skill_name,
+            owner_confirmed,
+            true,
+            0,
+            Some(&actual_hash),
+        )
+    }
+
+    /// H8: Permanently retire a skill only after >= 14 days elapsed since authoritative DB `quarantined_at`.
     pub fn retire_skill(
         &self,
         bot_slug: &str,
         skill_name: &str,
         owner_confirmed: bool,
-        quarantine_days: u32,
     ) -> Result<SkillRegistryRecord, KgError> {
         let ts = now_iso();
         let id = self.with_immediate("sp_skill_retire", |conn| {
             let rec: SkillRegistryRecord = load_skill_by_name(conn, bot_slug, skill_name)?;
             let state = parse_skill_state(&rec.state)?;
             let intent = parse_confirm_intent(&rec.confirm_intent)?;
+            let quarantine_days = rec
+                .quarantined_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0) as u32)
+                .unwrap_or(0);
             if !can_permanently_retire(
                 state,
                 intent,
@@ -517,9 +653,9 @@ impl KgDb {
                 rec.has_live_refs,
                 quarantine_days,
             ) {
-                return Err(KgError::PolicyRejected(
-                    "permanent retirement requires NeedsConfirm+PermanentRetire, --confirm-owner, unprotected, no live refs, and >= 14d quarantine".into(),
-                ));
+                return Err(KgError::PolicyRejected(format!(
+                    "permanent retirement requires NeedsConfirm+PermanentRetire, --confirm-owner, unprotected, no live refs, and >= 14d quarantine (db_quarantine_days={quarantine_days})"
+                )));
             }
             transition_skill_inner(
                 conn,
@@ -538,7 +674,8 @@ impl KgDb {
     }
 
     /// Atomically move a skill directory into `<skills_root>/.quarantine/<batch-id>/<skill>`
-    /// with a `0600` write-ahead `manifest.json` and whole-tree `content_sha256`.
+    /// with a `0600` write-ahead `manifest.json`, strict traversal checks, and DB `content_sha256`
+    /// + `pre_quarantine_state` recording.
     pub fn quarantine_skill(
         &self,
         bot_slug: &str,
@@ -546,10 +683,30 @@ impl KgDb {
         skill_name: &str,
         reason: &str,
     ) -> Result<QuarantineManifest, KgError> {
-        let src = skills_root.join(skill_name);
+        validate_skill_name(skill_name)?;
+        let src = ensure_direct_child_real_dir(skills_root, skill_name)?;
         let (content_sha256, file_count) =
             verify_and_hash_declarative_skill_tree(&src, SkillOrigin::HumanAuthored)
                 .or_else(|_| hash_raw_dir_for_quarantine(&src))?;
+
+        let pre_state_pair: Option<(SkillState, ConfirmIntent)> = self
+            .conn
+            .query_row(
+                "SELECT state, confirm_intent FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                params![bot_slug, skill_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .and_then(|(s, i)| {
+                Some((parse_skill_state(&s).ok()?, parse_confirm_intent(&i).ok()?))
+            });
+        let pre_state_str = pre_state_pair
+            .map(|(s, _)| skill_state_str(s))
+            .unwrap_or("drafted");
+        let pre_intent_str = pre_state_pair
+            .map(|(_, i)| confirm_intent_str(i))
+            .unwrap_or("no_confirm");
+
         let batch_id = format!("q-{}", random_hex(5)?);
         let q_root = skills_root.join(".quarantine").join(&batch_id);
         ensure_private_dir(&q_root)?;
@@ -559,6 +716,7 @@ impl KgDb {
             skill_name: skill_name.to_string(),
             content_sha256: content_sha256.clone(),
             file_count,
+            pre_quarantine_state: Some(pre_state_str.to_string()),
             created_at: now_iso(),
         };
         // Write-ahead 0600 manifest BEFORE moving the directory.
@@ -570,19 +728,26 @@ impl KgDb {
         fs::rename(&src, &dst)?;
 
         let ts = now_iso();
-        let _ = self.with_immediate("sp_skill_quarantine", |conn| {
-            if let Ok(rec) = load_skill_by_name(conn, bot_slug, skill_name) {
-                if rec.is_protected {
-                    // Record security event but note manifest is reversible.
-                }
-                let from_s = parse_skill_state(&rec.state)?;
+        let db_res = self.with_immediate("sp_skill_quarantine", |conn| {
+            let existing_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                    params![bot_slug, skill_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(rec_id) = existing_id {
+                let from_s = pre_state_pair.map(|(s, _)| s).unwrap_or(SkillState::Drafted);
                 conn.execute(
-                    "UPDATE skill_registry SET quarantine_batch_id = ?1, quarantined_at = ?2, content_sha256 = ?3 WHERE id = ?4",
-                    params![batch_id, ts, content_sha256, rec.id],
+                    "UPDATE skill_registry
+                     SET quarantine_batch_id = ?1, quarantined_at = ?2, content_sha256 = ?3,
+                         pre_quarantine_state = ?4, pre_quarantine_confirm_intent = ?5
+                     WHERE id = ?6",
+                    params![batch_id, ts, content_sha256, pre_state_str, pre_intent_str, rec_id],
                 )?;
                 transition_skill_inner(
                     conn,
-                    &rec.id,
+                    &rec_id,
                     from_s,
                     SkillState::Quarantined,
                     ConfirmIntent::NoConfirm,
@@ -591,21 +756,47 @@ impl KgDb {
                     "engine",
                     &ts,
                 )?;
+            } else {
+                let new_id = format!("skl-{}", random_hex(5)?);
+                conn.execute(
+                    "INSERT INTO skill_registry(
+                        id, bot_slug, name, description, state, confirm_intent, origin,
+                        protection_class, is_protected, has_live_refs, revision, content_sha256,
+                        quarantine_batch_id, quarantined_at, pre_quarantine_state,
+                        pre_quarantine_confirm_intent, state_changed_at, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, '', 'quarantined', 'no_confirm', 'auto_learned',
+                               'none', 0, 0, 1, ?4, ?5, ?6, 'drafted', 'no_confirm', ?6, ?6, ?6)",
+                    params![new_id, bot_slug, skill_name, content_sha256, batch_id, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO skill_transitions(skill_id, from_state, to_state, reason, owner_confirmed, actor, created_at)
+                     VALUES (?1, 'drafted', 'quarantined', ?2, 0, 'engine', ?3)",
+                    params![new_id, reason, ts],
+                )?;
             }
             Ok(())
         });
+        if let Err(err) = db_res {
+            let _ = fs::rename(&dst, &src);
+            let _ = fs::remove_dir_all(&q_root);
+            return Err(err);
+        }
         Ok(manifest)
     }
 
-    /// Restore a quarantined skill after verifying declarative-only enforcement and exact
-    /// whole-tree `content_sha256` match against the `0600` manifest.
+    /// Restore a quarantined skill after verifying traversal safety, declarative-only enforcement,
+    /// and exact `content_sha256` match against BOTH the manifest AND the authoritative DB record.
+    /// Restores the skill's `pre_quarantine_state` (NEVER auto-promoting to `Active`).
     pub fn restore_quarantined_skill(
         &self,
         bot_slug: &str,
         skills_root: &Path,
         batch_id: &str,
     ) -> Result<QuarantineManifest, KgError> {
-        let q_root = skills_root.join(".quarantine").join(batch_id);
+        validate_batch_id(batch_id)?;
+        let canon_skills_root = fs::canonicalize(skills_root)?;
+        let q_parent = canon_skills_root.join(".quarantine");
+        let q_root = ensure_direct_child_real_dir(&q_parent, batch_id)?;
         let manifest_path = q_root.join("manifest.json");
         let meta = fs::symlink_metadata(&manifest_path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -614,17 +805,66 @@ impl KgDb {
             ));
         }
         let manifest: QuarantineManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-        let src = q_root.join(&manifest.skill_name);
-        let (actual_hash, _) =
-            verify_and_hash_declarative_skill_tree(&src, SkillOrigin::AutoLearned)?;
-        if !ct_eq(actual_hash.as_bytes(), manifest.content_sha256.as_bytes()) {
+        validate_skill_name(&manifest.skill_name)?;
+        if manifest.batch_id != batch_id || manifest.bot_slug != bot_slug {
+            return Err(KgError::Integrity(
+                "quarantine manifest batch_id or bot_slug mismatch".into(),
+            ));
+        }
+
+        // H6: Pin manifest & tree hash against authoritative DB skill_registry record.
+        let (db_id, db_state, db_batch, db_hash, db_pre_state, db_pre_intent): (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT id, state, quarantine_batch_id, content_sha256, pre_quarantine_state, pre_quarantine_confirm_intent
+                 FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                params![bot_slug, manifest.skill_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                KgError::Integrity(format!(
+                    "no authoritative DB record for quarantined skill '{}'",
+                    manifest.skill_name
+                ))
+            })?;
+        if db_state != "quarantined" || db_batch.as_deref() != Some(batch_id) || db_hash.is_empty()
+        {
             return Err(KgError::Integrity(format!(
-                "quarantine content_sha256 mismatch for '{}' (expected {}, got {})",
-                manifest.skill_name, manifest.content_sha256, actual_hash
+                "DB quarantine state/batch mismatch for '{}'",
+                manifest.skill_name
             )));
         }
-        let dst = skills_root.join(&manifest.skill_name);
-        if dst.exists() {
+        if !ct_eq(manifest.content_sha256.as_bytes(), db_hash.as_bytes()) {
+            return Err(KgError::Integrity(format!(
+                "quarantine manifest sha256 does not match DB record for '{}' (db {db_hash}, manifest {})",
+                manifest.skill_name, manifest.content_sha256
+            )));
+        }
+
+        let src = ensure_direct_child_real_dir(&q_root, &manifest.skill_name)?;
+        let (actual_hash, _) =
+            verify_and_hash_declarative_skill_tree(&src, SkillOrigin::AutoLearned)?;
+        if !ct_eq(actual_hash.as_bytes(), db_hash.as_bytes()) {
+            return Err(KgError::Integrity(format!(
+                "quarantine content_sha256 mismatch for '{}' (expected {db_hash}, got {actual_hash})",
+                manifest.skill_name
+            )));
+        }
+        let dst = canon_skills_root.join(&manifest.skill_name);
+        if dst.parent() != Some(canon_skills_root.as_path()) {
+            return Err(KgError::PolicyRejected(
+                "restore destination escaped skills root".into(),
+            ));
+        }
+        if fs::symlink_metadata(&dst).is_ok() {
             return Err(KgError::InvalidArg(format!(
                 "destination skill '{}' already exists",
                 dst.display()
@@ -633,29 +873,102 @@ impl KgDb {
         fs::rename(&src, &dst)?;
         let _ = fs::remove_dir_all(&q_root);
 
+        // H8: Restore pre-quarantine state (NEVER auto-elevate Drafted/Linted/NeedsConfirm -> Active).
+        let restored_state = db_pre_state
+            .as_deref()
+            .and_then(|s| parse_skill_state(s).ok())
+            .filter(|s| *s != SkillState::Quarantined && *s != SkillState::Retired)
+            .unwrap_or(SkillState::Drafted);
+        let restored_intent = db_pre_intent
+            .as_deref()
+            .and_then(|s| parse_confirm_intent(s).ok())
+            .unwrap_or(ConfirmIntent::NoConfirm);
         let ts = now_iso();
-        let _ = self.with_immediate("sp_skill_restore", |conn| {
-            if let Ok(rec) = load_skill_by_name(conn, bot_slug, &manifest.skill_name) {
-                let from_s = parse_skill_state(&rec.state)?;
-                conn.execute(
-                    "UPDATE skill_registry SET quarantine_batch_id = NULL, quarantined_at = NULL WHERE id = ?1",
-                    params![rec.id],
-                )?;
-                transition_skill_inner(
-                    conn,
-                    &rec.id,
-                    from_s,
-                    SkillState::Active,
-                    ConfirmIntent::NoConfirm,
-                    "restored_hash_verified",
-                    true,
-                    "owner",
-                    &ts,
-                )?;
-            }
+        self.with_immediate("sp_skill_restore", |conn| {
+            conn.execute(
+                "UPDATE skill_registry
+                 SET quarantine_batch_id = NULL, quarantined_at = NULL,
+                     pre_quarantine_state = NULL, pre_quarantine_confirm_intent = NULL
+                 WHERE id = ?1",
+                params![db_id],
+            )?;
+            transition_skill_inner(
+                conn,
+                &db_id,
+                SkillState::Quarantined,
+                restored_state,
+                restored_intent,
+                "restored_hash_verified",
+                false,
+                "restore",
+                &ts,
+            )?;
             Ok(())
-        });
+        })?;
         Ok(manifest)
+    }
+
+    /// H2: Scrub matching plaintext (lines, substrings, newline variants) inside `<skills_root>/.quarantine/*`
+    /// and re-pin manifest + DB `content_sha256` if modified.
+    pub fn scrub_quarantine_files_for_key(
+        &self,
+        bot_slug: &str,
+        skills_root: &Path,
+        norm_key: &str,
+    ) -> Result<usize, KgError> {
+        let norm = jeo_bot_store::normalize_memory_fact(norm_key);
+        if norm.is_empty() {
+            return Ok(0);
+        }
+        let q_dir = skills_root.join(".quarantine");
+        if !q_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut scrubbed_files = 0usize;
+        for entry in fs::read_dir(&q_dir)? {
+            let entry = entry?;
+            let batch_path = entry.path();
+            let Ok(bmeta) = fs::symlink_metadata(&batch_path) else {
+                continue;
+            };
+            if bmeta.file_type().is_symlink() || !bmeta.is_dir() {
+                continue;
+            }
+            let mut batch_modified = false;
+            scrub_dir_files(&batch_path, &norm, &mut scrubbed_files, &mut batch_modified)?;
+            if batch_modified {
+                let manifest_path = batch_path.join("manifest.json");
+                if fs::symlink_metadata(&manifest_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
+                    if let Ok(raw) = fs::read(&manifest_path) {
+                        if let Ok(mut man) = serde_json::from_slice::<QuarantineManifest>(&raw) {
+                            let skill_dir = batch_path.join(&man.skill_name);
+                            if skill_dir.is_dir() {
+                                if let Ok((new_hash, fcount)) =
+                                    hash_raw_dir_for_quarantine(&skill_dir)
+                                {
+                                    man.content_sha256 = new_hash.clone();
+                                    man.file_count = fcount;
+                                    let _ = self.conn.execute(
+                                        "UPDATE skill_registry SET content_sha256 = ?1
+                                         WHERE bot_slug = ?2 AND name = ?3 AND quarantine_batch_id = ?4",
+                                        params![new_hash, bot_slug, man.skill_name, man.batch_id],
+                                    );
+                                }
+                            }
+                            if text_matches_forgotten_key(&man.skill_name, &norm) {
+                                man.skill_name = "forgotten-skill".to_string();
+                            }
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&man) {
+                                let _ = write_private_file(&manifest_path, &bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(scrubbed_files)
     }
 
     pub fn quarantine_derived_drafts_for_key(
@@ -716,6 +1029,63 @@ impl KgDb {
         }
         Ok(count)
     }
+}
+
+fn scrub_dir_files(
+    dir: &Path,
+    norm_key: &str,
+    scrubbed_files: &mut usize,
+    modified: &mut bool,
+) -> Result<(), KgError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            scrub_dir_files(&path, norm_key, scrubbed_files, modified)?;
+        } else if meta.is_file() {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if !text_matches_forgotten_key(&text, norm_key) {
+                continue;
+            }
+            let mut lines: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    if text_matches_forgotten_key(line, norm_key) {
+                        "[forgotten]".to_string()
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect();
+            // Handle newline-split variants across adjacent lines.
+            for i in 0..lines.len() {
+                let max_win = 4usize.min(lines.len() - i);
+                for win in 2..=max_win {
+                    let joined = lines[i..i + win].join(" ");
+                    if text_matches_forgotten_key(&joined, norm_key) {
+                        for line in &mut lines[i..i + win] {
+                            *line = "[forgotten]".to_string();
+                        }
+                    }
+                }
+            }
+            let updated = if lines.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", lines.join("\n"))
+            };
+            write_private_file(&path, updated.as_bytes())?;
+            *scrubbed_files += 1;
+            *modified = true;
+        }
+    }
+    Ok(())
 }
 
 fn hash_raw_dir_for_quarantine(dir: &Path) -> Result<(String, usize), KgError> {
@@ -1025,15 +1395,253 @@ mod tests {
             )
             .unwrap();
         assert!(db2
-            .approve_skill_promote("sec", "pending-skill", false, true, 0)
+            .approve_skill_promote("sec", "pending-skill", false, true, 0, Some("xyz"))
             .is_err());
         assert_eq!(
-            db2.approve_skill_promote("sec", "pending-skill", true, true, 0)
+            db2.approve_skill_promote("sec", "pending-skill", true, true, 0, Some("xyz"))
                 .unwrap()
                 .state,
             "active"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h6_h8_m14_traversal_tamper_state_restore_protection_retire_and_idempotent_decay() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-skill-p2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let skills_root = base.join("skills");
+        let memory_dir = base.join("memory");
+        fs::create_dir_all(&skills_root).unwrap();
+        fs::create_dir_all(&memory_dir).unwrap();
+        fs::write(memory_dir.join("notes.md"), "do not move\n").unwrap();
+        let db = KgDb::open_in_memory().unwrap();
+
+        // H6: Path traversal on quarantine must fail.
+        assert!(db
+            .quarantine_skill("sec", &skills_root, "../memory", "evil")
+            .is_err());
+        assert!(memory_dir.exists());
+
+        // H8 subcase 1: Drafted -> quarantine -> restore MUST remain Drafted (never Active / owner).
+        let draft_dir = skills_root.join("draft-only");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(draft_dir.join("SKILL.md"), "# draft-only\nBody.\n").unwrap();
+        let (draft_hash, _) =
+            verify_and_hash_declarative_skill_tree(&draft_dir, SkillOrigin::AutoLearned).unwrap();
+        db.register_skill(
+            "sec",
+            "draft-only",
+            "Draft skill",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            &draft_hash,
+            None,
+        )
+        .unwrap();
+        let mq = db
+            .quarantine_skill("sec", &skills_root, "draft-only", "check")
+            .unwrap();
+        let _ = db
+            .restore_quarantined_skill("sec", &skills_root, &mq.batch_id)
+            .unwrap();
+        let after_restore = db
+            .list_skills(Some("sec"))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "draft-only")
+            .unwrap();
+        assert_eq!(after_restore.state, "drafted");
+        let last_actor: String = db
+            .conn
+            .query_row(
+                "SELECT actor FROM skill_transitions WHERE skill_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![after_restore.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(last_actor, "owner");
+
+        // H6: Manifest `skill_name: "../evil"` rejected AND simultaneous tree+manifest tamper rejected.
+        let mq2 = db
+            .quarantine_skill("sec", &skills_root, "draft-only", "tamper-test")
+            .unwrap();
+        let man_path = skills_root
+            .join(".quarantine")
+            .join(&mq2.batch_id)
+            .join("manifest.json");
+        let orig_man: QuarantineManifest =
+            serde_json::from_slice(&fs::read(&man_path).unwrap()).unwrap();
+        let mut trav_man = orig_man.clone();
+        trav_man.skill_name = "../evil".to_string();
+        fs::write(&man_path, serde_json::to_vec_pretty(&trav_man).unwrap()).unwrap();
+        assert!(db
+            .restore_quarantined_skill("sec", &skills_root, &mq2.batch_id)
+            .is_err());
+
+        let tampered_md = skills_root
+            .join(".quarantine")
+            .join(&mq2.batch_id)
+            .join("draft-only")
+            .join("SKILL.md");
+        fs::write(&tampered_md, "# draft-only\nTAMPERED!\n").unwrap();
+        let (tampered_hash, _) = verify_and_hash_declarative_skill_tree(
+            tampered_md.parent().unwrap(),
+            SkillOrigin::AutoLearned,
+        )
+        .unwrap();
+        let mut both_man = orig_man;
+        both_man.content_sha256 = tampered_hash;
+        fs::write(&man_path, serde_json::to_vec_pretty(&both_man).unwrap()).unwrap();
+        assert!(matches!(
+            db.restore_quarantined_skill("sec", &skills_root, &mq2.batch_id),
+            Err(KgError::Integrity(_))
+        ));
+
+        // H8 subcase 2: AutoLearned re-registration cannot overwrite/unprotect HumanAuthored.
+        db.register_skill(
+            "sec",
+            "human-core",
+            "Owner skill",
+            SkillState::Active,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::HumanAuthored,
+            "pinned",
+            true,
+            false,
+            "hhh",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            db.register_skill(
+                "sec",
+                "human-core",
+                "Hijacked",
+                SkillState::Active,
+                ConfirmIntent::NoConfirm,
+                SkillOrigin::AutoLearned,
+                "none",
+                false,
+                false,
+                "bad",
+                None,
+            ),
+            Err(KgError::PolicyRejected(_))
+        ));
+
+        // H8 subcase 3: approve_skill_promote_from_dir fails closed on missing dir or post-eval modification.
+        let app_dir = skills_root.join("eval-skill");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("SKILL.md"), "# eval-skill\nEvaluated.\n").unwrap();
+        let (eval_hash, _) =
+            verify_and_hash_declarative_skill_tree(&app_dir, SkillOrigin::AutoLearned).unwrap();
+        db.register_skill(
+            "sec",
+            "eval-skill",
+            "Eval skill",
+            SkillState::NeedsConfirm,
+            ConfirmIntent::PromoteToActive,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            &eval_hash,
+            None,
+        )
+        .unwrap();
+        assert!(db
+            .approve_skill_promote_from_dir("sec", &skills_root, "missing-skill", true)
+            .is_err());
+        fs::write(
+            app_dir.join("SKILL.md"),
+            "# eval-skill\nMODIFIED AFTER EVAL!\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            db.approve_skill_promote_from_dir("sec", &skills_root, "eval-skill", true),
+            Err(KgError::Integrity(_))
+        ));
+        fs::write(app_dir.join("SKILL.md"), "# eval-skill\nEvaluated.\n").unwrap();
+        assert_eq!(
+            db.approve_skill_promote_from_dir("sec", &skills_root, "eval-skill", true)
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // H8 subcase 4: retire_skill uses DB quarantined_at (ignores spoofed caller days).
+        let ret_rec = db
+            .register_skill(
+                "sec",
+                "retire-me",
+                "Retire target",
+                SkillState::NeedsConfirm,
+                ConfirmIntent::PermanentRetire,
+                SkillOrigin::AutoLearned,
+                "none",
+                false,
+                false,
+                "rrr",
+                None,
+            )
+            .unwrap();
+        assert!(db.retire_skill("sec", "retire-me", true).is_err()); // never quarantined
+        let one_day_ago = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        db.conn
+            .execute(
+                "UPDATE skill_registry SET quarantined_at = ?1 WHERE id = ?2",
+                params![one_day_ago, ret_rec.id],
+            )
+            .unwrap();
+        assert!(db.retire_skill("sec", "retire-me", true).is_err());
+        let fifteen_days_ago = (Utc::now() - chrono::Duration::days(15)).to_rfc3339();
+        db.conn
+            .execute(
+                "UPDATE skill_registry SET quarantined_at = ?1 WHERE id = ?2",
+                params![fifteen_days_ago, ret_rec.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.retire_skill("sec", "retire-me", true).unwrap().state,
+            "retired"
+        );
+
+        // M14: 14-day staleness decay is idempotent (no compounding on repeated calls).
+        db.register_skill(
+            "sec",
+            "decay-test",
+            "Decay skill",
+            SkillState::Active,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "ddd",
+            None,
+        )
+        .unwrap();
+        for _ in 0..5 {
+            let _ = db
+                .evaluate_skill_staleness("sec", "decay-test", 14)
+                .unwrap();
+        }
+        let dec = db
+            .list_skills(Some("sec"))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "decay-test")
+            .unwrap();
+        assert_eq!(dec.decayed_score_milli, 500);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

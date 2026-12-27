@@ -2903,7 +2903,7 @@ USAGE:
 COMMANDS:
   tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
   chat [--bot <slug>] [--live] [--plain|--no-tui] [options] Interactive Secretary REPL (plain mode)
-  tasks list|show|submit|cancel|confirm      Multi-task queue & NeedsConfirm inbox (SQLite v4)
+  tasks list|show|submit|cancel|confirm      Multi-task queue & NeedsConfirm inbox (SQLite v5)
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy

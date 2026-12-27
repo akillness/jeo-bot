@@ -48,7 +48,7 @@ Precedence (highest to lowest):
 
 ## Headless Parity & Plain Fallback
 
-> **Queue execution model**: Headless `jeo-bot tasks submit` enqueues tasks into SQLite v4 (`tasks` / `task_events`) without executing them in the submit process. Queued tasks are claimed and executed when `jeo-bot` / `jeo-bot tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
+> **Queue execution model**: Headless `jeo-bot tasks submit` enqueues tasks into SQLite v5 (`tasks` / `task_events`; `kg.db` v1 is stored separately) without executing them in the submit process. Queued tasks are claimed and executed when `jeo-bot` / `jeo-bot tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
 
 ```bash
 jeo-bot --plain
@@ -60,4 +60,4 @@ jeo-bot tasks confirm <id> <choice_1_based> [--json]
 jeo-bot tasks cancel <id> [--reason <text>] [--json]
 ```
 
-Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v4 (`tasks` and `task_events` tables, secret-redacted, ready for Stage 2 SSE streaming).
+Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, ready for Stage 2 SSE streaming).

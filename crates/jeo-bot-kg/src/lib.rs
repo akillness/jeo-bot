@@ -33,7 +33,8 @@ pub const KG_MAX_PAGE_COUNT: u64 = 65_536; // 256 MiB hard cap at 4 KiB page siz
 pub const KG_WAL_AUTOCHECKPOINT: i64 = 1000;
 pub const KG_JOURNAL_SIZE_LIMIT: i64 = 8_388_608; // 8 MiB WAL cap
 pub const KG_QUOTA_EVICT_PCT: u64 = 80;
-pub const KG_QUOTA_HARD_REJECT_PCT: u64 = 98;
+pub const KG_QUOTA_HARD_REJECT_PCT: u64 = 90;
+pub const KG_QUOTA_RESERVE_PAGES: u64 = 8;
 pub const KG_MICRO_BATCH_MAX_ROWS: usize = 50;
 pub const KG_MICRO_BATCH_MAX_MS: u64 = 20;
 pub const TOMBSTONE_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -296,7 +297,137 @@ impl KgDb {
                 Ok(())
             })?;
         }
+        self.ensure_v1_columns()?;
         Ok(())
+    }
+
+    /// Idempotently add Phase B Pass 2 columns & indexes to pre-existing `kg.db` v1 databases.
+    fn ensure_v1_columns(&self) -> Result<(), KgError> {
+        let has_col = |conn: &Connection, table: &str, col: &str| -> Result<bool, KgError> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|n| n == col))
+        };
+        let migrations: &[(&str, &str, &str)] = &[
+            (
+                "kg_entities",
+                "provenance_tier",
+                "ALTER TABLE kg_entities ADD COLUMN provenance_tier TEXT NOT NULL DEFAULT 'model_inferred';",
+            ),
+            (
+                "kg_relations",
+                "provenance_tier",
+                "ALTER TABLE kg_relations ADD COLUMN provenance_tier TEXT NOT NULL DEFAULT 'model_inferred';",
+            ),
+            (
+                "jev_cache",
+                "bot_slug",
+                "ALTER TABLE jev_cache ADD COLUMN bot_slug TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "jev_shadow_log",
+                "bot_slug",
+                "ALTER TABLE jev_shadow_log ADD COLUMN bot_slug TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "tool_output_recall",
+                "bot_slug",
+                "ALTER TABLE tool_output_recall ADD COLUMN bot_slug TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "code_files",
+                "bot_slug",
+                "ALTER TABLE code_files ADD COLUMN bot_slug TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "code_chunks",
+                "bot_slug",
+                "ALTER TABLE code_chunks ADD COLUMN bot_slug TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "skill_registry",
+                "pre_quarantine_state",
+                "ALTER TABLE skill_registry ADD COLUMN pre_quarantine_state TEXT;",
+            ),
+            (
+                "skill_registry",
+                "pre_quarantine_confirm_intent",
+                "ALTER TABLE skill_registry ADD COLUMN pre_quarantine_confirm_intent TEXT;",
+            ),
+            (
+                "skill_usage_rollup",
+                "base_score_milli",
+                "ALTER TABLE skill_usage_rollup ADD COLUMN base_score_milli INTEGER NOT NULL DEFAULT 1000;",
+            ),
+            (
+                "skill_usage_rollup",
+                "last_evaluated_at",
+                "ALTER TABLE skill_usage_rollup ADD COLUMN last_evaluated_at TEXT;",
+            ),
+        ];
+        self.with_immediate("sp_kg_v1_cols", |conn| {
+            for &(table, col, ddl) in migrations {
+                if !has_col(conn, table, col)? {
+                    conn.execute_batch(ddl)?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_code_chunks_bot ON code_chunks(bot_slug, file_path);
+                 CREATE INDEX IF NOT EXISTS idx_jev_cache_bot ON jev_cache(bot_slug);
+                 CREATE INDEX IF NOT EXISTS idx_jev_shadow_bot ON jev_shadow_log(bot_slug);
+                 CREATE INDEX IF NOT EXISTS idx_tool_recall_bot ON tool_output_recall(bot_slug);",
+            )?;
+            // Upgrade legacy globally-unique episodic_turns.content_hash to per-bot uniqueness.
+            let episodic_sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'episodic_turns'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(sql) = episodic_sql {
+                if sql.contains("content_hash TEXT NOT NULL UNIQUE") {
+                    conn.execute_batch(
+                        "DROP TRIGGER IF EXISTS trg_episodic_turns_ai;
+                         DROP TRIGGER IF EXISTS trg_episodic_turns_ad;
+                         DROP TRIGGER IF EXISTS trg_episodic_turns_au;
+                         ALTER TABLE episodic_turns RENAME TO episodic_turns_old;
+                         CREATE TABLE episodic_turns (
+                             id INTEGER PRIMARY KEY AUTOINCREMENT,
+                             bot_slug TEXT NOT NULL,
+                             session_id TEXT NOT NULL,
+                             role TEXT NOT NULL,
+                             content_hash TEXT NOT NULL,
+                             content_redacted TEXT NOT NULL,
+                             created_at TEXT NOT NULL,
+                             UNIQUE (bot_slug, content_hash)
+                         );
+                         INSERT INTO episodic_turns(id, bot_slug, session_id, role, content_hash, content_redacted, created_at)
+                         SELECT id, bot_slug, session_id, role, content_hash, content_redacted, created_at
+                         FROM episodic_turns_old;
+                         DROP TABLE episodic_turns_old;
+                         CREATE TRIGGER trg_episodic_turns_ai AFTER INSERT ON episodic_turns BEGIN
+                             INSERT INTO episodic_fts(rowid, content_redacted, bot_slug)
+                             VALUES (NEW.id, NEW.content_redacted, NEW.bot_slug);
+                         END;
+                         CREATE TRIGGER trg_episodic_turns_ad AFTER DELETE ON episodic_turns BEGIN
+                             INSERT INTO episodic_fts(episodic_fts, rowid, content_redacted, bot_slug)
+                             VALUES ('delete', OLD.id, OLD.content_redacted, OLD.bot_slug);
+                         END;
+                         CREATE TRIGGER trg_episodic_turns_au AFTER UPDATE OF content_redacted, bot_slug ON episodic_turns BEGIN
+                             INSERT INTO episodic_fts(episodic_fts, rowid, content_redacted, bot_slug)
+                             VALUES ('delete', OLD.id, OLD.content_redacted, OLD.bot_slug);
+                             INSERT INTO episodic_fts(rowid, content_redacted, bot_slug)
+                             VALUES (NEW.id, NEW.content_redacted, NEW.bot_slug);
+                         END;
+                         INSERT INTO episodic_fts(episodic_fts) VALUES('rebuild');",
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn pending_wal_scrub_path(&self) -> Option<PathBuf> {
@@ -394,26 +525,64 @@ impl KgDb {
         Ok((used, page_count, freelist))
     }
 
-    /// At 80% of `max_page_count`, LRU-evict low-confidence `model_inferred` rows and run
-    /// incremental vacuum before rejecting writes at 98%.
+    /// At 80% of `max_page_count` (or within 10 pages of cap), LRU-evict low-confidence
+    /// `model_inferred` entities, then oldest `episodic_turns` / `jev_cache` / `jev_shadow_log`,
+    /// run incremental vacuum, and reject non-forget writes at 90% (or within 8 pages of cap)
+    /// so `memory_forget` always has headroom to delete and write tombstones.
     pub fn ensure_quota_headroom(&self) -> Result<usize, KgError> {
         let (used, _total, _free) = self.used_pages()?;
-        if used.saturating_mul(100) < self.max_page_count.saturating_mul(KG_QUOTA_EVICT_PCT) {
+        let evict_trigger = used.saturating_mul(100)
+            >= self.max_page_count.saturating_mul(KG_QUOTA_EVICT_PCT)
+            || used.saturating_add(KG_QUOTA_RESERVE_PAGES + 2) >= self.max_page_count;
+        if !evict_trigger {
             return Ok(0);
         }
-        let evicted = self.evict_low_confidence_model_inferred(64)?;
+        let mut evicted = self.evict_low_confidence_model_inferred(64)?;
         let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
-        let (used_after, _, _) = self.used_pages()?;
+        let (mut used_after, _, _) = self.used_pages()?;
+        if used_after.saturating_mul(100) >= self.max_page_count.saturating_mul(KG_QUOTA_EVICT_PCT)
+            || used_after.saturating_add(KG_QUOTA_RESERVE_PAGES + 2) >= self.max_page_count
+        {
+            evicted += self.evict_oldest_ephemeral_rows(64)?;
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(128);");
+            (used_after, _, _) = self.used_pages()?;
+        }
         if used_after.saturating_mul(100)
             >= self.max_page_count.saturating_mul(KG_QUOTA_HARD_REJECT_PCT)
-            && evicted == 0
+            || used_after.saturating_add(KG_QUOTA_RESERVE_PAGES) >= self.max_page_count
         {
             return Err(KgError::QuotaExceeded(format!(
-                "kg.db used {used_after} / {} pages with no evictable model_inferred entries",
+                "kg.db used {used_after} / {} pages (reserved {KG_QUOTA_RESERVE_PAGES} pages for forget/checkpoint headroom)",
                 self.max_page_count
             )));
         }
         Ok(evicted)
+    }
+
+    pub fn evict_oldest_ephemeral_rows(&self, limit: usize) -> Result<usize, KgError> {
+        self.with_immediate("sp_kg_ephemeral_evict", |conn| {
+            let lim = limit as i64;
+            let mut total = 0usize;
+            total += conn.execute(
+                "DELETE FROM episodic_turns WHERE id IN (
+                    SELECT id FROM episodic_turns ORDER BY id ASC LIMIT ?1
+                 )",
+                params![lim],
+            )?;
+            total += conn.execute(
+                "DELETE FROM jev_cache WHERE cache_key IN (
+                    SELECT cache_key FROM jev_cache ORDER BY expires_at ASC LIMIT ?1
+                 )",
+                params![lim],
+            )?;
+            total += conn.execute(
+                "DELETE FROM jev_shadow_log WHERE id IN (
+                    SELECT id FROM jev_shadow_log ORDER BY id ASC LIMIT ?1
+                 )",
+                params![lim],
+            )?;
+            Ok(total)
+        })
     }
 
     pub fn evict_low_confidence_model_inferred(&self, limit: usize) -> Result<usize, KgError> {
@@ -423,7 +592,15 @@ impl KgDb {
                     "SELECT e.id FROM kg_entities e
                      LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
                      WHERE e.tombstoned_at IS NULL
-                       AND (ep.provenance_tier = 'model_inferred' OR e.confidence <= 0.60)
+                       AND e.provenance_tier = 'model_inferred'
+                       AND COALESCE(ep.provenance_tier, 'model_inferred') = 'model_inferred'
+                       AND e.confidence <= 0.60
+                       AND NOT EXISTS (
+                           SELECT 1 FROM kg_relations r
+                           WHERE (r.src_entity_id = e.id OR r.dst_entity_id = e.id)
+                             AND r.provenance_tier = 'user_direct'
+                             AND r.tombstoned_at IS NULL
+                       )
                      ORDER BY e.confidence ASC, e.last_accessed_at ASC
                      LIMIT ?1",
                 )?;
@@ -485,11 +662,11 @@ impl KgDb {
             ontology_versions: count_tbl("ontology_versions", true)?,
             ontology_types: count_tbl("ontology_types", true)?,
             ontology_predicates: count_tbl("ontology_predicates", true)?,
-            code_files: count_tbl("code_files", false)?,
-            code_chunks: count_tbl("code_chunks", false)?,
+            code_files: count_tbl("code_files", true)?,
+            code_chunks: count_tbl("code_chunks", true)?,
             skills: count_tbl("skill_registry", true)?,
             episodic_turns: count_tbl("episodic_turns", true)?,
-            tool_recalls: count_tbl("tool_output_recall", false)?,
+            tool_recalls: count_tbl("tool_output_recall", true)?,
             tombstones: count_tbl("kg_tombstones", true)?,
             page_size,
             page_count,
@@ -641,6 +818,7 @@ CREATE TABLE IF NOT EXISTS kg_entities (
     salience REAL NOT NULL DEFAULT 1.0 CHECK (salience >= 0.0),
     access_count INTEGER NOT NULL DEFAULT 0,
     provenance_id TEXT REFERENCES kg_episodes(id) ON DELETE SET NULL,
+    provenance_tier TEXT NOT NULL DEFAULT 'model_inferred' CHECK (provenance_tier IN ('user_direct','local_workspace','channel_verified','external_tool','model_inferred','untrusted')),
     canonical_redirect_id TEXT REFERENCES kg_entities(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -663,6 +841,7 @@ CREATE TABLE IF NOT EXISTS kg_relations (
     retracted_at TEXT,
     supersedes_rel_id TEXT REFERENCES kg_relations(id) ON DELETE SET NULL,
     provenance_id TEXT REFERENCES kg_episodes(id) ON DELETE SET NULL,
+    provenance_tier TEXT NOT NULL DEFAULT 'model_inferred' CHECK (provenance_tier IN ('user_direct','local_workspace','channel_verified','external_tool','model_inferred','untrusted')),
     confidence REAL NOT NULL DEFAULT 0.6 CHECK (confidence >= 0.0 AND confidence <= 1.0),
     weight REAL NOT NULL DEFAULT 1.0 CHECK (weight >= 0.0),
     contradiction_group TEXT,
@@ -736,6 +915,7 @@ CREATE TABLE IF NOT EXISTS kg_leases (
 
 CREATE TABLE IF NOT EXISTS jev_cache (
     cache_key TEXT PRIMARY KEY,
+    bot_slug TEXT NOT NULL DEFAULT '',
     op TEXT NOT NULL,
     backend_kind TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -745,6 +925,7 @@ CREATE TABLE IF NOT EXISTS jev_cache (
 
 CREATE TABLE IF NOT EXISTS jev_shadow_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_slug TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     op TEXT NOT NULL,
     baseline_choice TEXT NOT NULL,
@@ -758,6 +939,7 @@ CREATE TABLE IF NOT EXISTS jev_shadow_log (
 
 CREATE TABLE IF NOT EXISTS tool_output_recall (
     hash TEXT PRIMARY KEY,
+    bot_slug TEXT NOT NULL DEFAULT '',
     cmd TEXT NOT NULL,
     exit_code INTEGER,
     raw_blob BLOB NOT NULL,
@@ -769,9 +951,10 @@ CREATE TABLE IF NOT EXISTS episodic_turns (
     bot_slug TEXT NOT NULL,
     session_id TEXT NOT NULL,
     role TEXT NOT NULL,
-    content_hash TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
     content_redacted TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    UNIQUE (bot_slug, content_hash)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts USING fts5(
     content_redacted,
@@ -797,6 +980,7 @@ END;
 
 CREATE TABLE IF NOT EXISTS code_files (
     path TEXT PRIMARY KEY,
+    bot_slug TEXT NOT NULL DEFAULT '',
     workspace_root TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     language TEXT NOT NULL DEFAULT 'text',
@@ -808,6 +992,7 @@ CREATE TABLE IF NOT EXISTS code_files (
 CREATE TABLE IF NOT EXISTS code_chunks (
     rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
+    bot_slug TEXT NOT NULL DEFAULT '',
     file_path TEXT NOT NULL REFERENCES code_files(path) ON DELETE CASCADE,
     symbol_name TEXT NOT NULL DEFAULT '',
     is_definition INTEGER NOT NULL DEFAULT 0,
@@ -817,6 +1002,7 @@ CREATE TABLE IF NOT EXISTS code_chunks (
     content_hash TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_code_chunks_file ON code_chunks(file_path);
+CREATE INDEX IF NOT EXISTS idx_code_chunks_bot ON code_chunks(bot_slug, file_path);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS code_chunks_fts USING fts5(
     symbol_name, content_redacted,
@@ -857,6 +1043,8 @@ CREATE TABLE IF NOT EXISTS skill_registry (
     derived_from_key_hash TEXT,
     quarantine_batch_id TEXT,
     quarantined_at TEXT,
+    pre_quarantine_state TEXT,
+    pre_quarantine_confirm_intent TEXT,
     state_changed_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -887,7 +1075,9 @@ CREATE TABLE IF NOT EXISTS skill_usage_rollup (
     infra_failed INTEGER NOT NULL DEFAULT 0,
     total_fallback INTEGER NOT NULL DEFAULT 0,
     decayed_score_milli INTEGER NOT NULL DEFAULT 1000,
+    base_score_milli INTEGER NOT NULL DEFAULT 1000,
     last_used_at TEXT,
+    last_evaluated_at TEXT,
     updated_at TEXT NOT NULL
 );
 

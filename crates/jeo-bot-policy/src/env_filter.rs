@@ -457,25 +457,73 @@ fn line_awaits_secret_continuation(trimmed: &str) -> bool {
         || lower.ends_with(" digest")
         || lower.ends_with(":digest")
         || lower.ends_with("=digest");
-    let ends_secret_label = lower.ends_with("authorization:")
-        || lower.ends_with("authorization=")
-        || lower.ends_with("password:")
-        || lower.ends_with("password=")
-        || lower.ends_with("secret:")
-        || lower.ends_with("secret=")
-        || lower.ends_with("token:")
-        || lower.ends_with("token=")
-        || lower.ends_with("key:")
-        || lower.ends_with("key=");
-    ends_auth_scheme || ends_secret_label
+    if ends_auth_scheme {
+        return true;
+    }
+    let stripped_sep = lower
+        .strip_suffix(':')
+        .or_else(|| lower.strip_suffix('='))
+        .map(|s| s.trim_end_matches(['"', '\'', ' ', '\t']));
+    if let Some(lhs) = stripped_sep {
+        let key_token = lhs
+            .rsplit(|c: char| c.is_whitespace() || matches!(c, '{' | ',' | '"' | '\''))
+            .next()
+            .unwrap_or("")
+            .replace('-', "_");
+        const SAFE_KEYS: &[&str] = &[
+            "public_key",
+            "ssh_public_key",
+            "sort_key",
+            "cache_key",
+            "primary_key",
+            "foreign_key",
+            "normalized_key",
+            "lease_key",
+            "token_limit",
+            "max_tokens",
+            "token_count",
+            "secret_name",
+            "secret_path",
+            "token_path",
+        ];
+        if !SAFE_KEYS
+            .iter()
+            .any(|s| key_token == *s || key_token.ends_with(s))
+            && (matches!(
+                key_token.as_str(),
+                "authorization"
+                    | "proxy_authorization"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "passphrase"
+                    | "secret"
+                    | "token"
+                    | "key"
+                    | "apikey"
+                    | "api_key"
+                    | "비밀번호"
+                    | "암호"
+                    | "비밀키"
+                    | "시크릿"
+                    | "인증키"
+                    | "토큰"
+                    | "접근토큰"
+                    | "액세스토큰"
+            ) || key_token.ends_with("_key")
+                || key_token.ends_with("_secret")
+                || key_token.ends_with("_token")
+                || key_token.ends_with("_password")
+                || key_token.ends_with("_passwd")
+                || key_token.ends_with("_apikey"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Two-pass single-line redaction for persisted memory rows, tags, and `MEMORY.md`:
-/// pre-join dangling auth/secret header lines (outside PEM blocks), redact,
-/// collapse whitespace, and redact again so multi-line or spaced secrets/PII
-/// (e.g. `password:\nsecret`, `Authorization:\nBearer\n<tok>`, `010 1234\n5678`)
-/// are always scrubbed while preserving multi-line PEM block detection on pass 1.
-pub fn redact_and_collapse_single_line(input: &str) -> String {
+fn join_secret_continuation_lines(input: &str) -> String {
     const MAX_CHAIN_JOINS: u8 = 4;
     let mut joined_lines: Vec<String> = Vec::new();
     let mut in_pem = false;
@@ -522,7 +570,16 @@ pub fn redact_and_collapse_single_line(input: &str) -> String {
         pending_join = line_awaits_secret_continuation(trimmed);
     }
 
-    let prepared = joined_lines.join("\n");
+    joined_lines.join("\n")
+}
+
+/// Two-pass single-line redaction for persisted memory rows, tags, and `MEMORY.md`:
+/// pre-join dangling auth/secret header lines (outside PEM blocks), redact,
+/// collapse whitespace, and redact again so multi-line or spaced secrets/PII
+/// (e.g. `password:\nsecret`, `Authorization:\nBearer\n<tok>`, `010 1234\n5678`)
+/// are always scrubbed while preserving multi-line PEM block detection on pass 1.
+pub fn redact_and_collapse_single_line(input: &str) -> String {
+    let prepared = join_secret_continuation_lines(input);
     let pass1 = redact_secrets_and_pii(&prepared).text;
     let collapsed = pass1.split_whitespace().collect::<Vec<_>>().join(" ");
     redact_secrets_and_pii(&collapsed).text
@@ -690,13 +747,14 @@ fn scrub_email(line: &str) -> (String, usize) {
 }
 
 pub fn redact_secrets(text: &str) -> RedactionReport {
+    let prepared = join_secret_continuation_lines(text);
     let mut out_lines = Vec::new();
     let mut in_key_block = false;
     let mut redacted_lines = 0usize;
     let mut dropped_key_blocks = 0usize;
     let mut scrubbed_urls = 0usize;
 
-    for raw_line in text.split('\n') {
+    for raw_line in prepared.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if in_key_block {
             redacted_lines += 1;
@@ -750,8 +808,43 @@ fn is_pem_end(line: &str) -> bool {
         || rest.contains("CERTIFICATE-----")
 }
 
+fn has_korean_secret_assignment(line: &str) -> bool {
+    const KO_LABELS: &[&str] = &[
+        "비밀번호",
+        "암호",
+        "비밀키",
+        "시크릿",
+        "인증키",
+        "접근토큰",
+        "액세스토큰",
+    ];
+    for label in KO_LABELS {
+        let mut cursor = 0;
+        while let Some(rel) = line[cursor..].find(label) {
+            let start = cursor + rel;
+            let end = start + label.len();
+            let after = line[end..].trim_start_matches(['"', '\'', ' ', '\t']);
+            if let Some(val_raw) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) {
+                let val = val_raw.trim_start_matches([' ', '\t', '"', '\'']);
+                let lower_val = val.to_ascii_lowercase();
+                if !val.is_empty()
+                    && !matches!(val.as_bytes()[0], b',' | b'}' | b']')
+                    && !lower_val.starts_with("null")
+                    && !lower_val.starts_with("none")
+                    && !lower_val.starts_with("[redacted")
+                    && !lower_val.starts_with("[line left out")
+                {
+                    return true;
+                }
+            }
+            cursor = end;
+        }
+    }
+    false
+}
+
 fn line_looks_secret(line: &str) -> bool {
-    if has_secret_token_shape(line) || has_jwt_shape(line) {
+    if has_secret_token_shape(line) || has_jwt_shape(line) || has_korean_secret_assignment(line) {
         return true;
     }
     let lower = line.to_ascii_lowercase();
@@ -1222,7 +1315,7 @@ pub fn is_never_read_import_path(rel_path: &Path) -> bool {
         return false;
     };
     let name = name_os.to_string_lossy().to_ascii_lowercase();
-    if name == ".env" || name.starts_with(".env.") {
+    if name == ".env" || name.starts_with(".env.") || name == ".envrc" || name.ends_with(".env") {
         return true;
     }
     if matches!(
@@ -1739,5 +1832,47 @@ https://example.com/cb#access_token=xyz
             redact_and_collapse_single_line("benign line one\nbenign line two"),
             "benign line one benign line two"
         );
+    }
+
+    #[test]
+    fn phase_b_pass2_multiline_korean_secrets_and_env_deny_list() {
+        for sample in [
+            "Authorization:\nBearer\nSUPER_SPLIT_TOK_998877",
+            "password:\nSPLIT_PASS_998877",
+            "\"password\":\nSPLIT_JSON_PASS_998877",
+            "비밀번호: KO_SECRET_998877",
+            "비밀번호:\nKO_SPLIT_998877",
+            "암호=KO_PASS_998877",
+            "암호:\nKO_PASS_SPLIT_998877",
+            "비밀키: KO_PRIV_998877",
+        ] {
+            let out = redact_secrets_and_pii(sample).text;
+            assert!(
+                !out.contains("998877"),
+                "secret leaked for {sample:?}: {out:?}"
+            );
+            assert!(out.contains(REDACTED_LINE_MARKER));
+        }
+
+        // Safe keys must not falsely join unrelated lines.
+        let safe_doc = "cache_key:\nbenign_value_123";
+        assert_eq!(redact_secrets_and_pii(safe_doc).text, safe_doc);
+
+        for bad in [
+            ".npmrc",
+            ".netrc",
+            "credentials.json",
+            "prod.env",
+            ".envrc",
+            "nested/dir/local.env",
+            "certs/server.pem",
+            "keys/id_ed25519",
+        ] {
+            assert!(
+                is_never_read_import_path(Path::new(bad)),
+                "expected '{bad}' to be excluded"
+            );
+        }
+        assert!(!is_never_read_import_path(Path::new("src/main.rs")));
     }
 }

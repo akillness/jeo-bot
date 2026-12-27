@@ -80,22 +80,49 @@ impl TurnHook for EpisodicTurnHook {
     }
 }
 
-/// Classifies an error string strictly as `Infra` (HTTP 429/5xx, timeout, SQLITE_BUSY,
-/// circuit open) vs `Quality` so transient outages never penalize healthy skills.
+/// Classifies an error string strictly as `Infra` (HTTP 429/5xx/529, timeout, SQLITE_BUSY,
+/// connection failures, circuit open) vs `Quality` so transient outages never penalize
+/// healthy skills while phrases like "wrote 500 words" or "expected 429" stay `Quality`.
 pub fn classify_skill_failure_kind(error_text: &str) -> SkillFailureKind {
     let lower = error_text.to_ascii_lowercase();
-    if lower.contains("429")
-        || lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
+    let has_http_code = [
+        "429", "500", "502", "503", "504", "520", "522", "524", "529",
+    ]
+    .iter()
+    .any(|code| {
+        lower.contains(&format!("http {code}"))
+            || lower.contains(&format!("http/1.1 {code}"))
+            || lower.contains(&format!("http/2 {code}"))
+            || lower.contains(&format!("status {code}"))
+            || lower.contains(&format!("status={code}"))
+            || lower.contains(&format!("status: {code}"))
+    }) || lower.contains("429 too many requests")
+        || lower.contains("500 internal server error")
+        || lower.contains("502 bad gateway")
+        || lower.contains("503 service unavailable")
+        || lower.contains("504 gateway timeout")
+        || lower.contains("529 overloaded");
+    if has_http_code
+        || lower.contains("overloaded")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("too many requests")
         || lower.contains("timeout")
         || lower.contains("timed out")
         || lower.contains("sqlite_busy")
         || lower.contains("database is locked")
         || lower.contains("circuit open")
+        || lower.contains("circuit breaker")
         || lower.contains("bulkhead")
         || lower.contains("rate limit")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("dns error")
+        || lower.contains("network unreachable")
+        || lower.contains("unexpected eof")
+        || lower.contains("tls handshake")
     {
         SkillFailureKind::Infra
     } else {
@@ -181,6 +208,23 @@ mod tests {
         assert_eq!(
             classify_skill_failure_kind("output violated rubric constraint"),
             SkillFailureKind::Quality
+        );
+        // M14: Numeric mentions without HTTP/status context remain Quality; 529 & connection refused are Infra.
+        assert_eq!(
+            classify_skill_failure_kind("output wrote 500 words instead of 200"),
+            SkillFailureKind::Quality
+        );
+        assert_eq!(
+            classify_skill_failure_kind("assertion failed: expected 429 but got 400"),
+            SkillFailureKind::Quality
+        );
+        assert_eq!(
+            classify_skill_failure_kind("HTTP 529 Overloaded"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("tcp connect failed: connection refused"),
+            SkillFailureKind::Infra
         );
     }
 }

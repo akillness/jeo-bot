@@ -727,9 +727,15 @@ impl SmartRouterProvider {
             None => jev_thinking_hint
                 .unwrap_or_else(|| resolve_auto_thinking(decision.profile, decision.task_kind)),
         };
-        let resolved_thinking = match self.jev_thinking_cap {
-            Some(cap) => cap_thinking_level(raw_resolved_thinking, cap),
-            None => raw_resolved_thinking,
+        // M5: Only cap automatic / JEV-selected thinking levels; explicit user session overrides
+        // (`req.thinking = Some(level != Auto)`) always obey session > bot > global precedence.
+        let resolved_thinking = if requested_is_auto {
+            match self.jev_thinking_cap {
+                Some(cap) => cap_thinking_level(raw_resolved_thinking, cap),
+                None => raw_resolved_thinking,
+            }
+        } else {
+            raw_resolved_thinking
         };
         let candidate_thinking = |provider: &str| {
             if requested_is_auto && provider.eq_ignore_ascii_case("anthropic") {

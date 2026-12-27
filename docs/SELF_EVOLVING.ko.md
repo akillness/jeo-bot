@@ -17,9 +17,26 @@
 - `bge-reranker-v2-m3`: `http://127.0.0.1:18019/v1/rerank` (logit 시그모이드 보정 + 결정론적 부정 극성 필터)
 - 선택적 `open-ontologies` MCP 브리지: 기본 비활성, 미구성 시 `McpError::Unavailable` 반환.
 
+## 런타임 연결 완료 vs 라이브러리 준비 상태 (정직한 현황)
+
+**현재 배포 CLI/런타임에 연결됨:**
+- `memory add`가 사실을 `kg.db`(`kg_episodes`, `kg_entities`, `kg_vectors` `hash-ngram-v1`)에 미러링합니다.
+- `ask`가 대기 중인 `pending_kg_forget`을 선적용하고, 6단계 KG 하이브리드 검색(`state.db` 메모리 ID를 KG 엔티티 ID로 전달하지 않음), 로컬 스킬의 `SkillOutcomeHook` 텔레메트리 기록, 봇별/톰스톤 검증 `EpisodicTurnHook`, `kg_episodes` 기록을 수행합니다.
+- `memory compact`가 `AutoCompactMemoryHook`(`PostCompact`)을 호출합니다.
+- `memory forget`은 `state.db` `state_meta`의 `pending_kg_forget:*` 영속 마커로 fail-closed 동작하며, `kg.db`(봇 범위 한정, LIKE 와일드카드 미사용, 온톨로지 타입/술어/스냅샷, `tool_output_recall.cmd`, `kg_episodes.source_ref`, `.quarantine/` 포함) 삭제 성공 후에만 `state.db` 행을 삭제합니다.
+- `JevRuntimeMode::Shadow`는 `jev_shadow_log` 기록만 수행하며 라우팅·사고수준·툴 게이트·`evaluate-run` 재시도 동작을 절대 바꾸지 않습니다.
+- 사고수준 우선순위는 `session > bot > global`(`--thinking max`가 봇 `low`를 덮어씀)이며, 봇 `thinking`은 `auto`/JEV 자동 선택만 제한합니다.
+- 손상된 `jev.json`은 `off`로 조용히 폴백하지 않고 `ask`/라우터/`authorize_tool_guarded`에서 명시적 오류를 반환합니다.
+- `jeo-bot evolve` 명령은 봇 존재 여부를 검증하며, `skill approve`는 디스크 `content_sha256` 일치 검증(미존재 시 거부), `skill retire`는 DB `quarantined_at` 경과일만 사용합니다.
+
+**라이브러리 준비 상태 (Phase C 후속 연결 대상):**
+- 실시간 도구 실행 결과의 자동 `tool_output_recall` 캡처.
+- 자동 스킬 초안 작성·샌드박스 평가·승격 제안 파이프라인.
+- 외부 `open-ontologies` MCP 브리지 자동 호출(어댑터 구현 완료, 기본 비활성).
+
 ## CLI (`jeo-bot evolve`)
 
 - `jeo-bot evolve kg stats|search|ontology|rollback|export-turtle`
-- `jeo-bot evolve skill list|quarantine|restore|approve|retire` (`approve`/`retire`는 `--confirm-owner` HITL 플래그 필수)
+- `jeo-bot evolve skill list|quarantine|restore|approve|retire` (`approve`/`retire`는 `--confirm-owner` HITL 플래그 필수; `retire`는 DB `quarantined_at` 기준 계산)
 - `jeo-bot evolve jev status|shadow-report`
 - `jeo-bot evolve code index|search`

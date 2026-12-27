@@ -2,7 +2,7 @@
 //! (200-row / 4 MiB cap), episodic turns (trigger-only FTS5), and fenced `kg_leases`.
 
 use crate::{fts_escape_query, KgDb, KgError};
-use jeo_bot_policy::{redact_secrets_and_pii, sha256_hex};
+use jeo_bot_policy::{redact_and_collapse_single_line, redact_secrets_and_pii, sha256_hex};
 use jeo_bot_store::{is_pid_alive, now_iso, now_ms};
 use jeo_bot_types::JevPriorityLane;
 use rusqlite::{params, OptionalExtension};
@@ -54,12 +54,13 @@ fn kg_in_proc_leases() -> &'static Mutex<BTreeMap<(PathBuf, String), ThreadId>> 
 }
 
 impl KgDb {
-    /// Store an L2 JEV cache entry (2,000-entry cap).
+    /// Store an L2 JEV cache entry (2,000-entry cap) scoped to `bot_slug`.
     /// NEVER caches `P0` enforce decisions, errors, or payloads with redacted secrets.
     #[allow(clippy::too_many_arguments)]
     pub fn put_jev_cache(
         &self,
         cache_key: &str,
+        bot_slug: &str,
         op: &str,
         lane: JevPriorityLane,
         enforce_mode: bool,
@@ -79,15 +80,25 @@ impl KgDb {
         if report.redacted_lines > 0 || report.dropped_key_blocks > 0 || report.redacted_pii > 0 {
             return Ok(false);
         }
+        let _ = self.ensure_quota_headroom()?;
         let expires_at = now_ms().saturating_add(ttl_secs.saturating_mul(1000));
         self.with_immediate("sp_kg_jev_cache", |conn| {
             conn.execute(
-                "INSERT INTO jev_cache(cache_key, op, backend_kind, model, response_json, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO jev_cache(cache_key, bot_slug, op, backend_kind, model, response_json, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(cache_key) DO UPDATE SET
+                   bot_slug = excluded.bot_slug,
                    op = excluded.op, backend_kind = excluded.backend_kind, model = excluded.model,
                    response_json = excluded.response_json, expires_at = excluded.expires_at",
-                params![cache_key, op, backend_kind, model, response_json, expires_at],
+                params![
+                    cache_key,
+                    bot_slug,
+                    op,
+                    backend_kind,
+                    model,
+                    response_json,
+                    expires_at
+                ],
             )?;
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM jev_cache", [], |r| r.get(0))?;
@@ -119,6 +130,7 @@ impl KgDb {
     #[allow(clippy::too_many_arguments)]
     pub fn record_jev_shadow(
         &self,
+        bot_slug: &str,
         op: &str,
         baseline_choice: &str,
         jev_choice: &str,
@@ -128,16 +140,18 @@ impl KgDb {
         jev_confidence: f64,
         tier: &str,
     ) -> Result<(), KgError> {
+        let _ = self.ensure_quota_headroom()?;
         let ts = now_iso();
-        let b_clean = redact_secrets_and_pii(baseline_choice).text;
-        let j_clean = redact_secrets_and_pii(jev_choice).text;
+        let b_clean = redact_and_collapse_single_line(baseline_choice);
+        let j_clean = redact_and_collapse_single_line(jev_choice);
         self.with_immediate("sp_kg_shadow", |conn| {
             conn.execute(
                 "INSERT INTO jev_shadow_log(
-                    created_at, op, baseline_choice, jev_choice, agreement,
+                    bot_slug, created_at, op, baseline_choice, jev_choice, agreement,
                     baseline_latency_ms, jev_latency_ms, jev_confidence, tier
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
+                    bot_slug,
                     ts,
                     op,
                     b_clean,
@@ -205,24 +219,27 @@ impl KgDb {
 
     pub fn put_tool_output_recall(
         &self,
+        bot_slug: &str,
         cmd: &str,
         exit_code: Option<i32>,
         raw_output: &str,
     ) -> Result<String, KgError> {
+        let _ = self.ensure_quota_headroom()?;
         let redacted = redact_secrets_and_pii(raw_output).text;
         let mut blob = redacted.into_bytes();
         if blob.len() > TOOL_RECALL_MAX_ROW_BYTES {
             blob.truncate(TOOL_RECALL_MAX_ROW_BYTES);
         }
-        let hash = sha256_hex(&blob);
-        let clean_cmd = redact_secrets_and_pii(cmd).text;
+        let hash =
+            sha256_hex(&format!("{bot_slug}:{}", String::from_utf8_lossy(&blob)).into_bytes());
+        let clean_cmd = redact_and_collapse_single_line(cmd);
         let ts = now_iso();
         self.with_immediate("sp_kg_tool_recall", |conn| {
             conn.execute(
-                "INSERT INTO tool_output_recall(hash, cmd, exit_code, raw_blob, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO tool_output_recall(hash, bot_slug, cmd, exit_code, raw_blob, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at",
-                params![hash, clean_cmd, exit_code, blob, ts],
+                params![hash, bot_slug, clean_cmd, exit_code, blob, ts],
             )?;
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM tool_output_recall", [], |r| r.get(0))?;
@@ -267,6 +284,12 @@ impl KgDb {
         raw_content: &str,
     ) -> Result<EpisodicTurn, KgError> {
         let content_redacted = redact_secrets_and_pii(raw_content).text;
+        if self.contains_active_tombstone(bot_slug, &content_redacted)? {
+            return Err(KgError::Tombstoned(
+                "episodic turn matches active tombstone".into(),
+            ));
+        }
+        let _ = self.ensure_quota_headroom()?;
         let content_hash = format!("sha256:{}", sha256_hex(content_redacted.as_bytes()));
         let ts = now_iso();
         let id = self.with_immediate("sp_kg_episodic", |conn| {
@@ -276,8 +299,8 @@ impl KgDb {
                 params![bot_slug, session_id, role, content_hash, content_redacted, ts],
             )?;
             let id: i64 = conn.query_row(
-                "SELECT id FROM episodic_turns WHERE content_hash = ?1",
-                params![content_hash],
+                "SELECT id FROM episodic_turns WHERE bot_slug = ?1 AND content_hash = ?2",
+                params![bot_slug, content_hash],
                 |r| r.get(0),
             )?;
             Ok(id)
@@ -394,7 +417,8 @@ impl KgDb {
                 }
             }
             conn.execute(
-                "DELETE FROM kg_leases WHERE lease_key = ?1 AND owner_pid = ?2",
+                "UPDATE kg_leases SET owner_pid = 0, expires_at = 0
+                 WHERE lease_key = ?1 AND owner_pid = ?2",
                 params![lease_key, pid],
             )?;
             if held.get(&scoped_key).copied() == Some(me) {
@@ -424,5 +448,210 @@ impl KgDb {
             Some((owner_pid, epoch, exp))
                 if owner_pid == pid && exp > now && epoch as u64 == expected_epoch
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_policy::ProvenanceTier;
+
+    #[test]
+    fn kg_lease_reaps_dead_pid_and_increments_epoch() {
+        let db = KgDb::open_in_memory().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id() as i64;
+        let _ = child.wait().unwrap();
+        let future = now_ms() + 60_000;
+        db.conn
+            .execute(
+                "INSERT INTO kg_leases(lease_key, owner_pid, lease_epoch, expires_at) VALUES ('memory:sec', ?1, 7, ?2)",
+                params![dead_pid, future],
+            )
+            .unwrap();
+        // Dead PID must be reaped immediately with monotonic epoch bump (7 -> 8).
+        let ep1 = db.try_acquire_kg_lease("memory:sec", 30_000).unwrap();
+        assert_eq!(ep1, Some(8));
+        assert!(db.verify_kg_lease_epoch("memory:sec", 8).unwrap());
+        // Live holder blocks concurrent acquire.
+        assert_eq!(db.try_acquire_kg_lease("memory:sec", 30_000).unwrap(), None);
+        db.release_kg_lease("memory:sec").unwrap();
+        // After release, next epoch advances monotonically (8 -> 9).
+        assert_eq!(
+            db.try_acquire_kg_lease("memory:sec", 30_000).unwrap(),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn episodic_turns_are_bot_scoped_and_honor_tombstones() {
+        let db = KgDb::open_in_memory().unwrap();
+        let t_a = db
+            .record_episodic_turn("bot_a", "s1", "user", "shared project alpha update")
+            .unwrap();
+        let t_b = db
+            .record_episodic_turn("bot_b", "s1", "user", "shared project alpha update")
+            .unwrap();
+        assert_ne!(t_a.id, t_b.id);
+        assert_eq!(
+            db.search_episodic_turns("bot_a", "alpha", 5).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.search_episodic_turns("bot_b", "alpha", 5).unwrap().len(),
+            1
+        );
+
+        let secret_fact = "FORGOTTEN_DRYRUN_7744";
+        db.record_tombstone("bot_a", &jeo_bot_store::normalize_memory_fact(secret_fact))
+            .unwrap();
+        assert!(matches!(
+            db.record_episodic_turn(
+                "bot_a",
+                "s2",
+                "assistant",
+                &format!("[dry-run:bot_a:mock/mock] acknowledged: {secret_fact}"),
+            ),
+            Err(KgError::Tombstoned(_))
+        ));
+        // Another bot without the tombstone is unaffected.
+        assert!(db
+            .record_episodic_turn("bot_b", "s2", "user", secret_fact)
+            .is_ok());
+
+        // M11 check: eviction strictly skips UserDirect and ChannelVerified even when conf <= 0.60.
+        let (_, ty, pr) = db.ensure_bootstrap_ontology("ev").unwrap();
+        let ep_ud = db
+            .ingest_episode(
+                "ev",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "u",
+                "ud-key",
+                "ud",
+            )
+            .unwrap();
+        let ep_cv = db
+            .ingest_episode(
+                "ev",
+                "room_msg",
+                ProvenanceTier::ChannelVerified,
+                "c",
+                "cv-key",
+                "cv",
+            )
+            .unwrap();
+        let ep_mi = db
+            .ingest_episode(
+                "ev",
+                "turn",
+                ProvenanceTier::ModelInferred,
+                "m",
+                "mi-key",
+                "mi",
+            )
+            .unwrap();
+        let e_ud = db
+            .upsert_entity(
+                "ev",
+                "OwnerLow",
+                &ty,
+                "owner low conf",
+                &[],
+                5000,
+                ProvenanceTier::UserDirect,
+                Some(&ep_ud.id),
+            )
+            .unwrap();
+        let e_cv = db
+            .upsert_entity(
+                "ev",
+                "ChanLow",
+                &ty,
+                "channel low conf",
+                &[],
+                5000,
+                ProvenanceTier::ChannelVerified,
+                Some(&ep_cv.id),
+            )
+            .unwrap();
+        let e_mi = db
+            .upsert_entity(
+                "ev",
+                "ModelLow",
+                &ty,
+                "model low conf",
+                &[],
+                4000,
+                ProvenanceTier::ModelInferred,
+                Some(&ep_mi.id),
+            )
+            .unwrap();
+        let e_linked = db
+            .upsert_entity(
+                "ev",
+                "ModelLinkedToOwner",
+                &ty,
+                "linked",
+                &[],
+                3000,
+                ProvenanceTier::ModelInferred,
+                Some(&ep_mi.id),
+            )
+            .unwrap();
+        db.upsert_relation(
+            "ev",
+            &e_ud.id,
+            &pr,
+            &e_linked.id,
+            None,
+            None,
+            10_000,
+            ProvenanceTier::UserDirect,
+            Some(&ep_ud.id),
+            "owner link",
+        )
+        .unwrap();
+        let evicted = db.evict_low_confidence_model_inferred(10).unwrap();
+        assert_eq!(evicted, 1);
+        let remaining: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT id FROM kg_entities WHERE bot_slug = 'ev' ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(remaining.contains(&e_ud.id));
+        assert!(remaining.contains(&e_cv.id));
+        assert!(remaining.contains(&e_linked.id));
+        assert!(!remaining.contains(&e_mi.id));
+    }
+
+    #[test]
+    fn m3_episodic_quota_leaves_headroom_for_forget() {
+        let db = KgDb::open_in_memory_with_max_pages(120).unwrap();
+        let marker = "QUOTA_FORGET_ME_8822";
+        let _ = db
+            .record_episodic_turn("q", "s0", "user", &format!("keep marker {marker}"))
+            .unwrap();
+        let pad = "a".repeat(1500);
+        let mut saw_quota = false;
+        for i in 0..120 {
+            match db.record_episodic_turn("q", "s1", "user", &format!("turn-{i} {pad}")) {
+                Ok(_) => {}
+                Err(KgError::QuotaExceeded(_)) => {
+                    saw_quota = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error under quota pressure: {e}"),
+            }
+        }
+        let _ = saw_quota;
+        // Forget MUST succeed without hitting SQLITE_FULL / "database or disk is full".
+        let rep = db.forget_by_normalized_key("q", marker).unwrap();
+        assert!(!rep.tombstone_key_hash.is_empty());
     }
 }

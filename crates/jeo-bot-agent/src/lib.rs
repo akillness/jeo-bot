@@ -54,6 +54,7 @@ pub struct PromptAssemblyContext<'a> {
 pub struct AssembledPrompt {
     pub system_prompt: String,
     pub stats: PromptBudgetStats,
+    pub selected_skill_names: Vec<String>,
 }
 
 /// Monotone CJK-aware token estimate (ASCII weight 1, non-ASCII weight 2, divided by 4 rounded up).
@@ -181,6 +182,10 @@ pub fn assemble_secretary_prompt_with_kg(
     let full_skills_weight: usize = allowed_skills.iter().map(|d| d.full_token_weight).sum();
 
     let (selected_skills, toon_skills_used) = select_skills(&allowed_skills, ctx.user_prompt);
+    let selected_skill_names: Vec<String> = selected_skills
+        .iter()
+        .map(|(doc, _)| doc.name.clone())
+        .collect();
     let skills_selected = selected_skills.len();
     let injected_skills_weight: usize = selected_skills
         .iter()
@@ -393,6 +398,7 @@ pub fn assemble_secretary_prompt_with_kg(
 
     Ok(AssembledPrompt {
         system_prompt: prompt,
+        selected_skill_names,
         stats: PromptBudgetStats {
             estimated_full_tokens,
             estimated_injected_tokens,
