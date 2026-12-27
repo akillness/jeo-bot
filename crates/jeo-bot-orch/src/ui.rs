@@ -677,13 +677,20 @@ fn is_split_separator(ch: char) -> bool {
 }
 
 fn gap_has_line_break(gap: &str) -> bool {
-    gap.chars()
-        .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+    gap.chars().any(|c| matches!(c, '\n' | '\r'))
 }
 
 fn gap_has_line_or_tab(gap: &str) -> bool {
     gap.chars()
         .any(|c| matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))
+}
+
+fn gap_has_unicode_sep(gap: &str) -> bool {
+    gap.chars().any(|c| matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn gap_has_blank_line(gap: &str) -> bool {
+    gap.bytes().filter(|&b| b == b'\n').count() >= 2
 }
 
 fn gap_has_whitespace(gap: &str) -> bool {
@@ -798,6 +805,132 @@ fn is_jwt_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
 }
 
+fn is_jwt_sig_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn continuation_chunk_looks_like_secret(prefix: &[u8], chunk: &[u8]) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if multiline_tail_looks_like_secret(prefix, chunk) {
+        return true;
+    }
+    let mut digits = 0usize;
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut underscores = 0usize;
+    let mut hyphens = 0usize;
+    let mut lower_to_upper = 0usize;
+    let mut upper_to_upper = 0usize;
+    let mut prev_letter: Option<bool> = None;
+
+    for &b in chunk {
+        if b.is_ascii_digit() {
+            digits += 1;
+            prev_letter = None;
+        } else if b.is_ascii_uppercase() {
+            upper += 1;
+            match prev_letter {
+                Some(false) => lower_to_upper += 1,
+                Some(true) => upper_to_upper += 1,
+                None => {}
+            }
+            prev_letter = Some(true);
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+            prev_letter = Some(false);
+        } else {
+            if b == b'_' {
+                underscores += 1;
+            } else if b == b'-' {
+                hyphens += 1;
+            }
+            prev_letter = None;
+        }
+    }
+
+    if digits >= 4 && upper == 0 && lower == 0 && underscores <= 1 {
+        return true;
+    }
+    let letters = upper + lower;
+    if digits == 0
+        && underscores + hyphens <= 3
+        && upper >= 2
+        && lower >= 2
+        && upper * 10 >= letters * 3
+        && lower * 10 >= letters * 3
+        && (lower_to_upper >= 2 || (upper_to_upper >= 1 && lower_to_upper >= 1))
+    {
+        return true;
+    }
+    if digits == 0 && lower == 0 && underscores == 0 && hyphens <= 1 && upper >= 8 {
+        return true;
+    }
+    false
+}
+
+fn jwt_sig_continuation_looks_like_secret(
+    chunk: &[u8],
+    jwt_wrapped: bool,
+    cur_sig_len: usize,
+) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if continuation_chunk_looks_like_secret(b"jwt", chunk) {
+        return true;
+    }
+    if jwt_wrapped && matches!(cur_sig_len + chunk.len(), 43 | 64 | 86 | 342) {
+        return true;
+    }
+    let mut digits = 0usize;
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut delims = 0usize;
+    let mut lower_to_upper = 0usize;
+    let mut upper_to_upper = 0usize;
+    let mut prev_letter: Option<bool> = None;
+
+    for &b in chunk {
+        if b.is_ascii_digit() {
+            digits += 1;
+            prev_letter = None;
+        } else if b.is_ascii_uppercase() {
+            upper += 1;
+            match prev_letter {
+                Some(false) => lower_to_upper += 1,
+                Some(true) => upper_to_upper += 1,
+                None => {}
+            }
+            prev_letter = Some(true);
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+            prev_letter = Some(false);
+        } else {
+            if b == b'_' || b == b'-' {
+                delims += 1;
+            }
+            prev_letter = None;
+        }
+    }
+
+    if digits >= 1 {
+        return true;
+    }
+    if delims >= 1 && (chunk.len() <= 12 || upper >= 1) {
+        return true;
+    }
+    if upper >= 1 && lower >= 1 && chunk.len() <= 8 && (lower_to_upper >= 1 || upper_to_upper >= 1)
+    {
+        return true;
+    }
+    if jwt_wrapped && cur_sig_len < 64 && lower == 0 && upper >= 2 && chunk.len() <= 8 {
+        return true;
+    }
+    false
+}
+
 fn is_upper_alnum_byte(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit()
 }
@@ -886,6 +1019,13 @@ fn chunk_looks_like_space_secret_part(chunk: &[u8]) -> bool {
         .any(|&b| b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenTailLimit {
+    Variable,
+    FixedTarget(usize),
+    Exact(usize),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_prefixed_token(
     view: &CompactView,
@@ -895,7 +1035,7 @@ fn match_prefixed_token(
     min_tail: usize,
     allow_plain_space_in_prefix: bool,
     allow_tail_byte: fn(u8) -> bool,
-    fixed_exact_tail: Option<usize>,
+    tail_limit: TokenTailLimit,
 ) -> Option<usize> {
     let bytes = view.compact.as_bytes();
     if !bytes[pos..].starts_with(prefix) {
@@ -904,10 +1044,15 @@ fn match_prefixed_token(
     if !orig_start_boundary_ok(text, view.orig_starts[pos]) {
         return None;
     }
-    let mut crossed_ws =
+    let mut crossed_ws_before_min =
         prefix_gaps_ok(view, text, pos, prefix.len(), allow_plain_space_in_prefix)?;
 
-    let max_end = (pos + fixed_exact_tail.map_or(256, |n| prefix.len() + n)).min(bytes.len());
+    let max_end = match tail_limit {
+        TokenTailLimit::Variable => (pos + 256).min(bytes.len()),
+        TokenTailLimit::FixedTarget(full) | TokenTailLimit::Exact(full) => {
+            (pos + prefix.len() + full).min(bytes.len())
+        }
+    };
     let mut k = pos + prefix.len();
     let mut tail_len = 0usize;
 
@@ -918,6 +1063,7 @@ fn match_prefixed_token(
         let gap = &text[view.orig_ends[k - 1]..view.orig_starts[k]];
         if !gap.is_empty() && gap_has_whitespace(gap) {
             let has_lb = gap_has_line_break(gap);
+            let has_unicode_sep = gap_has_unicode_sep(gap);
             if has_lb && starts_with_list_marker(text, view.orig_starts[k]) {
                 break;
             }
@@ -931,28 +1077,58 @@ fn match_prefixed_token(
             {
                 break;
             }
-            if fixed_exact_tail.is_none() && tail_len >= min_tail {
-                if has_lb || !chunk_looks_like_space_secret_part(next_chunk) {
+            let still_seeking_min =
+                matches!(tail_limit, TokenTailLimit::Exact(_)) || tail_len < min_tail;
+            if still_seeking_min {
+                if !gap_has_line_or_tab(gap) && !chunk_looks_like_space_secret_part(next_chunk) {
                     break;
                 }
-            } else if !gap_has_line_or_tab(gap) && !chunk_looks_like_space_secret_part(next_chunk) {
-                break;
+                crossed_ws_before_min = true;
+            } else if has_unicode_sep && !has_lb {
+                // Same-line U+2028/U+2029 continuation bounded by max_end.
+            } else if !gap_has_line_or_tab(gap) {
+                if !(chunk_looks_like_space_secret_part(next_chunk)
+                    && continuation_chunk_looks_like_secret(prefix, next_chunk))
+                {
+                    break;
+                }
+            } else {
+                if gap_has_blank_line(gap) || (has_lb && bytes[k - 1] == b'.') {
+                    break;
+                }
+                let completes_fixed_target = match tail_limit {
+                    TokenTailLimit::FixedTarget(full) => {
+                        let rem = full.saturating_sub(tail_len);
+                        rem >= 4
+                            && next_chunk.len() == rem
+                            && (!next_chunk.contains(&b'_')
+                                || next_chunk
+                                    .iter()
+                                    .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                    }
+                    _ => false,
+                };
+                if !completes_fixed_target
+                    && !continuation_chunk_looks_like_secret(prefix, next_chunk)
+                {
+                    break;
+                }
             }
-            crossed_ws = true;
         }
         k += 1;
         tail_len += 1;
     }
 
-    let len_ok = if let Some(exact) = fixed_exact_tail {
-        tail_len == exact
-    } else {
-        tail_len >= min_tail
+    let len_ok = match tail_limit {
+        TokenTailLimit::Exact(exact) => tail_len == exact,
+        _ => tail_len >= min_tail,
     };
     if !len_ok {
         return None;
     }
-    if crossed_ws && !multiline_tail_looks_like_secret(prefix, &bytes[pos + prefix.len()..k]) {
+    if crossed_ws_before_min
+        && !multiline_tail_looks_like_secret(prefix, &bytes[pos + prefix.len()..k])
+    {
         return None;
     }
     Some(k)
@@ -969,6 +1145,7 @@ fn match_jwt(view: &CompactView, text: &str, pos: usize, d1: usize) -> JwtMatchO
     let mut k = pos + 3;
     let mut seg_lens = [3usize, 0usize, 0usize];
     let mut dot_idx = 0usize;
+    let mut jwt_wrapped = false;
 
     while k < max_end {
         let b = bytes[k];
@@ -977,23 +1154,49 @@ fn match_jwt(view: &CompactView, text: &str, pos: usize, d1: usize) -> JwtMatchO
         }
         let gap = &text[view.orig_ends[k - 1]..view.orig_starts[k]];
         if !gap.is_empty() && gap_has_whitespace(gap) {
+            let has_lb = gap_has_line_break(gap);
+            let has_unicode_sep = gap_has_unicode_sep(gap);
             if dot_idx == 2 && seg_lens[2] >= 3 {
-                break;
-            }
-            if gap_has_line_break(gap) && starts_with_list_marker(text, view.orig_starts[k]) {
-                break;
-            }
-            let next_chunk = next_contiguous_chunk(view, text, k, is_jwt_byte);
-            if next_chunk.is_empty()
-                || chunk_followed_by_assignment(text, view.orig_ends[k + next_chunk.len() - 1])
-            {
-                break;
-            }
-            if !gap_has_line_or_tab(gap)
-                && !next_chunk.starts_with(b".")
-                && !chunk_looks_like_space_secret_part(next_chunk)
-            {
-                break;
+                if b == b'.' {
+                    break;
+                }
+                if has_lb && starts_with_list_marker(text, view.orig_starts[k]) {
+                    break;
+                }
+                let next_chunk = next_contiguous_chunk(view, text, k, is_jwt_sig_byte);
+                if next_chunk.is_empty()
+                    || is_iso_locale_tag(next_chunk)
+                    || chunk_followed_by_assignment(text, view.orig_ends[k + next_chunk.len() - 1])
+                {
+                    break;
+                }
+                if has_unicode_sep && !has_lb {
+                    // Same-line U+2028/U+2029 continuation bounded by MAX_JWT_LEN.
+                } else if !gap_has_line_or_tab(gap)
+                    || gap_has_blank_line(gap)
+                    || !jwt_sig_continuation_looks_like_secret(next_chunk, jwt_wrapped, seg_lens[2])
+                {
+                    break;
+                }
+            } else {
+                if has_lb {
+                    jwt_wrapped = true;
+                }
+                if has_lb && starts_with_list_marker(text, view.orig_starts[k]) {
+                    break;
+                }
+                let next_chunk = next_contiguous_chunk(view, text, k, is_jwt_byte);
+                if next_chunk.is_empty()
+                    || chunk_followed_by_assignment(text, view.orig_ends[k + next_chunk.len() - 1])
+                {
+                    break;
+                }
+                if !gap_has_line_or_tab(gap)
+                    && !next_chunk.starts_with(b".")
+                    && !chunk_looks_like_space_secret_part(next_chunk)
+                {
+                    break;
+                }
             }
         }
 
@@ -1101,7 +1304,7 @@ fn find_split_secret_and_token_ranges(
                 8,
                 true,
                 is_token_tail_byte,
-                None,
+                TokenTailLimit::Variable,
             )
             .or_else(|| {
                 match_prefixed_token(
@@ -1112,7 +1315,7 @@ fn find_split_secret_and_token_ranges(
                     16,
                     false,
                     is_token_tail_byte,
-                    None,
+                    TokenTailLimit::Variable,
                 )
             }),
             b'g' => match_prefixed_token(
@@ -1123,7 +1326,7 @@ fn find_split_secret_and_token_ranges(
                 16,
                 false,
                 is_token_tail_byte,
-                None,
+                TokenTailLimit::Variable,
             )
             .or_else(|| {
                 [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"]
@@ -1137,14 +1340,23 @@ fn find_split_secret_and_token_ranges(
                             16,
                             false,
                             is_token_tail_byte,
-                            None,
+                            TokenTailLimit::FixedTarget(36),
                         )
                     })
             }),
             b'x' => [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxs-", b"xoxe-"]
                 .iter()
                 .find_map(|p| {
-                    match_prefixed_token(&view, text, pos, *p, 8, false, is_token_tail_byte, None)
+                    match_prefixed_token(
+                        &view,
+                        text,
+                        pos,
+                        *p,
+                        8,
+                        false,
+                        is_token_tail_byte,
+                        TokenTailLimit::Variable,
+                    )
                 }),
             b'A' => match_prefixed_token(
                 &view,
@@ -1154,7 +1366,7 @@ fn find_split_secret_and_token_ranges(
                 20,
                 false,
                 is_token_tail_byte,
-                None,
+                TokenTailLimit::FixedTarget(35),
             )
             .or_else(|| {
                 match_prefixed_token(
@@ -1165,7 +1377,7 @@ fn find_split_secret_and_token_ranges(
                     16,
                     false,
                     is_upper_alnum_byte,
-                    Some(16),
+                    TokenTailLimit::Exact(16),
                 )
             })
             .or_else(|| {
@@ -1177,7 +1389,7 @@ fn find_split_secret_and_token_ranges(
                     16,
                     false,
                     is_upper_alnum_byte,
-                    Some(16),
+                    TokenTailLimit::Exact(16),
                 )
             }),
             b'e' => {
@@ -1305,13 +1517,9 @@ fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
             let mut needs_full_line = false;
             let mut j = range_idx;
             while j < ranges.len() && ranges[j].0 < line_end {
-                let (rs, re) = ranges[j];
+                let (rs, _) = ranges[j];
                 has_overlap = true;
-                if rs < line_start
-                    || re > line_end
-                    || orig_line.contains('=')
-                    || orig_line.contains(':')
-                {
+                if rs < line_start || orig_line.contains('=') || orig_line.contains(':') {
                     needs_full_line = true;
                     break;
                 }
@@ -5107,6 +5315,29 @@ mod tests {
             "{benign_after_out:?}"
         );
 
+        // Normal prose after variable-length key and JWT must survive while keys are redacted.
+        let prose_after_sk = format!("sk-{sk_tail}\nNext line has normal prose.");
+        let prose_after_sk_out = sanitize_and_redact_text(&prose_after_sk, Some(active_tok));
+        assert!(
+            !prose_after_sk_out.contains(sk_tail),
+            "{prose_after_sk_out:?}"
+        );
+        assert!(
+            prose_after_sk_out.contains("Next line has normal prose."),
+            "{prose_after_sk_out:?}"
+        );
+
+        let prose_after_jwt = format!("{jwt}\nNext line has normal prose.");
+        let prose_after_jwt_out = sanitize_and_redact_text(&prose_after_jwt, Some(active_tok));
+        assert!(
+            !prose_after_jwt_out.contains(jwt_sig),
+            "{prose_after_jwt_out:?}"
+        );
+        assert!(
+            prose_after_jwt_out.contains("Next line has normal prose."),
+            "{prose_after_jwt_out:?}"
+        );
+
         // Assignment whose value splits across a newline still redacts both lines.
         let split_assign = "api_key: sk-ant-\napi03-SPLITSECRET1234567890";
         let split_assign_out = sanitize_and_redact_text(split_assign, Some(active_tok));
@@ -5222,6 +5453,158 @@ mod tests {
         assert!(
             adv_elapsed < Duration::from_secs(2),
             "adversarial eyJ+dots exceeded 2s budget: {adv_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn r4_m1_late_split_keys_and_jwt_signature_tails_zero_leaks() {
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        let assert_no_12char_window = |out: &str, tail: &str, ctx: &str| {
+            assert!(!out.contains(tail), "{ctx}: leaked full tail -> {out:?}");
+            for win in tail.as_bytes().windows(12) {
+                let s = std::str::from_utf8(win).unwrap();
+                assert!(!out.contains(s), "{ctx}: leaked window {s:?} -> {out:?}");
+            }
+        };
+
+        // 1. Canonical R4-M1 repro: see ghp_<20>\n<16> end -> see [redacted] end
+        let ghp_late = "see ghp_Ab1Cd2Ef3Gh4Ij5Kl6Mn\n7Op8Qr9St0UvWxYz end";
+        let ghp_late_out = sanitize_and_redact_text(ghp_late, Some(active_tok));
+        assert_eq!(ghp_late_out, "see [redacted] end");
+
+        // 2. 108-char sk-ant- wrapped at 80 cols (standalone and followed by normal prose)
+        let sk_ant_108 = format!(
+            "sk-ant-api03-{}7Op8Qr9St0UvWxY",
+            "Ab1Cd2Ef3Gh4Ij5Kl6Mn".repeat(4)
+        );
+        assert_eq!(sk_ant_108.len(), 108);
+        let sk_ant_wrap = format!("{}\n{}", &sk_ant_108[..80], &sk_ant_108[80..]);
+        let sk_ant_wrap_out = sanitize_and_redact_text(&sk_ant_wrap, Some(active_tok));
+        assert_no_12char_window(&sk_ant_wrap_out, &sk_ant_108[80..], "sk-ant-108 wrap");
+
+        let sk_ant_wrap_prose = format!("{sk_ant_wrap}\nNext line has normal prose.");
+        let sk_ant_wrap_prose_out = sanitize_and_redact_text(&sk_ant_wrap_prose, Some(active_tok));
+        assert_no_12char_window(
+            &sk_ant_wrap_prose_out,
+            &sk_ant_108[80..],
+            "sk-ant-108 wrap+prose",
+        );
+        assert!(
+            sk_ant_wrap_prose_out.contains("Next line has normal prose."),
+            "{sk_ant_wrap_prose_out:?}"
+        );
+
+        // 3. Full late-split matrix across 8 kinds x 5 separators
+        let late_cases: [(&str, &str, &str); 8] = [
+            (
+                "sk-ant-",
+                "sk-ant-api03-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op",
+                "8Qr9St0UvWxYzAb1Cd2Ef3Gh4Ij5",
+            ),
+            (
+                "sk-proj-",
+                "sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9",
+                "St0UvWxYzAb1Cd2Ef3Gh4Ij5Kl6M",
+            ),
+            (
+                "sk-",
+                "sk-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv",
+                "WxYzAb1Cd2Ef3Gh4Ij5Kl6Mn7Op8",
+            ),
+            ("ghp_", "ghp_Ab1Cd2Ef3Gh4Ij5Kl6Mn", "7Op8Qr9St0UvWxYz"),
+            ("gho_", "gho_Ab1Cd2Ef3Gh4Ij5Kl6Mn", "7Op8Qr9St0UvWxYz"),
+            (
+                "github_pat_",
+                "github_pat_Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYzAb1Cd2",
+                "Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYzAb1Cd2Ef3",
+            ),
+            (
+                "xoxb-",
+                "xoxb-123456789012-123456789012-Ab1Cd2Ef",
+                "3Gh4Ij5Kl6Mn7Op8Qr9S",
+            ),
+            ("AIza", "AIzaAb1Cd2Ef3Gh4Ij5Kl6Mn7O", "p8Qr9St0UvWxY"),
+        ];
+        for sep in ["\n", "\r\n", "\n\t", "\u{2028}", "\u{2029}"] {
+            for (label, head, tail) in late_cases {
+                let text = format!("see {head}{sep}{tail} end");
+                let out = sanitize_and_redact_text(&text, Some(active_tok));
+                let ctx = format!("{label} sep={sep:?}");
+                assert_no_12char_window(&out, tail, &ctx);
+                assert!(
+                    out.contains("see ") && out.contains(" end"),
+                    "{ctx}: lost surrounding text -> {out:?}"
+                );
+            }
+        }
+
+        // 4. 2.7 KB JWT split inside signature and wrapped every 76 chars (incl. 4-char final line)
+        let header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let payload = "AbCdEf0123456789_-".repeat(148);
+        let sig = "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-ABCDE";
+        for sep in ["\n", "\t", "\u{2028}"] {
+            let sig_split = format!(
+                "PREFIX_OK {header}.{payload}.{s1}{sep}{s2} SUFFIX_OK",
+                s1 = &sig[..20],
+                s2 = &sig[20..],
+            );
+            let out = sanitize_and_redact_text(&sig_split, Some(active_tok));
+            assert_no_12char_window(&out, &sig[..20], &format!("jwt sig1 sep={sep:?}"));
+            assert_no_12char_window(&out, &sig[20..], &format!("jwt sig2 sep={sep:?}"));
+            assert!(
+                out.contains("PREFIX_OK") && out.contains("SUFFIX_OK"),
+                "jwt sig sep={sep:?} -> {out:?}"
+            );
+        }
+
+        let jwt_2745 = format!("{header}.{payload}.{sig}");
+        let jwt_short_final = format!("{header}.{}.{sig}", &payload[..payload.len() - 5]);
+        assert_eq!(jwt_short_final.len() % 76, 4);
+        for (label, jwt_raw) in [("jwt76", jwt_2745), ("jwt76_tail4", jwt_short_final)] {
+            let mut wrapped = String::new();
+            for chunk in jwt_raw.as_bytes().chunks(76) {
+                if !wrapped.is_empty() {
+                    wrapped.push('\n');
+                }
+                wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+            }
+            let input = format!("PREFIX_OK {wrapped} SUFFIX_OK");
+            let out = sanitize_and_redact_text(&input, Some(active_tok));
+            assert_no_12char_window(&out, &sig[..20], label);
+            assert_no_12char_window(&out, &sig[20..], label);
+            assert!(
+                !out.contains(&sig[sig.len() - 4..]),
+                "{label}: leaked final 4 signature chars -> {out:?}"
+            );
+            assert!(
+                out.contains("PREFIX_OK") && out.contains("SUFFIX_OK"),
+                "{label} -> {out:?}"
+            );
+        }
+
+        // 5. Exact fixed-length boundary stops cleanly before BenignNextLineValue123
+        let ghp_36 = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYz";
+        assert_eq!(ghp_36.len(), 36);
+        let ghp_fixed_out = sanitize_and_redact_text(
+            &format!("ghp_{ghp_36}\nBenignNextLineValue123"),
+            Some(active_tok),
+        );
+        assert!(!ghp_fixed_out.contains(ghp_36), "{ghp_fixed_out:?}");
+        assert!(
+            ghp_fixed_out.contains("BenignNextLineValue123"),
+            "{ghp_fixed_out:?}"
+        );
+
+        let aiza_35 = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxY";
+        assert_eq!(aiza_35.len(), 35);
+        let aiza_fixed_out = sanitize_and_redact_text(
+            &format!("AIza{aiza_35}\nBenignNextLineValue123"),
+            Some(active_tok),
+        );
+        assert!(!aiza_fixed_out.contains(aiza_35), "{aiza_fixed_out:?}");
+        assert!(
+            aiza_fixed_out.contains("BenignNextLineValue123"),
+            "{aiza_fixed_out:?}"
         );
     }
 }
