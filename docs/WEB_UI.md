@@ -1,8 +1,8 @@
 # `jeo-bot` Embedded Web UI Guide
 
-`jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares the same SQLite WAL `state.db` (`SCHEMA_VERSION = 5`, preserving all Stage 1 v4 task tables; isolated from `kg.db` v1) as `jeo-bot tui` and `jeo-bot tasks`.
+`jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares SQLite WAL `state.db` (`SCHEMA_VERSION = 5`, isolated from `kg.db` v1) with `jeo-bot tui` and `jeo-bot tasks`.
 
-> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` are on `main` (build from source with Cargo) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` live on `main` (build from source with Cargo) and are **not** included in the published npm `v0.3.0` package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
 
 ## Quick Start
 
@@ -27,7 +27,7 @@ CLI signature:
 jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] [--allow-non-loopback] [--rate-limit <n>]
 ```
 
-- Passing an unknown explicit `--bot <slug>` fails cleanly before binding the socket or starting `TaskExecutor` (matching Stage 1 N1).
+- Passing an unknown explicit `--bot <slug>` fails cleanly before binding the socket or starting `TaskExecutor`.
 - Default bind is `127.0.0.1:4789`. Non-loopback binds are refused fail-closed unless **both** `--allow-non-loopback` **and** an explicit token (`>= 32` characters via `--token-env <VAR>`) are provided.
 - Non-loopback binds transmit bearer tokens and the `jeo_ui_session` cookie (no `Secure` flag over local HTTP) in plaintext unless placed behind a TLS reverse proxy, and enforce exact literal `Host`/`Origin` matching fail-closed.
 - `jeo-bot serve --ui` mounts the same embedded dashboard on `serve` (default `http://127.0.0.1:7878/`, vs `http://127.0.0.1:4789/` for standalone `jeo-bot ui`) without starting a background `TaskExecutor`, reusing the same token validation rules (`>= 16` chars loopback / `>= 32` chars non-loopback, no whitespace/control chars).
@@ -41,7 +41,7 @@ The dashboard uses an **Orca-inspired 3-zone glass shell** (`288px` persistent l
   - *Workspace*: **Chat** (`1`), **Tasks & Queue** (`2`)
   - *Self-Evolving & JEV*: **Skills HITL** (`3`), **Knowledge & Ontology** (`4`), **JEV Routing & RTK** (`5`), **Browser & CUA Gate** (`6`)
 - **Top Bar**: mobile drawer button, active view title + bot/thinking pill, global **Needs you** jump badge (task confirmations + pending skill HITL), live SSE status pill, and Refresh.
-- **Safety & UX upgrades**:
+- **Safety & UX highlights**:
   - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**.
   - Chat composer automatically links `parent_task_id` to the latest completed turn (or explicit **Reply** target; dismiss with `×` or `/new Reset`).
   - Ontology snapshot **Rollback** requires an inline two-step confirmation before posting.
@@ -49,25 +49,37 @@ The dashboard uses an **Orca-inspired 3-zone glass shell** (`288px` persistent l
 
 ## Screenshots
 
-Captured from the real running `jeo-bot ui` server using synthetic multi-bot data in an isolated temporary home and live local JEV telemetry (no secrets, real tokens, or personal paths).
+Captured from the live running `bde35cd7` `jeo-bot ui` server using 100% synthetic multi-bot data in an isolated temporary home and live local `qev-gateway` (`qev-0.8b-text-Q8_0`) telemetry (zero secrets, real tokens, or personal paths).
 
-![jeo-bot Web UI desktop overview in dark mode](./assets/ui-overview-dark.png)
+![jeo-bot Web UI Chat view in dark mode](./assets/ui-chat-dark.png)
 
-*Desktop Chat Overview (`1440×900`, dark, EN): Orca 3-zone shell with Bots Switcher, grouped feature menus, inline `Needs you` approval banner (`[1]`/`[2]`/`[3]` matching CLI), `parent_task_id` continuity pill, floating composer, and live SSE badge.*
+*Chat (`1440×900`, dark, EN): Orca 3-zone glass shell with monogram Bots Switcher, 6 grouped menus, top bar `Needs you` jump pill + `Live` SSE badge, inline `[1]`/`[2]`/`[3]` banner, `parent_task_id` continuity pill, and floating composer.*
 
-![jeo-bot Web UI Skills HITL view in dark mode](./assets/ui-self-evolving-dark.png)
+![jeo-bot Web UI Tasks and Queue with Task Inspector in dark mode](./assets/ui-tasks-hitl-dark.png)
 
-*Skills HITL View (`1440×900`, dark, EN): dedicated full-width approval card (`release-brief`, `D3 Stage-2`/`Rubric`/`Delta` progress meters, truncated `SHA-256` & receipt pills, `content_sha256`-keyed owner HITL checkbox) plus quarantined skill recovery (`legacy-notes`).*
+*Tasks & Queue + Task Inspector (`1440×900`, dark, EN): slide-over inspector drawer displaying `#4 NEEDS CONFIRM` metadata (`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, and prompt.*
 
-![jeo-bot Web UI JEV Routing and RTK view in Korean light mode](./assets/ui-self-evolving-ko-light.png)
+![jeo-bot Web UI Skills HITL view in dark mode](./assets/ui-skills-hitl-dark.png)
 
-*JEV Routing & RTK View (`1440×900`, light, KO): live `advisory` mode, RTK savings hero (`48.8 KiB` / `~12,500` tokens), idle P2 eval counters, non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), and Recent Routing Decisions table.*
+*Skills HITL (`1440×900`, dark, EN): owner-gated approval card (`release-brief`, `D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, HITL checkbox, `Approve`/`Reject`/`Defer`) plus quarantined `legacy-notes` recovery card.*
+
+![jeo-bot Web UI JEV Routing and RTK view in Korean light mode](./assets/ui-jev-routing-ko-light.png)
+
+*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against `qev-gateway`, RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`149ms`–`233ms`), and `Receipt v2` audit.*
+
+![jeo-bot Web UI Knowledge and Ontology view in dark mode](./assets/ui-ontology-dark.png)
+
+*Knowledge & Ontology (`1440×900`, dark, EN): `5` types (`+1 cand`), `4` predicates, `15` entities, `9` edges, `0.085` drift score (`Threshold 0.25`), `kg.db` capacity (`344.1 KiB / 256.00 MiB`), zero violations, and Ring-16 snapshots with inline two-step `Rollback` confirmation.*
+
+![jeo-bot Web UI Browser and CUA Gate view in dark mode](./assets/ui-cua-gate-dark.png)
+
+*Browser & CUA Gate (`1440×900`, dark, EN): `DISABLED (Opt-in Required)` fail-closed hero (`cua.enabled = false`), guardrails (`30/min · steps 16 · repeat 3`), `100%` `Receipt v2` coverage (`2/2`), and recent `opt_in BLOCKED` denial log.*
 
 <p align="center">
   <img src="./assets/ui-mobile-ko.png" alt="jeo-bot Web UI responsive mobile Korean dark mode" width="320" />
 </p>
 
-*Mobile Responsive View (`390×844` @2x, dark, KO): zero horizontal overflow, collapsible slide-over navigation drawer, and fully unclipped `Needs you` decision buttons (`[1]`/`[2]`/`[3]`).*
+*Mobile Responsive View (`390×844` @2x, dark, KO): zero horizontal overflow, collapsible slide-over navigation drawer, unclipped `[1]`/`[2]`/`[3]` decision buttons, and Korean composer (`이전 턴에서 이어감 #3`).*
 
 ## Security Model
 
@@ -77,7 +89,7 @@ Captured from the real running `jeo-bot ui` server using synthetic multi-bot dat
 | Host, Origin & CSRF | Strict `Host` validation (DNS-rebinding protection), exact loopback `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), `Sec-Fetch-Site` check, and constant-time per-session `X-Jeo-Csrf-Token` header verification on every mutating `POST /api/ui/*` route (except `POST /api/ui/auth`). External/lookalike/wrong-port `Origin` and missing/mismatched CSRF return HTTP `403`. Mutating routes reject `GET` with HTTP `405`. Zero wildcard `*` CORS. |
 | Auth & session cookie | CSPRNG token (`getrandom`) printed once on startup or read from `--token-env <VAR>` (never persisted to disk or SQLite; compared in constant time). Accepts `Authorization: Bearer <token>` (invalid `Authorization` fails closed without falling back to cookie) or the `jeo_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) issued by `POST /api/ui/auth` so browser `EventSource` authenticates without URL tokens. Query-string `token`, `auth`, `api_key`, `api-key`, `x-api-key`, `apikey`, `access_token`, `authorization`, `bearer`, `jeo_ui_session`, `session`, and `key` are rejected with HTTP `400`. |
 | Response headers | Applied to static, UI API, UI error, and SSE responses: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (Malformed transport-level requests rejected before UI routing return minimal JSON errors.) |
-| Asset & payload safety | Embedded assets via `include_str!` (no external CDN/fonts/Node build), `textContent`-only DOM updates + `createElementNS` SVG icons (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/inline JS/inline styles), ANSI / C1 / invisible & zero-width / BiDi (`is_invisible_or_bidi_char`) / OSC 52 stripping **before** `redact_secrets` (plus `redact_secrets_and_pii` on all Phase C evolve REST/SSE payloads while preserving exact 64-hex hash fields unless matching the active token), newline-split secret and active UI token redaction across REST and SSE, and rejection of active UI tokens before persisting config/task fields into `bot.json` or `state.db`. |
+| Asset & payload safety | Embedded assets via `include_str!` (no external CDN/fonts/Node build), `textContent`-only DOM updates + `createElementNS` SVG icons (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/inline JS/inline styles), ANSI / C1 / invisible & zero-width / BiDi (`is_invisible_or_bidi_char`) / OSC 52 stripping **before** `redact_secrets` (plus `redact_secrets_and_pii` on all self-evolving REST/SSE payloads while preserving exact 64-hex hash fields unless matching the active token), newline-split secret and active UI token redaction across REST and SSE, and rejection of active UI tokens before persisting config/task fields into `bot.json` or `state.db`. |
 
 ## REST API
 
@@ -90,12 +102,12 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/state` | Current dashboard snapshot (active bots, defaults, queue summary, runtime flags). |
 | `GET /api/ui/tasks` | Lists tasks with optional `?bot=<slug>&state=<state>&limit=<n>` filters. |
 | `GET /api/ui/tasks/<id>` | Fetches task detail and correlated event history. |
-| `POST /api/ui/tasks` | Enqueues a new task; honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, N1 router rejection, and confirmation risk gate. |
+| `POST /api/ui/tasks` | Enqueues a new task; honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, router `--model` rejection, and confirmation risk gate. |
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice (`choice_index` is 0-based on the REST wire; Web UI buttons, CLI `tasks confirm`, and TUI `/confirm` all display 1-based `[1]`/`[2]`/`[3]` labels). |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
-| `POST /api/ui/bots/<slug>/config` | Updates model/provider and `ThinkingLevel` (enforces N1 router rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
+| `POST /api/ui/bots/<slug>/config` | Updates model/provider and `ThinkingLevel` (enforces router `--model` rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
 | `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v5 schema remains untouched). Requires `X-Jeo-Csrf-Token`. |
-| `GET /api/ui/evolve/overview` | Aggregated Phase C Self-Evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
+| `GET /api/ui/evolve/overview` | Aggregated self-evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
 | `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
 | `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |
 | `GET /api/ui/evolve/skills` | Pending `NeedsConfirm` promotion/retirement cards (`content_sha256`, lint findings, eval metrics, grace days) and `.quarantine/` entries. |
@@ -126,11 +138,11 @@ Each control-plane surface owns a dedicated full-width view in the left sidebar 
 
 ## Live Sync with `jeo-bot tui` & `state.db` v5
 
-`jeo-bot ui` and `jeo-bot tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 5` (preserving all Stage 1 v4 `tasks`/`task_events`/`options_json` columns; isolated from `kg.db` v1) for live cross-surface visibility and execution:
+`jeo-bot ui` and `jeo-bot tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 5` (`tasks`/`task_events`/`options_json`; isolated from `kg.db` v1) for live cross-surface visibility and execution:
 
-- **N1 (`only_dry_run` isolation)**: a `--dry-run` executor claims only tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`.
-- **M2 (atomic claim + lease)**: task claims and leases are acquired atomically inside SQLite `BEGIN IMMEDIATE` transactions.
-- **N6 (scoped shutdown & periodic stale-task recovery)**: under `#![forbid(unsafe_code)]` and zero-new-dependency constraints, `jeo-bot ui` does not install a custom POSIX `SIGINT`/`SIGTERM` signal handler. Programmatic shutdown drains only this process's in-flight tasks without cancelling work owned by another executor; abrupt `Ctrl-C`/`SIGTERM` exits immediately, and periodic dead-PID / expired-lease recovery inside running `TaskExecutor` loops automatically cleans up stranded `running` tasks.
+- **Dry-run isolation (`only_dry_run`)**: a `--dry-run` executor claims only tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`.
+- **Atomic claim + lease**: task claims and leases are acquired atomically inside SQLite `BEGIN IMMEDIATE` transactions.
+- **Scoped shutdown & periodic stale-task recovery**: under `#![forbid(unsafe_code)]` and zero-new-dependency constraints, `jeo-bot ui` does not install a custom POSIX `SIGINT`/`SIGTERM` signal handler. Programmatic shutdown drains only this process's in-flight tasks without cancelling work owned by another executor; abrupt `Ctrl-C`/`SIGTERM` exits immediately, and periodic dead-PID / expired-lease recovery inside running `TaskExecutor` loops automatically cleans up stranded `running` tasks.
 - **Bidirectional TUI sync**: a running `jeo-bot tui` polls `latest_task_event_id` (~500 ms) via short SQLite WAL reads and refreshes tasks plus the `NeedsConfirm` inbox when the watermark advances, so tasks and confirmation requests created in the Web UI appear automatically without manual `/tasks` refresh.
 - Note: per-bot router profile overrides selected in the UI and `/new` `reset_after_task_id` display watermarks are process-local UI state (not persisted in `state.db` v5).
 

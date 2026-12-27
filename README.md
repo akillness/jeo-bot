@@ -1,14 +1,14 @@
 # jeo-bot
 
-![jeo-bot Hero](./docs/assets/jeo-bot-hero.png)
+![jeo-bot Live Web Dashboard — Orca 3-zone dark glass shell with bot switcher, grouped 6-menu sidebar, Needs you approval banner, and active chat thread](./docs/assets/ui-chat-dark.png)
 
 **Rust SuperAgent Secretary Bot Framework + Rattle Verified Policy Core + Thin Bun/npm CLI**
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-[Installation](#installation) · [Quick Start](#quick-start--running) · [Live UI & Walkthrough](#live-dashboard--self-evolving-walkthrough) · [Command Cheatsheet](#command-cheatsheet) · [Architecture & Features](#architecture--features) · [Benchmarks](#verified-benchmarks) · [Documentation](#documentation)
+[Installation](#installation) · [Quick Start](#quick-start--running) · [Live Web Dashboard](#live-web-dashboard--self-evolving-workflows) · [Command Cheatsheet](#command-cheatsheet) · [Architecture & Features](#architecture--features) · [Benchmarks](#verified-benchmarks) · [Documentation](#documentation)
 
-`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`). It pairs a lean SQLite WAL + FTS5 3-tier memory store, Smart LLM Router (`ureq` + `rustls` plus local `claude-cli`), text-only OpenAI/Anthropic compatible proxy (`jeo-bot serve`), multi-bot rooms, Discord/Slack channels, scoped MCP stdio transport, standalone native orchestration (`tmux` → `headless`), and a thin cross-platform Bun/npm launcher (`jeo-bot` / `jb`).
+`jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`). It pairs a lean SQLite WAL + FTS5 3-tier memory store (`state.db` v5 + isolated `kg.db` v1), Smart LLM Router (`ureq` + `rustls` plus local `claude-cli`), text-only OpenAI/Anthropic compatible proxy (`jeo-bot serve`), embedded Orca-inspired 3-zone Web Dashboard (`jeo-bot ui` / `jeo-bot serve --ui`), `ratatui` terminal UI, multi-bot rooms, Discord/Slack channels, scoped MCP stdio transport, JEV System-1 routing/RTK/gated CUA, standalone native orchestration (`tmux` → `headless`), and a thin cross-platform Bun/npm launcher (`jeo-bot` / `jb`).
 
 ## Installation
 
@@ -109,7 +109,7 @@ jeo-bot doctor          # or: jb doctor
 
 ## Quick Start & Running
 
-> **Version note (`main` vs published `v0.3.0`)**: `tui`, `ui`, `tasks`, `evolve`, `mcp call`, `serve --ui`, `--thinking`, and `--plain` are on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` live on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published npm `v0.3.0` package (`bunx jeo-bot` / `npx jeo-bot`) or prebuilt GitHub Release binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
 
 ### Step 1 — Guided Setup & Diagnostics (`jeo-bot setup` / `jeo-bot doctor`)
 
@@ -131,9 +131,9 @@ jeo-bot doctor --json
 
 > `jeo-bot setup` requires an interactive TTY unless `--yes` / `--non-interactive` (or `--dry-run`) is passed, and requires `--force` to overwrite an existing `router.json`. **Run `setup --default-bot ...` from a project directory (or pass `--workspace <dir>`), NOT from `$HOME`**: `$HOME` contains `~/.jeo-bot`, so bot creation fails halfway with `overlaps protected config root` after `router.json` has already been written (requiring `--force` on retry).
 
-![jeo-bot CLI workflow composite showing version, doctor, tasks list, evolve status, cua-status, and policy verify](./docs/assets/cli-tui-workflow.png)
+![jeo-bot CLI workflow composite showing live stdout from bde35cd7: version, doctor, tasks list, evolve status, cua-status, and policy verify](./docs/assets/cli-tui-workflow.png)
 
-*Styled composite rendered from real CLI output in an isolated home (with the home path shortened to `~/.jeo-bot`; not a raw terminal/TUI screenshot): `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, and `policy verify` (honestly reporting `rattleCompilerExecuted: false` on macOS `arm64`).*
+*Styled composite rendered from live `bde35cd7` CLI stdout in an isolated synthetic `JEO_BOT_HOME` (home path shortened to `~/.jeo-bot`; not a raw terminal/TUI screenshot): `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, and `policy verify` (honestly reporting `rattleCompilerExecuted: false` on macOS `arm64`).*
 
 ### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
@@ -167,7 +167,7 @@ jeo-bot chat --bot secretary --live --provider router
 # Headless SQLite v5 multi-task queue (`task_fsm`, MAX_CONCURRENT_TASKS = 4, atomic NeedsConfirm)
 jeo-bot tasks submit secretary "Summarize release notes" --thinking high --require-confirm
 jeo-bot tasks list
-jeo-bot tasks confirm <task-id> 1   # 1-based: 1 = first option (Proceed); Web UI labels are also 1-based ([1] = Proceed, matching CLI tasks confirm)
+jeo-bot tasks confirm <task-id> 1   # 1-based: [1] = Proceed, matching Web UI buttons and TUI /confirm
 jeo-bot tasks cancel <task-id>
 ```
 
@@ -258,19 +258,17 @@ jeo-bot policy verify
 
 ---
 
-## Live Dashboard & Self-Evolving Walkthrough
+## Live Web Dashboard & Self-Evolving Workflows
 
-> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `evolve`, `tui`, `tasks`, `mcp call`, `--thinking`, and `--plain` are on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published `v0.3.0` Bun/npm package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+### Local Embedded Web Dashboard (`jeo-bot ui`)
 
-### Local Web Dashboard (`jeo-bot ui`)
-
-Start the zero-build loopback dashboard embedded directly inside the `jeo-bot` binary (shares SQLite WAL `state.db` v5 with `jeo-bot tui` and `jeo-bot tasks`; isolated from `kg.db` v1):
+Start the zero-build loopback dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN or fonts; shares SQLite WAL `state.db` v5 with `jeo-bot tui` and `jeo-bot tasks`, isolated from `kg.db` v1):
 
 ```bash
 # Default loopback bind (127.0.0.1:4789) with one-time CSPRNG token printed to stderr
 jeo-bot ui
 
-# Pin an existing bot and supply token via env var (or run offline with --dry-run)
+# Pin an existing bot and supply token via env var (or add --dry-run / --no-executor)
 export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
 jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
@@ -278,21 +276,28 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot serve --ui
 ```
 
-Open `http://127.0.0.1:4789/` for standalone `jeo-bot ui` (or `http://127.0.0.1:7878/` for `jeo-bot serve --ui`), sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the sidebar footer. Task updates, `NeedsConfirm` approvals (UI buttons label choices starting at `[1]` matching CLI `tasks confirm`, while REST `choice_index` stays 0-based), and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
+Open `http://127.0.0.1:4789/` for standalone `jeo-bot ui` (or `http://127.0.0.1:7878/` for `jeo-bot serve --ui`) and exchange the token for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie (never stored in `localStorage`; every mutating `POST /api/ui/*` requires `X-Jeo-Csrf-Token`).
 
-![jeo-bot Web UI desktop overview in dark mode showing the Orca 3-zone shell, Bots Switcher, grouped menus, inline Needs you approvals, and Chat thread](./docs/assets/ui-overview-dark.png)
+The **Orca-inspired 3-zone glass shell** provides a monogram **Bots Switcher**, **6 grouped sidebar menus** (shortcuts `1`–`6` outside text inputs; `Esc` closes drawers/guards), a sticky top bar with the **Needs you** jump pill and live SSE indicator (`/api/ui/events?bot=<slug>`), and a slide-over **Task Inspector**:
 
-*Desktop Web Dashboard (`1440×900`, dark, EN): Orca-inspired 3-zone layout with Bots Switcher, grouped feature menus (`1`–`6`), inline `Needs you` approval banner (`[1]`/`[2]`/`[3]`), `parent_task_id` turn continuity, floating composer, and live SSE badge.*
+- **Workspace**: **Chat** (`1`), **Tasks & Queue** (`2`)
+- **Self-Evolving & JEV**: **Skills HITL** (`3`), **Knowledge & Ontology** (`4`), **JEV Routing & RTK** (`5`), **Browser & CUA Gate** (`6`)
+
+All confirmation buttons use **`1`-based labels (`[1]`/`[2]`/`[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while REST `choice_index` remains 0-based. Toggle **EN/KO** and **Dark/Light** in the sidebar footer.
+
+![jeo-bot Tasks and Queue view with 1-based HITL confirmation buttons and slide-over Task Inspector](./docs/assets/ui-tasks-hitl-dark.png)
+
+*Tasks & Queue + Task Inspector (`1440×900`, dark, EN): slide-over inspector displaying `#4 NEEDS CONFIRM` metadata (`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, and prompt details.*
 
 <p align="center">
   <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI mobile responsive Korean layout in dark mode" width="320" />
 </p>
 
-*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, collapsible slide-over drawer, and unclipped `Needs you` approval buttons (`[1]`/`[2]`/`[3]`).*
+*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, collapsible slide-over navigation drawer, unclipped `[1]`/`[2]`/`[3]` approval buttons, and Korean composer (`이전 턴에서 이어감 #3`).*
 
-### Self-Evolving Workflows (`jeo-bot evolve`)
+### Self-Evolving & JEV Control Views (`jeo-bot evolve`)
 
-Inspect and govern JEV routing traces, RTK output compression savings, `kg.db` ontology drift & ring-16 snapshots, declarative skill HITL promotions/quarantines, and the opt-in CUA policy gate from either the CLI or the Web UI **Self-Evolving** tab:
+Inspect and govern skill HITL promotions/quarantines, `kg.db` ontology drift & ring-16 snapshots, JEV routing traces & RTK compression savings, and the opt-in CUA policy gate from either the CLI or the 4 dedicated sidebar views (`3`–`6`):
 
 ```bash
 # Integrated overview & CUA gate status
@@ -302,8 +307,8 @@ jeo-bot evolve cua-status --bot secretary
 # Skill HITL promotion/retirement (explicit --confirm-owner required; verifies on-disk SHA-256)
 jeo-bot evolve skill list --bot secretary
 jeo-bot evolve skill approve secretary release-brief --confirm-owner
-jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
-jeo-bot evolve skill restore release-helper --batch <batch-id>
+jeo-bot evolve skill quarantine secretary legacy-notes --reason "superseded by release-brief"
+jeo-bot evolve skill restore secretary --batch <batch-id>
 
 # Ontology drift & atomic ring-16 rollback
 jeo-bot evolve kg ontology secretary
@@ -314,15 +319,23 @@ jeo-bot evolve jev status
 jeo-bot evolve jev shadow-report
 ```
 
+![jeo-bot Skills HITL approval cards in dark mode with SHA-256 verification and quarantine recovery](./docs/assets/ui-skills-hitl-dark.png)
+
+*Skills HITL (`1440×900`, dark, EN): `release-brief` owner-gated approval card (`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, verified on-disk `SHA-256` & receipt pills, `Approve`/`Reject`/`Defer`) and quarantined `legacy-notes` recovery card.*
+
+![jeo-bot JEV Routing and RTK telemetry view in Korean light mode](./docs/assets/ui-jev-routing-ko-light.png)
+
+*JEV Routing & RTK (`1440×900`, light, KO): alabaster Light theme showing live `ADVISORY` mode against local `qev-gateway` (`qev-0.8b-text-Q8_0`), RTK savings (`48.8 KiB` / `~12,500` est. tokens / `80%`), idle P2 eval (`3 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), live routing decisions (`149ms`–`233ms`), and `Receipt v2` audit.*
+
+![jeo-bot Knowledge and Ontology view in dark mode showing kg.db capacity and Ring-16 snapshots](./docs/assets/ui-ontology-dark.png)
+
+*Knowledge & Ontology (`1440×900`, dark, EN): `5` types (`+1 cand`), `4` predicates, `15` entities, `9` edges, `0.085` drift score (`Threshold 0.25`), `kg.db` capacity (`344.1 KiB / 256.00 MiB`), zero invariant violations, and Ring-16 snapshots with inline two-step `Rollback` confirmation.*
+
+![jeo-bot Browser and CUA Gate view in dark mode showing disabled-by-default fail-closed safety and 100% Receipt v2 coverage](./docs/assets/ui-cua-gate-dark.png)
+
+*Browser & CUA Gate (`1440×900`, dark, EN): `DISABLED (Opt-in Required)` fail-closed hero (`cua.enabled = false`), guardrails (`30/min · steps 16 · repeat 3`), `100%` `Receipt v2` coverage (`2/2`), and recent `opt_in BLOCKED` denial log.*
+
 > **Safety & honesty note**: Browser / CUA execution is **disabled by default** (`cua.enabled = false` in `~/.jeo-bot/jev.json`) and **no external OS GUI driver or OS GUI injection ships yet** — only the fail-closed policy/risk/`Receipt v2` gate pipeline (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`) is wired. Formal Rattle/AnTT proof compilation requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on macOS `arm64`).
-
-![jeo-bot Web UI Skills HITL view in dark mode showing owner-gated approval card, eval progress meters, SHA-256 pills, and quarantine recovery](./docs/assets/ui-self-evolving-dark.png)
-
-*Skills HITL view (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, truncated `SHA-256` & receipt pills, owner-confirmation gate) and quarantined `legacy-notes` recovery card.*
-
-![jeo-bot Web UI JEV Routing & RTK view in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
-
-*JEV Routing & RTK view (`1440×900`, light, KO): live `advisory` mode, RTK savings hero (`48.8 KiB` / `~12,500` tokens), idle P2 eval (`4 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), and Recent Routing Decisions table.*
 
 See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**) and **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)** (Korean: **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**).
 
@@ -337,19 +350,19 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, default `ThinkingLevel`, & default bot |
 | `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login (`--effort`), orch backend, policy mirror |
 | `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | Full `ratatui` + `crossterm` terminal UI on TTY (auto-falls back to plain REPL on non-TTY); `Ctrl+M` mode, `Ctrl+T` thinking, `NeedsConfirm` inbox |
-| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | Loopback embedded web dashboard (SSE live sync, cookie/bearer auth, shared `state.db` v5; also `jeo-bot serve --ui`) |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | Loopback embedded Orca 3-zone web dashboard (SSE live sync, cookie/CSRF auth, shared `state.db` v5; also `jeo-bot serve --ui`) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | Persistent SQLite v5 multi-task queue & atomic `NeedsConfirm` inbox (`MAX_CONCURRENT_TASKS = 4`) |
 | `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | Enhanced plain Secretary REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
-| `jeo-bot serve [--host 127.0.0.1] [--port 7878]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, and signed channel ingress |
+| `jeo-bot serve [--host 127.0.0.1] [--port 7878] [--ui]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, signed channel ingress, and optional embedded UI |
 | `jeo-bot create\|list\|show\|edit\|rm` | Bot persona registry (`0700`/`0600`, readonly by default) |
 | `jeo-bot room create\|list\|post\|history\|stop` | Atomic WAL `@mention` handoff rooms with `NO_REPLY` and sequence-fenced stop |
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3-tier Core / FTS5 Recall / Archival memory with 14-day tombstones |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |
 | `jeo-bot schedule add\|list\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery) |
 | `jeo-bot mcp list\|check\|call` | Per-bot MCP `tools.json` validation, allowlist check, and policy-gated stdio invocation |
-| `jeo-bot evolve status\|cua-status\|kg\|skill\|jev\|code` | Self-evolving overview, gated CUA status, KG/ontology snapshots, skill HITL ledger, JEV status, and code index |
+| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | Self-evolving overview, CUA gate status/eval, KG/ontology snapshots, skill HITL ledger, JEV status, and code index |
 | `jeo-bot orch status\|backends [--json]` | Standalone native orchestration backends (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | Portable secret-redacted bot directory import (`SOUL.md`, `MEMORY.md`, `bot.json`) |
 | `jeo-bot policy verify [--json]` | Run pure-Rust policy mirror self-checks |
@@ -358,12 +371,55 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 
 ## Architecture & Features
 
-![jeo-bot Architecture](./docs/assets/jeo-bot-architecture.png)
+```mermaid
+flowchart TD
+    subgraph Surfaces["User & Integration Surfaces"]
+        CLI["CLI & ratatui TUI (jeo-bot / jb)"]
+        WebUI["Orca 3-Zone Web Dashboard (jeo-bot ui / serve --ui)"]
+        Proxy["OpenAI & Anthropic Text Proxy (jeo-bot serve)"]
+        Channels["Discord & Slack Channels (Ed25519 / HMAC-SHA256)"]
+    end
+
+    subgraph Runtime["Zero-Unsafe Rust 2021 Core (11 Crates, MSRV 1.87)"]
+        Orch["jeo-bot-orch (HTTP / SSE / RPC Daemon)"]
+        Bots["jeo-bot-bots (TaskExecutor, Rooms, Scheduler, Evolve)"]
+        Agent["jeo-bot-agent (Prompts, Skills, LoopGuard, ToolGate)"]
+        AI["jeo-bot-ai (Smart Router, ureq + rustls, claude-cli)"]
+        MCP["jeo-bot-mcp (Scoped Stdio & HTTP JSON-RPC 2.0)"]
+    end
+
+    subgraph Governance["Policy & Optional System-1 Layer"]
+        Policy["jeo-bot-policy (1:1 Rattle Mirror: 6 crates)"]
+        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, Bulkhead)"]
+        CUA["Gated CUA Policy Pipeline (enabled=false default)"]
+    end
+
+    subgraph Storage["Isolated SQLite WAL Stores"]
+        StateDB["state.db v5 (Tasks, Rooms, Memory, Audits)"]
+        KgDB["kg.db v1 (Ontology, Ring-16, Skill HITL, Code Index)"]
+    end
+
+    CLI --> Bots
+    WebUI --> Orch
+    Proxy --> Orch
+    Channels --> Bots
+    Orch --> Bots
+    Orch --> AI
+    Bots --> Agent
+    Bots --> AI
+    Bots --> MCP
+    Agent --> Policy
+    Agent --> CUA
+    AI --> JEV
+    CUA --> JEV
+    Bots --> StateDB
+    Bots --> KgDB
+```
 
 - **Lean 11-Crate Zero-`unsafe` Rust 2021 Workspace** (MSRV `1.87`): `#![forbid(unsafe_code)]` enforced across all 11 crates, zero heavy async stacks (no `tokio`, `reqwest`, `hyper`, or `clap`), SQLite WAL (`state.db` v5 + isolated `kg.db` v1, `busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions.
 - **Token Optimization & 3-Tier Memory (`jeo-skills`-Inspired)**: Tier-1 `SKILL.toon` (`1536 B` cap) preferred over `SKILL.md`, Top-`3` lexical routing (`6144` chars) with conversational abstention (`0` skills injected), static-to-dynamic prompt-cache ordering (`persona → core → skills → recall → group-room`), and `PromptBudgetStats` telemetry in `ask --json`.
 - **Security Highlights**: Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` gate; `build_bot_child_env` allowlist stripping messaging tokens, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, and host secrets; `claude-cli` invoked via explicit argv + `0600` RAII `--system-prompt-file`; env-var-only secrets (`0600`/`0700`); SSRF host pinning; loopback daemon constant-time bearer/`x-api-key` auth, CSRF `Origin` + per-session `X-Jeo-Csrf-Token` checks, and rate limiting; gated opt-in CUA risk pipeline (`enabled = false` default) with `100%` `Receipt v2` coverage under `P0 enforce`.
-- **Honest Rattle Policy Parity**: `rattle/` contains 6 specification crates (`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`) pinned to [`anthropics/rattle`](https://github.com/anthropics/rattle) commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (`Apache-2.0`, research preview). Because upstream Rattle requires **x86-64 Linux, AVX2, 32 GiB RAM, and Bazel**, the `rattle`/`antt` proof-checking compilers were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). This repo verifies `140` constants/signatures + `36` transitions (`node scripts/check-rattle-parity.mjs`) plus Rust mirror tests (`cargo test --workspace`, `jeo-bot policy verify`). See [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
+- **Honest Rattle Policy Parity**: `rattle/` contains 6 specification crates (`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`) pinned to [`anthropics/rattle`](https://github.com/anthropics/rattle) commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` (`Apache-2.0`, research preview). Because upstream Rattle requires **x86-64 Linux, AVX2, 32 GiB RAM, and Bazel**, the `rattle`/`antt` proof-checking compilers were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). This repo verifies `140` constants/signatures + `36` `task_fsm` transitions (`node scripts/check-rattle-parity.mjs`) plus Rust mirror tests (`cargo test --workspace`, `jeo-bot policy verify`). See [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
 
 <details>
 <summary>Crate & <code>jeo-code</code> structural mapping</summary>
@@ -371,16 +427,16 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-code` Source | `jeo-bot` Crate | Responsibility |
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | Shared domain types (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
-| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` FSM, strict env allowlist, secret redactor, cron FSM, CUA risk policy, SHA-256/HMAC |
+| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | Pure-Rust, zero-`unsafe` mirror of `rattle/crates/*`: tool gates, room `@mention` FSM, strict env allowlist, secret redactor, cron FSM, skill lifecycle FSM, CUA risk policy, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL + FTS5 memory, 14-day SHA-256 tombstones, `BEGIN IMMEDIATE` transactions, bot registry (`0700`/`0600`), audit ledger |
-| — (Phase B/C) | `crates/jeo-bot-jev` | Optional local JEV HTTP clients (`qev-gateway`, `bge-m3`, `bge-reranker-v2-m3`), priority bulkhead, circuit breakers, RTK compressor, idle-only P2 eval runner (zero `rusqlite`) |
-| — (Phase B/C) | `crates/jeo-bot-kg` | Isolated `kg.db` v1 (`max_page_count = 65536`), continuous ontology & ring-16 snapshots, skill HITL lifecycle ledger, code index, recall/shadow tables (zero `ureq`, trigger-only FTS) |
+| — (Self-Evolving / JEV) | `crates/jeo-bot-jev` | Optional local JEV HTTP clients (`qev-gateway`, `bge-m3`, `bge-reranker-v2-m3`), priority bulkhead, circuit breakers, RTK compressor, idle-only P2 eval runner (zero `rusqlite`) |
+| — (Self-Evolving / JEV) | `crates/jeo-bot-kg` | Isolated `kg.db` v1 (`max_page_count = 65536`), continuous ontology & ring-16 snapshots, skill HITL lifecycle ledger, code index, recall/shadow tables (zero `ureq`, trigger-only FTS) |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | Lean `ureq` + `rustls` router (Anthropic, OpenAI, Gemini, OpenRouter, Ollama), isolated `claude-cli` adapter, offline mock mode |
-| `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | Per-bot `tools.json` validation, JSON-RPC 2.0 stdio transport (NDJSON + `Content-Length`), allowlist filter |
+| `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | Per-bot `tools.json` validation, JSON-RPC 2.0 stdio/HTTP transport, allowlist filter, optional `open-ontologies` bridge |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` routing, fence escaping, loop guard, tool/CUA gate |
-| `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, atomic WAL room handoffs, isolated child env, scheduler tick loop, Discord/Slack channels, secret-redacted `import` |
-| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`) + loopback HTTP/JSON-RPC daemon & compatible proxy |
-| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + `ratatui`/`crossterm` TUI (`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` inbox) + plain/non-TTY REPL fallback |
+| `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, `TaskExecutor`, atomic WAL room handoffs, isolated child env, scheduler tick loop, Discord/Slack channels, self-evolving hub, secret-redacted `import` |
+| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | Standalone native backend resolver (`tmux` → `headless`), loopback HTTP/JSON-RPC daemon, compatible proxy, and embedded Orca 3-zone Web Dashboard + SSE live sync |
+| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` binary + `ratatui`/`crossterm` TUI (`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` inbox) + plain/non-TTY REPL fallback + `ui` / `evolve` / `tasks` / `mcp call` |
 
 </details>
 
@@ -398,7 +454,8 @@ Full structured tables, methodology notes, and finding-by-finding cross-review t
 | Multi-process SQLite concurrency (`40p` same room) | **`0/40` failed, 0 stuck `running`** (down from `24/40` failed) |
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | **`0/100` failed, 0 locked** (down from `64/100` failed) |
 | Round 3 verification & Pass 2c | **PASS** (`0C / 0H`); live Claude `ask` **2.62 s** (**97%** savings), Slack ACK **15–19 ms** / answered **6.8 s**, `84` burst (`72` accepted + `12` `503`), `40×5` **`0/200`**; `M1` **Closed in `v0.2.0`** |
-| Smart Router & Compatible Proxy (`v0.3.0`) | Live `ask --provider router` **2.3 s**, OpenAI/Anthropic 2-turn proxy **2.3 s**, hung primary failover **3.0 s** (HTTP) / **5.2 s** (`claude-cli`), `58` Rattle static parity checks (`rattleCompilerExecuted: false`) |
+| Smart Router & Compatible Proxy (`v0.3.0`) | Live `ask --provider router` **2.3 s**, OpenAI/Anthropic 2-turn proxy **2.3 s**, hung primary failover **3.0 s** (HTTP) / **5.2 s** (`claude-cli`) |
+| Current `main` static Rattle parity | `6` Rattle crates, **`140` constants/signatures + `36` `task_fsm` transitions** (`rattleCompilerExecuted: false`) |
 
 ---
 

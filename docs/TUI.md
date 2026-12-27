@@ -60,4 +60,4 @@ jeo-bot tasks confirm <id> <choice_1_based> [--json]
 jeo-bot tasks cancel <id> [--reason <text>] [--json]
 ```
 
-Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, ready for Stage 2 SSE streaming).
+Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, shared live via SSE with `jeo-bot ui`).

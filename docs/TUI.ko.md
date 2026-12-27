@@ -60,4 +60,4 @@ jeo-bot tasks confirm <id> <choice_1_based> [--json]
 jeo-bot tasks cancel <id> [--reason <text>] [--json]
 ```
 
-작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v5(`tasks`, `task_events`, 비밀 마스킹 적용, Stage 2 SSE 스트리밍 대응)에 저장됩니다.
+작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v5(`tasks`, `task_events`, 비밀 마스킹 적용, `jeo-bot ui`와 SSE로 실시간 동기화)에 저장됩니다.

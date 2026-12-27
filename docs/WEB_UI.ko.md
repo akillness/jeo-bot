@@ -1,8 +1,8 @@
 # `jeo-bot` 내장 웹 UI 가이드
 
-`jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, Stage 1 v4 작업 테이블 전체 보존; `kg.db` v1과 분리)를 공유합니다.
+`jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, `kg.db` v1과 분리)를 공유합니다.
 
-> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며(Cargo 소스 빌드 필요), 배포된 `v0.3.0` Bun/npm 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며(Cargo 소스 빌드 필요), 배포된 npm `v0.3.0` 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
 
 ## 빠른 시작
 
@@ -27,7 +27,7 @@ CLI 형식:
 jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] [--allow-non-loopback] [--rate-limit <n>]
 ```
 
-- 존재하지 않는 명시적 `--bot <slug>`는 소켓 바인드 및 `TaskExecutor` 기동 전에 깔끔하게 오류로 종료됩니다(Stage 1 N1 일치).
+- 존재하지 않는 명시적 `--bot <slug>`는 소켓 바인드 및 `TaskExecutor` 기동 전에 깔끔하게 오류로 종료됩니다.
 - 기본 바인드는 `127.0.0.1:4789`입니다. 비-루프백 바인드는 `--allow-non-loopback`과 `--token-env <VAR>`를 통한 명시적 토큰(`32`자 이상)을 **모두** 지정하지 않으면 fail-closed로 거부됩니다.
 - 비-루프백 바인드는 TLS 리버스 프록시 뒤에서 사용하지 않으면 베어러 토큰과 `jeo_ui_session` 쿠키(`Secure` 미설정 HTTP)가 평문으로 전송되며, 정확한 리터럴 `Host`/`Origin` 일치를 fail-closed로 검증합니다.
 - `jeo-bot serve --ui`는 백그라운드 `TaskExecutor`를 띄우지 않고 `serve`(기본 `http://127.0.0.1:7878/`, 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`)에 동일한 내장 대시보드를 제공하며 동일한 토큰 검증 규칙(루프백 `16`자 / 비-루프백 `32`자 이상, 공백·제어문자 금지)을 적용합니다.
@@ -49,25 +49,37 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ## 스크린샷
 
-격리된 임시 홈의 합성 멀티 봇 데이터와 실제 로컬 JEV 텔레메트리로 구동 중인 `jeo-bot ui` 서버를 캡처한 화면입니다(시크릿·실제 토큰·개인 경로 없음).
+격리된 임시 홈의 100% 합성 멀티 봇 데이터와 로컬 `qev-gateway`(`qev-0.8b-text-Q8_0`) 실시간 텔레메트리로 구동 중인 `bde35cd7` `jeo-bot ui` 서버를 캡처한 화면입니다(시크릿·실제 토큰·개인 경로 없음).
 
-![jeo-bot Web UI 데스크톱 다크 모드 전체 화면](./assets/ui-overview-dark.png)
+![jeo-bot Web UI 대화 화면 다크 모드](./assets/ui-chat-dark.png)
 
-*데스크톱 대화 화면 (`1440×900`, 다크, EN): 봇 스위처, 그룹별 기능 메뉴, 인라인 `Needs you` 승인 배너(CLI와 동일한 `[1]`/`[2]`/`[3]` 라벨), `parent_task_id` 이어가기 배지, 플로팅 입력창 및 실시간 SSE 상태.*
+*대화 (`1440×900`, 다크, EN): 모노그램 봇 스위처, 그룹별 6개 메뉴, 상단 `Needs you` 바로가기 배지 + `Live` SSE 상태, 인라인 `[1]`/`[2]`/`[3]` 배너, `parent_task_id` 이어가기 배지 및 플로팅 입력창.*
 
-![jeo-bot Web UI 스킬 승인 화면 다크 모드](./assets/ui-self-evolving-dark.png)
+![jeo-bot Web UI 작업·확인함 및 작업 상세 인스펙터 다크 모드](./assets/ui-tasks-hitl-dark.png)
 
-*스킬 승인 화면 (`1440×900`, 다크, EN): 넓은 단일 폭 HITL 승인 카드(`release-brief`, `D3 Stage-2`/`Rubric`/`Delta` 진행률 바, 축약 `SHA-256` 및 영수증 해시, `content_sha256` 키 기반 소유자 확인 체크박스) 및 격리 스킬 복원(`legacy-notes`).*
+*작업·확인함 + 작업 상세 인스펙터 (`1440×900`, 다크, EN): `#4 NEEDS CONFIRM` 메타데이터(`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, 프롬프트 상세.*
 
-![jeo-bot Web UI JEV 라우팅·압축 화면 한국어 라이트 모드](./assets/ui-self-evolving-ko-light.png)
+![jeo-bot Web UI 스킬 승인 화면 다크 모드](./assets/ui-skills-hitl-dark.png)
 
-*JEV 라우팅·압축 화면 (`1440×900`, 라이트, KO): 실시간 `advisory` 모드, RTK 절감 히어로(`48.8 KiB` / `~12,500` 토큰), 유휴 P2 평가 카운터, 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 최근 라우팅 결정 표.*
+*스킬 승인 (`1440×900`, 다크, EN): 소유자 HITL 승인 카드(`release-brief`, `D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256` 및 영수증 배지, 체크박스, `Approve`/`Reject`/`Defer`) 및 격리 스킬 복원(`legacy-notes`).*
+
+![jeo-bot Web UI JEV 라우팅·압축 화면 한국어 라이트 모드](./assets/ui-jev-routing-ko-light.png)
+
+*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway` 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`149ms`–`233ms`), `Receipt v2` 감사.*
+
+![jeo-bot Web UI 지식·온톨로지 화면 다크 모드](./assets/ui-ontology-dark.png)
+
+*지식·온톨로지 (`1440×900`, 다크, EN): 타입 `5`(`+1 cand`), 술어 `4`, 엔티티 `15`, 엣지 `9`, 드리프트 `0.085`(임계치 `0.25`), `kg.db` 용량(`344.1 KiB / 256.00 MiB`), 위반 `0`건, 인라인 2단계 `Rollback` 확인이 적용된 Ring-16 스냅샷.*
+
+![jeo-bot Web UI 브라우저·CUA 화면 다크 모드](./assets/ui-cua-gate-dark.png)
+
+*브라우저·CUA (`1440×900`, 다크, EN): `DISABLED (Opt-in Required)` 기본 비활성 히어로(`cua.enabled = false`), 가드레일(`30/min · steps 16 · repeat 3`), `Receipt v2` 커버리지 `100%`(`2/2`), 최근 `opt_in BLOCKED` 거부 로그.*
 
 <p align="center">
   <img src="./assets/ui-mobile-ko.png" alt="jeo-bot Web UI 모바일 반응형 한국어 다크 모드" width="320" />
 </p>
 
-*모바일 반응형 화면 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 슬라이드 드로어 내비게이션, 잘림 없는 `[1]`/`[2]`/`[3]` 승인 버튼.*
+*모바일 반응형 화면 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 슬라이드 드로어 내비게이션, 잘림 없는 `[1]`/`[2]`/`[3]` 승인 버튼 및 한국어 입력창(`이전 턴에서 이어감 #3`).*
 
 ## 보안 모델
 
@@ -77,7 +89,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), `Sec-Fetch-Site` 검사 및 모든 변경 `POST /api/ui/*` 경로(`POST /api/ui/auth` 제외)의 상수 시간 세션별 `X-Jeo-Csrf-Token` 헤더 검증을 강제합니다. 외부/유사/다른 포트 `Origin` 및 누락·불일치 CSRF는 HTTP `403`, 변경 경로의 `GET` 요청은 HTTP `405`를 반환합니다. 와일드카드 `*` CORS는 없습니다. |
 | 인증 및 세션 쿠키 | 시작 시 1회 출력되는 CSPRNG 토큰(`getrandom`) 또는 `--token-env <VAR>` 토큰 사용(디스크·SQLite 미저장, 상수 시간 비교). `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
 | 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
-| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM 및 `createElementNS` SVG 아이콘(zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/인라인 JS/인라인 스타일), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거(Phase C evolve REST/SSE 페이로드에는 `redact_secrets_and_pii` 추가 적용, 활성 토큰이 아닌 64자리 hex 해시 필드는 보존), REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
+| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM 및 `createElementNS` SVG 아이콘(zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/인라인 JS/인라인 스타일), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거(자가진화 REST/SSE 페이로드에는 `redact_secrets_and_pii` 추가 적용, 활성 토큰이 아닌 64자리 hex 해시 필드는 보존), REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
 
 ## REST API
 
@@ -90,12 +102,12 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `GET /api/ui/state` | 현재 대시보드 스냅샷(활성 봇, 기본값, 큐 요약, 런타임 플래그)을 조회합니다. |
 | `GET /api/ui/tasks` | `?bot=<slug>&state=<state>&limit=<n>` 필터를 지원하는 작업 목록 조회. |
 | `GET /api/ui/tasks/<id>` | 단일 작업 상세 및 관련 이벤트 이력 조회. |
-| `POST /api/ui/tasks` | 새 작업을 적재합니다(`MAX_TASK_QUEUE_DEPTH = 64`, dry-run 하한, N1 라우터 거부, 확인 위험 게이트 적용). |
+| `POST /api/ui/tasks` | 새 작업을 적재합니다(`MAX_TASK_QUEUE_DEPTH = 64`, dry-run 하한, 라우터 `--model` 거부, 확인 위험 게이트 적용). |
 | `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다(REST `choice_index`는 0-based이며, Web UI 버튼·CLI `tasks confirm`·TUI `/confirm`은 모두 1부터 시작하는 `[1]`/`[2]`/`[3]` 라벨을 표시). |
 | `POST /api/ui/tasks/<id>/cancel` | 비종료 작업을 취소합니다. |
-| `POST /api/ui/bots/<slug>/config` | 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(N1 라우터 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
+| `POST /api/ui/bots/<slug>/config` | 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(라우터 `--model` 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
 | `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v5 스키마 미변경). `X-Jeo-Csrf-Token` 필수. |
-| `GET /api/ui/evolve/overview` | Phase C 자가 진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
+| `GET /api/ui/evolve/overview` | 자가진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
 | `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
 | `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |
 | `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
@@ -126,11 +138,11 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ## `jeo-bot tui` 및 `state.db` v5 실시간 동기화
 
-`jeo-bot ui`와 `jeo-bot tui`는 Stage 1 v4 테이블(`tasks`/`task_events`/`options_json`)을 보존하는 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
+`jeo-bot ui`와 `jeo-bot tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, `tasks`/`task_events`/`options_json`; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
 
-- **N1 (`only_dry_run` 격리)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
-- **M2 (원자적 수거 및 임대)**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.
-- **N6 (프로세스 범위 종료 및 주기적 고아 작업 복구)**: `#![forbid(unsafe_code)]` 및 무의존성 제약으로 인해 `jeo-bot ui`는 별도 POSIX `SIGINT`/`SIGTERM` 시그널 핸들러를 설치하지 않습니다. 프로그래밍 방식의 정상 종료 시에만 현재 프로세스가 소유한 실행 중 작업을 drain하며, 갑작스러운 `Ctrl-C`/`SIGTERM`은 즉시 종료되고 실행 중인 `TaskExecutor`의 주기적 dead-PID/lease 만료 복구가 방치된 `running` 작업을 자동 정리합니다.
+- **드라이런 격리 (`only_dry_run`)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
+- **원자적 수거 및 임대**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.
+- **프로세스 범위 종료 및 주기적 고아 작업 복구**: `#![forbid(unsafe_code)]` 및 무의존성 제약으로 인해 `jeo-bot ui`는 별도 POSIX `SIGINT`/`SIGTERM` 시그널 핸들러를 설치하지 않습니다. 프로그래밍 방식의 정상 종료 시에만 현재 프로세스가 소유한 실행 중 작업을 drain하며, 갑작스러운 `Ctrl-C`/`SIGTERM`은 즉시 종료되고 실행 중인 `TaskExecutor`의 주기적 dead-PID/lease 만료 복구가 방치된 `running` 작업을 자동 정리합니다.
 - **양방향 TUI 동기화**: 실행 중인 `jeo-bot tui`는 약 500 ms 주기로 `latest_task_event_id`를 짧은 SQLite WAL 읽기로 확인해 워터마크가 증가하면 태스크 목록과 `NeedsConfirm` 인박스를 자동 갱신하므로, Web UI에서 생성한 작업과 승인 요청이 수동 `/tasks` 없이 즉시 표시됩니다.
 - 참고: UI에서 선택한 봇별 라우터 프로필 오버라이드와 `/new` `reset_after_task_id` 표시 기준선은 `state.db` v5에 저장되지 않는 프로세스 로컬 UI 상태입니다.
 

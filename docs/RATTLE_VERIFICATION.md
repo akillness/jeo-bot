@@ -22,6 +22,8 @@
 | `rattle/crates/scheduler_fsm` | `is_minute_bucket_fresh`, `available_slots`, `effective_due_timestamp`, `next_failure_state` | `SchedulerFsm.*_spec` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | `scheduler_fsm::tests::scheduler_dedupe_pending_due_and_failure_streak` |
 | `rattle/crates/task_fsm` | `MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6` | `TaskFsm.*` | `crates/jeo-bot-policy/src/task_fsm.rs` | `task_fsm::tests::terminal_states_and_bounds` |
 | `rattle/crates/task_fsm` | `is_terminal_state`, `can_transition`, `check_transition`, `can_enqueue`, `available_task_slots`, `is_valid_confirm_choice` | `TaskFsm.*_spec` | `crates/jeo-bot-policy/src/task_fsm.rs` | `task_fsm::tests::all_36_transition_pairs_match_spec` |
+| `rattle/crates/skill_lifecycle_fsm` | `MIN_OBSERVE_EVIDENCE = 3`, `MAX_CONCURRENT_DRAFTS = 8`, `MAX_DRAFT_REVISIONS = 3`, `OVERLAP_WARN_BPS = 5000`, `OVERLAP_HARD_REJECT_BPS = 7500`, `MAX_SKILL_MD_BYTES = 65536`, `SKILL_TOON_CAP_BYTES = 1536`, `MIN_EVAL_CASES = 3`, `MAX_EVAL_CASES = 20`, `MIN_EVAL_RUBRIC_BPS = 8000`, `MIN_COMPARATIVE_DELTA_BPS = 500`, `FULL_ROUTING_PRESERVED_BPS = 10000`, `STALE_IDLE_DAYS = 30`, `STALE_TO_QUARANTINE_DAYS = 7`, `DECAY_HALF_LIFE_DAYS = 14`, `STALE_DECAY_THRESHOLD_MILLI = 500`, `MIN_FAILURE_SAMPLE = 5`, `HIGH_FAILURE_RATE_BPS = 6000`, `MIN_QUARANTINE_GRACE_DAYS = 14`, `DEFAULT_QUARANTINE_GRACE_DAYS = 21`, `MAX_QUARANTINE_GRACE_DAYS = 30`, `REJECTED_COOLDOWN_DAYS = 14` | `SkillLifecycleFsm.*` | `crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs` | `skill_lifecycle_fsm::tests::skill_lifecycle_blocks_injection_draft_shadowing_and_direct_activation` |
+| `rattle/crates/skill_lifecycle_fsm` | `clamp_quarantine_grace_days`, `decide_draft_admission`, `decide_lint_gate`, `decide_eval_gate`, `can_activate_from_confirm`, `can_mark_stale`, `can_propose_retire`, `can_permanently_retire` | `SkillLifecycleFsm.*_spec` | `crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs` | `skill_lifecycle_fsm::tests::skill_fsm_protects_pinned_human_skills_and_ignores_infra_503` |
 
 ## Verifying Proofs on x86-64 Linux
 
@@ -47,6 +49,7 @@ bazel build //crates/room_fsm:room_fsm
 bazel build //crates/env_filter:env_filter
 bazel build //crates/scheduler_fsm:scheduler_fsm
 bazel build //crates/task_fsm:task_fsm
+bazel build //crates/skill_lifecycle_fsm:skill_lifecycle_fsm
 ```
 
 Never pass `proved = False`, `unproved`, `axioms`, or `rattle build --unproved` as verified.

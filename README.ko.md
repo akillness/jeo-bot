@@ -1,14 +1,14 @@
 # jeo-bot
 
-![jeo-bot Hero](./docs/assets/jeo-bot-hero.png)
+![jeo-bot 실동작 웹 대시보드 — 봇 스위처, 그룹별 6개 메뉴 사이드바, 승인 대기 배너 및 대화 스레드를 갖춘 Orca 3-영역 다크 글래스 셸](./docs/assets/ui-chat-dark.png)
 
 **Rust SuperAgent 비서 봇 프레임워크 + Rattle 검증 정책 코어 + 얇은 Bun/npm CLI**
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-[설치](#설치) · [빠른 실행 가이드](#빠른-실행-가이드) · [실동작 웹 UI 및 워크스루](#실동작-웹-ui-및-자가-진화-워크스루) · [명령어 요약](#명령어-요약) · [아키텍처 및 기능](#아키텍처-및-기능) · [검증 벤치마크](#검증-벤치마크) · [문서](#문서)
+[설치](#설치) · [빠른 실행 가이드](#빠른-실행-가이드) · [실동작 웹 대시보드](#실동작-웹-대시보드-및-자가진화-워크플로우) · [명령어 요약](#명령어-요약) · [아키텍처 및 기능](#아키텍처-및-기능) · [검증 벤치마크](#검증-벤치마크) · [문서](#문서)
 
-`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 미러링하면서 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재설계한 비서 봇 프레임워크입니다. 경량 SQLite WAL + FTS5 3계층 메모리 저장소, `ureq` + `rustls` 기반 스마트 LLM 라우터(로컬 `claude-cli` 포함), 텍스트 전용 OpenAI/Anthropic 호환 프록시(`jeo-bot serve`), 멀티 봇 룸, Discord/Slack 채널, 스코프 제한 MCP stdio 전송, 독립 실행 네이티브 오케스트레이션(`tmux` → `headless`), 그리고 얇은 크로스플랫폼 Bun/npm 런처(`jeo-bot` / `jb`)를 제공합니다.
+`jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 미러링하면서 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재설계한 비서 봇 프레임워크입니다. 경량 SQLite WAL + FTS5 3계층 메모리 저장소(`state.db` v5 + 분리된 `kg.db` v1), `ureq` + `rustls` 기반 스마트 LLM 라우터(로컬 `claude-cli` 포함), 텍스트 전용 OpenAI/Anthropic 호환 프록시(`jeo-bot serve`), 내장 Orca 스타일 3-영역 웹 대시보드(`jeo-bot ui` / `jeo-bot serve --ui`), `ratatui` 터미널 UI, 멀티 봇 룸, Discord/Slack 채널, 스코프 제한 MCP stdio 전송, JEV System-1 라우팅·RTK·옵트인 CUA, 독립 실행 네이티브 오케스트레이션(`tmux` → `headless`), 그리고 얇은 크로스플랫폼 Bun/npm 런처(`jeo-bot` / `jb`)를 제공합니다.
 
 ## 설치
 
@@ -109,7 +109,7 @@ jeo-bot doctor          # 또는: jb doctor
 
 ## 빠른 실행 가이드
 
-> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `tui`, `ui`, `tasks`, `evolve`, `mcp call`, `serve --ui`, `--thinking`, `--plain`은 `main`에 있으며([설치](#설치) 4번 소스 빌드 필요), 배포된 `v0.3.0` Bun/npm 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며([설치](#설치) 4번 소스 빌드 필요), 배포된 npm `v0.3.0` 패키지(`bunx jeo-bot` / `npx jeo-bot`) 및 GitHub Release 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
 
 ### 1단계 — 가이드 설정 및 진단 (`jeo-bot setup` / `jeo-bot doctor`)
 
@@ -131,9 +131,9 @@ jeo-bot doctor --json
 
 > `jeo-bot setup`은 `--yes` / `--non-interactive`(또는 `--dry-run`) 없이 파이프 입력으로 실행할 수 없으며, 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **`setup --default-bot ...`은 `$HOME`이 아닌 프로젝트 디렉터리에서 실행하거나 `--workspace <dir>`를 지정하세요**: `$HOME`에는 `~/.jeo-bot`이 포함되어 있어 `router.json`이 먼저 생성된 뒤 `overlaps protected config root` 오류로 중간 실패합니다(재시도 시 `--force` 필요).
 
-![jeo-bot CLI 워크플로우 합성 이미지: version, doctor, tasks list, evolve status, cua-status, policy verify 실제 출력](./docs/assets/cli-tui-workflow.png)
+![jeo-bot CLI 워크플로우 합성 이미지: bde35cd7 실제 출력(version, doctor, tasks list, evolve status, cua-status, policy verify)](./docs/assets/cli-tui-workflow.png)
 
-*격리된 홈 환경의 실제 CLI 출력으로 렌더링한 스타일 합성 이미지입니다(홈 경로를 `~/.jeo-bot`으로 축약 표기; 원본 터미널/TUI 스크린샷 아님): `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, `policy verify`(macOS `arm64` 환경에서 `rattleCompilerExecuted: false`를 정직하게 보고).*
+*격리된 합성 `JEO_BOT_HOME`에서 `bde35cd7` 바이너리의 실제 stdout으로 렌더링한 스타일 합성 이미지입니다(홈 경로를 `~/.jeo-bot`으로 축약 표기; 원본 터미널/TUI 스크린샷 아님): `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, `policy verify`(macOS `arm64` 환경에서 `rattleCompilerExecuted: false`를 정직하게 보고).*
 
 ### 2단계 — 일상 대화, 전체 TUI 및 다중 태스크 큐 (`jeo-bot`, `tui`, `chat`, `ask`)
 
@@ -167,7 +167,7 @@ jeo-bot chat --bot secretary --live --provider router
 # 헤드리스 SQLite v5 다중 태스크 큐 (`task_fsm`, MAX_CONCURRENT_TASKS = 4, 원자적 NeedsConfirm)
 jeo-bot tasks submit secretary "릴리스 노트를 요약해줘" --thinking high --require-confirm
 jeo-bot tasks list
-jeo-bot tasks confirm <task-id> 1   # 1부터 시작: 1 = 첫 번째 옵션(Proceed); Web UI 버튼 라벨도 1부터 시작([1] = Proceed, CLI tasks confirm과 동일)
+jeo-bot tasks confirm <task-id> 1   # 1부터 시작: [1] = Proceed, Web UI 버튼 및 TUI /confirm과 동일
 jeo-bot tasks cancel <task-id>
 ```
 
@@ -258,19 +258,17 @@ jeo-bot policy verify
 
 ---
 
-## 실동작 웹 UI 및 자가 진화 워크스루
+## 실동작 웹 대시보드 및 자가진화 워크플로우
 
-> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `evolve`, `tui`, `tasks`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며([설치](#설치) 4번 소스 빌드 필요), 배포된 `v0.3.0` Bun/npm 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+### 로컬 내장 웹 대시보드 (`jeo-bot ui`)
 
-### 로컬 웹 대시보드 (`jeo-bot ui`)
-
-빌드 단계 없이 `jeo-bot` 바이너리에 내장된 루프백 전용 웹 대시보드를 실행합니다(`jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db` v5를 공유하며 `kg.db` v1과 분리됩니다).
+빌드 단계 없이 `jeo-bot` 바이너리에 내장된 루프백 전용 웹 대시보드를 실행합니다(`include_str!`, 외부 CDN·폰트 없음; `jeo-bot tui` 및 `jeo-bot tasks`와 SQLite WAL `state.db` v5를 공유하며 `kg.db` v1과 분리됩니다).
 
 ```bash
 # 기본 루프백 바인드(127.0.0.1:4789) 및 stderr로 1회성 CSPRNG 토큰 출력
 jeo-bot ui
 
-# 특정 봇 고정 및 환경 변수 토큰 사용 (오프라인 테스트 시 --dry-run 추가)
+# 특정 봇 고정 및 환경 변수 토큰 사용 (`--dry-run` / `--no-executor` 선택 지원)
 export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
 jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
@@ -278,21 +276,28 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot serve --ui
 ```
 
-브라우저에서 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`(`jeo-bot serve --ui`는 `http://127.0.0.1:7878/`)에 접속해 토큰으로 로그인하면(`HttpOnly; SameSite=Strict` `jeo_ui_session` 쿠키 교환, `localStorage` 미저장, 모든 변경 `POST /api/ui/*`에 세션별 `X-Jeo-Csrf-Token` 검증), 좌측 사이드바 하단에서 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다. 작업 상태, `NeedsConfirm` 승인 요청(UI 버튼은 CLI `tasks confirm`과 동일한 1부터 시작하는 `[1]`/`[2]`/`[3]` 라벨을 표시하며 REST `choice_index`는 0-based), 봇 전환은 SSE(`/api/ui/events?bot=<slug>`)로 실시간 반영되며 실행 중인 `jeo-bot tui`와 동기화됩니다.
+브라우저에서 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`(`jeo-bot serve --ui`는 `http://127.0.0.1:7878/`)에 접속해 토큰을 `HttpOnly; SameSite=Strict` `jeo_ui_session` 쿠키로 교환합니다(`localStorage` 미저장, 모든 변경 `POST /api/ui/*`에 `X-Jeo-Csrf-Token` 필수).
 
-![jeo-bot Web UI 데스크톱 다크 모드 전체 화면: Orca 3-영역 셸, 봇 스위처, 그룹별 기능 메뉴, 인라인 승인 배너 및 대화 스레드](./docs/assets/ui-overview-dark.png)
+**Orca 스타일 3-영역 글래스 셸**은 모노그램 **봇 스위처**, **그룹별 6개 사이드바 메뉴**(입력창 외 숫자키 `1`–`6` 단축키 지원, `Esc`로 드로어/확인창 닫기), **승인 대기(Needs you)** 바로가기 배지 및 실시간 SSE 배지(`/api/ui/events?bot=<slug>`)가 있는 상단 바, 슬라이드 **작업 상세 인스펙터**로 구성됩니다.
 
-*데스크톱 웹 대시보드 (`1440×900`, 다크, EN): Orca 스타일 3-영역 레이아웃, 봇 스위처, 그룹별 기능 메뉴(`1`–`6`), 인라인 `Needs you` 승인 배너(`[1]`/`[2]`/`[3]`), `parent_task_id` 이어가기 배지, 플로팅 입력창 및 실시간 SSE 배지.*
+- **워크스페이스**: **대화** (`1`), **작업·확인함** (`2`)
+- **자가진화 · JEV**: **스킬 승인** (`3`), **지식·온톨로지** (`4`), **JEV 라우팅·압축** (`5`), **브라우저·CUA** (`6`)
+
+모든 승인 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 동일한 **1부터 시작하는 라벨(`[1]`/`[2]`/`[3]`)**을 표시하며 REST `choice_index`는 0-based입니다. 좌측 사이드바 하단에서 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다.
+
+![jeo-bot 작업·확인함 화면: 1-based HITL 승인 버튼과 슬라이드 작업 상세 인스펙터](./docs/assets/ui-tasks-hitl-dark.png)
+
+*작업·확인함 + 작업 상세 인스펙터 (`1440×900`, 다크, EN): `#4 NEEDS CONFIRM` 메타데이터(`router:default -> mock/mock-v1`, `medium`, `PARENT TASK #3`), `[1] Proceed` / `[2] Preview diff first` / `[3] Cancel`, 프롬프트 상세.*
 
 <p align="center">
   <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI 모바일 반응형 한국어 다크 모드 화면" width="320" />
 </p>
 
-*모바일 반응형 웹 대시보드 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 슬라이드 드로어 내비게이션, 잘림 없는 `[1]`/`[2]`/`[3]` 승인 버튼.*
+*모바일 반응형 웹 대시보드 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 슬라이드 드로어 내비게이션, 잘림 없는 `[1]`/`[2]`/`[3]` 승인 버튼 및 한국어 입력창(`이전 턴에서 이어감 #3`).*
 
-### 자가 진화 워크플로우 (`jeo-bot evolve`)
+### 자가진화 · JEV 제어 뷰 (`jeo-bot evolve`)
 
-CLI 또는 웹 UI **자가 진화** 탭에서 JEV 라우팅 추적, RTK 출력 압축 절감량, `kg.db` 온톨로지 드리프트 및 Ring-16 스냅샷, 선언형 스킬 HITL 승격/격리, 옵트인 CUA 정책 게이트를 통합 관리합니다.
+CLI 또는 좌측 사이드바 전용 뷰(`3`–`6`)에서 스킬 HITL 승격/격리, `kg.db` 온톨로지 드리프트 및 Ring-16 스냅샷, JEV 라우팅 추적·RTK 압축 절감량, 옵트인 CUA 정책 게이트를 통합 관리합니다.
 
 ```bash
 # 통합 현황 및 CUA 게이트 상태 조회
@@ -302,8 +307,8 @@ jeo-bot evolve cua-status --bot secretary
 # 스킬 HITL 승인/은퇴 (`--confirm-owner` 필수, 디스크 SHA-256 일치 검증)
 jeo-bot evolve skill list --bot secretary
 jeo-bot evolve skill approve secretary release-brief --confirm-owner
-jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
-jeo-bot evolve skill restore release-helper --batch <batch-id>
+jeo-bot evolve skill quarantine secretary legacy-notes --reason "superseded by release-brief"
+jeo-bot evolve skill restore secretary --batch <batch-id>
 
 # 온톨로지 드리프트 조회 및 원자적 Ring-16 롤백
 jeo-bot evolve kg ontology secretary
@@ -314,15 +319,23 @@ jeo-bot evolve jev status
 jeo-bot evolve jev shadow-report
 ```
 
+![jeo-bot 스킬 승인 화면 다크 모드: SHA-256 검증 기반 HITL 승인 카드 및 격리 스킬 복원](./docs/assets/ui-skills-hitl-dark.png)
+
+*스킬 승인 (`1440×900`, 다크, EN): `release-brief` 소유자 HITL 승인 카드(`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 디스크 일치 `SHA-256`/영수증 배지, `Approve`/`Reject`/`Defer`) 및 격리 스킬 `legacy-notes` 복원 카드.*
+
+![jeo-bot JEV 라우팅·압축 화면 한국어 라이트 모드](./docs/assets/ui-jev-routing-ko-light.png)
+
+*JEV 라우팅·압축 (`1440×900`, 라이트, KO): 로컬 `qev-gateway`(`qev-0.8b-text-Q8_0`) 실시간 `ADVISORY` 모드, RTK 절감(`48.8 KiB` / `~12,500` 추정 토큰 / `80%`), 유휴 P2 평가(`3 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 실시간 라우팅 결정(`149ms`–`233ms`) 및 `Receipt v2` 감사.*
+
+![jeo-bot 지식·온톨로지 화면 다크 모드: kg.db 용량 및 Ring-16 스냅샷](./docs/assets/ui-ontology-dark.png)
+
+*지식·온톨로지 (`1440×900`, 다크, EN): 타입 `5`(`+1 cand`), 술어 `4`, 엔티티 `15`, 엣지 `9`, 드리프트 `0.085`(임계치 `0.25`), `kg.db` 용량(`344.1 KiB / 256.00 MiB`), 불변성 위반 `0`건, 인라인 2단계 `Rollback` 확인이 적용된 Ring-16 스냅샷.*
+
+![jeo-bot 브라우저·CUA 화면 다크 모드: 기본 비활성 fail-closed 안전 모델 및 Receipt v2 100% 커버리지](./docs/assets/ui-cua-gate-dark.png)
+
+*브라우저·CUA (`1440×900`, 다크, EN): `DISABLED (Opt-in Required)` 기본 비활성 히어로(`cua.enabled = false`), 가드레일(`30/min · steps 16 · repeat 3`), `Receipt v2` 커버리지 `100%`(`2/2`), 최근 `opt_in BLOCKED` 거부 로그.*
+
 > **보안 및 정직성 고지**: 브라우저 / CUA 실행은 **기본 비활성**(`~/.jeo-bot/jev.json`의 `cua.enabled = false`)이며 **외부 OS GUI 드라이버나 OS GUI 주입 기능은 아직 포함되어 있지 않습니다** — fail-closed 정책/위험/`Receipt v2` 게이트 파이프라인(`jeo-bot evolve cua-eval` 및 `/rpc` `cua.evaluate`)만 연결되어 있습니다. 실제 Rattle/AnTT 형식 증명 컴파일은 x86-64 Linux + Bazel 환경에서만 가능합니다(`macOS arm64`에서는 `rattleCompilerExecuted: false`).
-
-![jeo-bot Web UI 스킬 승인 화면 다크 모드: 소유자 HITL 승인 카드, 평가 진행률 바, SHA-256 배지 및 격리 스킬 복원](./docs/assets/ui-self-evolving-dark.png)
-
-*스킬 승인 화면 (`1440×900`, 다크, EN): `release-brief` `NeedsConfirm` 카드(`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 축약 `SHA-256`/영수증 배지, 소유자 확인 체크) 및 격리 스킬 `legacy-notes` 복원 카드.*
-
-![jeo-bot Web UI JEV 라우팅·압축 화면 한국어 라이트 모드](./docs/assets/ui-self-evolving-ko-light.png)
-
-*JEV 라우팅·압축 화면 (`1440×900`, 라이트, KO): 실시간 `advisory` 모드, RTK 절감 히어로(`48.8 KiB` / `~12,500` 토큰), 유휴 P2 평가(`4 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 최근 라우팅 결정 표.*
 
 상세 문서: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**(영문: **[`docs/WEB_UI.md`](./docs/WEB_UI.md)**), **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**(영문: **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)**).
 
@@ -337,19 +350,19 @@ jeo-bot evolve jev shadow-report
 | `jeo-bot setup` | 스마트 라우터, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, Claude CLI 로그인(`--effort`), 오케스트레이션, 정책 미러 점검 |
 | `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | TTY에서 `ratatui` + `crossterm` 전체 TUI 실행(비-TTY 자동 plain 폴백); `Ctrl+M` 모드, `Ctrl+T` 사고수준, `NeedsConfirm` 수신함 |
-| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 웹 대시보드(SSE 실시간 동기화, 쿠키/Bearer 인증, `state.db` v5 공유; `jeo-bot serve --ui` 지원) |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 Orca 3-영역 웹 대시보드(SSE 실시간 동기화, 쿠키/CSRF 인증, `state.db` v5 공유; `jeo-bot serve --ui` 지원) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | SQLite v5 다중 작업 큐 및 원자적 `NeedsConfirm` 수신함 (`MAX_CONCURRENT_TASKS = 4`) |
 | `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | 향상된 plain 비서 REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
-| `jeo-bot serve [--host 127.0.0.1] [--port 7878]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시 및 서명 채널 인그레스 |
+| `jeo-bot serve [--host 127.0.0.1] [--port 7878] [--ui]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |
 | `jeo-bot create\|list\|show\|edit\|rm` | 봇 페르소나 레지스트리 (`0700`/`0600`, 기본 `readonly`) |
 | `jeo-bot room create\|list\|post\|history\|stop` | 원자적 WAL `@mention` 핸드오프, `NO_REPLY`, 시퀀스 펜스 중단 |
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
 | `jeo-bot schedule add\|list\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원) |
 | `jeo-bot mcp list\|check\|call` | 봇별 MCP `tools.json` 검증, 허용 목록 확인 및 정책 게이트 기반 stdio 호출 |
-| `jeo-bot evolve status\|cua-status\|kg\|skill\|jev\|code` | 자가 진화 현황, CUA 게이트 상태, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 상태, 코드 인덱스 |
+| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | 자가 진화 현황, CUA 게이트 상태/평가, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 상태, 코드 인덱스 |
 | `jeo-bot orch status\|backends [--json]` | 독립 실행 네이티브 오케스트레이션 백엔드 (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | 시크릿 마스킹 이식형 봇 디렉터리 가져오기 (`SOUL.md`, `MEMORY.md`, `bot.json`) |
 | `jeo-bot policy verify [--json]` | 순수 Rust 정책 미러 자체 검증 실행 |
@@ -358,12 +371,55 @@ jeo-bot evolve jev shadow-report
 
 ## 아키텍처 및 기능
 
-![jeo-bot Architecture](./docs/assets/jeo-bot-architecture.png)
+```mermaid
+flowchart TD
+    subgraph Surfaces["사용자 및 연동 표면"]
+        CLI["CLI & ratatui TUI (jeo-bot / jb)"]
+        WebUI["Orca 3-영역 웹 대시보드 (jeo-bot ui / serve --ui)"]
+        Proxy["OpenAI & Anthropic 텍스트 프록시 (jeo-bot serve)"]
+        Channels["Discord & Slack 채널 (Ed25519 / HMAC-SHA256)"]
+    end
+
+    subgraph Runtime["Zero-Unsafe Rust 2021 코어 (11 크레이트, MSRV 1.87)"]
+        Orch["jeo-bot-orch (HTTP / SSE / RPC 데몬)"]
+        Bots["jeo-bot-bots (TaskExecutor, 룸, 스케줄러, 자가진화)"]
+        Agent["jeo-bot-agent (프롬프트, 스킬, LoopGuard, ToolGate)"]
+        AI["jeo-bot-ai (스마트 라우터, ureq + rustls, claude-cli)"]
+        MCP["jeo-bot-mcp (스코프 제한 Stdio & HTTP JSON-RPC 2.0)"]
+    end
+
+    subgraph Governance["정책 및 선택적 System-1 계층"]
+        Policy["jeo-bot-policy (Rattle 1:1 미러: 6개 크레이트)"]
+        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, 벌크헤드)"]
+        CUA["옵트인 CUA 정책 파이프라인 (기본 enabled=false)"]
+    end
+
+    subgraph Storage["분리된 SQLite WAL 저장소"]
+        StateDB["state.db v5 (작업, 룸, 메모리, 감사)"]
+        KgDB["kg.db v1 (온톨로지, Ring-16, 스킬 HITL, 코드 인덱스)"]
+    end
+
+    CLI --> Bots
+    WebUI --> Orch
+    Proxy --> Orch
+    Channels --> Bots
+    Orch --> Bots
+    Orch --> AI
+    Bots --> Agent
+    Bots --> AI
+    Bots --> MCP
+    Agent --> Policy
+    Agent --> CUA
+    AI --> JEV
+    CUA --> JEV
+    Bots --> StateDB
+    Bots --> KgDB
+```
 
 - **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v5 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
 - **토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)**: `SKILL.toon`(`1536 B` 상한) 우선 로드, 상위 `3`개 어휘 라우팅(`6144`자) 및 일상 대화 기권(`0`개 주입), 정적→동적 프롬프트 캐시 순서(`persona → core → skills → recall → group-room`), `ask --json`의 `PromptBudgetStats` 텔레메트리.
-- **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` CSRF 차단, CUA 위험 정책.
-- **Rattle 정책 패리티 현황 (정직한 고지)**: `rattle/`의 6개 명세 크레이트(`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`)는 [`anthropics/rattle`](https://github.com/anthropics/rattle) 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(`Apache-2.0`, 리서치 프리뷰)에 고정되어 있습니다. 업스트림 Rattle 컴파일러는 **x86-64 Linux, AVX2, 32 GiB RAM, Bazel**이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **`rattle`/`antt` 컴파일러로 증명을 실행하지 않았습니다**(`rattleCompilerExecuted: false`). 대신 `node scripts/check-rattle-parity.mjs`(`140`개 상수/시그니처 + `36`개 상태 전이 정적 패리티 검사)와 `cargo test --workspace`, `jeo-bot policy verify`를 통과합니다. 상세 절차: [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
+- **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` + 세션별 `X-Jeo-Csrf-Token` CSRF 차단, 기본 비활성 옵트인 CUA 위험 정책(`P0 enforce` 아래 `100%` `Receipt v2`).
+- **Rattle 정책 패리티 현황 (정직한 고지)**: `rattle/`의 6개 명세 크레이트(`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`)는 [`anthropics/rattle`](https://github.com/anthropics/rattle) 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(`Apache-2.0`, 리서치 프리뷰)에 고정되어 있습니다. 업스트림 Rattle 컴파일러는 **x86-64 Linux, AVX2, 32 GiB RAM, Bazel**이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **`rattle`/`antt` 컴파일러로 증명을 실행하지 않았습니다**(`rattleCompilerExecuted: false`). 대신 `node scripts/check-rattle-parity.mjs`(`140`개 상수/시그니처 + `36`개 `task_fsm` 상태 전이 정적 패리티 검사)와 `cargo test --workspace`, `jeo-bot policy verify`를 통과합니다. 상세 절차: [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
 
 <details>
 <summary>크레이트 및 <code>jeo-code</code> 구조 매핑</summary>
@@ -371,16 +427,16 @@ jeo-bot evolve jev shadow-report
 | `jeo-code` 경로 | `jeo-bot` 크레이트 | 역할 |
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | 공용 도메인 타입 (`BotConfig`, `AccessMode`, `RoomState`, `ScheduleRule`, `AuditEvent`, `CuaRiskDecision`, `McpServerConfig`) |
-| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*` 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` FSM, 엄격 환경 필터, 시크릿 마스킹, 크론 FSM, CUA 위험 정책, SHA-256/HMAC |
+| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*` 순수 Rust 미러 (zero `unsafe`): 도구 게이트, 룸 `@mention` FSM, 엄격 환경 필터, 시크릿 마스킹, 크론 FSM, 스킬 라이프사이클 FSM, CUA 위험 정책, SHA-256/HMAC |
 | `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | SQLite WAL + FTS5 메모리, 14일 SHA-256 삭제 가드, `BEGIN IMMEDIATE` 트랜잭션, 봇 레지스트리(`0700`/`0600`), 감사 로그 |
-| — (Phase B/C) | `crates/jeo-bot-jev` | 선택적 로컬 JEV HTTP 클라이언트(`qev-gateway`, `bge-m3`, `bge-reranker-v2-m3`), 우선순위 벌크헤드, 서킷 브레이커, RTK 압축기, 유휴 전용 P2 평가 러너(`rusqlite` 없음) |
-| — (Phase B/C) | `crates/jeo-bot-kg` | 분리된 `kg.db` v1(`max_page_count = 65536`), 연속 온톨로지·Ring-16 스냅샷, 스킬 HITL 원장, 코드 인덱스, 리콜/섀도우 테이블(`ureq` 없음, 트리거 전용 FTS) |
+| — (자가진화 · JEV) | `crates/jeo-bot-jev` | 선택적 로컬 JEV HTTP 클라이언트(`qev-gateway`, `bge-m3`, `bge-reranker-v2-m3`), 우선순위 벌크헤드, 서킷 브레이커, RTK 압축기, 유휴 전용 P2 평가 러너(`rusqlite` 없음) |
+| — (자가진화 · JEV) | `crates/jeo-bot-kg` | 분리된 `kg.db` v1(`max_page_count = 65536`), 연속 온톨로지·Ring-16 스냅샷, 스킬 HITL 원장, 코드 인덱스, 리콜/섀도우 테이블(`ureq` 없음, 트리거 전용 FTS) |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | `ureq` + `rustls` 라우터(Anthropic, OpenAI, Gemini, OpenRouter, Ollama), 격리 `claude-cli` 어댑터, 오프라인 목 모드 |
-| `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, JSON-RPC 2.0 stdio 전송(NDJSON + `Content-Length`), 허용 목록 필터 |
+| `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, JSON-RPC 2.0 stdio/HTTP 전송, 허용 목록 필터, 선택적 `open-ontologies` 브리지 |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` 라우팅, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
-| `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, Discord/Slack 채널, 시크릿 마스킹 `import` |
-| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`) + 루프백 HTTP/JSON-RPC 데몬 및 호환 프록시 |
-| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 + `ratatui`/`crossterm` TUI(`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` 수신함) + plain/비-TTY REPL 폴백 |
+| `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, `TaskExecutor`, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, Discord/Slack 채널, 자가진화 허브, 시크릿 마스킹 `import` |
+| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`), 루프백 HTTP/JSON-RPC 데몬, 호환 프록시 및 내장 Orca 3-영역 웹 대시보드 + SSE 실시간 동기화 |
+| `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jeo-bot` 바이너리 + `ratatui`/`crossterm` TUI(`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` 수신함) + plain/비-TTY REPL 폴백 + `ui` / `evolve` / `tasks` / `mcp call` |
 
 </details>
 
@@ -398,7 +454,8 @@ jeo-bot evolve jev shadow-report
 | 멀티 프로세스 SQLite 동시성 (동일 룸 `40p`) | **`0/40` 실패, 고착 0건** (기존 `24/40` 실패에서 개선) |
 | 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | **`0/100` 실패, locked 0건** (기존 `64/100` 실패에서 개선) |
 | Round 3 검증 및 Pass 2c | **PASS** (`0C / 0H`); Claude 실연동 `ask` **2.62초** (**97%** 절감), Slack ACK **15–19 ms** / 응답 **6.8초**, `84` 버스트 (`72` 수락 + `12` `503`), `40×5` **`0/200`**; `M1` **`v0.2.0`에서 종결** |
-| 스마트 라우터 & 호환 프록시 (`v0.3.0`) | 라이브 `ask --provider router` **2.3초**, OpenAI/Anthropic 2턴 프록시 **2.3초**, 무응답 기본 라우트 폴백 **3.0초**(HTTP) / **5.2초**(`claude-cli`), `58` Rattle 정적 패리티 체크(`rattleCompilerExecuted: false`) |
+| 스마트 라우터 & 호환 프록시 (`v0.3.0`) | 라이브 `ask --provider router` **2.3초**, OpenAI/Anthropic 2턴 프록시 **2.3초**, 무응답 기본 라우트 폴백 **3.0초**(HTTP) / **5.2초**(`claude-cli`) |
+| 현재 `main` 정적 Rattle 패리티 | `6`개 Rattle 크레이트, **`140`개 상수/시그니처 + `36`개 `task_fsm` 전이** (`rattleCompilerExecuted: false`) |
 
 ---
 

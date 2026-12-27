@@ -1,10 +1,10 @@
-# 자가진화 아키텍처 (Phase B + Phase C)
+# 자가진화 아키텍처
 
 > **형식 검증 정직성 고지**: `rattleCompilerExecuted: false`. `node scripts/check-rattle-parity.mjs`는 `rattle/crates/*`와 `crates/jeo-bot-policy` 간의 정적 패리티만 검사하며, 실제 `rattle`/`antt` 형식 증명은 x86-64 Linux + Bazel 환경에서만 실행 가능합니다.
 
 ## 저장소 분리 (`state.db` v5 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 5`)는 Stage 1 v4 테이블(`tasks`, `task_events`, `options_json`)을 보존하면서 `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`를 추가합니다.
+- `~/.jeo-bot/state.db` (`user_version = 5`)는 작업·큐 테이블(`tasks`, `task_events`, `options_json`)과 함께 `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`를 관리합니다.
 - `~/.jeo-bot/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.
 - 모든 FTS5 인덱스(`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`)는 SQLite 트리거 전용으로 동기화되며 Rust 코드에서 직접 `DELETE FROM <fts>`를 실행하지 않습니다.
 - `jeo-bot-kg`는 `rusqlite`(bundled)만 의존하며 `ureq` 의존성이 전혀 없습니다. 임베딩·리랭크는 trait(`EmbeddingProvider`, `RerankClient`)으로 주입합니다.
@@ -29,13 +29,13 @@
 - 손상된 `jev.json`은 `off`로 조용히 폴백하지 않고 `ask`/라우터/`authorize_tool_guarded`에서 명시적 오류를 반환합니다.
 - `jeo-bot evolve` 명령은 봇 존재 여부를 검증하며, `skill approve`는 디스크 `content_sha256` 일치 검증(미존재 시 거부), `skill retire`는 DB `quarantined_at` 경과일만 사용합니다.
 
-**Phase C 추가 항목 (웹 대시보드, 옵트인 CUA 게이트, 유휴 전용 P2 평가, R4 수정):**
-- `jeo-bot ui` 내장 `자가 진화` 탭: `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 봇 범위 짧은 WAL 읽기 SSE(`GET /api/ui/events?bot=<slug>`, `snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, 해시 기반 확인 체크박스, 쓰기 경계·출력 `sanitize_for_storage_and_display` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
+**웹 대시보드, 옵트인 CUA 게이트 및 유휴 P2 평가:**
+- `jeo-bot ui` Orca 3-영역 웹 대시보드 내 4개 전용 자가진화 · JEV 뷰(`스킬 승인`, `지식·온톨로지`, `JEV 라우팅·압축`, `브라우저·CUA`): `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 봇 범위 짧은 WAL 읽기 SSE(`GET /api/ui/events?bot=<slug>`, `snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, 해시 기반 확인 체크박스, 쓰기 경계·출력 `sanitize_for_storage_and_display` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
 - 엔드포인트별 공유 `Arc<JevRouter>` 기반 실시간 `route-model`(P1) 및 `gate-tool`(P0) `Receipt v2` 감사·스냅샷 기록(서킷 브레이커 실패 횟수 턴 간 누적, `JevRuntimeMode::Shadow`는 라우팅·게이트 결과를 절대 바꾸지 않음). `route-model`은 `bots/src/router.rs`, `orch/src/proxy.rs`에서 실행되며, `gate-tool`은 `jeo-bot mcp call`, `/rpc` `mcp.call`·`tool.gate`, `BotOrchestrator::call_open_ontologies_op`, 그리고 `gate_tool != off` 및 `cua.enabled = true`일 때 CUA `ToolGate`에서 실행됩니다.
 - 실시간 연결된 옵트인 브라우저 / CUA 정책 게이트(`jeo-bot evolve cua-eval`, `/rpc` `cua.evaluate`, `BotOrchestrator::authorize_cua_action`; 기본 `cua.enabled = false`): 옵트인 검사 → 강화된 `CuaRiskEvaluator`(전 앱 `type` 스캔, 위험 명령 및 미모델링 터미널 키 편집 스티키 taint) → 실시간 `ToolGate`(봇 단위 속도 제한·텍스트/taint 버퍼를 모든 세션에서 공유) → 세션별 `LoopGuard`(설정 실시간 반영) → `owner_confirmed: true`일 때도 중첩 청크(`<= 5` 청크, `3584`자 + `512` 중첩, 최대 `16_384`자) 전부를 검사하며 전체 정규화 페이로드를 `Receipt v2`에 바인딩하는 Jev `P0 enforce`(shed/타임아웃/초과 크기/영수증 저장 실패 시 fail-closed). 평가 0건 시 `null`(`0/0 (n/a)`)로 정직하게 보고합니다. **외부 OS GUI 드라이버 및 OS GUI 주입 기능은 포함되어 있지 않습니다.**
-- 유휴 전용 P2 백그라운드 평가 러너(Use Case #5): 제한된 지연 큐(`P2_EVAL_QUEUE_CAP = 64`)로 유휴 태스크 실행기 폴에서 재시도하며, 프로세스 내 `InteractiveTurnGuard`(`tasks.rs`, `ask`, `POST /v1/bots`, `proxy.rs`, `channels.rs`, CLI `ask`/`chat`, `mcp call`) 및 `$JEO_BOT_HOME/runtime/active-turns/` 프로세스 간 락파일(살아 있는 PID 락파일은 경과 시간과 무관하게 절대 삭제하지 않음; dead-PID 또는 손상 파일만 정리; 스키마 변경 없음) 모두를 감지해 양보합니다.
-- `R4-L1`: `contains_normalized_key_on_token_boundary`에서 ASCII 영숫자 키 바로 앞 한글을 왼쪽 토큰 경계로 인정(`비번GIRAFFE77`, `암호는GIRAFFE77입니다` 5개 저장소 모두 삭제; `XGIRAFFE77`, `GIRAFFE778`, `tea` → `steak`/`Team`/`# Team`/`Instead` 보존).
-- `R4-L3`: `jeo-bot memory forget`이 평문 시크릿을 출력하지 않고 추가 삭제된 `state.db` 사실 개수(`removed_count` / `additional_removed`)를 보고.
+- 유휴 전용 P2 백그라운드 평가 러너: 제한된 지연 큐(`P2_EVAL_QUEUE_CAP = 64`)로 유휴 태스크 실행기 폴에서 재시도하며, 프로세스 내 `InteractiveTurnGuard`(`tasks.rs`, `ask`, `POST /v1/bots`, `proxy.rs`, `channels.rs`, CLI `ask`/`chat`, `mcp call`) 및 `$JEO_BOT_HOME/runtime/active-turns/` 프로세스 간 락파일(살아 있는 PID 락파일은 경과 시간과 무관하게 절대 삭제하지 않음; dead-PID 또는 손상 파일만 정리; 스키마 변경 없음) 모두를 감지해 양보합니다.
+- 한글 토큰 경계 처리: `contains_normalized_key_on_token_boundary`에서 ASCII 영숫자 키 바로 앞 한글을 왼쪽 토큰 경계로 인정(`비번GIRAFFE77`, `암호는GIRAFFE77입니다` 5개 저장소 모두 삭제; `XGIRAFFE77`, `GIRAFFE778`, `tea` → `steak`/`Team`/`# Team`/`Instead` 보존).
+- 비노출 삭제 집계: `jeo-bot memory forget`이 평문 시크릿을 출력하지 않고 추가 삭제된 `state.db` 사실 개수(`removed_count` / `additional_removed`)를 보고.
 
 **라이브러리 준비 상태 (후속 연결 대상):**
 - `JevOperation::Moderate`(`P0 moderate`): 정책/열거형 예약만 존재하며 배포된 런타임에는 아직 자동 호출자가 연결되지 않았습니다.
