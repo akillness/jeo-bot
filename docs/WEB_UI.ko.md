@@ -1,6 +1,6 @@
 # `jeo-bot` 내장 웹 UI 가이드
 
-`jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 Stage 1 SQLite WAL `state.db`(`SCHEMA_VERSION = 4`)를 공유합니다.
+`jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, Stage 1 v4 작업 테이블 전체 보존; `kg.db` v1과 분리)를 공유합니다.
 
 ## 빠른 시작
 
@@ -55,7 +55,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다. |
 | `POST /api/ui/tasks/<id>/cancel` | 비종료 작업을 취소합니다. |
 | `POST /api/ui/bots/<slug>/config` | 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(N1 라우터 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
-| `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v4 스키마 미변경). |
+| `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v5 스키마 미변경). |
 
 ## SSE 실시간 스트림
 
@@ -65,14 +65,14 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 - 짧은 SQLite WAL 읽기만 수행하며 스트리밍 중 읽기 트랜잭션을 열어두지 않습니다.
 - 논블로킹 연결 해제 감지로 닫힌 탭의 `MAX_SSE_CONNS` 슬롯을 즉시 반환합니다.
 
-## `jeo-bot tui` 및 `state.db` v4 실시간 동기화
+## `jeo-bot tui` 및 `state.db` v5 실시간 동기화
 
-`jeo-bot ui`와 `jeo-bot tui`는 변경되지 않은 Stage 1 `state.db`(`SCHEMA_VERSION = 4`; `v5`는 Phase B 예약)를 공유하여 상태를 실시간 동기화합니다.
+`jeo-bot ui`와 `jeo-bot tui`는 Stage 1 v4 테이블(`tasks`/`task_events`/`options_json`)을 보존하는 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
 
 - **N1 (`only_dry_run` 격리)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
 - **M2 (원자적 수거 및 임대)**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.
 - **N6 (프로세스 범위 종료 및 주기적 고아 작업 복구)**: `#![forbid(unsafe_code)]` 및 무의존성 제약으로 인해 `jeo-bot ui`는 별도 POSIX `SIGINT`/`SIGTERM` 시그널 핸들러를 설치하지 않습니다. 프로그래밍 방식의 정상 종료 시에만 현재 프로세스가 소유한 실행 중 작업을 drain하며, 갑작스러운 `Ctrl-C`/`SIGTERM`은 즉시 종료되고 실행 중인 `TaskExecutor`의 주기적 dead-PID/lease 만료 복구가 방치된 `running` 작업을 자동 정리합니다.
 - **양방향 TUI 동기화**: 실행 중인 `jeo-bot tui`는 약 500 ms 주기로 `latest_task_event_id`를 짧은 SQLite WAL 읽기로 확인해 워터마크가 증가하면 태스크 목록과 `NeedsConfirm` 인박스를 자동 갱신하므로, Web UI에서 생성한 작업과 승인 요청이 수동 `/tasks` 없이 즉시 표시됩니다.
-- 참고: `state.db`가 `SCHEMA_VERSION = 4`로 유지되므로(`v5`는 Phase B 예약) UI에서 선택한 봇별 라우터 프로필 오버라이드와 `/new` `reset_after_task_id` 표시 기준선은 프로세스 로컬 UI 상태입니다.
+- 참고: UI에서 선택한 봇별 라우터 프로필 오버라이드와 `/new` `reset_after_task_id` 표시 기준선은 `state.db` v5에 저장되지 않는 프로세스 로컬 UI 상태입니다.
 
 > 참고: `rattle/crates/task_fsm`과 미러링된 작업 상태·큐 상한은 정적 패리티 검사와 Rust 테스트로 검증되며, macOS `arm64` 환경에서는 `rattleCompilerExecuted: false`입니다.

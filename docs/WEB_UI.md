@@ -1,6 +1,6 @@
 # `jeo-bot` Embedded Web UI Guide
 
-`jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares the same Stage 1 SQLite WAL `state.db` (`SCHEMA_VERSION = 4`) as `jeo-bot tui` and `jeo-bot tasks`.
+`jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares the same SQLite WAL `state.db` (`SCHEMA_VERSION = 5`, preserving all Stage 1 v4 task tables; isolated from `kg.db` v1) as `jeo-bot tui` and `jeo-bot tasks`.
 
 ## Quick Start
 
@@ -55,7 +55,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice for a `NeedsConfirm` task. |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
 | `POST /api/ui/bots/<slug>/config` | Updates model/provider and `ThinkingLevel` (enforces N1 router rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
-| `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v4 schema remains untouched). |
+| `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v5 schema remains untouched). |
 
 ## SSE Live Stream
 
@@ -65,14 +65,14 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 - Uses short SQLite WAL reads only (never holds an open read transaction while streaming).
 - Performs non-blocking disconnect detection so closed tabs promptly release their `MAX_SSE_CONNS` slot.
 
-## Live Sync with `jeo-bot tui` & `state.db` v4
+## Live Sync with `jeo-bot tui` & `state.db` v5
 
-`jeo-bot ui` and `jeo-bot tui` share Stage 1 `state.db` at `SCHEMA_VERSION = 4` (unchanged; `v5` is reserved for Phase B) for live cross-surface visibility and execution:
+`jeo-bot ui` and `jeo-bot tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 5` (preserving all Stage 1 v4 `tasks`/`task_events`/`options_json` columns; isolated from `kg.db` v1) for live cross-surface visibility and execution:
 
 - **N1 (`only_dry_run` isolation)**: a `--dry-run` executor claims only tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`.
 - **M2 (atomic claim + lease)**: task claims and leases are acquired atomically inside SQLite `BEGIN IMMEDIATE` transactions.
 - **N6 (scoped shutdown & periodic stale-task recovery)**: under `#![forbid(unsafe_code)]` and zero-new-dependency constraints, `jeo-bot ui` does not install a custom POSIX `SIGINT`/`SIGTERM` signal handler. Programmatic shutdown drains only this process's in-flight tasks without cancelling work owned by another executor; abrupt `Ctrl-C`/`SIGTERM` exits immediately, and periodic dead-PID / expired-lease recovery inside running `TaskExecutor` loops automatically cleans up stranded `running` tasks.
 - **Bidirectional TUI sync**: a running `jeo-bot tui` polls `latest_task_event_id` (~500 ms) via short SQLite WAL reads and refreshes tasks plus the `NeedsConfirm` inbox when the watermark advances, so tasks and confirmation requests created in the Web UI appear automatically without manual `/tasks` refresh.
-- Note: per-bot router profile overrides selected in the UI and `/new` `reset_after_task_id` display watermarks are process-local UI state because `state.db` remains at `SCHEMA_VERSION = 4` (`v5` is reserved for Phase B).
+- Note: per-bot router profile overrides selected in the UI and `/new` `reset_after_task_id` display watermarks are process-local UI state (not persisted in `state.db` v5).
 
 > Note: Task state/queue bounds mirrored with `rattle/crates/task_fsm` are verified via static parity checks and Rust tests; `rattleCompilerExecuted: false` on macOS `arm64`.

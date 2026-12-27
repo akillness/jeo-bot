@@ -38,6 +38,7 @@ const required = [
   "CHANGELOG.md",
   "README.md",
   "README.ko.md",
+  "crates/jeo-bot-kg/src/lib.rs",
   "crates/jeo-bot-policy/src/lib.rs",
   "crates/jeo-bot-cli/src/main.rs",
   "rattle/MODULE.bazel",
@@ -54,6 +55,8 @@ const required = [
   "docs/ROUTER.ko.md",
   "docs/TUI.md",
   "docs/TUI.ko.md",
+  "docs/SELF_EVOLVING.md",
+  "docs/SELF_EVOLVING.ko.md",
   "docs/WEB_UI.md",
   "docs/WEB_UI.ko.md",
 ];
@@ -69,7 +72,7 @@ const disallowed = [
   /(^|\/)\.env(\.|$)/,
   /\.(db|db-wal|db-shm|sqlite3?(-wal|-shm)?|pem|key|p12|pfx|tgz)$/,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)/,
-  /(^|\/)(bot|tools|router)\.json$/,
+  /(^|\/)(bot|tools|router|jev)\.json$/,
   /daemon\.token$/,
 ];
 

@@ -198,7 +198,8 @@ pub struct PiiRedactionReport {
 /// Redact secrets via `redact_secrets`, then scrub structured PII (Korean RRN,
 /// US SSN, Luhn-checked card PANs, phone numbers, and email addresses) without regex.
 pub fn redact_secrets_and_pii(text: &str) -> PiiRedactionReport {
-    let base = redact_secrets(text);
+    let prepared = join_secret_continuation_lines(text);
+    let base = redact_secrets(&prepared);
     let mut out_lines = Vec::new();
     let mut redacted_pii = 0usize;
 
@@ -876,14 +877,13 @@ fn scrub_email(line: &str) -> (String, usize) {
 }
 
 pub fn redact_secrets(text: &str) -> RedactionReport {
-    let prepared = join_secret_continuation_lines(text);
     let mut out_lines = Vec::new();
     let mut in_key_block = false;
     let mut redacted_lines = 0usize;
     let mut dropped_key_blocks = 0usize;
     let mut scrubbed_urls = 0usize;
 
-    for raw_line in prepared.split('\n') {
+    for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if in_key_block {
             redacted_lines += 1;
