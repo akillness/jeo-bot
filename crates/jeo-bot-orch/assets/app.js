@@ -538,6 +538,8 @@
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
     composerBusy: false,
+    pendingConfigPromise: Promise.resolve(),
+    pendingConfigCount: 0,
     customPinnedOpen: false,
     sseSource: null,
     sseStatus: "disconnected",
@@ -3398,45 +3400,69 @@
     renderAll(false);
   }
 
-  async function updateBotConfig(patch) {
+  function updateBotConfig(patch) {
     const bot = getSelectedBotObj();
     if (!bot) {
-      return false;
+      return Promise.resolve(false);
     }
-    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/config", {
-      method: "POST",
-      body: patch
-    });
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return false;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      syncSelectors();
-      return false;
-    }
-    const data = res.data || {};
-    if (data.bot && typeof data.bot === "object") {
-      for (let i = 0; i < state.bots.length; i += 1) {
-        if (state.bots[i].slug === bot.slug) {
-          state.bots[i] = data.bot;
-          break;
+    const targetSlug = bot.slug;
+    state.pendingConfigCount += 1;
+    const run = async function () {
+      let res = null;
+      try {
+        res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", {
+          method: "POST",
+          body: patch
+        });
+      } catch (_err) {
+        res = { ok: false, status: 0, data: { error: t("networkError") } };
+      }
+      if (res.status === 401) {
+        showAuthOverlay(t("authErr401"));
+        return false;
+      }
+      if (!res.ok) {
+        showToast(extractErrMsg(res.data, res.status), "error");
+        syncSelectors();
+        return false;
+      }
+      const data = res.data || {};
+      if (data.bot && typeof data.bot === "object") {
+        for (let i = 0; i < state.bots.length; i += 1) {
+          if (state.bots[i].slug === targetSlug) {
+            state.bots[i] = data.bot;
+            break;
+          }
+        }
+      } else {
+        let curBot = null;
+        for (let i = 0; i < state.bots.length; i += 1) {
+          if (state.bots[i].slug === targetSlug) {
+            curBot = state.bots[i];
+            break;
+          }
+        }
+        if (curBot) {
+          if (data.execution_mode !== undefined) curBot.execution_mode = data.execution_mode;
+          if (data.effective_thinking !== undefined) curBot.effective_thinking = data.effective_thinking;
+          if (data.thinking_source !== undefined) curBot.thinking_source = data.thinking_source;
+          if (patch.thinking !== undefined) curBot.thinking = patch.thinking;
         }
       }
-    } else {
-      if (data.execution_mode !== undefined) bot.execution_mode = data.execution_mode;
-      if (data.effective_thinking !== undefined) bot.effective_thinking = data.effective_thinking;
-      if (data.thinking_source !== undefined) bot.thinking_source = data.thinking_source;
-      if (patch.thinking !== undefined) bot.thinking = patch.thinking;
-    }
-    state.modeSelectSig = "";
-    state.thinkingSelectSig = "";
-    syncSelectors();
-    renderSidebar();
-    renderTopbar();
-    showToast(t("toastConfigUpdated"), "success");
-    return true;
+      state.modeSelectSig = "";
+      state.thinkingSelectSig = "";
+      syncSelectors();
+      renderSidebar();
+      renderTopbar();
+      showToast(t("toastConfigUpdated"), "success");
+      return true;
+    };
+    const next = state.pendingConfigPromise.then(run, run);
+    state.pendingConfigPromise = next.then(
+      function () { state.pendingConfigCount = Math.max(0, state.pendingConfigCount - 1); },
+      function () { state.pendingConfigCount = Math.max(0, state.pendingConfigCount - 1); }
+    );
+    return next;
   }
 
   async function resetChat() {
@@ -3480,8 +3506,8 @@
     if (state.composerBusy) {
       return;
     }
-    const bot = getSelectedBotObj();
-    if (!bot) {
+    const initialBot = getSelectedBotObj();
+    if (!initialBot) {
       showToast(t("toastNoBot"), "warn");
       return;
     }
@@ -3491,37 +3517,49 @@
       return;
     }
 
-    const payload = {
-      bot: bot.slug,
-      prompt: prompt,
-      dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
-    };
-    const parentId = resolveComposerParentId();
-    if (parentId !== null) {
-      payload.parent_task_id = parentId;
-    }
-    const selectedThinking = dom.thinkingSelect.value;
-    if (selectedThinking) {
-      payload.thinking = selectedThinking;
-    }
-    const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
-    if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
-      // Omit router:default (for both explicit router bots and bots inheriting router.json)
-      // so live JEV route-model runs instead of forcing an explicit profile override.
-      if (modeVal !== "router:default") {
-        payload.mode = modeVal;
-      }
-    }
-    if (dom.requireConfirmCheckbox.checked) {
-      payload.require_confirm = true;
-    }
-
     state.composerBusy = true;
     dom.sendBtn.disabled = true;
     dom.sendBtn.textContent = t("sending");
 
     let res = null;
     try {
+      while (state.pendingConfigCount > 0) {
+        await state.pendingConfigPromise;
+      }
+      if (!state.authenticated) {
+        return;
+      }
+      const bot = getSelectedBotObj();
+      if (!bot) {
+        showToast(t("toastNoBot"), "warn");
+        return;
+      }
+
+      const payload = {
+        bot: bot.slug,
+        prompt: prompt,
+        dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
+      };
+      const parentId = resolveComposerParentId();
+      if (parentId !== null) {
+        payload.parent_task_id = parentId;
+      }
+      const selectedThinking = dom.thinkingSelect.value;
+      if (selectedThinking) {
+        payload.thinking = selectedThinking;
+      }
+      const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+      if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
+        // Omit router:default (for both explicit router bots and bots inheriting router.json)
+        // so live JEV route-model runs instead of forcing an explicit profile override.
+        if (modeVal !== "router:default") {
+          payload.mode = modeVal;
+        }
+      }
+      if (dom.requireConfirmCheckbox.checked) {
+        payload.require_confirm = true;
+      }
+
       res = await apiFetch("/api/ui/tasks", {
         method: "POST",
         body: payload
@@ -3534,6 +3572,9 @@
       dom.sendBtn.textContent = t("send");
     }
 
+    if (!res) {
+      return;
+    }
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
       return;
