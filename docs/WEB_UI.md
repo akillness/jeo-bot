@@ -119,7 +119,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/agents/refresh` | CSRF-protected re-probe of installed CLI agents, official login statuses, and discovered models. Never spawns interactive TTY logins. |
 | `POST /api/ui/agents/select` | CSRF-protected selection of an Orca account and/or default model/role (`chat\|coding\|both`) in `router.json` with strict policy validation. |
 | `POST /api/ui/agents/sync-router` | CSRF-protected non-destructive sync of logged-in CLI agents and models into `router.json` (`default` and `coding` profiles). |
-| `POST /api/ui/code` | CSRF-protected Coding Agent runner (`bot`, `prompt`, optional `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). Enforces `validate_coding_workspace_path`, `ToolGate`, and `Receipt v2`; always ignores client-supplied `confirm_owner` so write-capable runs emit a `NeedsConfirm` task (`[1]`/`[2]`/`[3]` HITL confirmation) unless `dry_run: true` or bot policy allows autonomous coding. |
+| `POST /api/ui/code` | CSRF-protected Coding Agent runner (`bot`, `prompt`, optional `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). Enforces `validate_coding_workspace_path`, `ToolGate`, and `Receipt v2`; always ignores client-supplied `confirm_owner` and requires HITL confirmation (`NeedsConfirm` `[1]`/`[2]`/`[3]`) on **every** HTTP-origin non-dry-run coding run (even on `full` bots; setting `role=coding` on `full` bots over HTTP is forbidden with `403`). Raw host workspace paths are redacted in REST/SSE responses and `bot_audit_events`. |
 
 All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` require the per-session `X-Jeo-Csrf-Token` header returned by `POST /api/ui/auth` and `GET /api/ui/state` (kept only in JS memory, never in browser storage).
 
@@ -143,8 +143,9 @@ Each control-plane surface owns a dedicated full-width view in the left sidebar 
 
 ### Dynamic Logged-In Agent Picker & Coding Agent Composer
 
-- **Mode / Model Picker**: dynamically populated from `GET /api/ui/agents` alongside router profiles (`router:*`) and configured API routes, grouping logged-in CLI models as **`Logged-in Agents`** (`agy / <model> [discovered]`, `codex / <model> [catalog]`, `jeo / <model> [discovered]`, etc.). Signed-out agents remain visibly locked in the Agents panel and are excluded from live selection.
-- **Chat ↔ Coding Agent Role Switch**: toggle the composer between **Chat** (`POST /api/ui/tasks`) and **Coding Agent** (`POST /api/ui/code`) with a workspace path input and `Dry-run` toggle. Dry-run renders the planned command preview and `Receipt v2` hash inline; write-capable runs surface a `NeedsConfirm` `[1]`/`[2]`/`[3]` HITL confirmation card over SSE.
+- **Mode / Model Picker**: dynamically populated from `GET /api/ui/agents` alongside router profiles (`router:*`) and configured API routes, grouping logged-in CLI models as **`Logged-in Agents`** (`agy / <model> [discovered]`, `codex / <model> [catalog]`, `jeo / <model> [discovered]`, etc.). Signed-out agents remain visibly locked in the Agents panel and are excluded from live selection. `opencode` is **Coding-role only** (`supports_chat: false`) because it exposes no verified read-only/no-shell chat flag.
+- **Chat ↔ Coding Agent Role Switch**: toggle the composer between **Chat** (`POST /api/ui/tasks`) and **Coding Agent** (`POST /api/ui/code`) with a workspace path input and `Dry-run` toggle. Dry-run renders the planned command preview and `Receipt v2` hash inline; write-capable runs surface a `NeedsConfirm` `[1]`/`[2]`/`[3]` HITL confirmation card (naming the exact `agent`, `model`, and redacted workspace) over SSE.
+- **CLI Prompt Transport (stdin vs argv)**: `claude`, `codex`, `pi`, and `jeo chat` pass prompts via **stdin**; adapters whose installed CLIs do not support stdin in headless mode pass prompts in **argv** (`agy` via `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`), so avoid placing raw secrets in prompts passed to argv-based CLIs (visible in local `ps`).
 
 ## Live Sync with `jeo-bot tui` & `state.db` v5
 

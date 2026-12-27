@@ -11,9 +11,10 @@ use jeo_bot_policy::{
     validate_coding_workspace_path, validate_orca_account_selector, validate_router_config,
 };
 use jeo_bot_types::{
-    AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult,
-    ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot, RouterConfig,
-    RouterProfile, RoutingStrategy, ThinkingLevel,
+    mask_email_in_text, redact_workspace_display, sanitize_agent_text, AgentAuthStatus,
+    AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult, ExecutionMode,
+    JevAttestationTier, JevBackendKind, LoginRouterSnapshot, RouterConfig, RouterProfile,
+    RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -95,6 +96,8 @@ pub struct AuthSelectResult {
     pub orca_note: Option<String>,
     pub updated_routes: usize,
     pub router_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +121,7 @@ pub struct CodingTaskOptions {
     pub parent_task_id: Option<u64>,
     pub dry_run: bool,
     pub confirm_owner: bool,
+    pub http_origin: bool,
     pub claude_config_dir: Option<String>,
 }
 
@@ -132,7 +136,7 @@ fn is_retryable_coding_error(err: &AiError) -> bool {
         AiError::Cli {
             retryable: true,
             ..
-        } | AiError::Timeout { .. }
+        }
     )
 }
 
@@ -270,23 +274,102 @@ impl BotOrchestrator {
             .map(validate_agent_model_id)
             .transpose()
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let mut orca_account_selected = None;
+        let mgr = AgentLoginManager::new(bins.clone());
+        let status = mgr.probe_single(params.agent, params.claude_config_dir.as_deref());
+        let mut warnings = Vec::new();
+        let mut effective_role = params.role;
+
+        if effective_role == AuthSelectRole::Chat && !status.supports_chat {
+            return Err(BotsError::InvalidArg(format!(
+                "agent '{}' does not support read-only chat role; select `--role coding`",
+                params.agent.as_str()
+            )));
+        }
+        if effective_role == AuthSelectRole::Both && !status.supports_chat {
+            warnings.push(format!(
+                "agent '{}' is coding-only (no verified read-only chat flag); scoping route to coding profile",
+                params.agent.as_str()
+            ));
+            effective_role = AuthSelectRole::Coding;
+        }
+        if !status.logged_in {
+            warnings.push(format!(
+                "agent '{}' is not currently logged in; run `{}` before live execution",
+                params.agent.as_str(),
+                params.agent.login_hint()
+            ));
+        }
+        if let Some(ref m) = clean_model {
+            if !status.models.is_empty() && !status.models.iter().any(|info| info.id == *m) {
+                warnings.push(format!(
+                    "model '{m}' is not in {}'s discovered/catalog model list",
+                    params.agent.as_str()
+                ));
+            }
+        }
+
+        let mut orca_account_selected: Option<String> = None;
+        let mut orca_account_persisted: Option<String> = None;
         let mut orca_applies_to_direct_cli = false;
         let mut orca_note = None;
 
         if let Some(ref acct) = params.account {
             let clean_acct = validate_orca_account_selector(acct)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            let sel = bins
-                .orca_bridge()
-                .select_account(params.agent, &clean_acct)?;
-            orca_account_selected = sel.active_account;
+            let bridge = bins.orca_bridge();
+            let (select_target, resolved_opaque_id) = if clean_acct.eq_ignore_ascii_case("system") {
+                ("system".to_string(), "system".to_string())
+            } else if let Some(idx_str) = clean_acct.strip_prefix("orca-idx:") {
+                let idx: usize = idx_str.parse().map_err(|_| {
+                    BotsError::InvalidArg("invalid orca account selector index".to_string())
+                })?;
+                let listed = bridge.list_accounts();
+                let acct_entry = listed
+                    .by_agent
+                    .get(&params.agent)
+                    .and_then(|p| p.accounts.get(idx))
+                    .ok_or_else(|| {
+                        BotsError::InvalidArg(
+                            "selected Orca account index no longer exists; refresh and retry"
+                                .to_string(),
+                        )
+                    })?;
+                let real_id = acct_entry.id.clone();
+                let opaque = if real_id.contains('@') {
+                    format!("orca-ref:{}", &sha256_hex(real_id.as_bytes())[..12])
+                } else {
+                    real_id.clone()
+                };
+                (real_id, opaque)
+            } else {
+                let listed = bridge.list_accounts();
+                let matched_id = listed.by_agent.get(&params.agent).and_then(|p| {
+                    p.accounts
+                        .iter()
+                        .find(|a| {
+                            a.id == clean_acct
+                                || a.email.as_deref() == Some(clean_acct.as_str())
+                                || a.label.as_deref() == Some(clean_acct.as_str())
+                        })
+                        .map(|a| a.id.clone())
+                });
+                let target = matched_id.clone().unwrap_or_else(|| clean_acct.clone());
+                let opaque = if target.contains('@') {
+                    format!("orca-ref:{}", &sha256_hex(target.as_bytes())[..12])
+                } else {
+                    target.clone()
+                };
+                (target, opaque)
+            };
+            let sel = bridge.select_account(params.agent, &select_target)?;
+            orca_account_persisted = Some(resolved_opaque_id.clone());
+            orca_account_selected = Some(sanitize_agent_text(&mask_email_in_text(
+                &resolved_opaque_id,
+            )));
             orca_applies_to_direct_cli = sel.applies_to_direct_cli;
-            orca_note = Some(sel.note);
+            orca_note = Some(sanitize_agent_text(&sel.note));
         }
 
-        let mgr = AgentLoginManager::new(bins.clone());
-        let status = mgr.probe_single(params.agent, params.claude_config_dir.as_deref());
         let model_to_save = clean_model
             .clone()
             .or_else(|| status.default_model.clone())
@@ -309,15 +392,30 @@ impl BotOrchestrator {
         cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
 
         let prov_name = params.agent.provider_name();
-        let target_profiles: Vec<RouterProfile> = match params.role {
-            AuthSelectRole::Chat => vec![RouterProfile::Default],
-            AuthSelectRole::Coding => vec![RouterProfile::Coding],
-            AuthSelectRole::Both => vec![RouterProfile::Default, RouterProfile::Coding],
-        };
-        let route_role = match params.role {
+        let route_role = match effective_role {
             AuthSelectRole::Chat => Some(AgentRole::Chat),
             AuthSelectRole::Coding => Some(AgentRole::Coding),
             AuthSelectRole::Both => None,
+        };
+        let apply_role_profiles = |profiles: &mut Vec<RouterProfile>| match effective_role {
+            AuthSelectRole::Chat => {
+                profiles.retain(|p| *p != RouterProfile::Coding);
+                if !profiles.contains(&RouterProfile::Default) {
+                    profiles.push(RouterProfile::Default);
+                }
+            }
+            AuthSelectRole::Coding => {
+                profiles.clear();
+                profiles.push(RouterProfile::Coding);
+            }
+            AuthSelectRole::Both => {
+                if status.supports_chat && !profiles.contains(&RouterProfile::Default) {
+                    profiles.push(RouterProfile::Default);
+                }
+                if !profiles.contains(&RouterProfile::Coding) {
+                    profiles.push(RouterProfile::Coding);
+                }
+            }
         };
 
         let mut updated_routes = 0usize;
@@ -326,13 +424,9 @@ impl BotOrchestrator {
             existing.enabled = true;
             existing.agent = Some(params.agent);
             existing.role = route_role;
-            for p in &target_profiles {
-                if !existing.profiles.contains(p) {
-                    existing.profiles.push(*p);
-                }
-            }
-            if orca_account_selected.is_some() {
-                existing.orca_account = orca_account_selected.clone();
+            apply_role_profiles(&mut existing.profiles);
+            if orca_account_persisted.is_some() {
+                existing.orca_account = orca_account_persisted.clone();
             }
             updated_routes = 1;
         } else if let Some(mut entry) = default_route_for_provider(prov_name) {
@@ -340,9 +434,9 @@ impl BotOrchestrator {
             entry.enabled = true;
             entry.agent = Some(params.agent);
             entry.role = route_role;
-            entry.profiles = target_profiles;
-            if orca_account_selected.is_some() {
-                entry.orca_account = orca_account_selected.clone();
+            apply_role_profiles(&mut entry.profiles);
+            if orca_account_persisted.is_some() {
+                entry.orca_account = orca_account_persisted.clone();
             }
             cfg.routes.push(entry);
             updated_routes = 1;
@@ -353,13 +447,14 @@ impl BotOrchestrator {
 
         Ok(AuthSelectResult {
             agent: params.agent,
-            role: params.role,
+            role: effective_role,
             selected_model: Some(model_to_save),
             orca_account_selected,
             orca_applies_to_direct_cli,
             orca_note,
             updated_routes,
             router_path: self.home.router_config_path().to_string_lossy().to_string(),
+            warnings,
         })
     }
 
@@ -417,23 +512,19 @@ impl BotOrchestrator {
                 .unwrap_or_else(|| "default".to_string());
 
             if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
-                existing.enabled = true;
-                existing.agent = Some(st.agent);
+                // L1: Preserve existing `enabled` flag and custom `profiles` on already-present routes.
+                if existing.agent.is_none() {
+                    existing.agent = Some(st.agent);
+                }
                 if existing.model.trim().is_empty() || existing.model == "default" {
                     existing.model = model.clone();
-                }
-                if !existing.profiles.contains(&RouterProfile::Default) {
-                    existing.profiles.push(RouterProfile::Default);
-                }
-                if !existing.profiles.contains(&RouterProfile::Coding) {
-                    existing.profiles.push(RouterProfile::Coding);
                 }
                 kept_existing_routes += 1;
             } else if let Some(mut entry) = default_route_for_provider(prov_name) {
                 entry.model = model.clone();
                 entry.agent = Some(st.agent);
                 entry.enabled = true;
-                if !entry.profiles.contains(&RouterProfile::Default) {
+                if st.supports_chat && !entry.profiles.contains(&RouterProfile::Default) {
                     entry.profiles.push(RouterProfile::Default);
                 }
                 if !entry.profiles.contains(&RouterProfile::Coding) {
@@ -516,6 +607,8 @@ impl BotOrchestrator {
             AgentRole::Coding,
             opts.dry_run,
             opts.confirm_owner,
+            opts.http_origin,
+            Some(canonical_ws.as_path()),
         )
         .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
 
@@ -636,6 +729,7 @@ impl BotOrchestrator {
                         title: Some(format!("code: {}", trimmed_prompt)),
                         parent_task_id: opts.parent_task_id,
                         require_confirm: true,
+                        http_origin: opts.http_origin,
                     },
                 )?;
                 Some(task.id)
@@ -812,17 +906,69 @@ impl BotOrchestrator {
 
         let mut ordered = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut excluded_from_coding = BTreeSet::new();
+        let loaded_cfg = self.home.load_router_config().ok().flatten();
+        if let Some(ref cfg) = loaded_cfg {
+            for r in &cfg.routes {
+                if let Some(kind) = CliAgentKind::from_provider_name(&r.provider) {
+                    let disabled = !r.enabled;
+                    let chat_only = r.role == Some(AgentRole::Chat);
+                    let no_coding_profile =
+                        !r.profiles.is_empty() && !r.profiles.contains(&RouterProfile::Coding);
+                    if disabled || chat_only || no_coding_profile {
+                        excluded_from_coding.insert(kind);
+                    }
+                }
+            }
+        }
+
+        // L3: When --model is supplied without --agent, match it to the owning agent(s) first
+        // instead of blindly forwarding e.g. `claude-opus-4-6` to `agy-cli`.
+        if let Some(model) = explicit_model {
+            let snap = mgr.discover(false, claude_config_dir);
+            let matched = mgr.find_agents_for_model(model, &snap);
+            if !matched.is_empty() {
+                for kind in &matched {
+                    if excluded_from_coding.contains(kind) {
+                        continue;
+                    }
+                    if let Some(st) = snap.agents.iter().find(|a| a.agent == *kind) {
+                        if st.logged_in && st.supports_coding && seen.insert(*kind) {
+                            ordered.push((*kind, Some(model.to_string())));
+                        }
+                    }
+                }
+                if !ordered.is_empty() {
+                    return Ok(ordered);
+                }
+                let hints = matched
+                    .iter()
+                    .map(|k| format!("{} (`{}`)", k.as_str(), k.login_hint()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(BotsError::InvalidArg(format!(
+                    "model '{model}' belongs to {hints}, which is not logged in or is excluded from coding role"
+                )));
+            }
+        }
 
         // First consult router.json via SmartRouterProvider if configured.
-        if let Ok(Some(cfg)) = self.home.load_router_config() {
-            let sr = SmartRouterProvider::new(self.home.clone());
+        if let Some(ref cfg) = loaded_cfg {
+            let sr = SmartRouterProvider::new(self.home.clone())
+                .with_agent_bins(self.binary_overrides.clone());
             if let Ok((_dec, exec)) =
-                sr.plan_routes(&cfg, prompt, Some(profile), false, claude_config_dir)
+                sr.plan_routes(cfg, prompt, Some(profile), false, claude_config_dir)
             {
                 for route in exec {
+                    if route.role == Some(AgentRole::Chat) {
+                        continue;
+                    }
                     if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                        if excluded_from_coding.contains(&kind) {
+                            continue;
+                        }
                         let st = mgr.probe_single(kind, claude_config_dir);
-                        if st.logged_in && seen.insert(kind) {
+                        if st.logged_in && st.supports_coding && seen.insert(kind) {
                             let m = explicit_model
                                 .map(str::to_string)
                                 .or_else(|| Some(route.model.clone()).filter(|s| !s.is_empty()));
@@ -833,11 +979,15 @@ impl BotOrchestrator {
             }
         }
 
-        // Next discover any other logged-in first-class CLI agents.
+        // Next discover any other logged-in coding-capable CLI agents not excluded by router.json.
         if ordered.is_empty() {
             let snap = mgr.discover(false, claude_config_dir);
             for st in snap.agents {
-                if st.logged_in && st.supports_coding && seen.insert(st.agent) {
+                if st.logged_in
+                    && st.supports_coding
+                    && !excluded_from_coding.contains(&st.agent)
+                    && seen.insert(st.agent)
+                {
                     let m = explicit_model.map(str::to_string).or(st.default_model);
                     ordered.push((st.agent, m));
                 }
@@ -872,7 +1022,8 @@ impl BotOrchestrator {
                 "dry_run": dry_run,
                 "verdict": verdict,
                 "receipt_sha256": receipt_sha256,
-                "workspace": sanitize_line(&plan.workspace),
+                "workspace": redact_workspace_display(&plan.workspace),
+                "workspace_sha256": sha256_hex(plan.workspace.as_bytes()),
                 "error": error.map(sanitize_line),
             });
             let _ = db.append_audit_event("coding", verdict, bot_slug, None, detail);
@@ -921,11 +1072,15 @@ mod tests {
         let agy_bin = write_exec(
             &bins_dir,
             "agy",
-            r#"case "${1:-}" in
+            r#"if [ "${1:-}" = "-p" ] && [ "${2:-}" = "--output-format" ]; then
+  echo 'error: -p took "--output-format" as its prompt' >&2
+  exit 2
+fi
+case "${1:-}" in
   --version) echo "1.6.4";;
   login) echo "Signed in as alice@example.test (Google OAuth).";;
   models) printf 'gemini-4-neon-high  Gemini Neon (High)\n';;
-  -p) printf '{"status":"SUCCESS","response":"CODED_BY_AGY","model":"gemini-4-neon-high"}\n';;
+  --output-format) printf '{"status":"SUCCESS","response":"CODED_BY_AGY","model":"gemini-4-neon-high"}\n';;
 esac"#,
         );
         let codex_bin = write_exec(
@@ -1000,10 +1155,21 @@ fi"#,
             )
             .unwrap();
         assert!(!sel.orca_applies_to_direct_cli);
-        assert_eq!(
-            sel.orca_account_selected.as_deref(),
-            Some("bob@example.test")
+        assert_eq!(sel.orca_account_selected.as_deref(), Some("c1"));
+        assert!(
+            !sel.warnings.is_empty(),
+            "expected warning for signed-out claude"
         );
+        let saved_rc = orch.home.load_router_config().unwrap().unwrap();
+        let claude_route = saved_rc
+            .routes
+            .iter()
+            .find(|r| r.provider == "claude-cli")
+            .unwrap();
+        assert_eq!(claude_route.orca_account.as_deref(), Some("c1"));
+        assert!(!serde_json::to_string(&saved_rc)
+            .unwrap()
+            .contains("bob@example.test"));
 
         // 3. Explicit logged-out agent MUST fail closed EVEN in --dry-run.
         let err_dry = orch
@@ -1021,6 +1187,7 @@ fi"#,
                     parent_task_id: None,
                     dry_run: true,
                     confirm_owner: false,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
@@ -1046,6 +1213,7 @@ fi"#,
                     parent_task_id: None,
                     dry_run: true,
                     confirm_owner: false,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
@@ -1074,6 +1242,7 @@ fi"#,
                     parent_task_id: None,
                     dry_run: true,
                     confirm_owner: false,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
@@ -1116,6 +1285,7 @@ fi"#,
                     parent_task_id: None,
                     dry_run: false,
                     confirm_owner: false,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
@@ -1123,7 +1293,7 @@ fi"#,
         assert!(!pending.ok && pending.needs_confirm);
         assert!(pending.task_id.is_some());
 
-        // 7. Confirmed live coding run succeeds and records Receipt v2.
+        // 7. Confirmed live coding run succeeds and records Receipt v2 (without raw workspace path).
         let done = orch
             .run_coding_agent_task_with_bins(
                 &bins,
@@ -1131,7 +1301,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
-                    workspace: ws,
+                    workspace: ws.clone(),
                     bot_slug: Some("coder".into()),
                     thinking: None,
                     profile: None,
@@ -1139,6 +1309,7 @@ fi"#,
                     parent_task_id: None,
                     dry_run: false,
                     confirm_owner: true,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
@@ -1146,6 +1317,20 @@ fi"#,
         assert!(done.ok && !done.dry_run && !done.needs_confirm);
         assert_eq!(done.output, "CODED_BY_AGY");
         assert!(done.receipt_sha256.is_some());
+
+        // M2: audit row must store scrubbed workspace + workspace_sha256, never raw path.
+        let db = orch.home.open_db().unwrap();
+        let audits = db.list_audit_events(20).unwrap();
+        let coding_audit = audits
+            .iter()
+            .find(|a| a.category == "coding" && a.action == "ok")
+            .unwrap();
+        let audit_str = coding_audit.detail.to_string();
+        assert!(
+            !audit_str.contains(&ws.to_string_lossy().to_string()),
+            "raw workspace leaked in audit row: {audit_str}"
+        );
+        assert!(coding_audit.detail.get("workspace_sha256").is_some());
 
         // 8. Zero logged-in agents returns actionable error.
         let all_missing = AgentBinaryOverrides::default()
@@ -1175,11 +1360,191 @@ fi"#,
                     parent_task_id: None,
                     dry_run: true,
                     confirm_owner: false,
+                    http_origin: false,
                     claude_config_dir: None,
                 },
             )
             .unwrap_err();
         assert!(zero_err.to_string().contains("auth login"), "{zero_err}");
+
+        // 9. L1: auth sync-router preserves enabled=false and custom profiles on existing routes.
+        let mut rc = orch.home.load_router_config().unwrap().unwrap();
+        let agy_r = rc
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == "agy-cli")
+            .unwrap();
+        agy_r.enabled = false;
+        agy_r.profiles = vec![RouterProfile::Fast];
+        orch.home.save_router_config(&rc).unwrap();
+        orch.auth_sync_router_with_bins(&bins, None).unwrap();
+        let rc_after = orch.home.load_router_config().unwrap().unwrap();
+        let agy_after = rc_after
+            .routes
+            .iter()
+            .find(|r| r.provider == "agy-cli")
+            .unwrap();
+        assert!(
+            !agy_after.enabled,
+            "sync-router must preserve enabled: false"
+        );
+        assert_eq!(agy_after.profiles, vec![RouterProfile::Fast]);
+
+        // 10. L2: auth select warns for unknown model.
+        let sel_warn = orch
+            .auth_select_with_bins(
+                &bins,
+                AuthSelectParams {
+                    agent: CliAgentKind::Agy,
+                    account: None,
+                    model: Some("nonexistent-model-99".into()),
+                    role: AuthSelectRole::Both,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(sel_warn
+            .warnings
+            .iter()
+            .any(|w| w.contains("nonexistent-model-99")));
+
+        // 11. M8: auth select --agent agy --role chat excludes agy-cli from coding.
+        orch.auth_select_with_bins(
+            &bins,
+            AuthSelectParams {
+                agent: CliAgentKind::Agy,
+                account: None,
+                model: Some("gemini-4-neon-high".into()),
+                role: AuthSelectRole::Chat,
+                claude_config_dir: None,
+            },
+        )
+        .unwrap();
+        let chat_only_err = orch
+            .run_coding_agent_task_with_bins(
+                &bins,
+                "edit",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: None,
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: true,
+                    confirm_owner: false,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            chat_only_err
+                .to_string()
+                .contains("no logged-in coding agent"),
+            "expected agy chat-only exclusion, got: {chat_only_err}"
+        );
+
+        // 12. L3: --model claude-opus-4-6 without --agent fails closed when claude is signed out.
+        orch.auth_select_with_bins(
+            &bins,
+            AuthSelectParams {
+                agent: CliAgentKind::Agy,
+                account: None,
+                model: Some("gemini-4-neon-high".into()),
+                role: AuthSelectRole::Both,
+                claude_config_dir: None,
+            },
+        )
+        .unwrap();
+        let model_err = orch
+            .run_coding_agent_task_with_bins(
+                &bins,
+                "edit",
+                &CodingTaskOptions {
+                    agent: None,
+                    model: Some("claude-opus-4-6".into()),
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: true,
+                    confirm_owner: false,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(model_err.to_string().contains("claude"), "{model_err}");
+
+        // 13. M5: is_retryable_coding_error must return false on Timeout.
+        assert!(!is_retryable_coding_error(&AiError::Timeout {
+            provider: "agy-cli",
+            timeout_secs: 5,
+        }));
+        assert!(is_retryable_coding_error(&AiError::Cli {
+            provider: "agy-cli",
+            message: "usage error".into(),
+            retryable: true,
+        }));
+
+        // 14. M3: ask --provider router/codex-cli --dry-run fails closed with zero logged-in agents.
+        orch.create_bot(CreateBotParams {
+            name: "Chatter".into(),
+            slug: Some("chatter".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            thinking: Some(ThinkingLevel::Auto),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let ask_orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(all_missing);
+        let err_router_dry = ask_orch
+            .ask(
+                "chatter",
+                "hi",
+                &crate::AskOptions {
+                    provider: Some(jeo_bot_ai::ProviderKind::Router),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err_router_dry.to_string().contains("auth login"),
+            "{err_router_dry}"
+        );
+        let err_codex_dry = ask_orch
+            .ask(
+                "chatter",
+                "hi",
+                &crate::AskOptions {
+                    provider: Some(jeo_bot_ai::ProviderKind::CodexCli),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err_codex_dry.to_string().contains("auth login")
+                || err_codex_dry.to_string().contains("Install `codex`"),
+            "{err_codex_dry}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

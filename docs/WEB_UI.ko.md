@@ -119,7 +119,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `POST /api/ui/agents/refresh` | CSRF 보호 CLI 에이전트·공식 로그인 상태·탐색 모델 재점검. 대화형 TTY 로그인을 절대 실행하지 않습니다. |
 | `POST /api/ui/agents/select` | CSRF 보호 Orca 계정 및/또는 기본 모델·역할(`chat\|coding\|both`) 선택을 엄격한 정책 검증과 함께 `router.json`에 반영. |
 | `POST /api/ui/agents/sync-router` | CSRF 보호 비파괴 동기화로 로그인된 CLI 에이전트와 모델을 `router.json`(`default`, `coding` 프로필)에 추가. |
-| `POST /api/ui/code` | CSRF 보호 코딩 에이전트 실행기(`bot`, `prompt`, 선택 `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). `validate_coding_workspace_path`, `ToolGate`, `Receipt v2`를 강제하고 클라이언트의 `confirm_owner`를 항상 무시하므로 `dry_run: true` 또는 자율 코딩 정책이 아닌 한 쓰기 가능 실행은 `NeedsConfirm` 작업(`[1]`/`[2]`/`[3]` HITL 승인)을 생성합니다. |
+| `POST /api/ui/code` | CSRF 보호 코딩 에이전트 실행기(`bot`, `prompt`, 선택 `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). `validate_coding_workspace_path`, `ToolGate`, `Receipt v2`를 강제하고 클라이언트의 `confirm_owner`를 항상 무시하며, **모든** HTTP 출처 비드라이런 코딩 실행(`full` 봇 포함)에 HITL 승인(`NeedsConfirm` `[1]`/`[2]`/`[3]`)을 요구합니다(`full` 봇에 대한 HTTP `role=coding` 설정은 `403`으로 거부). 호스트 절대 워크스페이스 경로는 REST/SSE 응답 및 `bot_audit_events`에서 마스킹됩니다. |
 
 `POST /api/ui/auth`를 제외한 모든 변경 `POST /api/ui/*` 경로는 `POST /api/ui/auth` 및 `GET /api/ui/state`가 반환하는 세션별 `X-Jeo-Csrf-Token` 헤더가 필수입니다(브라우저 저장소 미저장, JS 메모리에만 보관).
 
@@ -143,8 +143,9 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ### 동적 로그인 에이전트 선택기 및 코딩 에이전트 입력기
 
-- **모드 / 모델 선택기**: `GET /api/ui/agents`에서 동적으로 채워지며 라우터 프로필(`router:*`)·설정된 API 라우트와 함께 로그인된 CLI 모델을 **`로그인된 에이전트`** 그룹(`agy / <model> [탐색됨]`, `codex / <model> [카탈로그]`, `jeo / <model> [탐색됨]` 등)으로 제공합니다. 로그아웃된 에이전트는 에이전트 패널에 잠금 상태로 표시되며 라이브 선택에서 제외됩니다.
-- **대화 ↔ 코딩 에이전트 역할 전환**: 입력기에서 **대화**(`POST /api/ui/tasks`)와 **코딩 에이전트**(`POST /api/ui/code`)를 전환하고 워크스페이스 경로와 `드라이런` 토글을 지정합니다. 드라이런은 명령 미리보기와 `Receipt v2` 해시를 인라인으로 표시하며, 쓰기 가능 실행은 SSE로 `[1]`/`[2]`/`[3]` HITL 승인 카드를 표시합니다.
+- **모드 / 모델 선택기**: `GET /api/ui/agents`에서 동적으로 채워지며 라우터 프로필(`router:*`)·설정된 API 라우트와 함께 로그인된 CLI 모델을 **`로그인된 에이전트`** 그룹(`agy / <model> [탐색됨]`, `codex / <model> [카탈로그]`, `jeo / <model> [탐색됨]` 등)으로 제공합니다. 로그아웃된 에이전트는 에이전트 패널에 잠금 상태로 표시되며 라이브 선택에서 제외됩니다. `opencode`는 검증된 읽기 전용/무셸 대화 플래그가 없어 **코딩 역할 전용**(`supports_chat: false`)입니다.
+- **대화 ↔ 코딩 에이전트 역할 전환**: 입력기에서 **대화**(`POST /api/ui/tasks`)와 **코딩 에이전트**(`POST /api/ui/code`)를 전환하고 워크스페이스 경로와 `드라이런` 토글을 지정합니다. 드라이런은 명령 미리보기와 `Receipt v2` 해시를 인라인으로 표시하며, 쓰기 가능 실행은 정확한 `agent`, `model`, 마스킹된 워크스페이스가 표시된 `[1]`/`[2]`/`[3]` HITL 승인 카드를 SSE로 표시합니다.
+- **CLI 프롬프트 전달 방식 (stdin vs argv)**: `claude`, `codex`, `pi`, `jeo chat`은 **stdin**으로 프롬프트를 전달하며, 비대화형 stdin을 지원하지 않는 CLI는 **argv**(`agy`는 `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`)로 전달하므로 로컬 `ps` 노출 가능성을 고려해 argv 기반 CLI 프롬프트에는 비밀값을 넣지 마세요.
 
 ## `jeo-bot tui` 및 `state.db` v5 실시간 동기화
 

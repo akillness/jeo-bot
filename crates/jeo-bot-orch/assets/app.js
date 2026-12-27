@@ -1532,9 +1532,9 @@
       : [];
     const agentsModePart = loggedInAgents.map(function (a) {
       const ms = Array.isArray(a.models) ? a.models.filter(function (m) { return m && m.available; }) : [];
-      return a.agent + ":" + ms.map(function (m) { return m.id + "[" + safeStr(m.source) + "]"; }).join("+");
+      return a.agent + ":" + (a.supports_chat === false ? "nc:" : "c:") + ms.map(function (m) { return m.id + "[" + safeStr(m.source) + "]"; }).join("+");
     }).join(";");
-    const modeSig = state.lang + "|" + profiles.join(",") + "|" + agentsModePart + "|" +
+    const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
       "|" + currentMode;
 
@@ -1562,6 +1562,7 @@
         let agentOpts = 0;
         for (let i = 0; i < loggedInAgents.length; i += 1) {
           const ag = loggedInAgents[i];
+          if (state.composerRole !== "coding" && ag.supports_chat === false) continue;
           const models = Array.isArray(ag.models) ? ag.models : [];
           for (let j = 0; j < models.length; j += 1) {
             const m = models[j];
@@ -1585,8 +1586,10 @@
       if (routes.length > 0) {
         const grpRoutes = el("optgroup");
         grpRoutes.setAttribute("label", t("groupRoutes"));
+        let routeOpts = 0;
         for (let i = 0; i < routes.length; i += 1) {
           const r = routes[i];
+          if (state.composerRole !== "coding" && r.provider === "opencode-cli") continue;
           const val = "pinned:" + r.provider + "/" + r.model;
           if (!seen.has(val)) {
             seen.add(val);
@@ -1594,9 +1597,12 @@
             const opt = el("option", "", val + suffix);
             opt.value = val;
             grpRoutes.appendChild(opt);
+            routeOpts += 1;
           }
         }
-        dom.modeSelect.appendChild(grpRoutes);
+        if (routeOpts > 0) {
+          dom.modeSelect.appendChild(grpRoutes);
+        }
       }
 
       const grpPresets = el("optgroup");
@@ -3533,7 +3539,7 @@
         for (let a = 0; a < orcaAccounts.length; a += 1) {
           const acct = orcaAccounts[a];
           const opt = el("option", "", safeStr(acct.masked_label || acct.id));
-          opt.value = safeStr(acct.id);
+          opt.value = safeStr(acct.selector || acct.id);
           if (acct.active || acct.selected) {
             opt.selected = true;
           }
@@ -4608,11 +4614,15 @@
 
     dom.roleChatBtn.addEventListener("click", function () {
       state.composerRole = "chat";
+      state.modeSelectSig = "";
+      syncSelectors();
       syncComposerRoleUi();
     });
 
     dom.roleCodingBtn.addEventListener("click", function () {
       state.composerRole = "coding";
+      state.modeSelectSig = "";
+      syncSelectors();
       syncComposerRoleUi();
     });
 

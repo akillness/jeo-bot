@@ -137,7 +137,7 @@ jeo-bot doctor --json
 
 ### 2단계 — 일상 대화, 전체 TUI 및 다중 태스크 큐 (`jeo-bot`, `tui`, `chat`, `ask`)
 
-지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), 로컬 CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli`, `pi-cli`), 직접 API `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
+지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), 로컬 CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli` [코딩 전용], `pi-cli`), 직접 API `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
 
 ### 에이전트 로그인 · 모델 라우터 (`jeo-bot auth` / `agents` 및 `jeo-bot code`)
 

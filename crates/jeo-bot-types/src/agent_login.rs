@@ -2,7 +2,117 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
+
+pub fn mask_email_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let is_token = |c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@' | '*')
+        };
+        if !is_token(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && is_token(chars[i]) {
+            i += 1;
+        }
+        let tok: String = chars[start..i].iter().collect();
+        if let Some((local, domain)) = tok.split_once('@') {
+            if !domain.is_empty() && domain.contains('.') && !domain.contains('@') {
+                let prefix = local
+                    .chars()
+                    .next()
+                    .map(|c| format!("{c}***"))
+                    .unwrap_or_else(|| "***".to_string());
+                out.push_str(&prefix);
+                out.push('@');
+                out.push_str(domain);
+                continue;
+            }
+        }
+        out.push_str(&tok);
+    }
+    out
+}
+
+pub fn scrub_host_paths(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in ["/Users/", "/home/"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel;
+            let after_marker = start + marker.len();
+            let seg_end = out[after_marker..]
+                .find(|c: char| {
+                    c == '/'
+                        || c.is_whitespace()
+                        || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                })
+                .map(|r| after_marker + r)
+                .unwrap_or(out.len());
+            if seg_end > after_marker {
+                out.replace_range(start..seg_end, "~");
+                cursor = start + 1;
+            } else {
+                cursor = after_marker;
+            }
+        }
+    }
+    out
+}
+
+pub fn sanitize_agent_text(raw: &str) -> String {
+    scrub_host_paths(&mask_email_in_text(raw))
+}
+
+pub fn redact_workspace_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "[workspace]".to_string();
+    }
+    let home_relative = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .and_then(|h| {
+            let h_clean = h.trim().trim_end_matches(['/', '\\']);
+            if trimmed == h_clean {
+                Some("~".to_string())
+            } else {
+                trimmed
+                    .strip_prefix(h_clean)
+                    .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
+                    .map(|rest| format!("~/{rest}"))
+            }
+        });
+    let candidate = home_relative.unwrap_or_else(|| trimmed.to_string());
+    let cleaned = sanitize_agent_text(&candidate);
+    let is_windows_abs = {
+        let b = cleaned.as_bytes();
+        b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+    };
+    if cleaned.starts_with('/') || is_windows_abs {
+        let base = Path::new(&cleaned)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty());
+        match base {
+            Some(name) => format!(".../{name}"),
+            None => "[workspace]".to_string(),
+        }
+    } else {
+        cleaned
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -254,6 +364,23 @@ pub struct OrcaAccountSummary {
     pub selected: bool,
 }
 
+impl OrcaAccountSummary {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            id: if self.id.contains('@') {
+                mask_email_in_text(&self.id)
+            } else {
+                sanitize_agent_text(&self.id)
+            },
+            email: self.email.as_deref().map(mask_email_in_text),
+            label: self.label.as_deref().map(sanitize_agent_text),
+            auth_method: self.auth_method.as_deref().map(sanitize_agent_text),
+            active: self.active,
+            selected: self.selected,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAuthStatus {
     pub agent: CliAgentKind,
@@ -291,6 +418,46 @@ pub struct AgentAuthStatus {
     pub supports_model_discovery: bool,
 }
 
+impl AgentAuthStatus {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            agent: self.agent,
+            display_name: sanitize_agent_text(&self.display_name),
+            installed: self.installed,
+            version: self.version.as_deref().map(sanitize_agent_text),
+            logged_in: self.logged_in,
+            cli_session_logged_in: self.cli_session_logged_in,
+            auth_source: self.auth_source,
+            auth_method: self.auth_method.as_deref().map(sanitize_agent_text),
+            account_label: self.account_label.as_deref().map(sanitize_agent_text),
+            default_model: self.default_model.clone(),
+            models: self
+                .models
+                .iter()
+                .map(|m| AgentModelInfo {
+                    agent: m.agent,
+                    id: m.id.clone(),
+                    display_name: sanitize_agent_text(&m.display_name),
+                    source: m.source,
+                    available: m.available,
+                    is_default: m.is_default,
+                    roles: m.roles.clone(),
+                    supports_thinking: m.supports_thinking,
+                    locked_reason: m.locked_reason.as_deref().map(sanitize_agent_text),
+                })
+                .collect(),
+            orca_accounts: self.orca_accounts.iter().map(|a| a.sanitized()).collect(),
+            orca_active_account: self.orca_active_account.as_deref().map(sanitize_agent_text),
+            orca_selection_applies_to_direct_cli: self.orca_selection_applies_to_direct_cli,
+            auth_note: self.auth_note.as_deref().map(sanitize_agent_text),
+            remediation: self.remediation.as_deref().map(sanitize_agent_text),
+            supports_chat: self.supports_chat,
+            supports_coding: self.supports_coding,
+            supports_model_discovery: self.supports_model_discovery,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginRouterSnapshot {
     pub checked_at: String,
@@ -300,6 +467,19 @@ pub struct LoginRouterSnapshot {
     pub agents: Vec<AgentAuthStatus>,
     pub logged_in_agents: Vec<CliAgentKind>,
     pub total_available_models: usize,
+}
+
+impl LoginRouterSnapshot {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            checked_at: self.checked_at.clone(),
+            orca_available: self.orca_available,
+            orca_error: self.orca_error.as_deref().map(sanitize_agent_text),
+            agents: self.agents.iter().map(|a| a.sanitized()).collect(),
+            logged_in_agents: self.logged_in_agents.clone(),
+            total_available_models: self.total_available_models,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,5 +571,62 @@ mod tests {
         assert_eq!(bc.role, None);
         assert_eq!(bc.orca_account, None);
         assert_eq!(bc.coding_workspace, None);
+    }
+
+    #[test]
+    fn privacy_helpers_mask_emails_scrub_paths_and_redact_workspace() {
+        assert_eq!(
+            mask_email_in_text("Signed in as alice@example.test (OAuth)"),
+            "Signed in as a***@example.test (OAuth)"
+        );
+        assert_eq!(
+            scrub_host_paths("err at /Users/someone/proj/a.rs and /home/dev/b.rs"),
+            "err at ~/proj/a.rs and ~/b.rs"
+        );
+        let ws = redact_workspace_display("/private/tmp/jeo-bot-xyz/my-repo");
+        assert!(!ws.starts_with('/'), "unexpected raw abs path: {ws}");
+        assert!(ws.contains("my-repo"), "{ws}");
+        assert_eq!(redact_workspace_display(""), "[workspace]");
+
+        let snap = LoginRouterSnapshot {
+            checked_at: "2026-01-01T00:00:00Z".into(),
+            orca_available: true,
+            orca_error: Some("failed at /Users/someone/orca".into()),
+            agents: vec![AgentAuthStatus {
+                agent: CliAgentKind::Claude,
+                display_name: "Claude Code CLI".into(),
+                installed: true,
+                version: Some("2.1".into()),
+                logged_in: true,
+                cli_session_logged_in: true,
+                auth_source: AuthSource::CliSession,
+                auth_method: Some("oauth".into()),
+                account_label: Some("alice@example.test".into()),
+                default_model: Some("sonnet".into()),
+                models: vec![],
+                orca_accounts: vec![OrcaAccountSummary {
+                    id: "alice@example.test".into(),
+                    email: Some("alice@example.test".into()),
+                    label: Some("Work alice@example.test".into()),
+                    auth_method: Some("oauth".into()),
+                    active: true,
+                    selected: true,
+                }],
+                orca_active_account: Some("alice@example.test".into()),
+                orca_selection_applies_to_direct_cli: false,
+                auth_note: Some("see /Users/someone/note".into()),
+                remediation: None,
+                supports_chat: true,
+                supports_coding: true,
+                supports_model_discovery: false,
+            }],
+            logged_in_agents: vec![CliAgentKind::Claude],
+            total_available_models: 0,
+        };
+        let clean = snap.sanitized();
+        let json_s = serde_json::to_string(&clean).unwrap();
+        assert!(!json_s.contains("alice@example.test"), "{json_s}");
+        assert!(!json_s.contains("/Users/someone"), "{json_s}");
+        assert!(json_s.contains("a***@example.test"), "{json_s}");
     }
 }

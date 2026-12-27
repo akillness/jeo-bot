@@ -19,6 +19,22 @@ room, memory, scheduler, MCP, orchestration, and CUA security domains with zero 
 
 See [`docs/SELF_EVOLVING.md`](./SELF_EVOLVING.md) and [`docs/SELF_EVOLVING.ko.md`](./SELF_EVOLVING.ko.md) for self-evolving runtime configuration, wired-vs-library status, security invariants, and `rattleCompilerExecuted: false` status.
 
+## CLI Agent Transport, Roles & Process Isolation
+
+| Adapter | Chat Role | Coding Role | Prompt Transport | Notes |
+| --- | --- | --- | --- | --- |
+| `agy` | Yes (`--mode plan --sandbox`) | Yes (`--mode accept-edits --add-dir`) | argv (`-p=<prompt>`) | `agy 1.6.4` requires all option flags before `-p=<prompt>`; empty `-p ""` fails |
+| `claude` | Yes (`--permission-mode plan --tools ""`) | Yes (`--permission-mode acceptEdits`) | stdin | Private `0600` system-prompt file when supported |
+| `codex` | Yes (`--sandbox read-only`) | Yes (`--sandbox workspace-write`) | stdin (`-`) | Private `0600` `-o` output file |
+| `jeo` | Yes (`jeo chat`, no tools) | Yes (`jeo launch --worktree`) | Chat: stdin / Coding: argv | `jeo status --json` checks provider readiness per prefix |
+| `gemini` | Yes (`--approval-mode plan`) | Yes (`--approval-mode auto_edit`) | argv (`-p`) | No non-interactive auth status command |
+| `opencode` | **No** (`supports_chat: false`) | Yes (`opencode run --format json --auto`) | argv (`-- <prompt>`) | Coding-only: lacks verified read-only/no-shell chat flag; NDJSON output parser |
+| `pi` | Yes (`--no-tools`) | Yes (`-p --mode json --no-session`) | stdin | NDJSON output parser; no non-interactive auth status command |
+
+- **Process-group timeouts under `#![forbid(unsafe_code)]`**: Unix child CLIs spawn with safe `CommandExt::process_group(0)` and terminate the entire process group via `/bin/kill -s TERM -<pgid>` (brief wait) followed by `/bin/kill -s KILL -<pgid>` and `child.kill()`/`wait()` on timeout. Timed-out coding runs never fail over to a second agent in the same workspace.
+- **HTTP coding HITL invariant**: All HTTP-origin coding runs (`/api/ui/code` and `/api/ui/tasks` with `role=coding`) require HITL confirmation unless `dry_run: true`, and setting `role=coding` on `AccessMode::Full` bots over HTTP returns `403`. Cli-origin `Full` + `Coding` autonomy is confined strictly to the bot's stored `coding_workspace`.
+- **Workspace & PII redaction**: `validate_coding_workspace_path` blocks `$HOME`, any first-component dot-directory under `$HOME`, `~/Library` (case-insensitive), `/opt`, `/Applications`, `/Volumes`, and system roots. REST/SSE task payloads and `bot_audit_events` redact host workspace paths (preserving canonical paths only internally in `state.db`), and emails are masked before display or `router.json` persistence.
+
 ## Disk & Dependency Discipline
 
 To run comfortably on constrained machines (including ~19 GiB free disk hosts),

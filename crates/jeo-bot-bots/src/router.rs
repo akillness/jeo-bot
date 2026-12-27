@@ -123,7 +123,8 @@ impl BotOrchestrator {
             false
         };
         if should_use_router {
-            let mut router = SmartRouterProvider::new(self.home.clone());
+            let mut router = SmartRouterProvider::new(self.home.clone())
+                .with_agent_bins(self.binary_overrides.clone());
             // L4: Surface corrupt jev.json instead of silently running as Off.
             let jev_cfg = self.load_jev_config()?;
             let route_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteModel);

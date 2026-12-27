@@ -86,6 +86,19 @@ pub fn validate_coding_workspace_path(
     workspace: &Path,
     extra_forbidden_roots: &[&Path],
 ) -> Result<PathBuf, AgentLoginPolicyError> {
+    let home_env = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    validate_coding_workspace_path_with_home(workspace, home_env.as_deref(), extra_forbidden_roots)
+}
+
+pub fn validate_coding_workspace_path_with_home(
+    workspace: &Path,
+    home_dir: Option<&Path>,
+    extra_forbidden_roots: &[&Path],
+) -> Result<PathBuf, AgentLoginPolicyError> {
     let raw = workspace.to_string_lossy();
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -111,37 +124,34 @@ pub fn validate_coding_workspace_path(
             "filesystem root cannot be used as a coding workspace".to_string(),
         ));
     }
+    if canonical == Path::new("/Users") || canonical == Path::new("/home") {
+        return Err(AgentLoginPolicyError::InvalidCodingWorkspace(
+            "users root directory cannot be used as a coding workspace".to_string(),
+        ));
+    }
 
-    if let Ok(home_raw) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        if !home_raw.trim().is_empty() {
-            let home_canon =
-                fs::canonicalize(&home_raw).unwrap_or_else(|_| PathBuf::from(&home_raw));
-            if canonical == home_canon {
+    if let Some(home_raw) = home_dir {
+        if !home_raw.as_os_str().is_empty() {
+            let home_canon = fs::canonicalize(home_raw).unwrap_or_else(|_| home_raw.to_path_buf());
+            if canonical == home_canon || home_canon.starts_with(&canonical) {
                 return Err(AgentLoginPolicyError::InvalidCodingWorkspace(
-                    "home directory cannot be used directly as a coding workspace".to_string(),
+                    "home directory or its ancestor cannot be used as a coding workspace"
+                        .to_string(),
                 ));
             }
-            for rel in [
-                ".jeo-bot",
-                ".jeo",
-                ".claude",
-                ".codex",
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".kube",
-                ".docker",
-                ".config",
-                "Library/Application Support/orca",
-            ] {
-                let protected = home_canon.join(rel);
-                let target_root = fs::canonicalize(&protected).unwrap_or(protected);
-                if target_root.is_absolute()
-                    && (canonical.starts_with(&target_root) || target_root.starts_with(&canonical))
-                {
-                    return Err(AgentLoginPolicyError::InvalidCodingWorkspace(format!(
-                        "workspace overlaps protected directory '{rel}'"
-                    )));
+            if let Ok(rel) = canonical.strip_prefix(&home_canon) {
+                if let Some(std::path::Component::Normal(first)) = rel.components().next() {
+                    let first_str = first.to_string_lossy();
+                    if first_str.starts_with('.') {
+                        return Err(AgentLoginPolicyError::InvalidCodingWorkspace(format!(
+                            "workspace overlaps protected dot-directory '{first_str}' under HOME"
+                        )));
+                    }
+                    if first_str.eq_ignore_ascii_case("library") {
+                        return Err(AgentLoginPolicyError::InvalidCodingWorkspace(
+                            "workspace overlaps protected '~/Library' directory".to_string(),
+                        ));
+                    }
                 }
             }
         }
@@ -157,12 +167,14 @@ pub fn validate_coding_workspace_path(
         "/sbin",
         "/System",
         "/Library",
+        "/opt",
+        "/Applications",
+        "/Volumes",
     ] {
         let p = Path::new(sys_root);
         let target_root = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if target_root.is_absolute() && canonical.starts_with(&target_root) {
-            // Note: on macOS `/tmp` -> `/private/tmp`, which is NOT under `/private/var/db` or `/var`.
-            // Wait: canonicalize("/var") is "/private/var", so allow temp dirs under `/var/folders` / `/private/var/folders`.
+            // On macOS `/var` -> `/private/var`, so allow temp dirs under `/var/folders` / `/private/var/folders`.
             if sys_root == "/var" {
                 let tmp_folders = Path::new("/private/var/folders");
                 let tmp_v = Path::new("/var/folders");
@@ -195,6 +207,8 @@ pub fn evaluate_coding_agent_policy(
     role: AgentRole,
     dry_run: bool,
     confirm_owner: bool,
+    http_origin: bool,
+    target_workspace: Option<&Path>,
 ) -> Result<CodingAgentGateDecision, AgentLoginPolicyError> {
     if role == AgentRole::Chat {
         return Ok(CodingAgentGateDecision {
@@ -231,12 +245,43 @@ pub fn evaluate_coding_agent_policy(
             reason: Some("owner confirmed write-capable coding run".to_string()),
         });
     }
+    if http_origin {
+        return Ok(CodingAgentGateDecision {
+            allowed: true,
+            needs_confirm: true,
+            reason: Some(
+                "HTTP-origin coding runs always require owner HITL confirmation".to_string(),
+            ),
+        });
+    }
     if let Some(b) = bot {
         if b.access_mode == AccessMode::Full && b.role == Some(AgentRole::Coding) {
+            let ws_matches_stored = match (b.coding_workspace.as_deref(), target_workspace) {
+                (Some(stored), Some(target)) if !stored.trim().is_empty() => {
+                    let s_canon =
+                        fs::canonicalize(stored).unwrap_or_else(|_| PathBuf::from(stored));
+                    let t_canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+                    s_canon == t_canon
+                }
+                _ => false,
+            };
+            if ws_matches_stored {
+                return Ok(CodingAgentGateDecision {
+                    allowed: true,
+                    needs_confirm: false,
+                    reason: Some(
+                        "bot policy allows autonomous coding runs in stored coding_workspace"
+                            .to_string(),
+                    ),
+                });
+            }
             return Ok(CodingAgentGateDecision {
                 allowed: true,
-                needs_confirm: false,
-                reason: Some("bot policy allows autonomous coding runs".to_string()),
+                needs_confirm: true,
+                reason: Some(
+                    "coding workspace differs from bot's stored coding_workspace (or none is configured); pass --confirm-owner to approve"
+                        .to_string(),
+                ),
             });
         }
     }
@@ -323,20 +368,60 @@ mod tests {
     }
 
     #[test]
-    fn coding_gate_enforces_readonly_and_owner_confirm() {
+    fn coding_workspace_blocks_dotfiles_library_and_os_roots() {
+        let fake_home = make_tmp_dir("fake-home");
+        for rel in [
+            ".gemini",
+            ".local/share/opencode",
+            ".pi",
+            ".agents",
+            ".cargo/bin",
+            ".jeo-bot",
+            ".ssh",
+            "Library/Keychains",
+            "Library/LaunchAgents",
+            "Library/Application Support/orca",
+        ] {
+            let p = fake_home.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            assert!(
+                validate_coding_workspace_path_with_home(&p, Some(&fake_home), &[]).is_err(),
+                "expected {rel} under fake HOME to be denied"
+            );
+        }
+        let ok_proj = fake_home.join("projects/demo");
+        fs::create_dir_all(&ok_proj).unwrap();
+        assert!(validate_coding_workspace_path_with_home(&ok_proj, Some(&fake_home), &[]).is_ok());
+
+        for sys in ["/opt", "/Applications", "/Volumes", "/Users", "/home"] {
+            let p = Path::new(sys);
+            if p.is_dir() {
+                assert!(
+                    validate_coding_workspace_path_with_home(p, Some(&fake_home), &[]).is_err(),
+                    "expected system root {sys} to be denied"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn coding_gate_enforces_readonly_http_origin_and_workspace_confinement() {
+        let ws_allowed = make_tmp_dir("ws-allowed");
+        let ws_other = make_tmp_dir("ws-other");
         let mut bot = BotConfig {
             version: 1,
             slug: "coder".into(),
             name: "Coder".into(),
             description: String::new(),
             access_mode: AccessMode::Readonly,
-            workspace: "/tmp".into(),
+            workspace: ws_allowed.to_string_lossy().to_string(),
             model: None,
             provider: None,
             agent: Some(CliAgentKind::Codex),
             role: Some(AgentRole::Coding),
             orca_account: None,
-            coding_workspace: None,
+            coding_workspace: Some(ws_allowed.to_string_lossy().to_string()),
             thinking: None,
             tools_allow: None,
             skills_allow: None,
@@ -348,24 +433,108 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert!(evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, false, false).is_err());
-        let dry = evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, true, false).unwrap();
+        assert!(evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            false,
+            Some(&ws_allowed),
+        )
+        .is_err());
+        let dry = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            true,
+            false,
+            false,
+            Some(&ws_allowed),
+        )
+        .unwrap();
         assert!(dry.allowed && !dry.needs_confirm);
 
         bot.access_mode = AccessMode::WorktreeWrite;
-        let needs =
-            evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, false, false).unwrap();
+        let needs = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            false,
+            Some(&ws_allowed),
+        )
+        .unwrap();
         assert!(needs.allowed && needs.needs_confirm);
-        let confirmed =
-            evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, false, true).unwrap();
+        let confirmed = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            true,
+            false,
+            Some(&ws_allowed),
+        )
+        .unwrap();
         assert!(confirmed.allowed && !confirmed.needs_confirm);
 
+        // Full+Coding over CLI is autonomous ONLY in stored coding_workspace.
         bot.access_mode = AccessMode::Full;
-        let auto =
-            evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, false, false).unwrap();
+        let auto = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            false,
+            Some(&ws_allowed),
+        )
+        .unwrap();
         assert!(auto.allowed && !auto.needs_confirm);
 
+        let override_ws = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            false,
+            Some(&ws_other),
+        )
+        .unwrap();
+        assert!(override_ws.allowed && override_ws.needs_confirm);
+
+        // HTTP-origin coding run on Full+Coding bot ALWAYS requires HITL confirmation!
+        let http_run = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            true,
+            Some(&ws_allowed),
+        )
+        .unwrap();
+        assert!(http_run.allowed && http_run.needs_confirm);
+
+        bot.coding_workspace = None;
+        let no_stored = evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            false,
+            false,
+            false,
+            Some(&ws_allowed),
+        )
+        .unwrap();
+        assert!(no_stored.allowed && no_stored.needs_confirm);
+
         bot.paused = true;
-        assert!(evaluate_coding_agent_policy(Some(&bot), AgentRole::Coding, true, true).is_err());
+        assert!(evaluate_coding_agent_policy(
+            Some(&bot),
+            AgentRole::Coding,
+            true,
+            true,
+            false,
+            Some(&ws_allowed),
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&ws_allowed);
+        let _ = fs::remove_dir_all(&ws_other);
     }
 }

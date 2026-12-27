@@ -31,7 +31,8 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
-    parse_execution_mode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
+    mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
+    AccessMode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
     RouterProfile, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
@@ -2569,70 +2570,27 @@ fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
     BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
 }
 
-fn mask_email_in_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let is_token = |c: char| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@' | '*')
-        };
-        if !is_token(chars[i]) {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && is_token(chars[i]) {
-            i += 1;
-        }
-        let tok: String = chars[start..i].iter().collect();
-        if let Some((local, domain)) = tok.split_once('@') {
-            if !domain.is_empty() && domain.contains('.') && !domain.contains('@') {
-                let prefix = local
-                    .chars()
-                    .next()
-                    .map(|c| format!("{c}***"))
-                    .unwrap_or_else(|| "***".to_string());
-                out.push_str(&prefix);
-                out.push('@');
-                out.push_str(domain);
-                continue;
-            }
-        }
-        out.push_str(&tok);
+fn sanitize_task_for_ui(task: &TaskRecord) -> Value {
+    let mut scrubbed = task.clone();
+    scrubbed.execution_options.workspace_override = scrubbed
+        .execution_options
+        .workspace_override
+        .as_deref()
+        .map(redact_workspace_display);
+    if scrubbed.execution_options.claude_config_dir.is_some() {
+        scrubbed.execution_options.claude_config_dir = Some("[redacted]".to_string());
     }
-    out
-}
-
-fn scrub_host_paths(raw: &str) -> String {
-    let mut out = raw.to_string();
-    for marker in ["/Users/", "/home/"] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(marker) {
-            let start = cursor + rel;
-            let after_marker = start + marker.len();
-            let seg_end = out[after_marker..]
-                .find(|c: char| {
-                    c == '/'
-                        || c.is_whitespace()
-                        || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
-                })
-                .map(|r| after_marker + r)
-                .unwrap_or(out.len());
-            if seg_end > after_marker {
-                out.replace_range(start..seg_end, "~");
-                cursor = start + 1;
-            } else {
-                cursor = after_marker;
-            }
-        }
-    }
-    out
-}
-
-fn sanitize_agent_text(raw: &str) -> String {
-    scrub_host_paths(&mask_email_in_text(raw))
+    scrubbed.execution_options.skills_dirs = scrubbed
+        .execution_options
+        .skills_dirs
+        .iter()
+        .map(|d| redact_workspace_display(d))
+        .collect();
+    scrubbed.confirm_question = scrubbed
+        .confirm_question
+        .as_deref()
+        .map(sanitize_agent_text);
+    json!(scrubbed)
 }
 
 fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) -> Value {
@@ -2684,11 +2642,17 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
             let orca_accounts: Vec<Value> = st
                 .orca_accounts
                 .iter()
-                .map(|acct| {
+                .enumerate()
+                .map(|(idx, acct)| {
                     let safe_id = if acct.id.contains('@') {
                         mask_email_in_text(&acct.id)
                     } else {
                         sanitize_agent_text(&acct.id)
+                    };
+                    let selector = if acct.id.eq_ignore_ascii_case("system") {
+                        "system".to_string()
+                    } else {
+                        format!("orca-idx:{idx}")
                     };
                     let masked_label = match (acct.label.as_deref(), acct.email.as_deref()) {
                         (Some(lbl), Some(em)) if !lbl.trim().is_empty() => {
@@ -2706,6 +2670,7 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
                     };
                     json!({
                         "id": safe_id,
+                        "selector": selector,
                         "masked_label": masked_label,
                         "auth_method": acct.auth_method.as_deref().map(sanitize_agent_text),
                         "active": acct.active,
@@ -2953,6 +2918,7 @@ fn handle_ui_agents_select(
                         "orca_note": sel.orca_note.as_deref().map(sanitize_agent_text),
                         "updated_routes": sel.updated_routes,
                         "router_file": "router.json",
+                        "warnings": sel.warnings.iter().map(|w| sanitize_agent_text(w)).collect::<Vec<_>>(),
                     },
                     "agents": agents_payload,
                     "router": router_summary,
@@ -3227,7 +3193,7 @@ fn handle_ui_code(
     let effective_dry_run = ui_state.dry_run || req_dry_run;
 
     // Never allow HTTP requests to bypass HITL owner confirmation; users confirm via
-    // `POST /api/ui/tasks/{id}/confirm` using the 1-based [1]/[2]/[3] choice card.
+    // `POST /api/ui/tasks/{id}/confirm` with 0-based `choice_index` (displayed in the UI as [1]/[2]/[3]).
     let res = match orch.run_coding_agent_task(
         &prompt,
         &CodingTaskOptions {
@@ -3241,6 +3207,7 @@ fn handle_ui_code(
             parent_task_id,
             dry_run: effective_dry_run,
             confirm_owner: false,
+            http_origin: true,
             claude_config_dir: None,
         },
     ) {
@@ -3262,28 +3229,32 @@ fn handle_ui_code(
         home.open_db()
             .ok()
             .and_then(|db| db.get_task(tid).ok().flatten())
-            .map(|t| json!(t))
+            .map(|t| sanitize_task_for_ui(&t))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
     };
+    let scrubbed_ws = redact_workspace_display(&res.plan.workspace);
     let sanitized_plan = json!({
         "agent": res.plan.agent.as_str(),
         "provider": res.plan.provider,
         "model": res.plan.model,
-        "workspace": sanitize_agent_text(&res.plan.workspace),
+        "workspace": scrubbed_ws,
         "role": res.plan.role.as_str(),
         "thinking": res.plan.thinking.as_str(),
-        "command_preview": res.plan.command_preview.iter().map(|s| sanitize_agent_text(s)).collect::<Vec<_>>(),
+        "command_preview": res.plan.command_preview.iter().map(|s| {
+            sanitize_agent_text(&s.replace(&res.plan.workspace, &scrubbed_ws))
+        }).collect::<Vec<_>>(),
         "requires_confirmation": res.plan.requires_confirmation,
     });
+    let safe_output = sanitize_agent_text(&res.output.replace(&res.plan.workspace, &scrubbed_ws));
     let result_json = json!({
         "ok": res.ok,
         "dry_run": res.dry_run,
         "needs_confirm": res.needs_confirm,
         "task_id": res.task_id,
         "plan": sanitized_plan,
-        "output": sanitize_agent_text(&res.output),
+        "output": safe_output,
         "exit_code": res.exit_code,
         "fallback_used": res.fallback_used,
         "receipt_sha256": res.receipt_sha256,
@@ -3511,7 +3482,8 @@ fn read_ui_state_payload(
     obj.insert("schema_version".to_string(), json!(SCHEMA_VERSION));
     obj.insert("latest_event_id".to_string(), json!(latest_event_id));
     if let Some(tasks) = tasks_opt {
-        obj.insert("tasks".to_string(), json!(tasks));
+        let safe_tasks: Vec<Value> = tasks.iter().map(sanitize_task_for_ui).collect();
+        obj.insert("tasks".to_string(), json!(safe_tasks));
     }
     if include_tasks {
         let effective_evolve_bot = evolve_bot.or(ui_state.active_bot.as_deref());
@@ -3575,14 +3547,17 @@ fn handle_ui_list_tasks(
         db.and_then(|d| Ok((d.list_tasks(bot, state, limit)?, d.task_counts()?)))
     };
     match res {
-        Ok((tasks, counts)) => write_ui_json_scrub(
-            stream,
-            200,
-            "OK",
-            &json!({ "tasks": tasks, "counts": counts }),
-            &[],
-            Some(server_token),
-        ),
+        Ok((tasks, counts)) => {
+            let safe_tasks: Vec<Value> = tasks.iter().map(sanitize_task_for_ui).collect();
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "tasks": safe_tasks, "counts": counts }),
+                &[],
+                Some(server_token),
+            )
+        }
         Err(e) => write_ui_json_scrub(
             stream,
             500,
@@ -3615,7 +3590,7 @@ fn handle_ui_show_task(
             stream,
             200,
             "OK",
-            &json!({ "task": task, "events": events }),
+            &json!({ "task": sanitize_task_for_ui(&task), "events": events }),
             &[],
             Some(server_token),
         ),
@@ -4517,6 +4492,7 @@ fn handle_ui_submit_task(
         title,
         parent_task_id,
         require_confirm,
+        http_origin: true,
     };
     let result = match ui_state.executor {
         Some(ref exec) => exec.submit_task(&bot_slug, &prompt, submit_opts),
@@ -4527,7 +4503,7 @@ fn handle_ui_submit_task(
             stream,
             201,
             "Created",
-            &json!({ "task": task }),
+            &json!({ "task": sanitize_task_for_ui(&task) }),
             &[],
             Some(server_token),
         ),
@@ -4596,7 +4572,7 @@ fn handle_ui_confirm_task(
             stream,
             200,
             "OK",
-            &json!({ "task": task }),
+            &json!({ "task": sanitize_task_for_ui(&task) }),
             &[],
             Some(server_token),
         ),
@@ -4657,7 +4633,7 @@ fn handle_ui_cancel_task(
             stream,
             200,
             "OK",
-            &json!({ "task": task }),
+            &json!({ "task": sanitize_task_for_ui(&task) }),
             &[],
             Some(server_token),
         ),
@@ -4864,6 +4840,16 @@ fn handle_ui_bot_config(
         None => None,
     };
     let clear_role = role_present && raw_role_opt.is_none();
+    if new_role == Some(AgentRole::Coding) && existing.access_mode == AccessMode::Full {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "setting role=coding on a full-access bot over HTTP is forbidden; configure via CLI" }),
+            &[],
+            Some(server_token),
+        );
+    }
     let new_coding_ws: Option<String> = if coding_ws_present {
         Some(raw_coding_ws.unwrap_or_default())
     } else {
@@ -5363,7 +5349,7 @@ fn handle_ui_sse(
                 cursor_id = cursor_id.max(ev.id);
                 let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
                 let payload = json!({
-                    "task": task_opt,
+                    "task": task_opt.map(sanitize_task_for_ui),
                     "event": ev,
                     "counts": counts,
                 });
@@ -8646,11 +8632,15 @@ mod tests {
         let fake_agy = write_exec(
             &bins_dir,
             "agy",
-            r#"case "${1:-}" in
+            r#"if [ "${1:-}" = "-p" ] && [ "${2:-}" = "--output-format" ]; then
+  echo 'error: -p took "--output-format" as its prompt' >&2
+  exit 2
+fi
+case "${1:-}" in
   --version) echo "1.6.4";;
   login) echo "Signed in as alice@example.test (Google OAuth).";;
   models) printf 'gemini-4-neon-high  Gemini Neon (High)\ngemini-4-flash  Gemini Flash\n';;
-  -p) printf '{"status":"SUCCESS","response":"CODED_BY_AGY","model":"gemini-4-neon-high"}\n';;
+  --output-format) printf '{"status":"SUCCESS","response":"CODED_BY_AGY","model":"gemini-4-neon-high"}\n';;
 esac"#,
         );
         let fake_claude = write_exec(
@@ -8684,10 +8674,10 @@ esac"#,
             "orca",
             r#"case "${1:-} ${2:-}" in
   "account list")
-    printf '{"ok":true,"claude":{"accounts":[{"id":"acct-c1","email":"alice@example.test","label":"Work","authMethod":"oauth","active":true}],"activeAccountId":"acct-c1"}}\n'
+    printf '{"ok":true,"claude":{"accounts":[{"id":"alice@example.test","email":"alice@example.test","label":"Work","authMethod":"oauth","active":true}],"activeAccountId":"alice@example.test"}}\n'
     ;;
   "account select")
-    printf '{"ok":true,"agent":"claude","selected":"acct-c1"}\n'
+    printf '{"ok":true,"agent":"claude","selected":"alice@example.test"}\n'
     ;;
   *) exit 1;;
 esac"#,
@@ -8861,8 +8851,29 @@ esac"#,
         assert_eq!(claude_entry["orca_selection_applies_to_direct_cli"], false);
         assert!(claude_entry["orca_accounts"][0].get("email").is_none());
         assert_eq!(
+            claude_entry["orca_accounts"][0]["selector"],
+            json!("orca-idx:0")
+        );
+        assert_eq!(
             claude_entry["login_hint"],
             json!("jeo-bot auth login claude")
+        );
+
+        // L6: Selecting email-based Orca account by opaque selector succeeds without leaking raw email.
+        let orca_sel_body = r#"{"agent":"claude","account":"orca-idx:0","role":"coding"}"#;
+        let r_orca_sel = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/agents/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{orca_sel_body}",
+                orca_sel_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_orca_sel), 200, "{r_orca_sel}");
+        assert!(!http_body(&r_orca_sel).contains("alice@example.test"));
+        let r_cfg_disk = fs::read_to_string(home.router_config_path()).unwrap();
+        assert!(
+            !r_cfg_disk.contains("alice@example.test"),
+            "raw email in router.json: {r_cfg_disk}"
         );
 
         // 3. POST /refresh, /select, /sync-router
@@ -8960,10 +8971,147 @@ esac"#,
             ),
         );
         assert_eq!(http_status(&r_live), 201, "{r_live}");
-        let live_json: Value = serde_json::from_str(http_body(&r_live)).unwrap();
+        let live_raw = http_body(&r_live);
+        // M2: Raw workspace path must NOT leak in /api/ui/code response.
+        assert!(
+            !live_raw.contains(&ws_code.to_string_lossy().to_string()),
+            "raw workspace leaked in /api/ui/code: {live_raw}"
+        );
+        let live_json: Value = serde_json::from_str(live_raw).unwrap();
         assert_eq!(live_json["needs_confirm"], true);
         let task_id = live_json["task_id"].as_u64().unwrap();
         assert_eq!(live_json["task"]["state"], "needs_confirm");
+        // M7: Confirm question must include agent, model, and scrubbed workspace.
+        let cq = live_json["task"]["confirm_question"].as_str().unwrap_or("");
+        assert!(
+            cq.contains("agy") && cq.contains("gemini-4-neon-high") && cq.contains("ws-code"),
+            "missing agent/model/workspace in confirm_question: {cq}"
+        );
+
+        // M2: /api/ui/tasks and /api/ui/tasks/{id} must also scrub workspace_override.
+        let r_list = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_list), 200);
+        assert!(
+            !http_body(&r_list).contains(&ws_code.to_string_lossy().to_string()),
+            "raw workspace leaked in /api/ui/tasks: {}",
+            http_body(&r_list)
+        );
+        let r_show = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/tasks/{task_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_show), 200);
+        assert!(
+            !http_body(&r_show).contains(&ws_code.to_string_lossy().to_string()),
+            "raw workspace leaked in /api/ui/tasks/{{id}}: {}",
+            http_body(&r_show)
+        );
+
+        // H2: Reproduce 3-step HTTP HITL bypass attack on AccessMode::Full bot.
+        orch.create_bot(CreateBotParams {
+            name: "FullBot".into(),
+            slug: Some("fullbot".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws_code.clone(),
+            model: None,
+            provider: None,
+            agent: Some(CliAgentKind::Agy),
+            role: None,
+            orca_account: None,
+            thinking: Some(ThinkingLevel::High),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let atk_cfg = r#"{"role":"coding"}"#;
+        let r_atk_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/fullbot/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{atk_cfg}",
+                atk_cfg.len()
+            ),
+        );
+        assert_eq!(
+            http_status(&r_atk_cfg),
+            403,
+            "expected 403 setting role=coding on fullbot: {r_atk_cfg}"
+        );
+
+        // Even if role=coding + coding_workspace are set via CLI, HTTP /api/ui/code and /api/ui/tasks MUST require HITL!
+        let other_ws = base.join("ws-other");
+        fs::create_dir_all(&other_ws).unwrap();
+        orch.edit_bot(
+            "fullbot",
+            EditBotParams {
+                name: None,
+                description: None,
+                access_mode: None,
+                workspace: None,
+                model: None,
+                provider: None,
+                agent: Some(CliAgentKind::Agy),
+                role: Some(AgentRole::Coding),
+                orca_account: None,
+                coding_workspace: Some(ws_code.to_string_lossy().to_string()),
+                thinking: None,
+                paused: None,
+                allow_mcp_in_readonly: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+            },
+        )
+        .unwrap();
+        let atk_code = serde_json::to_string(&json!({
+            "bot": "fullbot",
+            "prompt": "touch other repo",
+            "workspace": other_ws.to_string_lossy(),
+            "dry_run": false,
+        }))
+        .unwrap();
+        let r_atk_code = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/code HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{atk_code}",
+                atk_code.len()
+            ),
+        );
+        assert_eq!(http_status(&r_atk_code), 201, "{r_atk_code}");
+        assert_eq!(
+            serde_json::from_str::<Value>(http_body(&r_atk_code)).unwrap()["needs_confirm"],
+            true
+        );
+        let atk_task = serde_json::to_string(&json!({
+            "bot": "fullbot",
+            "prompt": "run coding via tasks",
+            "role": "coding",
+            "dry_run": false,
+        }))
+        .unwrap();
+        let r_atk_task = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{atk_task}",
+                atk_task.len()
+            ),
+        );
+        assert_eq!(http_status(&r_atk_task), 201, "{r_atk_task}");
+        assert_eq!(
+            serde_json::from_str::<Value>(http_body(&r_atk_task)).unwrap()["task"]["state"],
+            "needs_confirm"
+        );
 
         // Confirm [1] Proceed (choice_index: 0) -> executes fake agy CLI to done!
         let conf_body = r#"{"choice_index":0}"#;

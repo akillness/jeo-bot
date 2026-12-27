@@ -22,7 +22,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             )?;
             let refresh = has_flag(rest, "--refresh");
             let claude_cfg = flag_value(rest, "--claude-config-dir");
-            let snap = orch.auth_status(refresh, claude_cfg.as_deref());
+            let snap = orch.auth_status(refresh, claude_cfg.as_deref()).sanitized();
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&snap).unwrap());
             } else {
@@ -98,9 +98,10 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             let via_orca = has_flag(rest, "--via-orca");
             let device_auth = has_flag(rest, "--device-auth");
             let sync_router = !has_flag(rest, "--no-sync");
-            let res = orch
+            let mut res = orch
                 .auth_login(agent, via_orca, device_auth, sync_router)
                 .map_err(|e| e.to_string())?;
+            res.status = res.status.sanitized();
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -139,7 +140,8 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 "usage: jeo-bot auth logout <agy|claude|codex|jeo|opencode> [--json]".to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
-            let res = orch.auth_logout(agent).map_err(|e| e.to_string())?;
+            let mut res = orch.auth_logout(agent).map_err(|e| e.to_string())?;
+            res.status = res.status.sanitized();
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -256,6 +258,9 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 if let Some(ref note) = res.orca_note {
                     println!("  note: {note}");
                 }
+                for w in &res.warnings {
+                    println!("  warning: {w}");
+                }
             }
             Ok(())
         }
@@ -354,6 +359,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 parent_task_id,
                 dry_run: has_flag(args, "--dry-run"),
                 confirm_owner: has_flag(args, "--confirm-owner"),
+                http_origin: false,
                 claude_config_dir: flag_value(args, "--claude-config-dir"),
             },
         )

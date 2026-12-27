@@ -669,7 +669,7 @@ impl AiRouter {
     }
 
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        if req.require_agent_login_even_in_dry_run {
+        if req.require_agent_login_even_in_dry_run || req.dry_run {
             if let Some(kind) = req.provider.and_then(ProviderKind::cli_agent) {
                 let st = AgentLoginManager::new(self.agent_bins.clone())
                     .probe_single(kind, req.claude_config_dir.as_deref());
@@ -1768,6 +1768,12 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
         "econnreset",
         "etimedout",
         "fetch failed",
+        "unexpected argument",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "usage:",
+        "took \"",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1939,6 +1945,33 @@ impl ChildGuard {
 
     fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                if pid > 0 {
+                    // Safe zero-`unsafe` process-group termination via `/bin/kill`
+                    // (child is spawned with `CommandExt::process_group(0)`).
+                    let pgid = format!("-{pid}");
+                    let _ = Command::new("/bin/kill")
+                        .args(["-s", "TERM", &pgid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    for _ in 0..15 {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = Command::new("/bin/kill")
+                        .args(["-s", "KILL", &pgid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -2036,6 +2069,11 @@ pub(crate) fn run_cli_bounded(
     timeout_secs: u64,
 ) -> Result<CliOutput, AiError> {
     let mut cmd = Command::new(bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.args(args)
         .env_clear()
         .envs(clean_env)
@@ -2099,10 +2137,8 @@ pub(crate) fn run_cli_bounded(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    // Zero-`unsafe` contract: kill & reap the direct child immediately.
-                    // We intentionally do not invoke raw libc `killpg` on process groups;
-                    // the 500ms pipe-drain timeout below prevents orphaned grandchildren
-                    // from hanging stdout/stderr collection.
+                    // Terminate the entire process group (SIGTERM -> brief wait -> SIGKILL)
+                    // via `/bin/kill` under `#![forbid(unsafe_code)]`, then reap the direct child.
                     guard.kill_and_wait();
                     return Err(AiError::Timeout {
                         provider,
@@ -3404,5 +3440,47 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert_eq!(resp_old.thinking_level, Some(ThinkingLevel::Off));
         assert!(resp_old.thinking_note.is_none());
         let _ = h_old.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_bounded_timeout_kills_background_grandchild_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-pgid-test-{}-{}",
+            std::process::id(),
+            jeo_bot_policy::hex_encode(&[0x42, 0x99])
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("grandchild-survived");
+        let script = dir.join("forker.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n(sleep 2 && touch '{}') &\nwait\n",
+                sentinel.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = build_bot_child_env(&std::env::vars().collect(), &BTreeMap::new());
+        let res = run_cli_bounded(
+            "test-cli",
+            &script.to_string_lossy(),
+            &[],
+            &env,
+            Some(&dir),
+            None,
+            1,
+        );
+        assert!(matches!(res, Err(AiError::Timeout { .. })));
+        thread::sleep(Duration::from_millis(2500));
+        assert!(
+            !sentinel.exists(),
+            "orphaned grandchild survived timeout and created sentinel"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -252,6 +252,7 @@ impl BotOrchestrator {
     }
 
     pub fn with_binary_overrides(mut self, bins: jeo_bot_ai::AgentBinaryOverrides) -> Self {
+        self.ai = jeo_bot_ai::AiRouter::new().with_agent_bins(bins.clone());
         self.binary_overrides = bins;
         self
     }
@@ -889,6 +890,7 @@ impl BotOrchestrator {
                     parent_task_id: None,
                     dry_run: opts.dry_run,
                     confirm_owner: opts.confirm_owner,
+                    http_origin: false,
                     claude_config_dir: opts.claude_config_dir.clone(),
                 },
             )?;
@@ -943,8 +945,11 @@ impl BotOrchestrator {
         };
         let (resolved_thinking, _thinking_src) =
             self.resolve_thinking_level(opts.thinking, &bot)?;
-        let require_login_in_dry_run =
-            opts.require_agent_login_even_in_dry_run || opts.agent.is_some() || bot.agent.is_some();
+        let require_login_in_dry_run = opts.require_agent_login_even_in_dry_run
+            || opts.agent.is_some()
+            || bot.agent.is_some()
+            || provider.and_then(ProviderKind::cli_agent).is_some()
+            || provider == Some(ProviderKind::Router);
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: assembled.system_prompt,

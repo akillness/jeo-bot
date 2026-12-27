@@ -703,6 +703,15 @@ impl SmartRouterProvider {
             if profile == RouterProfile::Local && !is_local_route(route) {
                 continue;
             }
+            if profile == RouterProfile::Coding {
+                if route.role == Some(jeo_bot_types::AgentRole::Chat) {
+                    continue;
+                }
+            } else if route.role == Some(jeo_bot_types::AgentRole::Coding)
+                || route.provider == "opencode-cli"
+            {
+                continue;
+            }
             let (mut available, mut reason) = self.is_route_available(
                 route,
                 &mut claude_cache,
@@ -786,17 +795,12 @@ impl SmartRouterProvider {
             decision_reason =
                 "all available routes are in cooldown; falling back to earliest-expiring route"
                     .to_string();
-        } else if dry_run {
-            for e in &evaluated {
-                if e.entry.enabled {
-                    executable.push(e.entry.clone());
-                }
-            }
-            decision_reason =
-                "dry-run preview (no live routes available; showing ranked enabled routes)"
-                    .to_string();
         } else {
-            decision_reason = "no available routes configured".to_string();
+            decision_reason = if dry_run {
+                "no logged-in agents or available routes for dry-run".to_string()
+            } else {
+                "no available routes configured".to_string()
+            };
         }
 
         // Order candidate info so executable routes appear first in exact execution order.
@@ -968,7 +972,11 @@ impl SmartRouterProvider {
 
         if req.dry_run {
             let selected = candidates.first().ok_or_else(|| {
-                AiError::Router("no enabled routes available for dry-run".to_string())
+                AiError::Router(format!(
+                    "no logged-in agents or available routes for profile '{}' (strategy '{}'); run `jeo-bot auth login <agy|claude|codex|jeo>` and `jeo-bot auth sync-router`, or configure a provider API key",
+                    decision.profile.as_str(),
+                    decision.strategy.as_str()
+                ))
             })?;
             let effective_thinking = candidate_thinking(&selected.provider);
             let preview: String = req.user_prompt.trim().chars().take(120).collect();
@@ -2781,28 +2789,72 @@ mod tests {
             .find(|c| c.provider == "agy-cli")
             .is_some_and(|c| !c.available));
 
-        // Zero logged-in agents -> actionable remediation error (never fake success).
+        // Zero logged-in agents -> actionable remediation error (never fake success, even in dry-run).
         let mut none_logged = BTreeMap::new();
         none_logged.insert(CliAgentKind::Agy, false);
         none_logged.insert(CliAgentKind::Codex, false);
         none_logged.insert(CliAgentKind::Jeo, false);
-        let router_none = SmartRouterProvider::new(home)
+        let router_none = SmartRouterProvider::new(home.clone())
             .with_test_env(BTreeMap::new())
             .with_test_agent_logins(none_logged);
-        let err = router_none
-            .complete_with_config(
-                &cfg,
-                &ChatRequest {
-                    bot_slug: "sec".into(),
-                    user_prompt: "hello".into(),
-                    dry_run: false,
-                    ..Default::default()
-                },
+        for dry_run in [false, true] {
+            let err = router_none
+                .complete_with_config(
+                    &cfg,
+                    &ChatRequest {
+                        bot_slug: "sec".into(),
+                        user_prompt: "hello".into(),
+                        dry_run,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("auth login"), "dry_run={dry_run}: {msg}");
+            assert!(msg.contains("sync-router"), "dry_run={dry_run}: {msg}");
+        }
+
+        // M8 & H3: role=Chat excluded from Coding profile; role=Coding and opencode-cli excluded from Default.
+        let mut chat_only = default_route_for_provider("agy-cli").unwrap();
+        chat_only.role = Some(jeo_bot_types::AgentRole::Chat);
+        let mut coding_only = default_route_for_provider("codex-cli").unwrap();
+        coding_only.role = Some(jeo_bot_types::AgentRole::Coding);
+        let mut opencode_route = default_route_for_provider("opencode-cli").unwrap();
+        opencode_route.role = None;
+        let role_cfg = RouterConfig {
+            routes: vec![chat_only, coding_only, opencode_route],
+            ..Default::default()
+        };
+        let mut all_logged = BTreeMap::new();
+        all_logged.insert(CliAgentKind::Agy, true);
+        all_logged.insert(CliAgentKind::Codex, true);
+        all_logged.insert(CliAgentKind::OpenCode, true);
+        let router_roles = SmartRouterProvider::new(home)
+            .with_test_env(BTreeMap::new())
+            .with_test_agent_logins(all_logged);
+        let (_dc, exec_code) = router_roles
+            .plan_routes(
+                &role_cfg,
+                "patch bug",
+                Some(RouterProfile::Coding),
+                false,
+                None,
             )
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("auth login"), "{msg}");
-        assert!(msg.contains("sync-router"), "{msg}");
+            .unwrap();
+        assert!(exec_code.iter().all(|r| r.provider != "agy-cli"));
+        assert!(exec_code.iter().any(|r| r.provider == "codex-cli"));
+        let (_dd, exec_def) = router_roles
+            .plan_routes(
+                &role_cfg,
+                "hello",
+                Some(RouterProfile::Default),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(exec_def.iter().any(|r| r.provider == "agy-cli"));
+        assert!(exec_def.iter().all(|r| r.provider != "codex-cli"));
+        assert!(exec_def.iter().all(|r| r.provider != "opencode-cli"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

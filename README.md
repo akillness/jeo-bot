@@ -137,7 +137,7 @@ jeo-bot doctor --json
 
 ### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
-Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), local CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli`, `pi-cli`), direct API providers `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
+Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), local CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli` [coding-only], `pi-cli`), direct API providers `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
 
 ### Agent Login & Model Router (`jeo-bot auth` / `agents` & `jeo-bot code`)
 

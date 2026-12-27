@@ -1768,6 +1768,7 @@ fn run_tui_session(
                         title: None,
                         parent_task_id: history_parent,
                         require_confirm: false,
+                        http_origin: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -1792,6 +1793,7 @@ fn run_tui_session(
                         title: None,
                         parent_task_id: Some(task_id),
                         require_confirm: false,
+                        http_origin: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -1956,6 +1958,7 @@ fn run_tui_session(
                         title: Some(format!("code: {prompt}")),
                         parent_task_id: history_parent,
                         require_confirm: !default_opts.dry_run,
+                        http_origin: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -2196,6 +2199,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         title: flag_value(rest, "--title"),
                         parent_task_id,
                         require_confirm: has_flag(rest, "--require-confirm"),
+                        http_origin: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;

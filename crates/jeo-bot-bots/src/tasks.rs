@@ -2,11 +2,14 @@
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::{AskOptions, BotOrchestrator, BotsError, ChatMessage};
-use jeo_bot_policy::{clamp_task_title, is_terminal_state, redact_secrets, MAX_CONCURRENT_TASKS};
+use jeo_bot_policy::{
+    clamp_task_title, evaluate_coding_agent_policy, is_terminal_state, redact_secrets,
+    MAX_CONCURRENT_TASKS,
+};
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts, TaskExecutionOptions,
-    TaskProgressSignal, TaskRecord, TaskState, ThinkingLevel,
+    redact_workspace_display, AgentRole, BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts,
+    TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +39,7 @@ pub struct SubmitTaskOptions {
     pub title: Option<String>,
     pub parent_task_id: Option<u64>,
     pub require_confirm: bool,
+    pub http_origin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -52,13 +56,58 @@ pub fn detect_confirmation_requirement(
     explicit_confirm: bool,
     dry_run: bool,
 ) -> Option<ConfirmSpec> {
+    detect_confirmation_requirement_with_context(
+        bot,
+        prompt,
+        explicit_confirm,
+        dry_run,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn format_coding_confirm_question(
+    bot_slug: &str,
+    agent_label: &str,
+    model_label: &str,
+    workspace: &str,
+    prompt: &str,
+) -> String {
+    let scrubbed_ws = redact_workspace_display(workspace);
+    format!(
+        "Confirm coding execution for @{bot_slug} using {agent_label}/{model_label} in workspace {scrubbed_ws}: {}",
+        clamp_task_title(prompt)
+    )
+}
+
+pub fn detect_confirmation_requirement_with_context(
+    bot: &BotConfig,
+    prompt: &str,
+    explicit_confirm: bool,
+    dry_run: bool,
+    coding_agent: Option<&str>,
+    coding_model: Option<&str>,
+    coding_workspace: Option<&str>,
+) -> Option<ConfirmSpec> {
     if explicit_confirm {
-        return Some(ConfirmSpec {
-            question: format!(
+        let question = if coding_agent.is_some() || coding_workspace.is_some() {
+            format_coding_confirm_question(
+                &bot.slug,
+                coding_agent.unwrap_or("coding-agent"),
+                coding_model.unwrap_or("default"),
+                coding_workspace.unwrap_or(&bot.workspace),
+                prompt,
+            )
+        } else {
+            format!(
                 "Confirm execution for @{}: {}",
                 bot.slug,
                 clamp_task_title(prompt)
-            ),
+            )
+        };
+        return Some(ConfirmSpec {
+            question,
             options: vec![
                 CONFIRM_OPT_PROCEED.to_string(),
                 CONFIRM_OPT_DRY_RUN.to_string(),
@@ -477,17 +526,52 @@ impl TaskExecutor {
         let effective_submit_dry_run = ask.dry_run || self.shared.executor_dry_run;
         ask.dry_run = effective_submit_dry_run;
         let execution_options = ask_options_to_persisted(&ask);
-        let is_autonomous_coding = bot.access_mode == jeo_bot_types::AccessMode::Full
-            && bot.role == Some(jeo_bot_types::AgentRole::Coding);
-        let coding_needs_confirm = ask.role.or(bot.role) == Some(jeo_bot_types::AgentRole::Coding)
-            && !ask.confirm_owner
-            && !effective_submit_dry_run
-            && !is_autonomous_coding;
-        let confirm_spec = detect_confirmation_requirement(
+        let is_coding = ask.role.or(bot.role) == Some(AgentRole::Coding);
+        let effective_ws = ask
+            .workspace_override
+            .as_deref()
+            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
+            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
+        let coding_needs_confirm = if is_coding {
+            let gate = evaluate_coding_agent_policy(
+                Some(&bot),
+                AgentRole::Coding,
+                effective_submit_dry_run,
+                ask.confirm_owner,
+                opts.http_origin,
+                effective_ws,
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            gate.needs_confirm
+        } else {
+            false
+        };
+        let coding_agent_lbl = if is_coding {
+            ask.agent
+                .or(bot.agent)
+                .map(|a| a.as_str().to_string())
+                .or_else(|| bot.provider.clone())
+        } else {
+            None
+        };
+        let coding_model_lbl = if is_coding {
+            ask.model.clone().or_else(|| bot.model.clone())
+        } else {
+            None
+        };
+        let coding_ws_lbl = if is_coding {
+            effective_ws.map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let confirm_spec = detect_confirmation_requirement_with_context(
             &bot,
             trimmed_prompt,
             opts.require_confirm || coding_needs_confirm,
             effective_submit_dry_run,
+            coding_agent_lbl.as_deref(),
+            coding_model_lbl.as_deref(),
+            coding_ws_lbl.as_deref(),
         );
         let new_input = NewTaskInput {
             bot_slug: bot.slug.clone(),
@@ -880,9 +964,40 @@ fn run_claimed_task(
     }
 
     if !already_confirmed {
-        if let Some(spec) =
-            detect_confirmation_requirement(&bot, &task.prompt, require_confirm, ask_opts.dry_run)
-        {
+        let is_coding = ask_opts.role.or(bot.role) == Some(AgentRole::Coding);
+        let effective_ws = ask_opts
+            .workspace_override
+            .as_deref()
+            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
+            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
+        let coding_agent_lbl = if is_coding {
+            ask_opts
+                .agent
+                .or(bot.agent)
+                .map(|a| a.as_str().to_string())
+                .or_else(|| bot.provider.clone())
+        } else {
+            None
+        };
+        let coding_model_lbl = if is_coding {
+            ask_opts.model.clone().or_else(|| bot.model.clone())
+        } else {
+            None
+        };
+        let coding_ws_lbl = if is_coding {
+            effective_ws.map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        if let Some(spec) = detect_confirmation_requirement_with_context(
+            &bot,
+            &task.prompt,
+            require_confirm,
+            ask_opts.dry_run,
+            coding_agent_lbl.as_deref(),
+            coding_model_lbl.as_deref(),
+            coding_ws_lbl.as_deref(),
+        ) {
             let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
             match db.request_task_confirmation(task_id, &spec.question, &spec.options) {
                 Ok(waiting) => {
@@ -1225,8 +1340,55 @@ impl BotOrchestrator {
         let (resolved_thinking, _src) = self.resolve_thinking_level(opts.ask.thinking, &bot)?;
         let title = clamp_task_title(opts.title.as_deref().unwrap_or(trimmed));
         let execution_options = ask_options_to_persisted(&opts.ask);
-        let confirm_spec =
-            detect_confirmation_requirement(&bot, trimmed, opts.require_confirm, opts.ask.dry_run);
+        let is_coding = opts.ask.role.or(bot.role) == Some(AgentRole::Coding);
+        let effective_ws = opts
+            .ask
+            .workspace_override
+            .as_deref()
+            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
+            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
+        let coding_needs_confirm = if is_coding {
+            let gate = evaluate_coding_agent_policy(
+                Some(&bot),
+                AgentRole::Coding,
+                opts.ask.dry_run,
+                opts.ask.confirm_owner,
+                opts.http_origin,
+                effective_ws,
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            gate.needs_confirm
+        } else {
+            false
+        };
+        let coding_agent_lbl = if is_coding {
+            opts.ask
+                .agent
+                .or(bot.agent)
+                .map(|a| a.as_str().to_string())
+                .or_else(|| bot.provider.clone())
+        } else {
+            None
+        };
+        let coding_model_lbl = if is_coding {
+            opts.ask.model.clone().or_else(|| bot.model.clone())
+        } else {
+            None
+        };
+        let coding_ws_lbl = if is_coding {
+            effective_ws.map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let confirm_spec = detect_confirmation_requirement_with_context(
+            &bot,
+            trimmed,
+            opts.require_confirm || coding_needs_confirm,
+            opts.ask.dry_run,
+            coding_agent_lbl.as_deref(),
+            coding_model_lbl.as_deref(),
+            coding_ws_lbl.as_deref(),
+        );
         let new_input = NewTaskInput {
             bot_slug: bot.slug.clone(),
             title,
