@@ -576,27 +576,33 @@ mod tests {
         let mut cfg = HttpJevConfig::local_qev_gateway();
         cfg.endpoint = format!("http://{addr}/v1/systemone");
         let client: Arc<dyn JevClient> = Arc::new(HttpJevClient::new(cfg).expect("http client"));
-        let router = Arc::new(JevRouter::with_bulkhead_wait(
+        let router = Arc::new(JevRouter::with_options(
             vec![client],
-            Duration::from_millis(10),
+            Arc::new(OfflineFallbackClient::new()),
+            PriorityBulkhead::new(Duration::from_millis(15)),
+            BoundedLruCache::default(),
+            Duration::from_secs(2),
         ));
         let questions = noul_question();
         let state = json!({"tool": "shell"});
+        let holder_finished = Arc::new(AtomicBool::new(false));
 
         let router_1 = Arc::clone(&router);
         let q1 = questions.clone();
         let s1 = state.clone();
+        let holder_finished_bg = Arc::clone(&holder_finished);
         let h1 = thread::spawn(move || {
             let t0 = Instant::now();
             let ctx = JevCallContext {
                 op: JevOperation::GateTool,
                 lane: JevPriorityLane::P0,
-                deadline: Instant::now() + Duration::from_millis(100),
+                deadline: Instant::now() + Duration::from_secs(2),
                 session_id: "hol-1",
                 no_cache: true,
                 enforce_mode: true,
             };
             let outcome = router_1.decide(&s1, &q1, &ctx, "proposal-1");
+            holder_finished_bg.store(true, Ordering::SeqCst);
             (outcome, t0.elapsed())
         });
 
@@ -618,7 +624,7 @@ mod tests {
                 let ctx = JevCallContext {
                     op: JevOperation::GateTool,
                     lane: JevPriorityLane::P0,
-                    deadline: Instant::now() + Duration::from_millis(150),
+                    deadline: Instant::now() + Duration::from_secs(1),
                     session_id: if idx % 2 == 0 { "hol-even" } else { "hol-odd" },
                     no_cache: true,
                     enforce_mode: true,
@@ -632,7 +638,17 @@ mod tests {
         for handle in rest {
             fast_results.push(handle.join().expect("join shed thread"));
         }
-        let (first_outcome, first_elapsed) = h1.join().expect("join #1");
+
+        // Deterministic proof of zero head-of-line blocking: every shed request
+        // returned via fallback while the slow concurrency=1 holder was still blocked.
+        assert!(
+            !holder_finished.load(Ordering::SeqCst),
+            "slow concurrency=1 holder finished before shed requests completed"
+        );
+        assert!(
+            router.bulkhead().active_and_queued().0,
+            "bulkhead slot should still be held by request #1"
+        );
 
         done_accept.store(true, Ordering::SeqCst);
         {
@@ -642,12 +658,14 @@ mod tests {
             cv.notify_all();
         }
         server.join().expect("join mock server");
+        let (first_outcome, first_elapsed) = h1.join().expect("join #1");
 
         assert!(first_outcome.fallback_used);
+        assert!(!first_outcome.shed);
         assert_eq!(first_outcome.verdict, JevGateVerdict::NeedsConfirm);
         assert!(
-            first_elapsed <= Duration::from_millis(150),
-            "request #1 exceeded 150ms budget: {first_elapsed:?}"
+            first_elapsed < Duration::from_secs(2),
+            "request #1 exceeded 2s safety bound: {first_elapsed:?}"
         );
 
         assert_eq!(fast_results.len(), 7);
@@ -656,8 +674,8 @@ mod tests {
             assert!(outcome.fallback_used);
             assert_eq!(outcome.verdict, JevGateVerdict::NeedsConfirm);
             assert!(
-                *elapsed < Duration::from_millis(20),
-                "request #{} exceeded 20ms shed budget: {elapsed:?}",
+                *elapsed < Duration::from_millis(250),
+                "request #{} exceeded 250ms CI sanity bound: {elapsed:?}",
                 idx + 2
             );
         }

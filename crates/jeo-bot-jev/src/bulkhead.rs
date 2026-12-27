@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn p0_waits_and_acquires_when_released_within_cap() {
-        let bh = PriorityBulkhead::new(Duration::from_millis(80));
+        let bh = PriorityBulkhead::new(Duration::from_millis(500));
         let deadline = Instant::now() + Duration::from_secs(1);
         let permit = bh
             .try_acquire(JevPriorityLane::P0, deadline)
@@ -211,7 +211,11 @@ mod tests {
                 .expect("waiter should acquire after release")
         });
 
-        thread::sleep(Duration::from_millis(15));
+        let poll_deadline = Instant::now() + Duration::from_millis(250);
+        while bh.active_and_queued() != (true, 1) && Instant::now() < poll_deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(bh.active_and_queued(), (true, 1));
         drop(permit);
         let second = waiter.join().expect("join waiter");
         assert_eq!(bh.active_and_queued(), (true, 0));
