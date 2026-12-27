@@ -6,7 +6,7 @@
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-[설치](#설치) · [빠른 실행 가이드](#빠른-실행-가이드) · [명령어 요약](#명령어-요약) · [아키텍처 및 기능](#아키텍처-및-기능) · [검증 벤치마크](#검증-벤치마크) · [문서](#문서)
+[설치](#설치) · [빠른 실행 가이드](#빠른-실행-가이드) · [실동작 웹 UI 및 워크스페이스 가이드](#실동작-웹-ui-및-자가-진화-워크스루) · [명령어 요약](#명령어-요약) · [아키텍처 및 기능](#아키텍처-및-기능) · [검증 벤치마크](#검증-벤치마크) · [문서](#문서)
 
 `jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 미러링하면서 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재설계한 비서 봇 프레임워크입니다. 경량 SQLite WAL + FTS5 3계층 메모리 저장소, `ureq` + `rustls` 기반 스마트 LLM 라우터(로컬 `claude-cli` 포함), 텍스트 전용 OpenAI/Anthropic 호환 프록시(`jeo-bot serve`), 멀티 봇 룸, Discord/Slack 채널, 스코프 제한 MCP stdio 전송, 독립 실행 네이티브 오케스트레이션(`tmux` → `headless`), 그리고 얇은 크로스플랫폼 Bun/npm 런처(`jeo-bot` / `jb`)를 제공합니다.
 
@@ -109,7 +109,7 @@ jeo-bot doctor          # 또는: jb doctor
 
 ## 빠른 실행 가이드
 
-### 1단계 — 가이드 설정 (`jeo-bot setup`)
+### 1단계 — 가이드 설정 및 진단 (`jeo-bot setup` / `jeo-bot doctor`)
 
 ```bash
 # 대화형 마법사 (로컬 Claude CLI 로그인 및 API 키 환경 변수 유무만 감지, 값은 출력하지 않음)
@@ -120,11 +120,19 @@ jeo-bot setup --non-interactive --yes --default-bot secretary
 
 # 파일 쓰기 없이 미리보기
 jeo-bot setup --non-interactive --dry-run --json
+
+# 홈 디렉터리, SQLite WAL DB, 라우터 라우트, Claude CLI 로그인, 오케스트레이션, 정책 미러 점검
+jeo-bot doctor
+jeo-bot doctor --json
 ```
 
 > `jeo-bot setup`은 `--yes` / `--non-interactive`(또는 `--dry-run`) 없이 파이프 입력으로 실행할 수 없으며, 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다.
 
-### 2단계 — 단발 질의 (`jeo-bot ask`)
+![jeo-bot CLI 워크플로우 화면: version, doctor, tasks list, evolve status, cua-status, policy verify 실제 출력](./docs/assets/cli-tui-workflow.png)
+
+*격리된 `~/.jeo-bot` 환경에서 캡처한 실제 CLI 워크플로우 출력입니다: `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, `policy verify`(macOS `arm64` 환경에서 `rattleCompilerExecuted: false`를 정직하게 보고).*
+
+### 2단계 — 일상 대화, 전체 TUI 및 다중 태스크 큐 (`jeo-bot`, `tui`, `chat`, `ask`)
 
 지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), `claude-cli`(로컬 `claude auth login` 세션), `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
 
@@ -145,11 +153,92 @@ jeo-bot ask secretary "안녕하세요" --provider anthropic
 jeo-bot ask secretary "안녕하세요" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "안녕하세요" --provider ollama
 
-# 대화형 비서 REPL (`secretary` 봇이 있으면 바로 실연동 대화, 없으면 드라이런 REPL)
-# 종료 전까지 봇별 대화 기록을 메모리에 유지(최대 20회 왕복 / 약 16,000토큰), `/new`로 새 대화 시작
+# 대화형 TTY에서 전체 ratatui TUI 실행 (비-TTY 또는 --plain 시 자동 plain REPL 폴백)
+# 단축키: Ctrl+M (모드/모델), Ctrl+T (ThinkingLevel), Tab (포커스/자동완성), x (작업 취소)
 jeo-bot
+jeo-bot tui --bot secretary
+
+# 향상된 plain 비서 REPL (봇별 대화 유지, `/new`로 새 스레드 초기화)
 jeo-bot chat --bot secretary --live --provider router
+
+# 헤드리스 SQLite v5 다중 태스크 큐 (`task_fsm`, MAX_CONCURRENT_TASKS = 4, 원자적 NeedsConfirm)
+jeo-bot tasks submit secretary "릴리스 노트를 요약해줘" --thinking high --require-confirm
+jeo-bot tasks list
+jeo-bot tasks confirm <task-id> 1
+jeo-bot tasks cancel <task-id>
 ```
+
+> `ThinkingLevel` 우선순위는 **`session > bot > global`**(`--thinking` / `/thinking` / `Ctrl+T` > `bot.json` > `router.json`)이며, `bot.json` 설정은 자동/JEV 선택 수준의 상한으로만 동작합니다. 상세 안내: **[`docs/TUI.ko.md`](./docs/TUI.ko.md)**(영문: **[`docs/TUI.md`](./docs/TUI.md)**).
+
+---
+
+## 실동작 웹 UI 및 자가 진화 워크스루
+
+### 로컬 웹 대시보드 (`jeo-bot ui`)
+
+빌드 단계 없이 `jeo-bot` 바이너리에 내장된 루프백 전용 웹 대시보드를 실행합니다(`jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db` v5를 공유하며 `kg.db` v1과 분리됩니다).
+
+```bash
+# 기본 루프백 바인드(127.0.0.1:4789) 및 stderr로 1회성 CSPRNG 토큰 출력
+jeo-bot ui
+
+# 특정 봇 고정 및 환경 변수 토큰 사용 (오프라인 테스트 시 --dry-run 추가)
+export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
+jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
+
+# 백그라운드 TaskExecutor 없이 데몬/프록시와 함께 대시보드 활성화
+jeo-bot serve --ui
+```
+
+브라우저에서 `http://127.0.0.1:4789/`에 접속해 토큰으로 로그인하면(`HttpOnly; SameSite=Strict` `jeo_ui_session` 쿠키 교환, `localStorage` 미저장, 모든 변경 `POST /api/ui/*`에 세션별 `X-Jeo-Csrf-Token` 검증), 상단 버튼으로 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다. 작업 상태, `NeedsConfirm` 승인 요청, 봇 전환은 SSE(`/api/ui/events?bot=<slug>`)로 실시간 반영되며 실행 중인 `jeo-bot tui`와 동기화됩니다.
+
+![jeo-bot Web UI 데스크톱 다크 모드 전체 화면: 태스크 & 큐, NeedsConfirm 승인 배너, 대화 스레드, 태스크 상세](./docs/assets/ui-overview-dark.png)
+
+*데스크톱 웹 대시보드 (`1440×900`, 다크, EN): `@secretary` / `@release-helper` 다중 봇 큐(`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), `NeedsConfirm` 승인 카드, `ThinkingLevel` 및 모드 선택, 실시간 SSE 배지, 태스크 상세 메타데이터.*
+
+<p align="center">
+  <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI 모바일 반응형 한국어 다크 모드 화면" width="320" />
+</p>
+
+*모바일 반응형 웹 대시보드 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 한국어 큐 통계/필터, 터치 친화적 `승인 요청 (NeedsConfirm)` 카드.*
+
+### 자가 진화 워크플로우 (`jeo-bot evolve`)
+
+CLI 또는 웹 UI **자가 진화** 탭에서 JEV 라우팅 추적, RTK 출력 압축 절감량, `kg.db` 온톨로지 드리프트 및 Ring-16 스냅샷, 선언형 스킬 HITL 승격/격리, 옵트인 CUA 정책 게이트를 통합 관리합니다.
+
+```bash
+# 통합 현황 및 CUA 게이트 상태 조회
+jeo-bot evolve status --bot secretary
+jeo-bot evolve cua-status --bot secretary
+
+# 스킬 HITL 승인/은퇴 (`--confirm-owner` 필수, 디스크 SHA-256 일치 검증)
+jeo-bot evolve skill list --bot secretary
+jeo-bot evolve skill approve secretary release-brief --confirm-owner
+jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
+jeo-bot evolve skill restore release-helper --batch <batch-id>
+
+# 온톨로지 드리프트 조회 및 원자적 Ring-16 롤백
+jeo-bot evolve kg ontology secretary
+jeo-bot evolve kg rollback secretary --version 1
+
+# 선택적 JEV System-1 상태 및 섀도우 비교 리포트
+jeo-bot evolve jev status
+jeo-bot evolve jev shadow-report
+```
+
+> **보안 및 정직성 고지**: 브라우저 / CUA 실행은 **기본 비활성**(`~/.jeo-bot/jev.json`의 `cua.enabled = false`)이며 **외부 OS GUI 드라이버나 OS GUI 주입 기능은 아직 포함되어 있지 않습니다** — fail-closed 정책/위험/`Receipt v2` 게이트 파이프라인(`jeo-bot evolve cua-eval` 및 `/rpc` `cua.evaluate`)만 연결되어 있습니다. 실제 Rattle/AnTT 형식 증명 컴파일은 x86-64 Linux + Bazel 환경에서만 가능합니다(`macOS arm64`에서는 `rattleCompilerExecuted: false`).
+
+![jeo-bot Web UI 자가 진화 탭 다크 모드: 스킬 HITL 승인 카드, 온톨로지 드리프트 및 스냅샷, JEV 라우팅 추적 & RTK, CUA 비활성 게이트](./docs/assets/ui-self-evolving-dark.png)
+
+*자가 진화 탭 (`1440×900`, 다크, EN): `release-brief` `NeedsConfirm` 카드(`D3=9850bps`, `rubric=9400bps`, `PASS`, 소유자 확인 체크), 온톨로지 드리프트(`0.082`, 위반 `0`건, `kg.db` `256 MiB` 상한, `Rollback` 버튼이 있는 Ring-16 스냅샷), JEV advisory 모드(`local_qev_gateway:closed(0)`, RTK `48.8 KiB` 절감), 기본 비활성 CUA 게이트(`1/1` 평가, 영수증 커버리지 `100%`).*
+
+![jeo-bot Web UI 자가 진화 탭 한국어 라이트 모드 화면](./docs/assets/ui-self-evolving-ko-light.png)
+
+*자가 진화 탭 (`1440×900`, 라이트, KO): 스킬 HITL(`승인`/`거절`/`보류`), 온톨로지 스냅샷(`롤백`), JEV/RTK 지표, CUA 거부 기록(`비활성`) 전체 한/영 현지화 지원.*
+
+상세 문서: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**(영문: **[`docs/WEB_UI.md`](./docs/WEB_UI.md)**), **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**(영문: **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)**).
+
+---
 
 ### 3단계 — OpenAI / Anthropic 호환 프록시 (`jeo-bot serve`)
 
@@ -219,9 +308,16 @@ jeo-bot channel add ops-slack --kind slack --bot secretary \
 jeo-bot channel listen ops-slack --once --interval-secs 5 --dry-run
 ```
 
-### 6단계 — 진단 및 점검
+### 6단계 — 스코프 제한 MCP 도구 및 최종 점검
 
 ```bash
+# 봇별 허용된 MCP stdio 도구 목록 조회, 검증, 정책 게이트 기반 호출 (옵션으로 JEV P0 gate-tool 적용)
+jeo-bot mcp list secretary
+jeo-bot mcp check secretary
+jeo-bot mcp call secretary <server> <tool> --args-json '{}'
+# 민감 도구의 명시적 HITL 승인이 필요할 때 --confirm-owner 추가
+
+# 상태 진단, 라우터 서킷 브레이커, 순수 Rust 정책 미러 점검
 jeo-bot doctor --json
 jeo-bot router status
 jeo-bot policy verify
@@ -247,7 +343,7 @@ jeo-bot policy verify
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
 | `jeo-bot schedule add\|list\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원) |
-| `jeo-bot mcp list\|check <bot>` | 봇별 MCP `tools.json` 검증 및 허용 목록 확인 |
+| `jeo-bot mcp list\|check\|call` | 봇별 MCP `tools.json` 검증, 허용 목록 확인 및 정책 게이트 기반 stdio 호출 |
 | `jeo-bot evolve status\|cua-status\|kg\|skill\|jev\|code` | 자가 진화 현황, CUA 게이트 상태, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 상태, 코드 인덱스 |
 | `jeo-bot orch status\|backends [--json]` | 독립 실행 네이티브 오케스트레이션 백엔드 (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | 시크릿 마스킹 이식형 봇 디렉터리 가져오기 (`SOUL.md`, `MEMORY.md`, `bot.json`) |

@@ -30,6 +30,28 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 - Non-loopback binds transmit bearer tokens and the `jeo_ui_session` cookie (no `Secure` flag over local HTTP) in plaintext unless placed behind a TLS reverse proxy, and enforce exact literal `Host`/`Origin` matching fail-closed.
 - `jeo-bot serve --ui` mounts the same embedded dashboard on `serve` without starting a background `TaskExecutor`, reusing the same token validation rules (`>= 16` chars loopback / `>= 32` chars non-loopback, no whitespace/control chars).
 
+## Screenshots
+
+Captured from the real running `jeo-bot ui` server using synthetic multi-bot data in an isolated temporary home (no secrets, real tokens, or personal paths).
+
+![jeo-bot Web UI desktop overview in dark mode](./assets/ui-overview-dark.png)
+
+*Desktop Overview (`1440×900`, dark, EN): multi-bot queue, `NeedsConfirm` approval banner, `ThinkingLevel` / mode selectors, Conversation Thread, live SSE status, and Task Detail.*
+
+![jeo-bot Web UI Self-Evolving tab in dark mode](./assets/ui-self-evolving-dark.png)
+
+*Self-Evolving Tab (`1440×900`, dark, EN): Skill HITL approvals (`D3`/`rubric`/`PASS`), Ontology Drift & ring-16 snapshots, JEV Routing Trace & RTK savings, and disabled-by-default CUA gate.*
+
+![jeo-bot Web UI Self-Evolving tab in Korean light mode](./assets/ui-self-evolving-ko-light.png)
+
+*Self-Evolving Tab (`1440×900`, light, KO): full Korean localization and light theme across all four control-plane cards.*
+
+<p align="center">
+  <img src="./assets/ui-mobile-ko.png" alt="jeo-bot Web UI responsive mobile Korean dark mode" width="320" />
+</p>
+
+*Mobile Responsive View (`390×844` @2x, dark, KO): zero horizontal overflow with touch-ready queue filters and `NeedsConfirm` approvals.*
+
 ## Security Model
 
 | Layer | Enforcement |

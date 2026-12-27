@@ -6,7 +6,7 @@
 
 [English](./README.md) · [한국어](./README.ko.md)
 
-[Installation](#installation) · [Quick Start](#quick-start--running) · [Command Cheatsheet](#command-cheatsheet) · [Architecture & Features](#architecture--features) · [Benchmarks](#verified-benchmarks) · [Documentation](#documentation)
+[Installation](#installation) · [Quick Start](#quick-start--running) · [Live UI & Walkthrough](#live-dashboard--self-evolving-walkthrough) · [Command Cheatsheet](#command-cheatsheet) · [Architecture & Features](#architecture--features) · [Benchmarks](#verified-benchmarks) · [Documentation](#documentation)
 
 `jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`). It pairs a lean SQLite WAL + FTS5 3-tier memory store, Smart LLM Router (`ureq` + `rustls` plus local `claude-cli`), text-only OpenAI/Anthropic compatible proxy (`jeo-bot serve`), multi-bot rooms, Discord/Slack channels, scoped MCP stdio transport, standalone native orchestration (`tmux` → `headless`), and a thin cross-platform Bun/npm launcher (`jeo-bot` / `jb`).
 
@@ -109,7 +109,7 @@ jeo-bot doctor          # or: jb doctor
 
 ## Quick Start & Running
 
-### Step 1 — Guided Setup (`jeo-bot setup`)
+### Step 1 — Guided Setup & Diagnostics (`jeo-bot setup` / `jeo-bot doctor`)
 
 ```bash
 # Interactive wizard (detects local Claude CLI login & API key env presence; never prints secret values)
@@ -120,11 +120,19 @@ jeo-bot setup --non-interactive --yes --default-bot secretary
 
 # Preview detected configuration without writing any files
 jeo-bot setup --non-interactive --dry-run --json
+
+# Check binary home, SQLite WAL DB, router routes, Claude CLI login, orch backend, and policy mirror
+jeo-bot doctor
+jeo-bot doctor --json
 ```
 
 > `jeo-bot setup` requires an interactive TTY unless `--yes` / `--non-interactive` (or `--dry-run`) is passed, and requires `--force` to overwrite an existing `router.json`.
 
-### Step 2 — Ask Once (`jeo-bot ask`)
+![jeo-bot CLI workflow showing version, doctor, tasks list, evolve status, cua-status, and policy verify](./docs/assets/cli-tui-workflow.png)
+
+*Real CLI workflow output captured in an isolated `~/.jeo-bot` home: `doctor`, `tasks list`, `evolve status`, `evolve cua-status`, and `policy verify` (honestly reporting `rattleCompilerExecuted: false` on macOS `arm64`).*
+
+### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
 Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), `claude-cli` (local `claude auth login` session), `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
 
@@ -145,11 +153,92 @@ jeo-bot ask secretary "Hello" --provider anthropic
 jeo-bot ask secretary "Hello" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jeo-bot ask secretary "Hello" --provider ollama
 
-# Interactive Secretary REPL (chats live with `secretary` when registered; dry-run REPL otherwise)
-# Remembers per-bot conversation until exit (up to 20 exchanges / ~16,000 tokens); type `/new` to reset
+# Full ratatui TUI on interactive TTY (auto-falls back to plain REPL on non-TTY or with --plain)
+# Keybindings: Ctrl+M (mode/model), Ctrl+T (ThinkingLevel), Tab (focus/autocomplete), x (cancel)
 jeo-bot
+jeo-bot tui --bot secretary
+
+# Enhanced plain Secretary REPL (remembers per-bot turns; type `/new` to reset thread)
 jeo-bot chat --bot secretary --live --provider router
+
+# Headless SQLite v5 multi-task queue (`task_fsm`, MAX_CONCURRENT_TASKS = 4, atomic NeedsConfirm)
+jeo-bot tasks submit secretary "Summarize release notes" --thinking high --require-confirm
+jeo-bot tasks list
+jeo-bot tasks confirm <task-id> 1
+jeo-bot tasks cancel <task-id>
 ```
+
+> `ThinkingLevel` resolves with 3-tier precedence **`session > bot > global`** (`--thinking` / `/thinking` / `Ctrl+T` > `bot.json` > `router.json`), while `bot.json` caps automatic / JEV-selected levels only. See **[`docs/TUI.md`](./docs/TUI.md)** (Korean: **[`docs/TUI.ko.md`](./docs/TUI.ko.md)**).
+
+---
+
+## Live Dashboard & Self-Evolving Walkthrough
+
+### Local Web Dashboard (`jeo-bot ui`)
+
+Start the zero-build loopback dashboard embedded directly inside the `jeo-bot` binary (shares SQLite WAL `state.db` v5 with `jeo-bot tui` and `jeo-bot tasks`; isolated from `kg.db` v1):
+
+```bash
+# Default loopback bind (127.0.0.1:4789) with one-time CSPRNG token printed to stderr
+jeo-bot ui
+
+# Pin an existing bot and supply token via env var (or run offline with --dry-run)
+export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
+jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
+
+# Also available on the daemon/proxy without starting a background TaskExecutor
+jeo-bot serve --ui
+```
+
+Open `http://127.0.0.1:4789/`, sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the top bar. Task updates, `NeedsConfirm` approvals, and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
+
+![jeo-bot Web UI desktop overview in dark mode showing Tasks & Queue, NeedsConfirm approvals, Conversation Thread, and Task Detail](./docs/assets/ui-overview-dark.png)
+
+*Desktop Web Dashboard (`1440×900`, dark, EN): multi-bot `@secretary` / `@release-helper` queue (`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), active `NeedsConfirm` approval card, `ThinkingLevel` & mode selectors, live SSE badge, and Task Detail event metadata.*
+
+<p align="center">
+  <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI mobile responsive Korean layout in dark mode" width="320" />
+</p>
+
+*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, Korean queue stats/filters, and touch-ready `승인 요청 (NeedsConfirm)` approval card.*
+
+### Self-Evolving Workflows (`jeo-bot evolve`)
+
+Inspect and govern JEV routing traces, RTK output compression savings, `kg.db` ontology drift & ring-16 snapshots, declarative skill HITL promotions/quarantines, and the opt-in CUA policy gate from either the CLI or the Web UI **Self-Evolving** tab:
+
+```bash
+# Integrated overview & CUA gate status
+jeo-bot evolve status --bot secretary
+jeo-bot evolve cua-status --bot secretary
+
+# Skill HITL promotion/retirement (explicit --confirm-owner required; verifies on-disk SHA-256)
+jeo-bot evolve skill list --bot secretary
+jeo-bot evolve skill approve secretary release-brief --confirm-owner
+jeo-bot evolve skill quarantine release-helper legacy-notes --reason "superseded"
+jeo-bot evolve skill restore release-helper --batch <batch-id>
+
+# Ontology drift & atomic ring-16 rollback
+jeo-bot evolve kg ontology secretary
+jeo-bot evolve kg rollback secretary --version 1
+
+# Optional JEV System-1 status & shadow comparison report
+jeo-bot evolve jev status
+jeo-bot evolve jev shadow-report
+```
+
+> **Safety & honesty note**: Browser / CUA execution is **disabled by default** (`cua.enabled = false` in `~/.jeo-bot/jev.json`) and **no external OS GUI driver or OS GUI injection ships yet** — only the fail-closed policy/risk/`Receipt v2` gate pipeline (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`) is wired. Formal Rattle/AnTT proof compilation requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on macOS `arm64`).
+
+![jeo-bot Web UI Self-Evolving tab in dark mode showing Skill HITL approval card, Ontology Drift & Snapshots, JEV Routing Trace & RTK, and disabled CUA Gate](./docs/assets/ui-self-evolving-dark.png)
+
+*Self-Evolving tab (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3=9850bps`, `rubric=9400bps`, `PASS`, owner-confirmation gate), ontology drift (`0.082`, `0` violations, `kg.db` `256 MiB` cap, ring-16 snapshots with Rollback), JEV advisory mode (`local_qev_gateway:closed(0)`, `48.8 KiB` RTK saved), and disabled-by-default CUA gate (`100%` receipt coverage on `1/1` evaluation).*
+
+![jeo-bot Web UI Self-Evolving tab in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
+
+*Self-Evolving tab (`1440×900`, light, KO): full bilingual localization across skill HITL (`승인`/`거절`/`보류`), ontology snapshots (`롤백`), JEV/RTK metrics, and CUA denial log (`비활성`).*
+
+See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**) and **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)** (Korean: **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**).
+
+---
 
 ### Step 3 — OpenAI / Anthropic Compatible Proxy (`jeo-bot serve`)
 
@@ -219,9 +308,16 @@ jeo-bot channel add ops-slack --kind slack --bot secretary \
 jeo-bot channel listen ops-slack --once --interval-secs 5 --dry-run
 ```
 
-### Step 6 — Diagnostics & Checks
+### Step 6 — Scoped MCP Tools & Final Checks
 
 ```bash
+# List, validate, and invoke allowlisted per-bot MCP stdio tools (guarded by policy gate & optional JEV P0 gate-tool)
+jeo-bot mcp list secretary
+jeo-bot mcp check secretary
+jeo-bot mcp call secretary <server> <tool> --args-json '{}'
+# Add --confirm-owner when a sensitive tool requires explicit HITL approval
+
+# Health, router circuit-breaker, and pure-Rust policy mirror checks
 jeo-bot doctor --json
 jeo-bot router status
 jeo-bot policy verify
@@ -247,7 +343,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3-tier Core / FTS5 Recall / Archival memory with 14-day tombstones |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |
 | `jeo-bot schedule add\|list\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery) |
-| `jeo-bot mcp list\|check <bot>` | Per-bot MCP `tools.json` validation & allowlist check |
+| `jeo-bot mcp list\|check\|call` | Per-bot MCP `tools.json` validation, allowlist check, and policy-gated stdio invocation |
 | `jeo-bot evolve status\|cua-status\|kg\|skill\|jev\|code` | Self-evolving overview, gated CUA status, KG/ontology snapshots, skill HITL ledger, JEV status, and code index |
 | `jeo-bot orch status\|backends [--json]` | Standalone native orchestration backends (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | Portable secret-redacted bot directory import (`SOUL.md`, `MEMORY.md`, `bot.json`) |

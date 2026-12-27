@@ -30,6 +30,28 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 - 비-루프백 바인드는 TLS 리버스 프록시 뒤에서 사용하지 않으면 베어러 토큰과 `jeo_ui_session` 쿠키(`Secure` 미설정 HTTP)가 평문으로 전송되며, 정확한 리터럴 `Host`/`Origin` 일치를 fail-closed로 검증합니다.
 - `jeo-bot serve --ui`는 백그라운드 `TaskExecutor`를 띄우지 않고 `serve`에 동일한 내장 대시보드를 제공하며 동일한 토큰 검증 규칙(루프백 `16`자 / 비-루프백 `32`자 이상, 공백·제어문자 금지)을 적용합니다.
 
+## 스크린샷
+
+격리된 임시 홈의 합성 멀티 봇 데이터로 실제 구동 중인 `jeo-bot ui` 서버를 캡처한 화면입니다(시크릿·실제 토큰·개인 경로 없음).
+
+![jeo-bot Web UI 데스크톱 다크 모드 전체 화면](./assets/ui-overview-dark.png)
+
+*데스크톱 전체 화면 (`1440×900`, 다크, EN): 멀티 봇 큐, `NeedsConfirm` 승인 배너, `ThinkingLevel`/모드 선택, 대화 스레드, 실시간 SSE 상태 및 태스크 상세.*
+
+![jeo-bot Web UI 자가 진화 탭 다크 모드](./assets/ui-self-evolving-dark.png)
+
+*자가 진화 탭 (`1440×900`, 다크, EN): 스킬 HITL 승인(`D3`/`rubric`/`PASS`), 온톨로지 드리프트 및 Ring-16 스냅샷, JEV 라우팅 추적 및 RTK 절감, 기본 비활성 CUA 게이트.*
+
+![jeo-bot Web UI 자가 진화 탭 한국어 라이트 모드](./assets/ui-self-evolving-ko-light.png)
+
+*자가 진화 탭 (`1440×900`, 라이트, KO): 4개 제어 평면 카드 전체 한국어 현지화 및 라이트 테마 지원.*
+
+<p align="center">
+  <img src="./assets/ui-mobile-ko.png" alt="jeo-bot Web UI 모바일 반응형 한국어 다크 모드" width="320" />
+</p>
+
+*모바일 반응형 화면 (`390×844` @2x, 다크, KO): 가로 스크롤 없는 큐 필터 및 터치 친화적 `NeedsConfirm` 승인 카드.*
+
 ## 보안 모델
 
 | 계층 | 적용 내용 |
