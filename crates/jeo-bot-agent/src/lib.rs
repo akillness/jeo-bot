@@ -488,8 +488,9 @@ impl ToolGate {
                 "bot is paused".to_string(),
             ));
         }
-        let mcp_readonly_ok =
-            tool.trim().to_ascii_lowercase().starts_with("mcp:") && bot.allow_mcp_in_readonly;
+        let tool_lower = tool.trim().to_ascii_lowercase();
+        let mcp_readonly_ok = (tool_lower.starts_with("mcp:") || tool_lower.starts_with("mcp__"))
+            && bot.allow_mcp_in_readonly;
         if !mcp_readonly_ok && !is_tool_allowed(bot.access_mode, tool) {
             return Err(AgentError::ToolDenied(
                 tool.to_string(),
@@ -546,13 +547,15 @@ impl ToolGate {
         let Some(router) = jev else {
             return Ok((JevGateVerdict::Permit, None));
         };
+        let est_chunks = ((args_summary.chars().count().min(16_384) / 3072) + 1) as u64;
+        let budget_ms = 350u64.saturating_mul(est_chunks).min(1750);
         let outcome = jeo_bot_jev::jev_gate_tool(
             router,
             tool,
             args_summary,
             &bot.slug,
             enforce_mode,
-            Instant::now() + Duration::from_millis(300),
+            Instant::now() + Duration::from_millis(budget_ms),
         );
         let verdict = outcome.verdict;
         Ok((verdict, Some(outcome)))
@@ -1069,5 +1072,41 @@ mod tests {
         };
         let pw = guard.check_cua("type", None, Some("pw"), &password_ctx);
         assert!(!pw.allowed && !pw.needs_confirm && pw.tier == CuaRiskTier::Blocked);
+    }
+
+    #[test]
+    fn n8_allow_mcp_in_readonly_accepts_colon_and_double_underscore_prefixes() {
+        let mut bot = BotConfig {
+            version: 1,
+            slug: "ro".into(),
+            name: "ReadOnly".into(),
+            description: String::new(),
+            access_mode: AccessMode::Readonly,
+            paused: false,
+            workspace: "/tmp".into(),
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: Some("secretary".into()),
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: true,
+            imported_from: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let gate = ToolGate::default();
+        assert!(gate.check_tool(&bot, "mcp:srv:tool").is_ok());
+        assert!(gate.check_tool(&bot, "mcp__srv__tool").is_ok());
+
+        bot.allow_mcp_in_readonly = false;
+        assert!(gate.check_tool(&bot, "mcp:srv:tool").is_err());
+        assert!(gate.check_tool(&bot, "mcp__srv__tool").is_err());
+
+        bot.allow_mcp_in_readonly = true;
+        bot.paused = true;
+        assert!(gate.check_tool(&bot, "mcp:srv:tool").is_err());
+        assert!(gate.check_tool(&bot, "mcp__srv__tool").is_err());
     }
 }

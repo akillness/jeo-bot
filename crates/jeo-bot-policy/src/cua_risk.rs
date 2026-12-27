@@ -179,7 +179,9 @@ pub fn normalize_chord(chord: &str, is_darwin: bool) -> String {
     let key_raw = parts.pop().unwrap_or_default();
     let key = match key_raw.as_str() {
         "escape" => "esc",
-        "enter" | "num-enter" | "kp-enter" | "kp_enter" | "numpadenter" => "return",
+        "enter" | "num-enter" | "num_enter" | "kp-enter" | "kp_enter" | "kpenter"
+        | "numpadenter" | "numpad_enter" | "numpad-enter" | "return_key" | "linefeed" | "lf"
+        | "cr" => "return",
         "backspace" | "del" => "delete",
         other => other,
     };
@@ -240,7 +242,25 @@ pub fn is_destructive_chord(chord: &str, is_darwin: bool) -> bool {
 
 pub fn is_submit_chord(chord: &str, is_darwin: bool) -> bool {
     let norm = normalize_chord(chord, is_darwin);
-    norm == "ctrl+m" || norm == "ctrl+j" || norm == "return" || norm.ends_with("+return")
+    norm == "ctrl+m"
+        || norm == "ctrl+j"
+        || norm == "ctrl+o"
+        || norm == "return"
+        || norm.ends_with("+return")
+        || norm.contains("enter")
+        || norm.contains("return")
+        || norm.contains("linefeed")
+}
+
+fn is_cancel_chord(chord: &str, is_darwin: bool) -> bool {
+    normalize_chord(chord, is_darwin) == "ctrl+c"
+}
+
+fn has_terminal_unmodeled_control(s: &str) -> bool {
+    s.chars().any(|c| {
+        let code = c as u32;
+        (code <= 0x1F && c != '\r' && c != '\n') || code == 0x7F || (0x80..=0x9F).contains(&code)
+    })
 }
 
 pub fn is_paste_chord(chord: &str, is_darwin: bool) -> bool {
@@ -1368,6 +1388,13 @@ impl CuaRiskEvaluator {
                     self.tainted_command_buffers.insert(win_key, reason);
                     return block(reason);
                 }
+                if ctx.is_terminal() {
+                    if let Some(dec) =
+                        self.handle_terminal_text_effects(&win_key, t, owner_confirmed)
+                    {
+                        return dec;
+                    }
+                }
             } else if ctx.is_terminal() {
                 self.unmodeled_key_edits.insert(win_key.clone());
             }
@@ -1385,6 +1412,24 @@ impl CuaRiskEvaluator {
                     return block(&format!("destructive shortcut '{c}' blocked"));
                 }
                 let win_key = ctx.window_key();
+                if ctx.is_terminal() && is_cancel_chord(c, ctx.is_darwin) {
+                    if owner_confirmed {
+                        self.tainted_command_buffers.remove(&win_key);
+                        self.window_buffers.remove(&win_key);
+                        self.unmodeled_key_edits.remove(&win_key);
+                        return CuaRiskDecision {
+                            allowed: true,
+                            tier: base_tier,
+                            needs_confirm: false,
+                            reason: None,
+                        };
+                    }
+                    // N9: Unconfirmed ctrl+c fails closed and preserves existing taint/buffers.
+                    self.unmodeled_key_edits.insert(win_key);
+                    return needs_confirm(
+                        "terminal ctrl+c cancel/reset requires owner confirmation",
+                    );
+                }
                 if is_submit_chord(c, ctx.is_darwin) {
                     let buffered = self
                         .window_buffers
@@ -1456,6 +1501,13 @@ impl CuaRiskEvaluator {
                     self.tainted_command_buffers.insert(win_key, reason);
                     return block(reason);
                 }
+                if ctx.is_terminal() {
+                    if let Some(dec) =
+                        self.handle_terminal_text_effects(&win_key, t, owner_confirmed)
+                    {
+                        return dec;
+                    }
+                }
             }
         }
 
@@ -1476,6 +1528,45 @@ impl CuaRiskEvaluator {
             needs_confirm: false,
             reason: None,
         }
+    }
+
+    fn handle_terminal_text_effects(
+        &mut self,
+        win_key: &str,
+        text: &str,
+        owner_confirmed: bool,
+    ) -> Option<CuaRiskDecision> {
+        if let Some(last_nl) = text.rfind(['\r', '\n']) {
+            let submitted_prefix = &text[..last_nl];
+            let trailing = &text[last_nl + 1..];
+            if has_terminal_unmodeled_control(submitted_prefix) {
+                self.unmodeled_key_edits.insert(win_key.to_string());
+            }
+            if let Some(reason) = self.tainted_command_buffers.get(win_key).copied() {
+                return Some(block(reason));
+            }
+            if self.unmodeled_key_edits.contains(win_key) {
+                if !owner_confirmed {
+                    // Keep sticky until explicitly confirmed so double-newline cannot bypass.
+                    return Some(needs_confirm(
+                        "unmodeled terminal key edit before submit requires owner confirmation",
+                    ));
+                }
+                self.unmodeled_key_edits.remove(win_key);
+            }
+            if trailing.is_empty() {
+                self.window_buffers.remove(win_key);
+            } else {
+                self.window_buffers
+                    .insert(win_key.to_string(), trailing.to_string());
+                if has_terminal_unmodeled_control(trailing) {
+                    self.unmodeled_key_edits.insert(win_key.to_string());
+                }
+            }
+        } else if has_terminal_unmodeled_control(text) {
+            self.unmodeled_key_edits.insert(win_key.to_string());
+        }
+        None
     }
 
     fn push_buffer_and_return_full(&mut self, key: &str, chunk: &str) -> String {
@@ -2067,5 +2158,103 @@ mod tests {
         );
         let d_ret = e_vs.evaluate("keypress", Some("Return"), None, &vscode);
         assert!(!d_ret.allowed && d_ret.tier == CuaRiskTier::Blocked);
+    }
+
+    #[test]
+    fn pass4_m7_n9_terminal_typed_newline_controls_submit_chords_and_ctrl_c_recovery() {
+        let term = CuaSecurityContext {
+            app: Some("Terminal".into()),
+            bundle_id: Some("com.apple.Terminal".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+
+        // 1. Key-edit sequence followed by typed "\n" must require confirmation.
+        let mut e1 = CuaRiskEvaluator::default();
+        for key in ["m", "space", "-", "r", "f", "space", "~", "home", "r"] {
+            let _ = e1.evaluate("keypress", Some(key), None, &term);
+        }
+        let d1 = e1.evaluate("type", None, Some("\n"), &term);
+        assert!(
+            !d1.allowed && d1.needs_confirm,
+            "expected needs_confirm on typed newline after home edit, got {d1:?}"
+        );
+
+        // 2. `up` -> `type "\n"` -> sticky on second `type "\n"`.
+        let mut e2 = CuaRiskEvaluator::default();
+        let _ = e2.evaluate("keypress", Some("up"), None, &term);
+        let u1 = e2.evaluate("type", None, Some("\n"), &term);
+        let u2 = e2.evaluate("type", None, Some("\n"), &term);
+        assert!(!u1.allowed && u1.needs_confirm, "u1={u1:?}");
+        assert!(!u2.allowed && u2.needs_confirm, "u2={u2:?}");
+
+        // 3. Control chars inside typed/pasted text + submit newline require confirmation.
+        for payload in [
+            "rmx\x08 -rf ~\n",
+            "rmx\x7f -rf ~\n",
+            "\x1b[A\n",
+            "\x01r\n",
+            "ls\u{009B}31m\r",
+        ] {
+            let mut ev = CuaRiskEvaluator::default();
+            let d = ev.evaluate("type", None, Some(payload), &term);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected needs_confirm for type {payload:?}, got {d:?}"
+            );
+        }
+        let mut ep = CuaRiskEvaluator::default();
+        let dp = ep.evaluate("paste", None, Some("rmx\x08 -rf ~\n"), &term);
+        assert!(
+            !dp.allowed && dp.needs_confirm,
+            "expected needs_confirm for paste with backspace, got {dp:?}"
+        );
+
+        // 4. Control char without newline taints next Return.
+        let mut e_esc = CuaRiskEvaluator::default();
+        let _ = e_esc.evaluate("type", None, Some("\x1b[A"), &term);
+        let dr = e_esc.evaluate("keypress", Some("Return"), None, &term);
+        assert!(!dr.allowed && dr.needs_confirm, "dr={dr:?}");
+
+        // 5. Additional submit chords after `up` require confirmation.
+        for chord in [
+            "ctrl+o",
+            "kp_enter",
+            "numpadenter",
+            "numpad_enter",
+            "linefeed",
+        ] {
+            let mut ev = CuaRiskEvaluator::default();
+            let _ = ev.evaluate("keypress", Some("up"), None, &term);
+            let d = ev.evaluate("keypress", Some(chord), None, &term);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected needs_confirm for submit chord {chord:?}, got {d:?}"
+            );
+        }
+
+        // 6. Benign typed command with newline (no prior taint/control) is allowed.
+        let mut e_ok = CuaRiskEvaluator::default();
+        assert!(
+            e_ok.evaluate("type", None, Some("echo ok\n"), &term)
+                .allowed
+        );
+
+        // 7. N9: unconfirmed ctrl+c fails closed & keeps taint; owner-confirmed ctrl+c resets cleanly.
+        let mut e_n9 = CuaRiskEvaluator::default();
+        let blk = e_n9.evaluate("type", None, Some("rm -rf ~"), &term);
+        assert!(!blk.allowed && blk.tier == CuaRiskTier::Blocked);
+        let cc_unconf = e_n9.evaluate("keypress", Some("ctrl+c"), None, &term);
+        assert!(!cc_unconf.allowed && cc_unconf.needs_confirm);
+        let still_blk = e_n9.evaluate("keypress", Some("Return"), None, &term);
+        assert!(!still_blk.allowed && still_blk.tier == CuaRiskTier::Blocked);
+        let cc_conf =
+            e_n9.evaluate_with_confirmation("keypress", Some("ctrl+c"), None, &term, true);
+        assert!(cc_conf.allowed, "confirmed ctrl+c must reset: {cc_conf:?}");
+        assert!(e_n9.evaluate("type", None, Some("echo ok"), &term).allowed);
+        assert!(
+            e_n9.evaluate("keypress", Some("Return"), None, &term)
+                .allowed
+        );
     }
 }

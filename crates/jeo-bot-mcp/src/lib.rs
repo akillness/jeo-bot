@@ -5,9 +5,9 @@ pub use open_ontologies::*;
 
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, canonical_json_string, ct_eq, escape_prompt_fence,
-    is_env_key_allowed, is_exact_loopback_host, is_forbidden_env_key, is_invisible_or_bidi_char,
-    is_mcp_allowed, parse_http_url_host, redact_secrets, redact_secrets_and_pii, sha256_hex,
-    validate_bot_slug,
+    is_env_key_allowed, is_exact_loopback_host, is_forbidden_env_key, is_mcp_allowed,
+    parse_http_url_host, redact_secrets, redact_secrets_and_pii, sanitize_for_storage_and_display,
+    sha256_hex, validate_bot_slug,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{BotConfig, McpServerConfig, McpToolsFile};
@@ -349,20 +349,17 @@ fn assert_resolved_mcp_host_safe(url: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+fn sanitize_mcp_string(s: &str) -> String {
+    escape_prompt_fence(&sanitize_for_storage_and_display(s))
+}
+
 fn sanitize_mcp_json_value(val: Value) -> Value {
     match val {
-        Value::String(s) => {
-            let no_invis: String = s
-                .chars()
-                .filter(|c| !is_invisible_or_bidi_char(*c))
-                .collect();
-            let redacted = redact_secrets_and_pii(&no_invis).text;
-            Value::String(escape_prompt_fence(&redacted))
-        }
+        Value::String(s) => Value::String(sanitize_mcp_string(&s)),
         Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_mcp_json_value).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, sanitize_mcp_json_value(v)))
+                .map(|(k, v)| (sanitize_mcp_string(&k), sanitize_mcp_json_value(v)))
                 .collect(),
         ),
         other => other,
@@ -1055,7 +1052,8 @@ fn exchange_initialize_and_list(
     session.send(&init, "initialize")?;
     let init_resp = session.recv_response_for_id(1, "initialize")?;
     if let Some(err) = init_resp.get("error").filter(|v| !v.is_null()) {
-        return Err(McpError::Protocol(format!("initialize error: {err}")));
+        let clean_err = sanitize_mcp_json_value(err.clone());
+        return Err(McpError::Protocol(format!("initialize error: {clean_err}")));
     }
 
     let initialized = json!({
@@ -1074,7 +1072,8 @@ fn exchange_initialize_and_list(
     session.send(&list_req, "tools/list")?;
     let list_resp = session.recv_response_for_id(2, "tools/list")?;
     if let Some(err) = list_resp.get("error").filter(|v| !v.is_null()) {
-        return Err(McpError::Protocol(format!("tools/list error: {err}")));
+        let clean_err = sanitize_mcp_json_value(err.clone());
+        return Err(McpError::Protocol(format!("tools/list error: {clean_err}")));
     }
 
     Ok(parse_tools_list(server_name, &list_resp))
@@ -1204,7 +1203,8 @@ pub fn call_stdio_tool_with_timeout(
         session.send(&call_req, "tools/call")?;
         let call_resp = session.recv_response_for_id(3, "tools/call")?;
         if let Some(err) = call_resp.get("error").filter(|v| !v.is_null()) {
-            return Err(McpError::Protocol(format!("tools/call error: {err}")));
+            let clean_err = sanitize_mcp_json_value(err.clone());
+            return Err(McpError::Protocol(format!("tools/call error: {clean_err}")));
         }
         Ok(sanitize_mcp_json_value(call_resp))
     })();
@@ -1294,8 +1294,7 @@ fn post_mcp_http_rpc(
             }
             return Err(McpError::Http(format!(
                 "HTTP {status}: {}",
-                redact_secrets(&msg)
-                    .text
+                sanitize_mcp_string(&msg)
                     .chars()
                     .take(240)
                     .collect::<String>()
@@ -1306,11 +1305,12 @@ fn post_mcp_http_rpc(
             for s in &resolved_secrets {
                 msg = msg.replace(s, "[REDACTED]");
             }
-            let lower = msg.to_ascii_lowercase();
+            let clean = sanitize_mcp_string(&msg);
+            let lower = clean.to_ascii_lowercase();
             if lower.contains("timed out") || lower.contains("timeout") {
-                return Err(McpError::Timeout(redact_secrets(&msg).text));
+                return Err(McpError::Timeout(clean));
             }
-            return Err(McpError::Http(redact_secrets(&msg).text));
+            return Err(McpError::Http(clean));
         }
     };
 
@@ -1471,7 +1471,8 @@ fn exchange_http_initialize_and_list(
     )?
     .ok_or_else(|| McpError::Protocol("missing initialize response".into()))?;
     if let Some(err) = init_resp.get("error").filter(|v| !v.is_null()) {
-        return Err(McpError::Protocol(format!("initialize error: {err}")));
+        let clean_err = sanitize_mcp_json_value(err.clone());
+        return Err(McpError::Protocol(format!("initialize error: {clean_err}")));
     }
 
     let initialized = json!({
@@ -1504,7 +1505,8 @@ fn exchange_http_initialize_and_list(
     )?
     .ok_or_else(|| McpError::Protocol("missing tools/list response".into()))?;
     if let Some(err) = list_resp.get("error").filter(|v| !v.is_null()) {
-        return Err(McpError::Protocol(format!("tools/list error: {err}")));
+        let clean_err = sanitize_mcp_json_value(err.clone());
+        return Err(McpError::Protocol(format!("tools/list error: {clean_err}")));
     }
     Ok(parse_tools_list(server_name, &list_resp))
 }
@@ -1630,7 +1632,8 @@ pub fn call_http_tool_with_timeout(
     )?
     .ok_or_else(|| McpError::Protocol("missing tools/call response".into()))?;
     if let Some(err) = call_resp.get("error").filter(|v| !v.is_null()) {
-        return Err(McpError::Protocol(format!("tools/call error: {err}")));
+        let clean_err = sanitize_mcp_json_value(err.clone());
+        return Err(McpError::Protocol(format!("tools/call error: {clean_err}")));
     }
     Ok(sanitize_mcp_json_value(call_resp))
 }
@@ -2320,5 +2323,30 @@ done"#;
         ));
 
         let _ = srv.join();
+    }
+
+    #[test]
+    fn n7_scrubs_mcp_result_keys_values_and_error_payloads() {
+        let secret = "sk-proj-1234567890abcdef1234567890abcdef";
+        let dirty_key = format!("k: \x1b[31m\u{009B}31m\u{202E}{secret}");
+        let dirty_val = format!("v: \x1b[32m\u{009B}32m\u{202E}{secret}");
+        let sanitized = sanitize_mcp_json_value(json!({ dirty_key: dirty_val }));
+        let s = sanitized.to_string();
+        assert!(!s.contains(secret), "secret leaked in sanitized JSON: {s}");
+        assert!(!s.contains('\x1b'), "ANSI leaked: {s}");
+        assert!(!s.contains('\u{009B}'), "C1 leaked: {s}");
+        assert!(!s.contains('\u{202E}'), "BiDi leaked: {s}");
+
+        let clean_err = sanitize_mcp_json_value(json!({
+            "message": format!("boom \x1b[31m\u{202E}{secret}"),
+            format!("key {secret}"): "val"
+        }));
+        let err_s = clean_err.to_string();
+        assert!(
+            !err_s.contains(secret),
+            "secret leaked in error JSON: {err_s}"
+        );
+        assert!(!err_s.contains('\x1b'));
+        assert!(!err_s.contains('\u{202E}'));
     }
 }

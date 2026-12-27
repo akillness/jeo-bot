@@ -356,7 +356,23 @@ impl BotOrchestrator {
         if let Some(jev) = jev_ref {
             self.record_router_snapshot(jev);
         }
-        if let Some(ref out) = outcome {
+        if enforce {
+            let Some(ref out) = outcome else {
+                return Err(BotsError::Agent(AgentError::ToolDenied(
+                    tool.to_string(),
+                    bot.slug.clone(),
+                    "JEV gate-tool Enforce mode produced no receipt outcome (fail-closed)"
+                        .to_string(),
+                )));
+            };
+            if let Err(e) = self.try_record_jev_receipt_audit(Some(slug), "gate-tool", "P0", out) {
+                return Err(BotsError::Agent(AgentError::ToolDenied(
+                    tool.to_string(),
+                    bot.slug.clone(),
+                    format!("failed to persist gate-tool Receipt v2 (fail-closed): {e}"),
+                )));
+            }
+        } else if let Some(ref out) = outcome {
             self.record_jev_receipt_audit(Some(slug), "gate-tool", "P0", out);
         }
         if verdict == jeo_bot_types::JevGateVerdict::Reject {
@@ -404,7 +420,7 @@ impl BotOrchestrator {
             &serde_json::to_string(arguments).unwrap_or_default(),
         );
         let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
-        if verdict == jeo_bot_types::JevGateVerdict::NeedsConfirm && !owner_confirmed {
+        if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
                 qualified,
                 bot.slug,
@@ -476,7 +492,7 @@ impl BotOrchestrator {
             &serde_json::to_string(arguments).unwrap_or_default(),
         );
         let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
-        if verdict == jeo_bot_types::JevGateVerdict::NeedsConfirm && !owner_confirmed {
+        if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
                 qualified,
                 slug.to_string(),

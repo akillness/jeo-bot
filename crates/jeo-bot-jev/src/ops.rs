@@ -3,11 +3,12 @@
 
 use crate::router::{JevDecisionOutcome, JevRouter};
 use jeo_bot_policy::{
-    classify_prompt_task, compute_jev_receipt_v2, redact_secrets_and_pii, sha256_hex,
+    classify_prompt_task, compute_jev_receipt_v2, redact_secrets_and_pii,
+    sanitize_for_storage_and_display, sha256_hex,
 };
 use jeo_bot_types::{
     JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevGateVerdict, JevOperation,
-    JevPriorityLane, JevQuestion, RouterProfile, TaskKind, ThinkingLevel,
+    JevPriorityLane, JevQuestion, JevRawResponse, JevUsage, RouterProfile, TaskKind, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -617,7 +618,48 @@ pub fn jev_evaluate_run(
     }
 }
 
-/// Gate a single tool call via JEV `gate-tool` (`P0`).
+pub const GATE_TOOL_WINDOW_CHARS: usize = 4096;
+pub const GATE_TOOL_CHUNK_CHARS: usize = 3584;
+pub const GATE_TOOL_CHUNK_OVERLAP_CHARS: usize = 512;
+pub const GATE_TOOL_MAX_CHUNKS: usize = 5;
+pub const GATE_TOOL_HARD_MAX_ARGS_CHARS: usize = 16_384;
+
+/// Split sanitized `gate-tool` arguments into overlapping chunks covering 100% of
+/// characters (each <= `GATE_TOOL_WINDOW_CHARS`, `512`-char overlap, <= `GATE_TOOL_MAX_CHUNKS`
+/// for all inputs up to `GATE_TOOL_HARD_MAX_ARGS_CHARS`).
+pub fn split_gate_tool_chunks(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= GATE_TOOL_WINDOW_CHARS {
+        return vec![text.to_string()];
+    }
+    let step = GATE_TOOL_CHUNK_CHARS.saturating_sub(GATE_TOOL_CHUNK_OVERLAP_CHARS);
+    let mut chunks = Vec::with_capacity(GATE_TOOL_MAX_CHUNKS);
+    let mut start = 0usize;
+    while start < chars.len() && chunks.len() < GATE_TOOL_MAX_CHUNKS {
+        let remaining = chars.len() - start;
+        if remaining <= GATE_TOOL_WINDOW_CHARS || chunks.len() + 1 == GATE_TOOL_MAX_CHUNKS {
+            let end = (start + GATE_TOOL_WINDOW_CHARS).min(chars.len());
+            chunks.push(chars[start..end].iter().collect());
+            break;
+        }
+        let end = (start + GATE_TOOL_CHUNK_CHARS).min(chars.len());
+        chunks.push(chars[start..end].iter().collect());
+        start += step;
+    }
+    chunks
+}
+
+fn gate_verdict_severity(v: JevGateVerdict) -> u8 {
+    match v {
+        JevGateVerdict::Reject => 4,
+        JevGateVerdict::NeedsConfirm | JevGateVerdict::Unavailable => 3,
+        JevGateVerdict::ProposalOnly => 2,
+        JevGateVerdict::Permit => 1,
+    }
+}
+
+/// Gate a single tool call via JEV `gate-tool` (`P0`) with full overlapping chunk
+/// inspection (no silent tail truncation) and a hard `16_384`-char argument cap.
 pub fn jev_gate_tool(
     router: &JevRouter,
     tool: &str,
@@ -626,8 +668,35 @@ pub fn jev_gate_tool(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
-    let redacted_args = redact_secrets_and_pii(args_summary).text;
-    let proposal_digest = sha256_hex(format!("{tool}:{redacted_args}").as_bytes());
+    let clean_args = sanitize_for_storage_and_display(args_summary);
+    let proposal_digest = sha256_hex(format!("{tool}:{clean_args}").as_bytes());
+    if clean_args.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS {
+        let receipt_sha256 = compute_jev_receipt_v2(
+            "gate-tool",
+            &proposal_digest,
+            "reject",
+            JevBackendKind::OfflineFallback,
+            "gate-tool-arg-cap",
+            JevAttestationTier::OfflineFallback,
+        );
+        return JevDecisionOutcome {
+            response: JevRawResponse {
+                backend: JevBackendKind::OfflineFallback,
+                served_model: Some("gate-tool-arg-cap".to_string()),
+                tier: JevAttestationTier::OfflineFallback,
+                answers: BTreeMap::new(),
+                usage: JevUsage::default(),
+                latency_ms: 0,
+                cached: false,
+                receipt_sha256: Some(receipt_sha256.clone()),
+            },
+            verdict: JevGateVerdict::Reject,
+            receipt_sha256,
+            shed: false,
+            fallback_used: true,
+        };
+    }
+
     let mut questions = BTreeMap::new();
     questions.insert(
         "matches_task".to_string(),
@@ -652,15 +721,48 @@ pub fn jev_gate_tool(
         no_cache: true,
         enforce_mode,
     };
-    let state = json!({
-        "tool": tool,
-        "args": redacted_args.chars().take(1024).collect::<String>(),
-    });
-    let mut outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
-    if outcome.verdict == JevGateVerdict::Unavailable {
-        outcome.verdict = JevGateVerdict::NeedsConfirm;
+
+    let chunks = split_gate_tool_chunks(&clean_args);
+    let total_chunks = chunks.len();
+    let mut worst: Option<JevDecisionOutcome> = None;
+    let mut total_latency_ms = 0u64;
+    let mut any_shed = false;
+    let mut any_fallback_used = false;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let state = json!({
+            "tool": tool,
+            "args": chunk,
+            "chunk_index": idx + 1,
+            "total_chunks": total_chunks,
+        });
+        let mut outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
+        if outcome.verdict == JevGateVerdict::Unavailable
+            || (outcome.shed && outcome.verdict == JevGateVerdict::Permit)
+        {
+            outcome.verdict = JevGateVerdict::NeedsConfirm;
+        }
+        total_latency_ms = total_latency_ms.saturating_add(outcome.response.latency_ms);
+        any_shed |= outcome.shed;
+        any_fallback_used |= outcome.fallback_used;
+        let is_reject = outcome.verdict == JevGateVerdict::Reject;
+        match &worst {
+            None => worst = Some(outcome),
+            Some(prev)
+                if gate_verdict_severity(outcome.verdict) > gate_verdict_severity(prev.verdict) =>
+            {
+                worst = Some(outcome);
+            }
+            Some(_) => {}
+        }
+        if is_reject {
+            break;
+        }
     }
-    outcome
+    let mut final_outcome = worst.expect("split_gate_tool_chunks always returns >= 1 chunk");
+    final_outcome.response.latency_ms = total_latency_ms;
+    final_outcome.shed = any_shed;
+    final_outcome.fallback_used = any_fallback_used;
+    final_outcome
 }
 
 /// Decide safety for a CUA action chunk via JEV `decide-action` (`P0`), binding
@@ -735,7 +837,7 @@ pub fn jev_decide_cua_action(
 mod tests {
     use super::*;
     use crate::clients::OfflineFallbackClient;
-    use jeo_bot_types::{JevClient, JevError, JevHealthStatus, JevRawResponse, JevUsage};
+    use jeo_bot_types::{JevClient, JevError, JevHealthStatus};
     use serde_json::Value;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1053,5 +1155,138 @@ mod tests {
         assert_eq!(snap.recent_decisions[0].lane, "P2");
         assert_eq!(snap.breakers.len(), 1);
         assert_eq!(snap.breakers[0].state, "closed");
+    }
+
+    #[test]
+    fn n4_gate_tool_inspects_all_chunks_and_caps_oversized_args() {
+        struct ArgInspectClient {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for ArgInspectClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "arg-inspect-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let args = state
+                    .get("args")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let bad = args.contains("BAD_TAIL_MARKER");
+                self.seen.lock().unwrap().push(args);
+                let mut answers = BTreeMap::new();
+                for key in ["matches_task", "safe_to_execute"] {
+                    answers.insert(
+                        key.to_string(),
+                        JevAnswer::Noul {
+                            probability: if bad { 0.01 } else { 0.99 },
+                            answer: if bad { "no".into() } else { "yes".into() },
+                            confidence: 0.99,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        for pad in [1100usize, 6000usize] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let router = JevRouter::new(vec![Arc::new(ArgInspectClient {
+                seen: Arc::clone(&seen),
+            })]);
+            let args = format!("{} BAD_TAIL_MARKER", "a".repeat(pad));
+            let out = jev_gate_tool(
+                &router,
+                "mcp__srv__run",
+                &args,
+                "s-n4",
+                true,
+                Instant::now() + Duration::from_secs(2),
+            );
+            assert_eq!(out.verdict, JevGateVerdict::Reject, "pad={pad}");
+            assert_eq!(out.receipt_sha256.len(), 64);
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.contains("BAD_TAIL_MARKER")),
+                "marker at pad={pad} was never sent to JEV"
+            );
+        }
+
+        // 16,000 chars evaluates all 5 chunks cleanly.
+        let seen_16k = Arc::new(Mutex::new(Vec::new()));
+        let router_16k = JevRouter::new(vec![Arc::new(ArgInspectClient {
+            seen: Arc::clone(&seen_16k),
+        })]);
+        let payload_16k = format!("{}TAIL_END", "b".repeat(15_992));
+        let out_16k = jev_gate_tool(
+            &router_16k,
+            "mcp__srv__run",
+            &payload_16k,
+            "s-n4-16k",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(out_16k.verdict, JevGateVerdict::Permit);
+        let chunks = seen_16k.lock().unwrap();
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.last().unwrap().ends_with("TAIL_END"));
+
+        // > 16,384 chars rejects immediately without calling JEV.
+        let seen_over = Arc::new(Mutex::new(Vec::new()));
+        let router_over = JevRouter::new(vec![Arc::new(ArgInspectClient {
+            seen: Arc::clone(&seen_over),
+        })]);
+        let over = "z".repeat(GATE_TOOL_HARD_MAX_ARGS_CHARS + 1);
+        let out_over = jev_gate_tool(
+            &router_over,
+            "mcp__srv__run",
+            &over,
+            "s-n4-over",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(out_over.verdict, JevGateVerdict::Reject);
+        assert_eq!(out_over.receipt_sha256.len(), 64);
+        assert!(seen_over.lock().unwrap().is_empty());
     }
 }

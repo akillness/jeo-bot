@@ -1061,6 +1061,39 @@ fn handle_connection(
         return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
     }
 
+    // Strict loopback Host & Sec-Fetch-Site checks on /rpc (non-browser CLI/curl without
+    // Sec-Fetch-Site remain allowed on matching loopback Host).
+    if path == "/rpc" {
+        let local_addr = stream.local_addr().ok();
+        let host_ok = headers
+            .get("host")
+            .zip(local_addr)
+            .is_some_and(|(h, addr)| ui::is_allowed_host(h, addr));
+        if !host_ok {
+            return write_http_json_and_close(
+                &stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "invalid_host" }),
+                None,
+                false,
+            );
+        }
+        if let Some(sfs) = headers.get("sec-fetch-site") {
+            let sfs_lower = sfs.trim().to_ascii_lowercase();
+            if !matches!(sfs_lower.as_str(), "same-origin" | "none") {
+                return write_http_json_and_close(
+                    &stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "cross_site_forbidden" }),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+
     // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
     // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
@@ -1634,13 +1667,16 @@ fn handle_connection(
                     &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": msg } }),
                     None,
                 ),
-                Err(RpcErr::MethodError(msg)) => write_http_json(
-                    &stream,
-                    200,
-                    "OK",
-                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": msg } }),
-                    None,
-                ),
+                Err(RpcErr::MethodError(msg)) => {
+                    let clean_msg = jeo_bot_policy::sanitize_for_storage_and_display(&msg);
+                    write_http_json(
+                        &stream,
+                        200,
+                        "OK",
+                        &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": clean_msg } }),
+                        None,
+                    )
+                }
             }
         }
         _ => write_http_json(
@@ -2900,7 +2936,8 @@ mod tests {
         body: &str,
     ) -> String {
         let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            "POST {path} HTTP/1.1\r\nHost: localhost:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            addr.port(),
             body.len()
         );
         for (k, v) in extra_headers {
@@ -4610,6 +4647,60 @@ mod tests {
                 .any(|e| e.get("action").and_then(Value::as_str) == Some("gate-tool")),
             "expected gate-tool receipt recorded via /rpc tool.gate"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass4_n10_rpc_rejects_foreign_host_and_cross_site_sec_fetch() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-n10-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "n10-test-token-0123456789abcdef0123456789";
+        let h_c = home.clone();
+        let t_c = token.to_string();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(
+                h_c,
+                listener,
+                t_c,
+                50,
+                Some(5),
+                RuntimeIngressConfig::default(),
+            );
+        });
+        let auth = format!("Bearer {token}");
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"health","params":{}}"#;
+        let send_host = |host: &str, sfs: Option<&str>| {
+            let mut req = format!(
+                "POST /rpc HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            if let Some(val) = sfs {
+                req.push_str(&format!("Sec-Fetch-Site: {val}\r\n"));
+            }
+            req.push_str("\r\n");
+            req.push_str(body);
+            send_raw(addr, &req)
+        };
+
+        let bad_host = send_host("evil.example", None);
+        assert!(bad_host.starts_with("HTTP/1.1 403 "), "{bad_host}");
+        let spoof_host = send_host(&format!("127.0.0.1.evil.test:{}", addr.port()), None);
+        assert!(spoof_host.starts_with("HTTP/1.1 403 "), "{spoof_host}");
+        let wrong_port = send_host(
+            &format!("127.0.0.1:{}", addr.port().saturating_add(1)),
+            None,
+        );
+        assert!(wrong_port.starts_with("HTTP/1.1 403 "), "{wrong_port}");
+        let cross_site = send_host(&format!("127.0.0.1:{}", addr.port()), Some("cross-site"));
+        assert!(cross_site.starts_with("HTTP/1.1 403 "), "{cross_site}");
+        let ok = send_host(&format!("127.0.0.1:{}", addr.port()), None);
+        assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
+
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 }

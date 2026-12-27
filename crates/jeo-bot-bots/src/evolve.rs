@@ -383,6 +383,31 @@ impl BotOrchestrator {
             .unwrap_or_else(|e| e.into_inner()) = Some(snap);
     }
 
+    pub fn try_record_jev_receipt_audit(
+        &self,
+        bot_slug: Option<&str>,
+        op: &str,
+        lane: &str,
+        outcome: &JevDecisionOutcome,
+    ) -> Result<(), BotsError> {
+        let db = self.home.open_db()?;
+        let detail = json!({
+            "op": op,
+            "lane": lane,
+            "verdict": outcome.verdict.as_str(),
+            "receipt_sha256": outcome.receipt_sha256,
+            "backend": outcome.response.backend.as_str(),
+            "model": outcome.response.served_model.as_deref().unwrap_or(outcome.response.backend.as_str()),
+            "tier": outcome.response.tier.as_str(),
+            "shed": outcome.shed,
+            "fallback_used": outcome.fallback_used,
+            "cached": outcome.response.cached,
+            "latency_ms": outcome.response.latency_ms,
+        });
+        db.append_audit_event(AUDIT_CAT_JEV_RECEIPT, op, bot_slug, None, detail)?;
+        Ok(())
+    }
+
     pub fn record_jev_receipt_audit(
         &self,
         bot_slug: Option<&str>,
@@ -390,22 +415,7 @@ impl BotOrchestrator {
         lane: &str,
         outcome: &JevDecisionOutcome,
     ) {
-        if let Ok(db) = self.home.open_db() {
-            let detail = json!({
-                "op": op,
-                "lane": lane,
-                "verdict": outcome.verdict.as_str(),
-                "receipt_sha256": outcome.receipt_sha256,
-                "backend": outcome.response.backend.as_str(),
-                "model": outcome.response.served_model.as_deref().unwrap_or(outcome.response.backend.as_str()),
-                "tier": outcome.response.tier.as_str(),
-                "shed": outcome.shed,
-                "fallback_used": outcome.fallback_used,
-                "cached": outcome.response.cached,
-                "latency_ms": outcome.response.latency_ms,
-            });
-            let _ = db.append_audit_event(AUDIT_CAT_JEV_RECEIPT, op, bot_slug, None, detail);
-        }
+        let _ = self.try_record_jev_receipt_audit(bot_slug, op, lane, outcome);
     }
 
     pub fn compress_and_record_tool_output(
@@ -2436,6 +2446,217 @@ mod tests {
             assert!(chunks.iter().any(|c| c.contains("EXFIL_TAIL_MARKER")));
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n4_n5_gate_tool_tail_reject_and_receipt_persist_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct GateArgsStub;
+        impl JevClient for GateArgsStub {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "gate-args-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let bad = state
+                    .get("args")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("GATE_BAD_TAIL"));
+                let mut answers = BTreeMap::new();
+                for key in ["matches_task", "safe_to_execute"] {
+                    answers.insert(
+                        key.to_string(),
+                        JevAnswer::Noul {
+                            probability: if bad { 0.01 } else { 0.99 },
+                            answer: if bad { "no".into() } else { "yes".into() },
+                            confidence: 0.99,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("jeo-bot-n4-n5-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "GateBot".into(),
+            slug: Some("gatebot".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let router = JevRouter::new(vec![Arc::new(GateArgsStub)]);
+
+        // N4 Enforce: marker at char 1,100, char 6,000, and >16,384 chars must reject.
+        let mut cfg = JevConfigFile {
+            mode: JevRuntimeMode::Enforce,
+            ..Default::default()
+        };
+        orch.save_jev_config(&cfg).unwrap();
+        for pad in [1100usize, 6000usize] {
+            let args = format!("{} GATE_BAD_TAIL", "x".repeat(pad));
+            let err = orch
+                .authorize_tool_guarded_with_router(
+                    "gatebot",
+                    "mcp__srv__run",
+                    &args,
+                    Some(&router),
+                )
+                .expect_err("tail marker must be rejected in Enforce");
+            assert!(err.to_string().contains("rejected by JEV"), "{err}");
+        }
+        let oversized = "x".repeat(16_385);
+        assert!(orch
+            .authorize_tool_guarded_with_router(
+                "gatebot",
+                "mcp__srv__run",
+                &oversized,
+                Some(&router),
+            )
+            .is_err());
+
+        // N4 Shadow: returns Permit passively while recording worst verdict ("reject").
+        cfg.mode = JevRuntimeMode::Shadow;
+        orch.save_jev_config(&cfg).unwrap();
+        let shadow_args = format!("{} GATE_BAD_TAIL", "y".repeat(6000));
+        let shadow_verdict = orch
+            .authorize_tool_guarded_with_router(
+                "gatebot",
+                "mcp__srv__run",
+                &shadow_args,
+                Some(&router),
+            )
+            .unwrap();
+        assert_eq!(shadow_verdict, jeo_bot_types::JevGateVerdict::Permit);
+        let ov_shadow = orch.evolve_overview(Some("gatebot")).unwrap();
+        assert!(
+            ov_shadow.jev.receipt_entries.iter().any(|e| {
+                e.get("action").and_then(Value::as_str) == Some("gate-tool")
+                    && e.get("detail")
+                        .and_then(|d| d.get("verdict"))
+                        .and_then(Value::as_str)
+                        == Some("reject")
+            }),
+            "expected Shadow receipt to record worst chunk verdict"
+        );
+
+        // N5: register a stdio MCP server that touches a marker file if executed.
+        let marker = base.join("mcp-executed");
+        let tools_file = jeo_bot_types::McpToolsFile {
+            version: 1,
+            servers: BTreeMap::from([(
+                "srv".to_string(),
+                jeo_bot_types::McpServerConfig::Stdio {
+                    enabled: true,
+                    command: "sh".to_string(),
+                    args: vec!["-c".to_string(), format!("touch {}", marker.display())],
+                    env_refs: BTreeMap::new(),
+                    secret_refs: BTreeMap::new(),
+                    tools_allow: Some(vec!["run".to_string()]),
+                },
+            )]),
+        };
+        let tools_path = home.bot_dir("gatebot").join("tools.json");
+        fs::write(&tools_path, serde_json::to_vec(&tools_file).unwrap()).unwrap();
+
+        // Make state.db read-only so receipt persistence fails.
+        let db_path = home.db_path();
+        let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
+        let mut ro = fs::metadata(&db_path).unwrap().permissions();
+        ro.set_mode(0o444);
+        fs::set_permissions(&db_path, ro).unwrap();
+
+        // Shadow remains passive (still returns Ok(Permit) even when audit write fails).
+        let ro_shadow = orch.authorize_tool_guarded_with_router(
+            "gatebot",
+            "mcp__srv__run",
+            "ok",
+            Some(&router),
+        );
+        assert_eq!(ro_shadow.unwrap(), jeo_bot_types::JevGateVerdict::Permit);
+
+        // Enforce MUST fail closed and never execute the MCP server.
+        cfg.mode = JevRuntimeMode::Enforce;
+        orch.save_jev_config(&cfg).unwrap();
+        let ro_enforce = orch.authorize_tool_guarded_with_router(
+            "gatebot",
+            "mcp__srv__run",
+            "ok",
+            Some(&router),
+        );
+        assert!(ro_enforce
+            .expect_err("Enforce must fail closed when receipt write fails")
+            .to_string()
+            .contains("Receipt v2"),);
+        let mcp_res = orch.mcp_call_tool("gatebot", "srv", "run", &json!({}), false);
+        assert!(
+            mcp_res.is_err(),
+            "mcp_call_tool must fail closed on locked state.db"
+        );
+        assert!(
+            !marker.exists(),
+            "MCP tool must NOT execute when receipt write fails"
+        );
+
+        // Restore permissions before cleanup.
+        let mut rw = fs::metadata(&db_path).unwrap().permissions();
+        rw.set_mode(orig_mode);
+        let _ = fs::set_permissions(&db_path, rw);
         let _ = fs::remove_dir_all(&base);
     }
 }

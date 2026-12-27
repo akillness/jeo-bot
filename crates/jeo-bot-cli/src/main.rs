@@ -2818,6 +2818,7 @@ fn is_value_flag(arg: &str) -> bool {
             | "--token-env"
             | "--signing-secret-env"
             | "--public-key-env"
+            | "--args-json"
             | "--channel-id"
             | "--allowed-channels"
             | "--allowed-users"
@@ -4086,5 +4087,19 @@ mod tests {
         let (after, _) = orch.show_task(queued.id, 10).unwrap();
         assert_eq!(after.state, TaskState::Queued);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n6_args_json_is_recognized_as_value_flag() {
+        assert!(is_value_flag("--args-json"));
+        let args: Vec<String> = ["bot", "srv", "tool", "--args-json", r#"{"a":1}"#]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(positionals(&args), vec!["bot", "srv", "tool"]);
+        assert_eq!(
+            flag_value(&args, "--args-json").as_deref(),
+            Some(r#"{"a":1}"#)
+        );
     }
 }

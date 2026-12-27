@@ -432,7 +432,7 @@ fn format_bound_host(addr: SocketAddr) -> String {
     }
 }
 
-fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
+pub(crate) fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     let h = host.trim();
     if h.is_empty() {
         return false;
