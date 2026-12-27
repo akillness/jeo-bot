@@ -9,12 +9,13 @@
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
+  <div class="ambient-glow" aria-hidden="true"></div>
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <div id="auth-overlay" class="auth-overlay" hidden>
     <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
       <div class="auth-brand">
-        <span class="brand-mark" aria-hidden="true"></span>
+        <span id="auth-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
         <span class="brand-name">jeo-bot</span>
       </div>
       <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
@@ -40,221 +41,327 @@
   </div>
 
   <div id="app-shell" class="app-shell">
-    <header class="topbar">
-      <div class="topbar-group topbar-brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-name">jeo-bot</span>
-        <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="nav-sidebar" class="nav-sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <div class="brand-identity">
+          <span id="brand-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
+          <div class="brand-text-wrap">
+            <span class="brand-name">jeo-bot</span>
+            <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
+          </div>
+        </div>
+        <button
+          id="sidebar-close-btn"
+          class="icon-btn mobile-only"
+          type="button"
+          aria-label="Close navigation"
+        ></button>
       </div>
 
-      <div class="topbar-group topbar-controls">
-        <label class="control-field">
-          <span id="label-bot-select" class="control-label">Bot</span>
-          <select id="bot-select" class="select-input" aria-label="Active bot"></select>
-        </label>
-
-        <div class="mode-control-wrap">
-          <label class="control-field">
-            <span id="label-mode-select" class="control-label">Mode</span>
-            <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
-          </label>
-          <div id="custom-pinned-wrap" class="custom-pinned-wrap" hidden>
-            <input
-              id="custom-pinned-input"
-              class="text-input custom-pinned-input"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="provider/model"
-              aria-label="Custom pinned provider and model"
-            >
-            <button id="custom-pinned-apply" class="btn btn-primary btn-sm" type="button">Apply</button>
-            <button id="custom-pinned-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+      <div class="sidebar-scroll">
+        <section class="sidebar-section" aria-labelledby="label-bots-group">
+          <div class="sidebar-group-head">
+            <h2 id="label-bots-group" class="nav-group-label">Bots</h2>
+            <span id="bots-count-pill" class="group-count-pill">0</span>
           </div>
-        </div>
-
-        <label class="control-field">
-          <span id="label-thinking-select" class="control-label">Thinking</span>
-          <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
-        </label>
-      </div>
-
-      <div class="topbar-group topbar-actions">
-        <span id="sse-badge" class="sse-badge is-connecting" role="status" aria-live="polite">
-          <span class="sse-dot" aria-hidden="true"></span>
-          <span id="sse-badge-text">Connecting</span>
-        </span>
-        <button id="lang-toggle" class="btn btn-ghost btn-sm" type="button" aria-label="Switch language">KO</button>
-        <button id="theme-toggle" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle color theme">Light</button>
-        <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Sign out</button>
-      </div>
-    </header>
-
-    <div class="workspace">
-      <aside id="sidebar" class="sidebar" aria-label="Tasks and Queue">
-        <div class="sidebar-header">
-          <h2 id="sidebar-title" class="section-title">Tasks &amp; Queue</h2>
-          <span id="task-total-pill" class="count-total">0</span>
-        </div>
-
-        <div id="counts-bar" class="counts-bar" aria-label="Task counts">
-          <div class="stat-chip is-queued" data-stat="queued">
-            <span id="stat-label-queued" class="stat-label">Q</span>
-            <span id="stat-val-queued" class="stat-val">0</span>
-          </div>
-          <div class="stat-chip is-running" data-stat="running">
-            <span id="stat-label-running" class="stat-label">RUN</span>
-            <span id="stat-val-running" class="stat-val">0</span>
-          </div>
-          <button type="button" class="stat-chip is-confirm" id="stat-chip-confirm" data-stat="needs_confirm">
-            <span id="stat-label-confirm" class="stat-label">CONFIRM</span>
-            <span id="stat-val-confirm" class="stat-val">0</span>
-          </button>
-          <div class="stat-chip is-done" data-stat="done">
-            <span id="stat-label-done" class="stat-label">DONE</span>
-            <span id="stat-val-done" class="stat-val">0</span>
-          </div>
-          <div class="stat-chip is-failed" data-stat="failed">
-            <span id="stat-label-failed" class="stat-label">FAIL</span>
-            <span id="stat-val-failed" class="stat-val">0</span>
-          </div>
-          <div class="stat-chip is-cancelled" data-stat="cancelled">
-            <span id="stat-label-cancelled" class="stat-label">CANC</span>
-            <span id="stat-val-cancelled" class="stat-val">0</span>
-          </div>
-        </div>
-
-        <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Filter tasks">
-          <button type="button" class="filter-pill is-active" data-filter="all" id="filter-all" role="tab" aria-selected="true">All</button>
-          <button type="button" class="filter-pill" data-filter="active" id="filter-active" role="tab" aria-selected="false">Active</button>
-          <button type="button" class="filter-pill" data-filter="confirm" id="filter-confirm" role="tab" aria-selected="false">Confirm</button>
-          <button type="button" class="filter-pill" data-filter="bot" id="filter-bot" role="tab" aria-selected="false">Current Bot</button>
-        </div>
-
-        <div id="task-list" class="task-list" role="list"></div>
-      </aside>
-
-      <main class="main-panel">
-        <section id="confirm-section" class="confirm-section" aria-label="Pending approvals" hidden>
-          <div class="confirm-section-header">
-            <h2 id="confirm-section-title" class="section-title">NeedsConfirm Approvals</h2>
-            <span id="confirm-section-count" class="badge badge-confirm">0</span>
-          </div>
-          <div id="confirm-list" class="confirm-list"></div>
+          <div id="bot-switcher" class="bot-switcher" role="listbox" aria-label="Active bot"></div>
         </section>
 
-        <section id="bot-strip" class="bot-strip" aria-label="Active bot summary"></section>
+        <nav id="feature-nav" class="feature-nav" aria-label="Features">
+          <div class="nav-group">
+            <div id="nav-group-workspace-label" class="nav-group-label">Workspace</div>
+            <button type="button" id="nav-chat" class="nav-item is-active" data-view="chat" aria-current="page" aria-keyshortcuts="1" title="Chat (1)">
+              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
+              <span id="nav-chat-label" class="nav-item-label">Chat</span>
+              <span class="nav-item-right">
+                <span class="nav-shortcut" aria-hidden="true">1</span>
+              </span>
+            </button>
+            <button type="button" id="nav-tasks" class="nav-item" data-view="tasks" aria-keyshortcuts="2" title="Tasks &amp; Queue (2)">
+              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
+              <span id="nav-tasks-label" class="nav-item-label">Tasks &amp; Queue</span>
+              <span class="nav-item-right">
+                <span id="nav-tasks-badge" class="nav-badge" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">2</span>
+              </span>
+            </button>
+          </div>
 
-        <div class="workspace-tabs" role="tablist" aria-label="Workspace views">
-          <button type="button" id="tab-thread" class="workspace-tab is-active" role="tab" aria-selected="true">
-            <span id="tab-thread-label">Conversation Thread</span>
+          <div id="tab-evolve" class="nav-group">
+            <div id="nav-group-evolve-label" class="nav-group-label">Self-Evolving &amp; JEV</div>
+            <button type="button" id="nav-skills" class="nav-item" data-view="skills" aria-keyshortcuts="3" title="Skills HITL (3)">
+              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
+              <span id="nav-skills-label" class="nav-item-label">Skills HITL</span>
+              <span class="nav-item-right">
+                <span id="nav-skills-badge" class="nav-badge is-confirm" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">3</span>
+              </span>
+            </button>
+            <button type="button" id="nav-ontology" class="nav-item" data-view="ontology" aria-keyshortcuts="4" title="Knowledge &amp; Ontology (4)">
+              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
+              <span id="nav-ontology-label" class="nav-item-label">Knowledge &amp; Ontology</span>
+              <span class="nav-item-right">
+                <span id="nav-ontology-badge" class="nav-badge" hidden>v1</span>
+                <span class="nav-shortcut" aria-hidden="true">4</span>
+              </span>
+            </button>
+            <button type="button" id="nav-jev" class="nav-item" data-view="jev" aria-keyshortcuts="5" title="JEV Routing &amp; RTK (5)">
+              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
+              <span id="nav-jev-label" class="nav-item-label">JEV Routing &amp; RTK</span>
+              <span class="nav-item-right">
+                <span id="nav-jev-badge" class="nav-badge" hidden>off</span>
+                <span class="nav-shortcut" aria-hidden="true">5</span>
+              </span>
+            </button>
+            <button type="button" id="nav-cua" class="nav-item" data-view="cua" aria-keyshortcuts="6" title="Browser &amp; CUA Gate (6)">
+              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
+              <span id="nav-cua-label" class="nav-item-label">Browser &amp; CUA Gate</span>
+              <span class="nav-item-right">
+                <span id="nav-cua-badge" class="nav-badge" hidden>off</span>
+                <span class="nav-shortcut" aria-hidden="true">6</span>
+              </span>
+            </button>
+          </div>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-bot-summary" class="sidebar-bot-summary" aria-label="Active bot runtime summary"></div>
+        <div class="sidebar-footer-actions">
+          <button id="theme-toggle" class="footer-action-btn" type="button" aria-label="Toggle color theme">
+            <span id="theme-toggle-icon" class="btn-icon-slot" aria-hidden="true"></span>
+            <span id="theme-toggle-label">Light</span>
           </button>
-          <button type="button" id="tab-detail" class="workspace-tab" role="tab" aria-selected="false">
-            <span id="tab-detail-label">Task Detail &amp; Events</span>
-            <span id="tab-detail-id" class="tab-id-pill" hidden></span>
-          </button>
-          <button type="button" id="tab-evolve" class="workspace-tab" role="tab" aria-selected="false">
-            <span id="tab-evolve-label">Self-Evolving</span>
-            <span id="tab-evolve-badge" class="tab-alert-pill" hidden>0</span>
+          <button id="lang-toggle" class="footer-action-btn" type="button" aria-label="Switch language">KO</button>
+          <button id="logout-btn" class="footer-action-btn is-logout" type="button" aria-label="Sign out">
+            <span id="logout-icon" class="btn-icon-slot" aria-hidden="true"></span>
+            <span id="logout-label">Sign out</span>
           </button>
         </div>
+      </div>
+    </aside>
 
-        <div id="panels-grid" class="panels-grid">
-          <section id="panel-thread" class="panel panel-thread is-active-panel" aria-labelledby="tab-thread-label">
-            <div class="panel-header">
-              <div class="panel-header-title">
-                <h2 id="thread-title" class="panel-title">Conversation</h2>
-                <span id="thread-bot-pill" class="meta-pill" hidden></span>
-              </div>
-              <span id="thread-meta" class="panel-subtitle"></span>
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button
+            id="mobile-menu-btn"
+            class="icon-btn mobile-only"
+            type="button"
+            aria-label="Open navigation"
+            aria-expanded="false"
+            aria-controls="nav-sidebar"
+          ></button>
+          <div class="topbar-heading">
+            <h1 id="topbar-title" class="topbar-title">Chat</h1>
+            <span id="topbar-bot-pill" class="topbar-bot-pill" hidden></span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="needs-you-btn" class="needs-you-pill" type="button" hidden>
+            <span class="needs-you-dot" aria-hidden="true"></span>
+            <span id="needs-you-label">Needs you</span>
+            <span id="needs-you-count" class="needs-you-count">0</span>
+          </button>
+          <span id="sse-badge" class="sse-badge is-connecting" role="status" aria-live="polite">
+            <span class="sse-dot" aria-hidden="true"></span>
+            <span id="sse-badge-text">Connecting</span>
+          </span>
+          <button id="global-refresh-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Refresh">
+            <span id="global-refresh-icon" class="btn-icon-slot" aria-hidden="true"></span>
+            <span id="global-refresh-label" class="desktop-label">Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="main-workspace" class="main-workspace">
+        <!-- 1. Chat View -->
+        <section id="view-chat" class="view-pane view-chat" aria-labelledby="topbar-title">
+          <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
+
+          <div id="thread-scroll" class="thread-scroll">
+            <div class="thread-container">
+              <div id="thread-header-meta" class="thread-header-meta"></div>
+              <div id="thread-list" class="thread-list" role="log" aria-live="polite"></div>
             </div>
+          </div>
 
-            <div id="thread-list" class="thread-list" role="log" aria-live="polite"></div>
+          <div class="composer-dock">
+            <form id="composer-form" class="composer-card" autocomplete="off">
+              <div id="composer-parent-bar" class="composer-parent-bar" hidden>
+                <span id="composer-parent-label" class="composer-parent-label"></span>
+                <button id="composer-parent-clear" class="parent-clear-btn" type="button" aria-label="Start fresh turn">×</button>
+              </div>
 
-            <form id="composer-form" class="composer" autocomplete="off">
-              <label for="prompt-input" class="sr-only" id="prompt-input-label">Prompt</label>
+              <label for="prompt-input" id="prompt-input-label" class="sr-only">Prompt</label>
               <textarea
                 id="prompt-input"
                 class="composer-input"
                 rows="3"
                 placeholder="Send a prompt to the active bot…"
               ></textarea>
-              <div class="composer-bar">
-                <div class="composer-options">
+
+              <div class="composer-toolbar">
+                <div class="composer-selectors">
+                  <div class="mode-control-wrap">
+                    <label class="compact-control" for="mode-select">
+                      <span id="label-mode-select" class="compact-label">Mode</span>
+                      <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
+                    </label>
+                    <div id="custom-pinned-wrap" class="custom-pinned-wrap" hidden>
+                      <input
+                        id="custom-pinned-input"
+                        class="text-input custom-pinned-input"
+                        type="text"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="provider/model"
+                        aria-label="Custom pinned provider and model"
+                      >
+                      <button id="custom-pinned-apply" class="btn btn-primary btn-xs" type="button">Apply</button>
+                      <button id="custom-pinned-cancel" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+                    </div>
+                  </div>
+
+                  <label class="compact-control" for="thinking-select">
+                    <span id="label-thinking-select" class="compact-label">Thinking</span>
+                    <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
+                  </label>
+
                   <label class="checkbox-label" id="dry-run-wrap">
                     <input type="checkbox" id="dry-run-checkbox">
                     <span id="dry-run-label">Dry-run</span>
                   </label>
+
                   <label class="checkbox-label" id="require-confirm-wrap">
                     <input type="checkbox" id="require-confirm-checkbox">
                     <span id="require-confirm-label">Require confirm</span>
                   </label>
-                  <span id="composer-hint" class="composer-hint">Enter to send · Shift+Enter newline</span>
                 </div>
+
                 <div class="composer-actions">
-                  <button type="button" id="reset-chat-btn" class="btn btn-ghost btn-sm">/new Reset Chat</button>
+                  <span id="composer-hint" class="composer-hint">Enter to send · Shift+Enter newline</span>
+                  <button type="button" id="reset-chat-btn" class="btn btn-ghost btn-sm">/new Reset</button>
                   <button type="submit" id="send-btn" class="btn btn-primary btn-sm">Send</button>
                 </div>
               </div>
             </form>
-          </section>
+          </div>
+        </section>
 
-          <section id="panel-detail" class="panel panel-detail" aria-labelledby="tab-detail-label">
-            <div class="panel-header">
-              <h2 id="detail-title" class="panel-title">Task Detail &amp; Events</h2>
-              <span id="detail-header-id" class="panel-subtitle"></span>
-            </div>
-            <div id="detail-scroll" class="detail-scroll">
-              <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
-              <div id="detail-content" class="detail-content" hidden></div>
-            </div>
-          </section>
-
-          <section id="panel-evolve" class="panel panel-evolve" aria-labelledby="tab-evolve-label" hidden>
-            <div class="panel-header">
-              <div class="panel-header-title">
-                <h2 id="evolve-title" class="panel-title">Self-Evolving Control Plane</h2>
-                <span id="evolve-bot-pill" class="meta-pill" hidden></span>
+        <!-- 2. Tasks & Queue View -->
+        <section id="view-tasks" class="view-pane view-scroll" hidden aria-labelledby="tasks-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="tasks-view-title" class="view-title">Tasks &amp; Queue</h2>
+                <p id="tasks-view-subtitle" class="view-subtitle">Monitor queued, running, completed, and pending confirmation tasks across bots.</p>
               </div>
-              <button type="button" id="evolve-refresh-btn" class="btn btn-ghost btn-xs">Refresh</button>
-            </div>
-            <div id="evolve-scroll" class="evolve-scroll">
-              <div id="evolve-alert-banner" class="evolve-banner" role="alert" hidden></div>
-              <div class="evolve-grid">
-                <div id="evolve-skills-card" class="evolve-card">
-                  <div class="evolve-card-head">
-                    <h3 id="evolve-skills-title" class="evolve-card-title">Skill HITL Approvals</h3>
-                    <span id="evolve-skills-badge" class="badge badge-neutral">0</span>
-                  </div>
-                  <div id="evolve-skills-body" class="evolve-card-body"></div>
-                </div>
-                <div id="evolve-ontology-card" class="evolve-card">
-                  <div class="evolve-card-head">
-                    <h3 id="evolve-ontology-title" class="evolve-card-title">Ontology Drift &amp; Snapshots</h3>
-                    <span id="evolve-ontology-badge" class="badge badge-neutral">v1</span>
-                  </div>
-                  <div id="evolve-ontology-body" class="evolve-card-body"></div>
-                </div>
-                <div id="evolve-jev-card" class="evolve-card">
-                  <div class="evolve-card-head">
-                    <h3 id="evolve-jev-title" class="evolve-card-title">JEV Routing Trace &amp; RTK</h3>
-                    <span id="evolve-jev-badge" class="badge badge-neutral">off</span>
-                  </div>
-                  <div id="evolve-jev-body" class="evolve-card-body"></div>
-                </div>
-                <div id="evolve-cua-card" class="evolve-card">
-                  <div class="evolve-card-head">
-                    <h3 id="evolve-cua-title" class="evolve-card-title">Browser / CUA Gate</h3>
-                    <span id="evolve-cua-badge" class="badge badge-neutral">disabled</span>
-                  </div>
-                  <div id="evolve-cua-body" class="evolve-card-body"></div>
-                </div>
+              <div class="view-head-actions">
+                <label for="task-search-input" class="sr-only" id="task-search-label">Search tasks</label>
+                <input
+                  id="task-search-input"
+                  class="text-input search-input"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Search tasks, #id, @bot…"
+                >
+                <span id="task-total-pill" class="count-total-pill">0</span>
               </div>
             </div>
-          </section>
-        </div>
+
+            <div id="tasks-kpi-bar" class="kpi-filter-bar" role="tablist" aria-label="Filter tasks"></div>
+
+            <section id="tasks-confirm-section" class="confirm-section" aria-label="Pending approvals" hidden>
+              <div class="confirm-section-header">
+                <h3 id="confirm-section-title" class="section-label">Needs you — Pending Decisions</h3>
+                <span id="confirm-section-count" class="badge badge-confirm">0</span>
+              </div>
+              <div id="tasks-confirm-list" class="confirm-list"></div>
+            </section>
+
+            <div id="task-list" class="task-rows-list" role="list"></div>
+          </div>
+        </section>
+
+        <!-- 3. Skills HITL View -->
+        <section id="view-skills" class="view-pane view-scroll" hidden aria-labelledby="skills-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="skills-view-title" class="view-title">Skills HITL Approvals</h2>
+                <p id="skills-view-subtitle" class="view-subtitle">Owner-gated promotion, retirement, and quarantine recovery with SHA-256 verification.</p>
+              </div>
+              <span id="skills-bot-pill" class="meta-pill is-bot" hidden></span>
+            </div>
+            <div id="skills-kpi-bar" class="kpi-grid"></div>
+            <div id="skills-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 4. Knowledge & Ontology View -->
+        <section id="view-ontology" class="view-pane view-scroll" hidden aria-labelledby="ontology-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="ontology-view-title" class="view-title">Knowledge &amp; Ontology</h2>
+                <p id="ontology-view-subtitle" class="view-subtitle">kg.db schema drift monitoring, storage capacity, invariant checks, and Ring-16 snapshots.</p>
+              </div>
+              <span id="ontology-bot-pill" class="meta-pill is-bot" hidden></span>
+            </div>
+            <div id="ontology-drift-banner" class="alert-banner is-danger" role="alert" hidden></div>
+            <div id="ontology-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 5. JEV Routing & RTK View -->
+        <section id="view-jev" class="view-pane view-scroll" hidden aria-labelledby="jev-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="jev-view-title" class="view-title">JEV Routing &amp; RTK</h2>
+                <p id="jev-view-subtitle" class="view-subtitle">Live System-1 routing telemetry, circuit breakers, bulkhead queue, Receipt v2, and RTK compression savings.</p>
+              </div>
+              <span id="jev-mode-badge" class="badge badge-neutral">off</span>
+            </div>
+            <div id="jev-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 6. Browser & CUA Gate View -->
+        <section id="view-cua" class="view-pane view-scroll" hidden aria-labelledby="cua-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="cua-view-title" class="view-title">Browser &amp; CUA Gate</h2>
+                <p id="cua-view-subtitle" class="view-subtitle">Fail-closed opt-in execution guardrails, Receipt v2 coverage, and denial audit trail.</p>
+              </div>
+              <span id="cua-status-badge" class="badge badge-neutral">disabled</span>
+            </div>
+            <div id="cua-content" class="stack-lg"></div>
+          </div>
+        </section>
       </main>
     </div>
+
+    <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
+    <aside id="inspector-drawer" class="inspector-drawer" role="dialog" aria-modal="true" hidden aria-label="Task Inspector">
+      <div class="inspector-head">
+        <div class="inspector-head-titles">
+          <h2 id="inspector-title" class="inspector-title">Task Inspector</h2>
+          <span id="inspector-header-id" class="inspector-id"></span>
+        </div>
+        <button id="inspector-close-btn" class="icon-btn" type="button" aria-label="Close inspector"></button>
+      </div>
+      <div id="inspector-scroll" class="inspector-scroll">
+        <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
+        <div id="detail-content" class="detail-content" hidden></div>
+      </div>
+    </aside>
   </div>
 </body>
 </html>

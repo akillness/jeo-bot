@@ -278,17 +278,17 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot serve --ui
 ```
 
-브라우저에서 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`(`jeo-bot serve --ui`는 `http://127.0.0.1:7878/`)에 접속해 토큰으로 로그인하면(`HttpOnly; SameSite=Strict` `jeo_ui_session` 쿠키 교환, `localStorage` 미저장, 모든 변경 `POST /api/ui/*`에 세션별 `X-Jeo-Csrf-Token` 검증), 상단 버튼으로 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다. 작업 상태, `NeedsConfirm` 승인 요청(참고: Web UI 버튼 라벨은 `[0]`부터 시작하며, CLI `tasks confirm`은 1부터 시작합니다), 봇 전환은 SSE(`/api/ui/events?bot=<slug>`)로 실시간 반영되며 실행 중인 `jeo-bot tui`와 동기화됩니다.
+브라우저에서 단독 `jeo-bot ui`는 `http://127.0.0.1:4789/`(`jeo-bot serve --ui`는 `http://127.0.0.1:7878/`)에 접속해 토큰으로 로그인하면(`HttpOnly; SameSite=Strict` `jeo_ui_session` 쿠키 교환, `localStorage` 미저장, 모든 변경 `POST /api/ui/*`에 세션별 `X-Jeo-Csrf-Token` 검증), 좌측 사이드바 하단에서 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다. 작업 상태, `NeedsConfirm` 승인 요청(UI 버튼은 CLI `tasks confirm`과 동일한 1부터 시작하는 `[1]`/`[2]`/`[3]` 라벨을 표시하며 REST `choice_index`는 0-based), 봇 전환은 SSE(`/api/ui/events?bot=<slug>`)로 실시간 반영되며 실행 중인 `jeo-bot tui`와 동기화됩니다.
 
-![jeo-bot Web UI 데스크톱 다크 모드 전체 화면: 태스크 & 큐, NeedsConfirm 승인 배너, 대화 스레드, 태스크 상세](./docs/assets/ui-overview-dark.png)
+![jeo-bot Web UI 데스크톱 다크 모드 전체 화면: Orca 3-영역 셸, 봇 스위처, 그룹별 기능 메뉴, 인라인 승인 배너 및 대화 스레드](./docs/assets/ui-overview-dark.png)
 
-*데스크톱 웹 대시보드 (`1440×900`, 다크, EN): `@secretary` / `@release-helper` 다중 봇 큐(`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), `NeedsConfirm` 승인 카드(`[0]` 기반 라벨; `[1]`은 "Preview dry-run first"), `ThinkingLevel` 및 모드 선택, 실시간 SSE 배지, 태스크 상세 메타데이터.*
+*데스크톱 웹 대시보드 (`1440×900`, 다크, EN): Orca 스타일 3-영역 레이아웃, 봇 스위처, 그룹별 기능 메뉴(`1`–`6`), 인라인 `Needs you` 승인 배너(`[1]`/`[2]`/`[3]`), `parent_task_id` 이어가기 배지, 플로팅 입력창 및 실시간 SSE 배지.*
 
 <p align="center">
   <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI 모바일 반응형 한국어 다크 모드 화면" width="320" />
 </p>
 
-*모바일 반응형 웹 대시보드 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 한국어 큐 통계/필터, 터치 친화적 `승인 요청 (NeedsConfirm)` 카드.*
+*모바일 반응형 웹 대시보드 (`390×844` @2x, 다크, KO): 가로 스크롤 없음, 슬라이드 드로어 내비게이션, 잘림 없는 `[1]`/`[2]`/`[3]` 승인 버튼.*
 
 ### 자가 진화 워크플로우 (`jeo-bot evolve`)
 
@@ -316,13 +316,13 @@ jeo-bot evolve jev shadow-report
 
 > **보안 및 정직성 고지**: 브라우저 / CUA 실행은 **기본 비활성**(`~/.jeo-bot/jev.json`의 `cua.enabled = false`)이며 **외부 OS GUI 드라이버나 OS GUI 주입 기능은 아직 포함되어 있지 않습니다** — fail-closed 정책/위험/`Receipt v2` 게이트 파이프라인(`jeo-bot evolve cua-eval` 및 `/rpc` `cua.evaluate`)만 연결되어 있습니다. 실제 Rattle/AnTT 형식 증명 컴파일은 x86-64 Linux + Bazel 환경에서만 가능합니다(`macOS arm64`에서는 `rattleCompilerExecuted: false`).
 
-![jeo-bot Web UI 자가 진화 탭 다크 모드: 스킬 HITL 승인 카드, 온톨로지 드리프트 및 스냅샷, JEV 라우팅 추적 & RTK, CUA 비활성 게이트](./docs/assets/ui-self-evolving-dark.png)
+![jeo-bot Web UI 스킬 승인 화면 다크 모드: 소유자 HITL 승인 카드, 평가 진행률 바, SHA-256 배지 및 격리 스킬 복원](./docs/assets/ui-self-evolving-dark.png)
 
-*자가 진화 탭 (`1440×900`, 다크, EN): `release-brief` `NeedsConfirm` 카드(`D3=9850bps`, `rubric=9400bps`, `PASS`, 소유자 확인 체크), 온톨로지 드리프트(`0.082`, `kg.db` `256 MiB` 상한, `Rollback` 버튼이 있는 Ring-16 스냅샷), JEV advisory 모드(`local_qev_gateway:closed(0)`, RTK `48.8 KiB` 절감), 기본 비활성 CUA 게이트(`1/1` 평가, 영수증 커버리지 `100%`).*
+*스킬 승인 화면 (`1440×900`, 다크, EN): `release-brief` `NeedsConfirm` 카드(`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, 축약 `SHA-256`/영수증 배지, 소유자 확인 체크) 및 격리 스킬 `legacy-notes` 복원 카드.*
 
-![jeo-bot Web UI 자가 진화 탭 한국어 라이트 모드 화면](./docs/assets/ui-self-evolving-ko-light.png)
+![jeo-bot Web UI JEV 라우팅·압축 화면 한국어 라이트 모드](./docs/assets/ui-self-evolving-ko-light.png)
 
-*자가 진화 탭 (`1440×900`, 라이트, KO): 스킬 HITL(`승인`/`거절`/`보류`), 온톨로지 스냅샷(`롤백`), JEV/RTK 지표, CUA 거부 기록(`비활성`) 전체 한/영 현지화 지원.*
+*JEV 라우팅·압축 화면 (`1440×900`, 라이트, KO): 실시간 `advisory` 모드, RTK 절감 히어로(`48.8 KiB` / `~12,500` 토큰), 유휴 P2 평가(`4 완료`), 줄바꿈 없는 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed`), 최근 라우팅 결정 표.*
 
 상세 문서: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**(영문: **[`docs/WEB_UI.md`](./docs/WEB_UI.md)**), **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**(영문: **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)**).
 

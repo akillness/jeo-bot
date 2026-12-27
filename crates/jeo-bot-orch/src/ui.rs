@@ -5006,14 +5006,19 @@ mod tests {
         let host = format!("127.0.0.1:{}", addr.port());
         let csrf = fetch_csrf_bearer(addr, &token);
 
-        // Static DOM audit: zero unsafe DOM sinks or external CDNs
+        // Static DOM audit: zero unsafe DOM sinks or external CDNs (allow only W3C SVG namespace URI in app.js)
         for (name, src) in [
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
         ] {
+            let checked = if name == "app.js" {
+                src.replace("http://www.w3.org/2000/svg", "")
+            } else {
+                src.to_string()
+            };
             assert!(
-                !src.contains("http://"),
+                !checked.contains("http://"),
                 "{name} must not reference http://"
             );
             assert!(
@@ -7179,13 +7184,18 @@ mod tests {
 
     #[test]
     fn phase_c_redteam_dom_xss_and_evolve_secret_ansi_bidi_pii_scrub() {
-        // Static DOM audit across updated Phase C assets
+        // Static DOM audit across updated Phase C assets (allow only W3C SVG namespace URI in app.js)
         for (name, src) in [
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
         ] {
-            assert!(!src.contains("http://"), "{name} contains http://");
+            let checked = if name == "app.js" {
+                src.replace("http://www.w3.org/2000/svg", "")
+            } else {
+                src.to_string()
+            };
+            assert!(!checked.contains("http://"), "{name} contains http://");
             assert!(!src.contains("https://"), "{name} contains https://");
         }
         for forbidden in [

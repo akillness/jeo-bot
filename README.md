@@ -278,17 +278,17 @@ jeo-bot ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jeo-bot serve --ui
 ```
 
-Open `http://127.0.0.1:4789/` for standalone `jeo-bot ui` (or `http://127.0.0.1:7878/` for `jeo-bot serve --ui`), sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the top bar. Task updates, `NeedsConfirm` approvals (note: Web UI buttons label choices starting at `[0]`, whereas CLI `tasks confirm` uses 1-based numbering), and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
+Open `http://127.0.0.1:4789/` for standalone `jeo-bot ui` (or `http://127.0.0.1:7878/` for `jeo-bot serve --ui`), sign in with the token (exchanged for an `HttpOnly; SameSite=Strict` `jeo_ui_session` cookie — never stored in `localStorage`, and every mutating `POST /api/ui/*` requires the per-session `X-Jeo-Csrf-Token` header), and toggle **EN/KO** or **Dark/Light** in the sidebar footer. Task updates, `NeedsConfirm` approvals (UI buttons label choices starting at `[1]` matching CLI `tasks confirm`, while REST `choice_index` stays 0-based), and bot switches stream live over SSE (`/api/ui/events?bot=<slug>`) and stay synchronized with running `jeo-bot tui` sessions.
 
-![jeo-bot Web UI desktop overview in dark mode showing Tasks & Queue, NeedsConfirm approvals, Conversation Thread, and Task Detail](./docs/assets/ui-overview-dark.png)
+![jeo-bot Web UI desktop overview in dark mode showing the Orca 3-zone shell, Bots Switcher, grouped menus, inline Needs you approvals, and Chat thread](./docs/assets/ui-overview-dark.png)
 
-*Desktop Web Dashboard (`1440×900`, dark, EN): multi-bot `@secretary` / `@release-helper` queue (`Q:1 · RUN:1 · CONFIRM:1 · DONE:3`), active `NeedsConfirm` approval card (`[0]`-based labels; `[1]` is "Preview dry-run first"), `ThinkingLevel` & mode selectors, live SSE badge, and Task Detail event metadata.*
+*Desktop Web Dashboard (`1440×900`, dark, EN): Orca-inspired 3-zone layout with Bots Switcher, grouped feature menus (`1`–`6`), inline `Needs you` approval banner (`[1]`/`[2]`/`[3]`), `parent_task_id` turn continuity, floating composer, and live SSE badge.*
 
 <p align="center">
   <img src="./docs/assets/ui-mobile-ko.png" alt="jeo-bot Web UI mobile responsive Korean layout in dark mode" width="320" />
 </p>
 
-*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, Korean queue stats/filters, and touch-ready `승인 요청 (NeedsConfirm)` approval card.*
+*Responsive mobile Web Dashboard (`390×844` @2x, dark, KO): zero horizontal overflow, collapsible slide-over drawer, and unclipped `Needs you` approval buttons (`[1]`/`[2]`/`[3]`).*
 
 ### Self-Evolving Workflows (`jeo-bot evolve`)
 
@@ -316,13 +316,13 @@ jeo-bot evolve jev shadow-report
 
 > **Safety & honesty note**: Browser / CUA execution is **disabled by default** (`cua.enabled = false` in `~/.jeo-bot/jev.json`) and **no external OS GUI driver or OS GUI injection ships yet** — only the fail-closed policy/risk/`Receipt v2` gate pipeline (`jeo-bot evolve cua-eval` & `/rpc` `cua.evaluate`) is wired. Formal Rattle/AnTT proof compilation requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on macOS `arm64`).
 
-![jeo-bot Web UI Self-Evolving tab in dark mode showing Skill HITL approval card, Ontology Drift & Snapshots, JEV Routing Trace & RTK, and disabled CUA Gate](./docs/assets/ui-self-evolving-dark.png)
+![jeo-bot Web UI Skills HITL view in dark mode showing owner-gated approval card, eval progress meters, SHA-256 pills, and quarantine recovery](./docs/assets/ui-self-evolving-dark.png)
 
-*Self-Evolving tab (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3=9850bps`, `rubric=9400bps`, `PASS`, owner-confirmation gate), ontology drift (`0.082`, `kg.db` `256 MiB` cap, ring-16 snapshots with Rollback), JEV advisory mode (`local_qev_gateway:closed(0)`, `48.8 KiB` RTK saved), and disabled-by-default CUA gate (`100%` receipt coverage on `1/1` evaluation).*
+*Skills HITL view (`1440×900`, dark, EN): `release-brief` `NeedsConfirm` card (`D3 Stage-2 98.5%`, `Rubric 94.0%`, `+620 bps`, `PASS`, truncated `SHA-256` & receipt pills, owner-confirmation gate) and quarantined `legacy-notes` recovery card.*
 
-![jeo-bot Web UI Self-Evolving tab in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
+![jeo-bot Web UI JEV Routing & RTK view in light mode with Korean localization](./docs/assets/ui-self-evolving-ko-light.png)
 
-*Self-Evolving tab (`1440×900`, light, KO): full bilingual localization across skill HITL (`승인`/`거절`/`보류`), ontology snapshots (`롤백`), JEV/RTK metrics, and CUA denial log (`비활성`).*
+*JEV Routing & RTK view (`1440×900`, light, KO): live `advisory` mode, RTK savings hero (`48.8 KiB` / `~12,500` tokens), idle P2 eval (`4 완료`), non-wrapping circuit breaker pills (`local_qev_gateway: closed`, `offline_fallback: closed`), and Recent Routing Decisions table.*
 
 See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)**) and **[`docs/SELF_EVOLVING.md`](./docs/SELF_EVOLVING.md)** (Korean: **[`docs/SELF_EVOLVING.ko.md`](./docs/SELF_EVOLVING.ko.md)**).
 
