@@ -288,6 +288,23 @@ pub fn escape_xml_attr(text: &str) -> String {
     out
 }
 
+fn is_fence_ws_or_invisible(c: char) -> bool {
+    c.is_whitespace()
+        || crate::env_filter::is_invisible_or_bidi_char(c)
+        || matches!(
+            c as u32,
+            0x00A0
+                | 0x1680
+                | 0x180E
+                | 0x2000..=0x200A
+                | 0x2028..=0x2029
+                | 0x202F
+                | 0x205F
+                | 0x2060..=0x2064
+                | 0x3000
+        )
+}
+
 fn escape_tag_ci(input: &str, tag: &str) -> String {
     let tag_bytes = tag.to_ascii_lowercase();
     let tag_ascii = tag_bytes.as_bytes();
@@ -299,9 +316,9 @@ fn escape_tag_ci(input: &str, tag: &str) -> String {
         result.push_str(&input[cursor..start]);
 
         let mut scan = start + 1;
-        // Skip optional whitespace and invisible/BiDi characters after `<`.
+        // Skip optional Unicode whitespace and invisible/BiDi characters after `<`.
         while let Some(ch) = input[scan..].chars().next() {
-            if ch.is_ascii_whitespace() || crate::env_filter::is_invisible_or_bidi_char(ch) {
+            if is_fence_ws_or_invisible(ch) {
                 scan += ch.len_utf8();
             } else {
                 break;
@@ -311,7 +328,7 @@ fn escape_tag_ci(input: &str, tag: &str) -> String {
         if input[scan..].starts_with('/') {
             scan += 1;
             while let Some(ch) = input[scan..].chars().next() {
-                if ch.is_ascii_whitespace() || crate::env_filter::is_invisible_or_bidi_char(ch) {
+                if is_fence_ws_or_invisible(ch) {
                     scan += ch.len_utf8();
                 } else {
                     break;
@@ -322,7 +339,7 @@ fn escape_tag_ci(input: &str, tag: &str) -> String {
         let mut matched = true;
         for &want in tag_ascii {
             while let Some(ch) = input[scan..].chars().next() {
-                if crate::env_filter::is_invisible_or_bidi_char(ch) {
+                if is_fence_ws_or_invisible(ch) && !ch.is_whitespace() {
                     scan += ch.len_utf8();
                 } else {
                     break;
@@ -340,7 +357,7 @@ fn escape_tag_ci(input: &str, tag: &str) -> String {
         }
         if matched {
             while let Some(ch) = input[scan..].chars().next() {
-                if crate::env_filter::is_invisible_or_bidi_char(ch) {
+                if is_fence_ws_or_invisible(ch) && !ch.is_whitespace() {
                     scan += ch.len_utf8();
                 } else {
                     break;
@@ -490,5 +507,25 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
             );
         }
         assert_eq!(escape_prompt_fence("a < b and c < 5"), "a < b and c < 5");
+    }
+
+    #[test]
+    fn l5_escape_prompt_fence_unicode_whitespace_and_separators() {
+        for sep in ['\u{00A0}', '\u{3000}', '\u{2064}', '\u{180E}'] {
+            for raw in [
+                format!("<{sep}/bot-memory>"),
+                format!("</{sep}bot-memory>"),
+                format!("<{sep}bot-memory>"),
+                format!("<{sep}/{sep}bot-kg>"),
+                format!("</{sep}tool-output>"),
+            ] {
+                let escaped = escape_prompt_fence(&raw);
+                assert!(
+                    escaped.starts_with("&lt;"),
+                    "expected escape for U+{:04X} in {raw:?}, got {escaped:?}",
+                    sep as u32
+                );
+            }
+        }
     }
 }

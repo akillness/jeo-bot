@@ -166,6 +166,7 @@ fn is_error_anchor(line: &str) -> bool {
     const ANCHORS: &[&str] = &[
         "error[",
         "error:",
+        "error TS",
         "Error:",
         "ERROR:",
         "fatal:",
@@ -179,7 +180,7 @@ fn is_error_anchor(line: &str) -> bool {
         "note:",
         "help:",
     ];
-    ANCHORS.iter().any(|anchor| line.contains(anchor))
+    line.starts_with("E   ") || ANCHORS.iter().any(|anchor| line.contains(anchor))
 }
 
 fn compress_failure(input: &str, exit_code: Option<i32>, recall_hex: &str) -> (String, bool) {
@@ -589,5 +590,33 @@ mod tests {
             raw: false,
         });
         assert!(lout.text.contains("important payload kept intact"));
+    }
+
+    #[test]
+    fn l8_preserves_typescript_ts_errors_and_pytest_assert_lines() {
+        let comp = compressor();
+        let mut lines = Vec::new();
+        for i in 0..160 {
+            lines.push(format!("step-{i} compiling module-{i} ok"));
+        }
+        lines[60] = "src/app.ts(12,5): error TS2304: Cannot find name 'x'.".to_string();
+        lines[95] = "E   assert 1 == 2".to_string();
+        lines[125] = "E       AssertionError: mismatch".to_string();
+
+        let out = comp.compress(&RawCommandOutput {
+            command: "test".into(),
+            args: vec![],
+            stdout: lines.join("\n"),
+            stderr: String::new(),
+            exit_code: Some(1),
+            timed_out: false,
+            raw: false,
+        });
+        assert!(out
+            .text
+            .contains("src/app.ts(12,5): error TS2304: Cannot find name 'x'."));
+        assert!(out.text.contains("E   assert 1 == 2"));
+        assert!(out.text.contains("E       AssertionError: mismatch"));
+        assert!(out.compressed_bytes < out.original_bytes);
     }
 }

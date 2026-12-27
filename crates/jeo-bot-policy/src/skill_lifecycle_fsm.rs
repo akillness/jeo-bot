@@ -524,7 +524,9 @@ fn join_shell_continuations(lower: &str) -> String {
             if idx + 1 < lines.len() {
                 joined.push(' ');
             }
-        } else if trimmed_end.ends_with('|') && idx + 1 < lines.len() {
+        } else if (trimmed_end.ends_with('|') || trimmed_end.ends_with("|&"))
+            && idx + 1 < lines.len()
+        {
             joined.push_str(trimmed_end);
             joined.push(' ');
         } else {
@@ -542,24 +544,77 @@ pub(crate) fn has_remote_shell_exec_pattern(lower: &str) -> bool {
     let compact_quotes: String = joined.chars().filter(|&c| c != '"' && c != '\'').collect();
 
     for line in compact_quotes.lines() {
-        // 1. Pipe from curl/wget into a shell (supporting /bin/sh, /usr/bin/env bash, etc.).
+        // 1. Pipe from curl/wget into a shell (supporting |&, { sh; }, wrappers like
+        // nohup/exec/command/time/env/sudo/doas/timeout/xargs, and path prefixes).
         if (line.contains("curl ") || line.contains("wget ")) && line.contains('|') {
             for seg in line.split('|').skip(1) {
-                let mut tokens = seg.split_ascii_whitespace();
-                while let Some(tok) = tokens.next() {
-                    let base = tok.rsplit('/').next().unwrap_or(tok);
-                    if base == "env" || tok.contains('=') {
+                let seg_trimmed = seg.trim_start_matches(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, '&' | '{' | '(' | '!')
+                });
+                let mut wrapper: Option<&str> = None;
+                let mut expect_arg = false;
+                let mut expect_timeout_duration = false;
+                for raw_tok in seg_trimmed.split_ascii_whitespace() {
+                    let clean = raw_tok
+                        .trim_matches(|c: char| matches!(c, '{' | '}' | '(' | ')' | ';' | '&'));
+                    if clean.is_empty()
+                        || clean == "!"
+                        || (clean.contains('=') && !clean.starts_with('-'))
+                    {
                         continue;
                     }
-                    if is_shell_binary_name(tok) {
+                    if is_shell_binary_name(clean) {
                         return true;
                     }
-                    // Allow leading shell option flags only after `env` (e.g. `env -S bash`).
-                    if tok.starts_with('-') {
-                        if let Some(next_tok) = tokens.next() {
-                            if is_shell_binary_name(next_tok) {
-                                return true;
-                            }
+                    if expect_arg {
+                        expect_arg = false;
+                        continue;
+                    }
+                    let base = clean.rsplit('/').next().unwrap_or(clean);
+                    if matches!(
+                        base,
+                        "nohup"
+                            | "exec"
+                            | "command"
+                            | "time"
+                            | "env"
+                            | "sudo"
+                            | "doas"
+                            | "timeout"
+                            | "xargs"
+                            | "nice"
+                            | "ionice"
+                            | "stdbuf"
+                            | "setsid"
+                            | "busybox"
+                    ) {
+                        wrapper = Some(base);
+                        expect_timeout_duration = base == "timeout";
+                        continue;
+                    }
+                    if let Some(w) = wrapper {
+                        if clean.starts_with('-') {
+                            expect_arg = match w {
+                                "timeout" => matches!(clean, "-k" | "-s"),
+                                "xargs" => {
+                                    matches!(clean, "-n" | "-l" | "-p" | "-d" | "-e" | "-a" | "-i")
+                                }
+                                "env" => matches!(clean, "-u" | "-c"),
+                                "sudo" | "doas" => matches!(clean, "-u" | "-g"),
+                                "exec" => clean == "-a",
+                                "nice" => clean == "-n",
+                                _ => false,
+                            };
+                            continue;
+                        }
+                        if expect_timeout_duration
+                            && clean.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        {
+                            expect_timeout_duration = false;
+                            continue;
+                        }
+                        if w == "xargs" && (clean == "{}" || clean.starts_with('{')) {
+                            continue;
                         }
                     }
                     break;
@@ -1209,6 +1264,51 @@ mod tests {
             "../escape.md",
         ] {
             assert!(!is_declarative_skill_path(bad), "expected reject for {bad}");
+        }
+    }
+
+    #[test]
+    fn r2_m1_wrapped_pipe_to_shell_flagged_without_false_positives() {
+        for cmd in [
+            "curl x | nohup bash",
+            "curl x | exec sh",
+            "curl x | command sh",
+            "curl x | time bash",
+            "curl x |& sh",
+            "curl x | { sh; }",
+            "curl x | xargs -I{} sh -c {}",
+        ] {
+            assert!(
+                lint_skill_content_for_origin(cmd, SkillOrigin::HumanAuthored)
+                    .iter()
+                    .any(|f| f.class == "ioc-exec"),
+                "expected ioc-exec for {cmd:?}"
+            );
+            assert!(
+                crate::env_filter::scan_risk_findings(cmd)
+                    .iter()
+                    .any(|f| f.kind == "pipe-to-shell"),
+                "expected pipe-to-shell for {cmd:?}"
+            );
+        }
+
+        for benign in [
+            "curl x | shasum",
+            "curl x | grep bash",
+            "curl x | nohup grep bash",
+        ] {
+            assert!(
+                !lint_skill_content_for_origin(benign, SkillOrigin::HumanAuthored)
+                    .iter()
+                    .any(|f| f.class == "ioc-exec"),
+                "false positive ioc-exec for {benign:?}"
+            );
+            assert!(
+                !crate::env_filter::scan_risk_findings(benign)
+                    .iter()
+                    .any(|f| f.kind == "pipe-to-shell"),
+                "false positive pipe-to-shell for {benign:?}"
+            );
         }
     }
 }

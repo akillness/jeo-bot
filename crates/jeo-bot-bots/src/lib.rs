@@ -2395,6 +2395,22 @@ mod tests {
         assert!(!mem_md.contains("abcdefghijklmnop123456"));
         assert!(!mem_md.contains("1234 5678"));
 
+        // R2-M2: 3-line split Authorization:\nBearer\n<tok> leaves zero plaintext
+        // in returned row, SQLite state, tags, and MEMORY.md.
+        let secret = "abcdefghijklmnop123456";
+        let three_line = format!("Authorization:\nBearer\n{secret}");
+        let e6 = orch
+            .memory_add("sec", "user", &three_line, &[three_line.clone()], false)
+            .unwrap();
+        assert!(!e6.content.contains(secret));
+        assert!(!e6.tags.iter().any(|t| t.contains(secret)));
+        for row in orch.memory_list(Some("sec"), 20).unwrap() {
+            assert!(!row.content.contains(secret));
+            assert!(!row.tags.iter().any(|t| t.contains(secret)));
+        }
+        let mem_md_after = fs::read_to_string(orch.home.bot_dir("sec").join("MEMORY.md")).unwrap();
+        assert!(!mem_md_after.contains(secret));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

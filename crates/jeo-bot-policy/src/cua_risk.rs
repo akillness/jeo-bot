@@ -355,48 +355,52 @@ fn has_base64_decode(lower: &str) -> bool {
 }
 
 fn has_recursive_force_rm(lower: &str) -> bool {
-    for segment in lower.split([';', '|', '\n', '\r', '&', '(', ')', '`']) {
+    if lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || lower.contains("rm -r -f")
+        || lower.contains("rm -f -r")
+        || lower.contains("--recursive --force")
+        || lower.contains("--force --recursive")
+    {
+        return true;
+    }
+
+    for segment in lower.split([';', '|', '\n', '\r', '&', '(', ')', '`', '{', '}']) {
         let tokens: Vec<&str> = segment.split_ascii_whitespace().collect();
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            let tok = tokens[idx];
-            if matches!(tok, "sudo" | "command" | "env") || tok.contains('=') {
-                idx += 1;
+        for (idx, raw_tok) in tokens.iter().enumerate() {
+            let cmd = raw_tok.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '{' | '}' | '(' | ')' | ';' | '!' | '$')
+            });
+            if cmd != "rm" && !cmd.ends_with("/rm") {
                 continue;
             }
-            break;
-        }
-        let Some(&cmd) = tokens.get(idx) else {
-            continue;
-        };
-        if cmd != "rm" && !cmd.ends_with("/rm") {
-            continue;
-        }
-        let mut has_r = false;
-        let mut has_f = false;
-        for &arg in &tokens[idx + 1..] {
-            if arg == "--" {
-                break;
-            }
-            if arg == "--recursive" {
-                has_r = true;
-            } else if arg == "--force" {
-                has_f = true;
-            } else if let Some(flags) = arg.strip_prefix('-') {
-                if !flags.starts_with('-')
-                    && !flags.is_empty()
-                    && flags.bytes().all(|b| b.is_ascii_alphabetic())
-                {
-                    if flags.contains('r') || flags.contains('R') {
-                        has_r = true;
-                    }
-                    if flags.contains('f') {
-                        has_f = true;
+            let mut has_r = false;
+            let mut has_f = false;
+            for raw_arg in &tokens[idx + 1..] {
+                let arg = raw_arg.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '}'));
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--recursive" {
+                    has_r = true;
+                } else if arg == "--force" {
+                    has_f = true;
+                } else if let Some(flags) = arg.strip_prefix('-') {
+                    if !flags.starts_with('-')
+                        && !flags.is_empty()
+                        && flags.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        if flags.contains('r') || flags.contains('R') {
+                            has_r = true;
+                        }
+                        if flags.contains('f') {
+                            has_f = true;
+                        }
                     }
                 }
-            }
-            if has_r && has_f {
-                return true;
+                if has_r && has_f {
+                    return true;
+                }
             }
         }
     }
@@ -921,6 +925,62 @@ mod tests {
                 !d.allowed && d.tier == CuaRiskTier::Blocked,
                 "expected Blocked for {scheme_url}"
             );
+        }
+    }
+
+    #[test]
+    fn r2_h1_wrapped_rm_rf_blocked_across_type_and_paste() {
+        let term = CuaSecurityContext {
+            bundle_id: Some("com.apple.Terminal".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+        for cmd in [
+            "rm -rf /",
+            "bash -c \"rm -rf /\"",
+            "xargs rm -rf",
+            "find / -exec rm -rf {} +",
+            "nohup rm -rf /",
+            "time rm -rf /",
+            "exec rm -rf /",
+            "doas rm -rf /",
+            "ssh host rm -rf /",
+            "if true; then rm -rf ~; fi",
+            "{ rm -rf ~; }",
+            "env -i rm -rf /",
+            "command -p rm -rf /",
+            "timeout 5 rm -rf /",
+            "eval \"rm -rf /\"",
+            "busybox rm -rf /",
+            "! rm -rf /",
+            "$ rm -rf /",
+            "rm -rvf /",
+            "rm --recursive -f /",
+            "rm -r${IFS}-f /",
+        ] {
+            assert!(
+                matches_dangerous_text(cmd).is_some(),
+                "matches_dangerous_text allowed {cmd:?}"
+            );
+            let mut eval_type = CuaRiskEvaluator::default();
+            let typed = eval_type.evaluate("type", None, Some(&format!("{cmd}\n")), &term);
+            assert!(
+                !typed.allowed && typed.tier == CuaRiskTier::Blocked,
+                "evaluate(type) allowed {cmd:?}: {typed:?}"
+            );
+            let mut eval_paste = CuaRiskEvaluator::default();
+            let pasted = eval_paste.evaluate("paste", None, Some(cmd), &term);
+            assert!(
+                !pasted.allowed && pasted.tier == CuaRiskTier::Blocked,
+                "evaluate(paste) allowed {cmd:?}: {pasted:?}"
+            );
+        }
+
+        // Benign rm invocations stay allowed.
+        for ok_cmd in ["rm notes.txt", "rm -f tmp.log"] {
+            let mut eval = CuaRiskEvaluator::default();
+            let dec = eval.evaluate("type", None, Some(&format!("{ok_cmd}\n")), &term);
+            assert!(dec.allowed, "benign command blocked: {ok_cmd:?}: {dec:?}");
         }
     }
 }

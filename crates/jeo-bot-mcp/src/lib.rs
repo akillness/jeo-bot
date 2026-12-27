@@ -817,10 +817,12 @@ impl StdioSession {
             let frame = self
                 .recv_frame(context)?
                 .ok_or_else(|| McpError::Protocol(format!("server closed during {context}")))?;
-            if frame.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            if frame.get("method").is_none()
+                && frame.get("id").and_then(Value::as_u64) == Some(expected_id)
+            {
                 return Ok(frame);
             }
-            // Skip interleaved JSON-RPC notifications (no matching id).
+            // Skip interleaved JSON-RPC notifications and server-initiated requests.
         }
         Err(McpError::Protocol(format!(
             "exceeded {MAX_SKIPPED_NOTIFICATIONS} interleaved notifications waiting for {context} (id={expected_id})"
@@ -1575,5 +1577,60 @@ exec sleep 30"#;
                 assert!(String::from_utf8_lossy(&ps_out.stdout).trim().is_empty());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_l2_ignores_server_initiated_requests_reusing_active_id() {
+        let script_interleaved = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"ok","inputSchema":{"type":"object"}}]}}'
+      ;;
+    *'"method":"tools/call"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"roots/list","params":{}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"real-call-resp"}]}}'
+      ;;
+  esac
+done"#;
+        let ok = call_stdio_tool_with_timeout(
+            "srv",
+            "sh",
+            &["-c".to_string(), script_interleaved.to_string()],
+            &BTreeMap::new(),
+            "echo",
+            &json!({}),
+            Some(&["echo".to_string()]),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("real response after colliding server request must succeed");
+        assert_eq!(ok["result"]["content"][0]["text"], "real-call-resp");
+
+        let script_spoof_only = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}'
+      exit 0
+      ;;
+  esac
+done"#;
+        let err = probe_stdio_server_with_timeout(
+            "srv",
+            "sh",
+            &["-c".to_string(), script_spoof_only.to_string()],
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("server-initiated request reusing id must never be accepted as response");
+        assert!(matches!(err, McpError::Protocol(_)), "got {err:?}");
     }
 }

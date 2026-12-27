@@ -426,24 +426,61 @@ pub fn is_invisible_or_bidi_char(c: char) -> bool {
         c as u32,
         0x00AD
             | 0x061C
+            | 0x180E
             | 0x200B..=0x200F
             | 0x202A..=0x202E
-            | 0x2060
+            | 0x2060..=0x2064
             | 0x2066..=0x2069
             | 0xFEFF
             | 0xE0000..=0xE007F
     )
 }
 
+fn line_awaits_secret_continuation(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let ends_auth_scheme = lower == "bearer"
+        || lower == "basic"
+        || lower == "token"
+        || lower == "digest"
+        || lower.ends_with(" bearer")
+        || lower.ends_with(":bearer")
+        || lower.ends_with("=bearer")
+        || lower.ends_with(" basic")
+        || lower.ends_with(":basic")
+        || lower.ends_with("=basic")
+        || lower.ends_with(" token")
+        || lower.ends_with(":token")
+        || lower.ends_with("=token")
+        || lower.ends_with(" digest")
+        || lower.ends_with(":digest")
+        || lower.ends_with("=digest");
+    let ends_secret_label = lower.ends_with("authorization:")
+        || lower.ends_with("authorization=")
+        || lower.ends_with("password:")
+        || lower.ends_with("password=")
+        || lower.ends_with("secret:")
+        || lower.ends_with("secret=")
+        || lower.ends_with("token:")
+        || lower.ends_with("token=")
+        || lower.ends_with("key:")
+        || lower.ends_with("key=");
+    ends_auth_scheme || ends_secret_label
+}
+
 /// Two-pass single-line redaction for persisted memory rows, tags, and `MEMORY.md`:
 /// pre-join dangling auth/secret header lines (outside PEM blocks), redact,
 /// collapse whitespace, and redact again so multi-line or spaced secrets/PII
-/// (e.g. `password:\nsecret`, `Authorization: Bearer\n<tok>`, `010 1234\n5678`)
+/// (e.g. `password:\nsecret`, `Authorization:\nBearer\n<tok>`, `010 1234\n5678`)
 /// are always scrubbed while preserving multi-line PEM block detection on pass 1.
 pub fn redact_and_collapse_single_line(input: &str) -> String {
+    const MAX_CHAIN_JOINS: u8 = 4;
     let mut joined_lines: Vec<String> = Vec::new();
     let mut in_pem = false;
     let mut pending_join = false;
+    let mut join_depth: u8 = 0;
 
     for raw_line in input.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -453,12 +490,14 @@ pub fn redact_and_collapse_single_line(input: &str) -> String {
                 in_pem = false;
             }
             pending_join = false;
+            join_depth = 0;
             continue;
         }
         if is_pem_begin(line) {
             in_pem = !is_pem_end(line);
             joined_lines.push(line.to_string());
             pending_join = false;
+            join_depth = 0;
             continue;
         }
         let trimmed = line.trim();
@@ -469,33 +508,18 @@ pub fn redact_and_collapse_single_line(input: &str) -> String {
             if let Some(prev) = joined_lines.last_mut() {
                 prev.push(' ');
                 prev.push_str(trimmed);
+                join_depth = join_depth.saturating_add(1);
+                pending_join =
+                    join_depth < MAX_CHAIN_JOINS && line_awaits_secret_continuation(prev.trim());
+            } else {
+                pending_join = false;
+                join_depth = 0;
             }
-            pending_join = false;
             continue;
         }
         joined_lines.push(line.to_string());
-        if !trimmed.is_empty() {
-            let lower = trimmed.to_ascii_lowercase();
-            let ends_auth_scheme = lower == "bearer"
-                || lower == "basic"
-                || lower.ends_with(" bearer")
-                || lower.ends_with(":bearer")
-                || lower.ends_with("=bearer")
-                || lower.ends_with(" basic")
-                || lower.ends_with(":basic")
-                || lower.ends_with("=basic");
-            let ends_secret_label = lower.ends_with("authorization:")
-                || lower.ends_with("authorization=")
-                || lower.ends_with("password:")
-                || lower.ends_with("password=")
-                || lower.ends_with("secret:")
-                || lower.ends_with("secret=")
-                || lower.ends_with("token:")
-                || lower.ends_with("token=")
-                || lower.ends_with("key:")
-                || lower.ends_with("key=");
-            pending_join = ends_auth_scheme || ends_secret_label;
-        }
+        join_depth = 0;
+        pending_join = line_awaits_secret_continuation(trimmed);
     }
 
     let prepared = joined_lines.join("\n");
@@ -1686,5 +1710,34 @@ https://example.com/cb#access_token=xyz
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn r2_m2_chained_multiline_auth_headers_redacted() {
+        for sample in [
+            "Authorization:\nBearer\nabcdefghijklmnop123456",
+            "Authorization:\n\nBearer\n\nabcdefghijklmnop123456",
+            "Proxy-Authorization:\nBearer\nabcdefghijklmnop123456",
+            "Authorization:\nBasic\nabcdefghijklmnop123456",
+            "Authorization: Bearer\nabcdefghijklmnop123456",
+            "Authorization:\nToken\nabcdefghijklmnop123456",
+        ] {
+            let out = redact_and_collapse_single_line(sample);
+            assert!(
+                !out.contains("abcdefghijklmnop123456"),
+                "leaked token for {sample:?}: {out:?}"
+            );
+            assert!(out.contains(REDACTED_LINE_MARKER));
+        }
+
+        let mixed = "keep this note\nAuthorization:\nBearer\nabcdefghijklmnop123456";
+        let mixed_out = redact_and_collapse_single_line(mixed);
+        assert!(mixed_out.contains("keep this note"));
+        assert!(!mixed_out.contains("abcdefghijklmnop123456"));
+
+        assert_eq!(
+            redact_and_collapse_single_line("benign line one\nbenign line two"),
+            "benign line one benign line two"
+        );
     }
 }
