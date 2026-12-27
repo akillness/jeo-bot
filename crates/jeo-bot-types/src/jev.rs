@@ -429,6 +429,82 @@ impl std::str::FromStr for JevRuntimeMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CuaConfigFile {
+    #[serde(default = "default_cua_config_version")]
+    pub version: u32,
+    /// Disabled by default; explicit opt-in required.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cua_allowed_actions")]
+    pub allowed_actions: Vec<String>,
+    #[serde(default = "default_cua_max_actions_per_min")]
+    pub max_actions_per_min: u32,
+    #[serde(default = "default_cua_max_steps")]
+    pub max_steps: u32,
+    #[serde(default = "default_cua_max_repeats")]
+    pub max_repeats: u32,
+    #[serde(default = "default_cua_true")]
+    pub require_jev_p0_enforce: bool,
+    #[serde(default = "default_cua_true")]
+    pub require_hitl_for_sensitive: bool,
+}
+
+const fn default_cua_config_version() -> u32 {
+    1
+}
+
+const fn default_cua_max_actions_per_min() -> u32 {
+    30
+}
+
+const fn default_cua_max_steps() -> u32 {
+    16
+}
+
+const fn default_cua_max_repeats() -> u32 {
+    3
+}
+
+const fn default_cua_true() -> bool {
+    true
+}
+
+fn default_cua_allowed_actions() -> Vec<String> {
+    [
+        "screenshot",
+        "wait",
+        "screen_info",
+        "move",
+        "scroll",
+        "click",
+        "double_click",
+        "drag",
+        "type",
+        "keypress",
+        "paste",
+        "navigate",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+impl Default for CuaConfigFile {
+    fn default() -> Self {
+        Self {
+            version: default_cua_config_version(),
+            enabled: false,
+            allowed_actions: default_cua_allowed_actions(),
+            max_actions_per_min: default_cua_max_actions_per_min(),
+            max_steps: default_cua_max_steps(),
+            max_repeats: default_cua_max_repeats(),
+            require_jev_p0_enforce: default_cua_true(),
+            require_hitl_for_sensitive: default_cua_true(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevConfigFile {
     #[serde(default = "default_jev_config_version")]
     pub version: u32,
@@ -448,6 +524,8 @@ pub struct JevConfigFile {
     pub calibrated_tpr_bps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_tnr_bps: Option<u32>,
+    #[serde(default)]
+    pub cua: CuaConfigFile,
 }
 
 const fn default_jev_config_version() -> u32 {
@@ -478,6 +556,7 @@ impl Default for JevConfigFile {
             attested_model: None,
             calibrated_tpr_bps: None,
             calibrated_tnr_bps: None,
+            cua: CuaConfigFile::default(),
         }
     }
 }

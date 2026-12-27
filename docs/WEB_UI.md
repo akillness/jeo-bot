@@ -35,10 +35,10 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | Layer | Enforcement |
 |---|---|
 | Connection budgets | Dedicated `MAX_SSE_CONNS = 16` budget, separate from `MAX_CONNS = 32` and `MAX_PROXY_CONNS = 16`, released via RAII drop guard on disconnect, error, or panic. |
-| Host, Origin & CSRF | Strict `Host` validation (DNS-rebinding protection), exact loopback `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), and `Sec-Fetch-Site` CSRF guard on all `/api/ui/*` and SSE routes. External `Origin` returns HTTP `403`. Zero wildcard `*` CORS (no `Access-Control-Allow-Origin` header). |
+| Host, Origin & CSRF | Strict `Host` validation (DNS-rebinding protection), exact loopback `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), `Sec-Fetch-Site` check, and constant-time per-session `X-Jeo-Csrf-Token` header verification on every mutating `POST /api/ui/*` route (except `POST /api/ui/auth`). External/lookalike/wrong-port `Origin` and missing/mismatched CSRF return HTTP `403`. Mutating routes reject `GET` with HTTP `405`. Zero wildcard `*` CORS. |
 | Auth & session cookie | CSPRNG token (`getrandom`) printed once on startup or read from `--token-env <VAR>` (never persisted to disk or SQLite; compared in constant time). Accepts `Authorization: Bearer <token>` (invalid `Authorization` fails closed without falling back to cookie) or the `jeo_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) issued by `POST /api/ui/auth` so browser `EventSource` authenticates without URL tokens. Query-string `token`, `auth`, `api_key`, `api-key`, `x-api-key`, `apikey`, `access_token`, `authorization`, `bearer`, `jeo_ui_session`, `session`, and `key` are rejected with HTTP `400`. |
 | Response headers | Applied to static, UI API, UI error, and SSE responses: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (Malformed transport-level requests rejected before UI routing return minimal JSON errors.) |
-| Asset & payload safety | Embedded assets via `include_str!` (no external CDN/fonts/Node build), `textContent`-only DOM updates (zero `innerHTML`), ANSI / C1 / invisible & zero-width / BiDi (`is_invisible_or_bidi_char`) / OSC 52 stripping **before** `redact_secrets`, newline-split secret and active UI token redaction across REST and SSE, and rejection of active UI tokens before persisting config/task fields into `bot.json` or `state.db`. |
+| Asset & payload safety | Embedded assets via `include_str!` (no external CDN/fonts/Node build), `textContent`-only DOM updates (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/inline JS), ANSI / C1 / invisible & zero-width / BiDi (`is_invisible_or_bidi_char`) / OSC 52 stripping **before** `redact_secrets` (plus `redact_secrets_and_pii` on all Phase C evolve REST/SSE payloads while preserving exact 64-hex hash fields unless matching the active token), newline-split secret and active UI token redaction across REST and SSE, and rejection of active UI tokens before persisting config/task fields into `bot.json` or `state.db`. |
 
 ## REST API
 
@@ -55,15 +55,34 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice for a `NeedsConfirm` task. |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
 | `POST /api/ui/bots/<slug>/config` | Updates model/provider and `ThinkingLevel` (enforces N1 router rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
-| `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v5 schema remains untouched). |
+| `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; `state.db` v5 schema remains untouched). Requires `X-Jeo-Csrf-Token`. |
+| `GET /api/ui/evolve/overview` | Aggregated Phase C Self-Evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
+| `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
+| `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |
+| `GET /api/ui/evolve/skills` | Pending `NeedsConfirm` promotion/retirement cards (`content_sha256`, lint findings, eval metrics, grace days) and `.quarantine/` entries. |
+| `GET /api/ui/evolve/cua` | Gated CUA opt-in state (`enabled = false` default), `Receipt v2` coverage %, recent receipts, and denial log. Optional `?bot=<slug>&limit=<n>`. |
+| `POST /api/ui/evolve/ontology/rollback` | CSRF-protected atomic ontology snapshot rollback (`{bot?, version}` with `version > 0`; `GET` returns `405`). Emits SSE `evolve_update`. |
+| `POST /api/ui/evolve/skills/decision` | CSRF-protected HITL skill decision (`approve\|reject\|defer`). Requires `owner_confirmed: true` and matching `expected_content_sha256`; routed through `jeo-bot-policy::skill_lifecycle_fsm` and `jeo-bot-kg`. Emits SSE `evolve_update`. |
+| `POST /api/ui/evolve/skills/restore` | CSRF-protected `.quarantine/` restore requiring `owner_confirmed: true` and matching `expected_content_sha256`. Emits SSE `evolve_update`. |
+
+All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` require the per-session `X-Jeo-Csrf-Token` header returned by `POST /api/ui/auth` and `GET /api/ui/state` (kept only in JS memory, never in browser storage).
 
 ## SSE Live Stream
 
 `GET /api/ui/events` streams server-sent events with automatic exponential-backoff reconnection in the browser:
 
-- Event types: `snapshot`, `task_update`, `needs_confirm`, `bot_update`, `ping`.
-- Uses short SQLite WAL reads only (never holds an open read transaction while streaming).
+- Event types: `snapshot` (includes `evolve`), `task_update`, `needs_confirm`, `bot_update`, `evolve_update`, `ping`.
+- Uses short SQLite WAL reads only (`state.db` and `kg.db` handles are dropped strictly before writing frames or sleeping).
+- Checks session validity before every emitted frame (including `evolve_update`) so logout immediately closes active cookie SSE streams.
 - Performs non-blocking disconnect detection so closed tabs promptly release their `MAX_SSE_CONNS` slot.
+
+## Self-Evolving Tab (EN/KO, Dark/Light)
+
+The embedded `Self-Evolving` tab renders 4 `textContent`-only bilingual cards with full dark/light theme support:
+1. **Skill HITL Approvals**: `NeedsConfirm` promotion/retirement cards with explicit `owner_confirmed` checkbox, `content_sha256` & on-disk hash mismatch warning, lint findings, eval metrics (`d3_preserved_bps`, `rubric_bps`, `comparative_delta_bps`, `jev_receipt_sha256`), quarantine grace days, Approve/Reject/Defer buttons, and `.quarantine/` Restore cards.
+2. **Ontology Drift & Snapshots**: `drift_halted` alert banner, counts, `kg.db` usage bar vs `256 MiB` (`max_page_count = 65536`), violations, and ring-16 snapshots with CSRF POST Rollback buttons.
+3. **JEV Routing Trace & RTK**: runtime mode, bulkhead & circuit-breaker state, idle-only P2 eval counters, RTK bytes/tokens saved, recent routing decisions, and `Receipt v2` entries.
+4. **Browser / CUA Gate**: disabled-by-default opt-in status, `Receipt v2` coverage %, allowed/denied/`needs_confirm` counters, and recent denial log.
 
 ## Live Sync with `jeo-bot tui` & `state.db` v5
 

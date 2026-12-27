@@ -1,0 +1,1705 @@
+//! Phase C self-evolving runtime hub, short-WAL-read dashboard views,
+//! HITL skill lifecycle actions, gated CUA evaluation, RTK recall summary,
+//! and idle-only P2 background evaluation orchestration.
+
+use crate::{BotOrchestrator, BotsError};
+use jeo_bot_agent::{CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline};
+use jeo_bot_jev::{
+    run_idle_only_p2_eval, CompressedCommandOutput, HttpJevClient, HttpJevConfig,
+    IdleP2EvalOutcome, IdleP2EvalSnapshot, InteractiveTurnGuard, JevBreakerSnapshot,
+    JevDecisionOutcome, JevDecisionTraceEntry, JevRouter, JevRouterStatusSnapshot,
+    OfflineFallbackClient, OutputCompressor, PriorityBulkhead, RawCommandOutput,
+};
+use jeo_bot_kg::{
+    compute_quarantine_grace_days_elapsed, JevShadowEntry, JevShadowReport, KgError,
+    OntologyDriftOverview, OntologyVersionSummary, QuarantineManifest, SkillDiskInspection,
+    SkillEvalRunRecord, SkillRegistryRecord, ToolRecallSummary, KG_MAX_PAGE_COUNT,
+    ONTOLOGY_DRIFT_HALT_THRESHOLD,
+};
+use jeo_bot_policy::{
+    can_activate_from_confirm, can_permanently_retire, redact_secrets_and_pii, ConfirmIntent,
+    SkillOrigin, SkillState, JEV_BULKHEAD_WAIT_MS, MIN_QUARANTINE_GRACE_DAYS,
+};
+use jeo_bot_types::{CuaConfigFile, JevConfigFile, JevRuntimeMode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const AUDIT_CAT_JEV_RECEIPT: &str = "jev_receipt";
+pub const AUDIT_CAT_RTK_COMPRESS: &str = "rtk_compress";
+pub const AUDIT_CAT_CUA_GATE: &str = "cua_gate";
+pub const AUDIT_CAT_P2_EVAL: &str = "p2_eval";
+pub const AUDIT_CAT_SKILL_HITL: &str = "skill_hitl";
+pub const AUDIT_CAT_ONTOLOGY_ROLLBACK: &str = "ontology_rollback";
+
+pub const EVOLVE_AUDIT_CATEGORIES: &[&str] = &[
+    AUDIT_CAT_JEV_RECEIPT,
+    AUDIT_CAT_RTK_COMPRESS,
+    AUDIT_CAT_CUA_GATE,
+    AUDIT_CAT_P2_EVAL,
+    AUDIT_CAT_SKILL_HITL,
+    AUDIT_CAT_ONTOLOGY_ROLLBACK,
+];
+
+const DEFAULT_PAGE_BYTES: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillHitlAction {
+    Approve,
+    Reject,
+    Defer,
+}
+
+impl std::str::FromStr for SkillHitlAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" => Ok(Self::Approve),
+            "reject" => Ok(Self::Reject),
+            "defer" => Ok(Self::Defer),
+            other => Err(format!(
+                "invalid skill HITL action '{other}' (expected: approve, reject, defer)"
+            )),
+        }
+    }
+}
+
+pub(crate) struct JevRuntimeHub {
+    pub(crate) bulkhead: PriorityBulkhead,
+    pub(crate) active_interactive_turns: Arc<AtomicUsize>,
+    pub(crate) p2_completed: AtomicU64,
+    pub(crate) p2_yielded: AtomicU64,
+    pub(crate) last_router_snapshot: Mutex<Option<JevRouterStatusSnapshot>>,
+    pub(crate) cua_pipelines: Mutex<BTreeMap<String, CuaExecutionPipeline>>,
+}
+
+impl JevRuntimeHub {
+    fn new() -> Self {
+        Self {
+            bulkhead: PriorityBulkhead::new(Duration::from_millis(JEV_BULKHEAD_WAIT_MS)),
+            active_interactive_turns: Arc::new(AtomicUsize::new(0)),
+            p2_completed: AtomicU64::new(0),
+            p2_yielded: AtomicU64::new(0),
+            last_router_snapshot: Mutex::new(None),
+            cua_pipelines: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+fn runtime_hubs() -> &'static Mutex<BTreeMap<PathBuf, Arc<JevRuntimeHub>>> {
+    static HUBS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<JevRuntimeHub>>>> = OnceLock::new();
+    HUBS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RtkCompressionSummary {
+    pub total_runs: u64,
+    pub total_original_bytes: u64,
+    pub total_compressed_bytes: u64,
+    pub total_omitted_bytes: u64,
+    pub estimated_tokens_saved: u64,
+    pub savings_percent: u8,
+    pub recent_recalls: Vec<ToolRecallSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JevOverviewView {
+    pub mode: String,
+    pub op_modes: BTreeMap<String, JevRuntimeMode>,
+    pub qev_gateway_url: String,
+    pub bge_embed_url: String,
+    pub bge_reranker_url: String,
+    pub config_error: Option<String>,
+    pub bulkhead_in_flight: bool,
+    pub bulkhead_high_waiters: usize,
+    pub bulkhead_wait_cap_ms: u64,
+    pub cache_entries: usize,
+    pub breakers: Vec<JevBreakerSnapshot>,
+    pub recent_decisions: Vec<JevDecisionTraceEntry>,
+    pub receipt_entries: Vec<Value>,
+    pub shadow_report: JevShadowReport,
+    pub recent_shadow: Vec<JevShadowEntry>,
+    pub rtk: RtkCompressionSummary,
+    pub p2_eval: IdleP2EvalSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KgStorageSummary {
+    pub exists: bool,
+    pub schema_version: i64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub total_bytes: u64,
+    pub max_bytes: u64,
+    pub page_size: u64,
+    pub page_count: u64,
+    pub max_page_count: u64,
+    pub usage_percent: f64,
+    pub pending_wal_scrub: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OntologyOverviewView {
+    pub kg_storage: KgStorageSummary,
+    pub bot_slug: Option<String>,
+    pub drift: OntologyDriftOverview,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillHitlCard {
+    pub record: SkillRegistryRecord,
+    pub inspection: SkillDiskInspection,
+    pub eval: Option<SkillEvalRunRecord>,
+    pub quarantine_grace_days_elapsed: u32,
+    pub quarantine_grace_min_days: u32,
+    pub can_approve_promote: bool,
+    pub can_approve_retire: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsOverviewView {
+    pub pending_confirm: Vec<SkillHitlCard>,
+    pub quarantined: Vec<SkillHitlCard>,
+    pub all_skills: Vec<SkillRegistryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuaStatusView {
+    pub enabled: bool,
+    pub allowed_actions: Vec<String>,
+    pub max_actions_per_min: u32,
+    pub max_steps: u32,
+    pub max_repeats: u32,
+    pub require_jev_p0_enforce: bool,
+    pub require_hitl_for_sensitive: bool,
+    pub config_error: Option<String>,
+    pub evaluated_count: u64,
+    pub receipt_count: u64,
+    pub receipt_coverage_pct: u8,
+    pub allowed_count: u64,
+    pub denied_count: u64,
+    pub needs_confirm_count: u64,
+    pub recent_receipts: Vec<Value>,
+    pub recent_denials: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvolveOverview {
+    pub bot: Option<String>,
+    pub jev: JevOverviewView,
+    pub ontology: OntologyOverviewView,
+    pub skills: SkillsOverviewView,
+    pub cua: CuaStatusView,
+    pub rattle_compiler_executed: bool,
+}
+
+fn parse_skill_origin(raw: &str) -> SkillOrigin {
+    match raw {
+        "human_authored" => SkillOrigin::HumanAuthored,
+        "external_readonly" => SkillOrigin::ExternalReadonly,
+        _ => SkillOrigin::AutoLearned,
+    }
+}
+
+fn parse_skill_state_lossy(raw: &str) -> SkillState {
+    match raw {
+        "observed" => SkillState::Observed,
+        "drafted" => SkillState::Drafted,
+        "linted" => SkillState::Linted,
+        "sandboxed_eval" => SkillState::SandboxedEval,
+        "needs_confirm" => SkillState::NeedsConfirm,
+        "active" => SkillState::Active,
+        "stale" => SkillState::Stale,
+        "quarantined" => SkillState::Quarantined,
+        "retired" => SkillState::Retired,
+        _ => SkillState::Rejected,
+    }
+}
+
+fn parse_confirm_intent_lossy(raw: &str) -> ConfirmIntent {
+    match raw {
+        "promote_to_active" => ConfirmIntent::PromoteToActive,
+        "permanent_retire" => ConfirmIntent::PermanentRetire,
+        _ => ConfirmIntent::NoConfirm,
+    }
+}
+
+fn empty_shadow_report() -> JevShadowReport {
+    JevShadowReport {
+        total_rows: 0,
+        agreements: 0,
+        agreement_rate: 0.0,
+        avg_baseline_latency_ms: 0.0,
+        avg_jev_latency_ms: 0.0,
+        avg_confidence: 0.0,
+        by_op: BTreeMap::new(),
+    }
+}
+
+fn empty_ontology_drift(bot_slug: String) -> OntologyDriftOverview {
+    OntologyDriftOverview {
+        bot_slug,
+        active_types: 0,
+        candidate_types: 0,
+        active_predicates: 0,
+        entities: 0,
+        relations: 0,
+        latest_version: None,
+        latest_schema_hash: None,
+        drift_score: 0.0,
+        reclassified_ratio: 0.0,
+        drift_threshold: ONTOLOGY_DRIFT_HALT_THRESHOLD,
+        drift_halted: false,
+        violations: Vec::new(),
+        snapshots: Vec::new(),
+    }
+}
+
+impl BotOrchestrator {
+    pub(crate) fn runtime_hub(&self) -> Arc<JevRuntimeHub> {
+        let key = fs::canonicalize(&self.home.root).unwrap_or_else(|_| self.home.root.clone());
+        let mut map = runtime_hubs().lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(JevRuntimeHub::new())),
+        )
+    }
+
+    pub fn enter_interactive_turn_guard(&self) -> InteractiveTurnGuard {
+        let hub = self.runtime_hub();
+        InteractiveTurnGuard::enter(Arc::clone(&hub.active_interactive_turns))
+    }
+
+    pub fn build_jev_router_with_shared_bulkhead(&self, cfg: &JevConfigFile) -> Option<JevRouter> {
+        if cfg.mode == JevRuntimeMode::Off && cfg.op_modes.is_empty() {
+            return None;
+        }
+        let hub = self.runtime_hub();
+        let mut http_cfg = HttpJevConfig::local_qev_gateway();
+        http_cfg.endpoint = cfg.qev_gateway_url.clone();
+        http_cfg.attested_model = cfg.attested_model.clone();
+        http_cfg.calibrated_tpr_bps = cfg.calibrated_tpr_bps;
+        http_cfg.calibrated_tnr_bps = cfg.calibrated_tnr_bps;
+        let mut clients: Vec<Arc<dyn jeo_bot_types::JevClient>> = Vec::new();
+        if let Ok(c) = HttpJevClient::new(http_cfg) {
+            clients.push(Arc::new(c));
+        }
+        clients.push(Arc::new(OfflineFallbackClient::new()));
+        Some(JevRouter::with_options(
+            clients,
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_millis(jeo_bot_policy::JEV_PRE_LLM_BUDGET_MS),
+        ))
+    }
+
+    pub fn record_router_snapshot(&self, router: &JevRouter) {
+        let hub = self.runtime_hub();
+        let snap = router.status_snapshot();
+        *hub.last_router_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    pub fn record_jev_receipt_audit(
+        &self,
+        bot_slug: Option<&str>,
+        op: &str,
+        lane: &str,
+        outcome: &JevDecisionOutcome,
+    ) {
+        if let Ok(db) = self.home.open_db() {
+            let detail = json!({
+                "op": op,
+                "lane": lane,
+                "verdict": outcome.verdict.as_str(),
+                "receipt_sha256": outcome.receipt_sha256,
+                "backend": outcome.response.backend.as_str(),
+                "model": outcome.response.served_model.as_deref().unwrap_or(outcome.response.backend.as_str()),
+                "tier": outcome.response.tier.as_str(),
+                "shed": outcome.shed,
+                "fallback_used": outcome.fallback_used,
+                "cached": outcome.response.cached,
+                "latency_ms": outcome.response.latency_ms,
+            });
+            let _ = db.append_audit_event(AUDIT_CAT_JEV_RECEIPT, op, bot_slug, None, detail);
+        }
+    }
+
+    pub fn compress_and_record_tool_output(
+        &self,
+        bot_slug: &str,
+        raw: &RawCommandOutput,
+    ) -> CompressedCommandOutput {
+        let out = OutputCompressor::default().compress(raw);
+        let cmd_label = if raw.args.is_empty() {
+            raw.command.clone()
+        } else {
+            format!("{} {}", raw.command, raw.args.join(" "))
+        };
+        let clean_cmd = redact_secrets_and_pii(&cmd_label).text;
+        if let Some(ref _sha) = out.recall_sha256 {
+            if let Ok(kg) = self.open_kg() {
+                let _ = kg.put_tool_output_recall(
+                    bot_slug,
+                    &clean_cmd,
+                    out.exit_code,
+                    &format!("{}{}", raw.stdout, raw.stderr),
+                );
+            }
+        }
+        if let Ok(db) = self.home.open_db() {
+            let detail = json!({
+                "cmd": clean_cmd,
+                "original_bytes": out.original_bytes,
+                "compressed_bytes": out.compressed_bytes,
+                "omitted_bytes": out.omitted_bytes,
+                "exit_code": out.exit_code,
+                "bypassed": out.bypassed,
+                "recall_sha256": out.recall_sha256,
+            });
+            let _ = db.append_audit_event(
+                AUDIT_CAT_RTK_COMPRESS,
+                "compress",
+                Some(bot_slug),
+                None,
+                detail,
+            );
+        }
+        out
+    }
+
+    pub fn evaluate_cua_action_gated(
+        &self,
+        slug: &str,
+        req: &CuaActionRequest,
+    ) -> Result<CuaActionVerdict, BotsError> {
+        self.evaluate_cua_action_gated_with_router(slug, req, None)
+    }
+
+    pub fn evaluate_cua_action_gated_with_router(
+        &self,
+        slug: &str,
+        req: &CuaActionRequest,
+        router_override: Option<&JevRouter>,
+    ) -> Result<CuaActionVerdict, BotsError> {
+        let bot = self.home.load_bot(slug)?;
+        let jev_cfg = self.load_jev_config()?;
+        let built_router = if router_override.is_none() && jev_cfg.cua.enabled {
+            self.build_jev_router_with_shared_bulkhead(&jev_cfg)
+        } else {
+            None
+        };
+        let router_ref = router_override.or(built_router.as_ref());
+        let hub = self.runtime_hub();
+        let verdict = {
+            let mut map = hub.cua_pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let pipeline = map.entry(slug.to_string()).or_insert_with(|| {
+                CuaExecutionPipeline::new(jev_cfg.cua.max_steps, jev_cfg.cua.max_repeats)
+            });
+            pipeline.evaluate_action(
+                &bot,
+                &jev_cfg.cua,
+                req,
+                router_ref,
+                Instant::now() + Duration::from_millis(jeo_bot_policy::JEV_PRE_LLM_BUDGET_MS),
+            )
+        };
+        if let Some(r) = router_ref {
+            self.record_router_snapshot(r);
+        }
+        if let Ok(db) = self.home.open_db() {
+            let scrubbed_reason = verdict
+                .reason
+                .as_deref()
+                .map(|s| redact_secrets_and_pii(s).text);
+            let detail = json!({
+                "action": verdict.action,
+                "allowed": verdict.allowed,
+                "needs_confirm": verdict.needs_confirm,
+                "tier": format!("{:?}", verdict.tier).to_ascii_lowercase(),
+                "stage": verdict.stage.as_str(),
+                "reason": scrubbed_reason,
+                "jev_verdict": verdict.jev_verdict.as_str(),
+                "receipt_sha256": verdict.receipt_sha256,
+                "backend": verdict.backend,
+                "model": verdict.model,
+                "attestation_tier": verdict.attestation_tier,
+                "shed": verdict.shed,
+                "fallback_used": verdict.fallback_used,
+                "latency_ms": verdict.latency_ms,
+                "summary": verdict.redacted_summary,
+            });
+            let _ = db.append_audit_event(
+                AUDIT_CAT_CUA_GATE,
+                verdict.stage.as_str(),
+                Some(slug),
+                None,
+                detail.clone(),
+            );
+            let _ = db.append_audit_event(
+                AUDIT_CAT_JEV_RECEIPT,
+                "decide-action",
+                Some(slug),
+                None,
+                json!({
+                    "op": "decide-action",
+                    "lane": "P0",
+                    "verdict": verdict.jev_verdict.as_str(),
+                    "receipt_sha256": verdict.receipt_sha256,
+                    "backend": verdict.backend,
+                    "model": verdict.model,
+                    "tier": verdict.attestation_tier,
+                    "shed": verdict.shed,
+                    "fallback_used": verdict.fallback_used,
+                    "latency_ms": verdict.latency_ms,
+                }),
+            );
+        }
+        Ok(verdict)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_idle_only_p2_eval_for_bot(
+        &self,
+        bot_slug: &str,
+        session_id: &str,
+        prompt: &str,
+        output: &str,
+        exit_ok: bool,
+        loop_ok: bool,
+        router_override: Option<&JevRouter>,
+    ) -> Result<IdleP2EvalOutcome, BotsError> {
+        let jev_cfg = self.load_jev_config()?;
+        let built = if router_override.is_none() {
+            self.build_jev_router_with_shared_bulkhead(&jev_cfg)
+        } else {
+            None
+        };
+        let router = router_override
+            .or(built.as_ref())
+            .ok_or_else(|| BotsError::InvalidArg("JEV router is disabled".to_string()))?;
+        let hub = self.runtime_hub();
+        let outcome = run_idle_only_p2_eval(
+            router,
+            &hub.active_interactive_turns,
+            prompt,
+            output,
+            exit_ok,
+            loop_ok,
+            session_id,
+            Instant::now() + Duration::from_secs(3),
+        );
+        self.record_router_snapshot(router);
+        match &outcome {
+            IdleP2EvalOutcome::YieldedBusy {
+                reason,
+                active_interactive_turns,
+                bulkhead_busy,
+                receipt_sha256,
+            } => {
+                hub.p2_yielded.fetch_add(1, Ordering::SeqCst);
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.append_audit_event(
+                        AUDIT_CAT_P2_EVAL,
+                        "yielded_busy",
+                        Some(bot_slug),
+                        None,
+                        json!({
+                            "reason": reason,
+                            "active_interactive_turns": active_interactive_turns,
+                            "bulkhead_busy": bulkhead_busy,
+                            "receipt_sha256": receipt_sha256,
+                        }),
+                    );
+                }
+            }
+            IdleP2EvalOutcome::Evaluated(verdict) => {
+                hub.p2_completed.fetch_add(1, Ordering::SeqCst);
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.append_audit_event(
+                        AUDIT_CAT_P2_EVAL,
+                        "evaluated",
+                        Some(bot_slug),
+                        None,
+                        json!({
+                            "status": verdict.status,
+                            "min_score": verdict.min_score,
+                            "fallback_used": verdict.fallback_used,
+                            "tier": verdict.tier.as_str(),
+                            "receipt_sha256": verdict.receipt_sha256,
+                        }),
+                    );
+                    let _ = db.append_audit_event(
+                        AUDIT_CAT_JEV_RECEIPT,
+                        "evaluate-run",
+                        Some(bot_slug),
+                        None,
+                        json!({
+                            "op": "evaluate-run",
+                            "lane": "P2",
+                            "verdict": format!("{:?}", verdict.status).to_ascii_lowercase(),
+                            "receipt_sha256": verdict.receipt_sha256,
+                            "backend": if verdict.fallback_used { "offline_fallback" } else { "local_qev_gateway" },
+                            "model": "evaluate-run",
+                            "tier": verdict.tier.as_str(),
+                            "shed": verdict.shed,
+                            "fallback_used": verdict.fallback_used,
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn evolve_poll_watermark(&self) -> (u64, i64, i64, i64, i64) {
+        let audit_max = self
+            .home
+            .open_db()
+            .and_then(|db| db.latest_audit_event_id_for_categories(EVOLVE_AUDIT_CATEGORIES))
+            .unwrap_or(0);
+        let (skill_tr, onto_ver, shadow_id, recalls) = if self.home.kg_db_path().exists() {
+            self.open_kg()
+                .and_then(|kg| kg.evolve_watermark().map_err(Into::into))
+                .unwrap_or((0, 0, 0, 0))
+        } else {
+            (0, 0, 0, 0)
+        };
+        (audit_max, skill_tr, onto_ver, shadow_id, recalls)
+    }
+
+    pub fn evolve_rollback_ontology(
+        &self,
+        bot_slug: &str,
+        target_version: i64,
+    ) -> Result<OntologyVersionSummary, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        if target_version <= 0 {
+            return Err(BotsError::InvalidArg(
+                "snapshot version must be a positive integer".to_string(),
+            ));
+        }
+        let kg = self.open_kg()?;
+        let rolled = kg.rollback_ontology(bot_slug, target_version)?;
+        drop(kg);
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                AUDIT_CAT_ONTOLOGY_ROLLBACK,
+                "rollback",
+                Some(bot_slug),
+                None,
+                json!({
+                    "target_version": target_version,
+                    "new_version": rolled.version,
+                    "schema_hash": rolled.schema_hash,
+                }),
+            );
+        }
+        Ok(rolled)
+    }
+
+    pub fn evolve_skill_hitl_decision(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+        action: SkillHitlAction,
+        owner_confirmed: bool,
+        expected_content_sha256: &str,
+        reason: Option<&str>,
+    ) -> Result<SkillRegistryRecord, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        if !owner_confirmed {
+            return Err(BotsError::Kg(KgError::PolicyRejected(
+                "skill HITL decision requires explicit owner_confirmed: true".to_string(),
+            )));
+        }
+        if expected_content_sha256.trim().is_empty() {
+            return Err(BotsError::Kg(KgError::InvalidArg(
+                "expected_content_sha256 is required".to_string(),
+            )));
+        }
+        let skills_root = self.home.bot_dir(bot_slug).join("skills");
+        let kg = self.open_kg()?;
+        let rec = match action {
+            SkillHitlAction::Approve => {
+                let current = kg
+                    .list_skills(Some(bot_slug))?
+                    .into_iter()
+                    .find(|s| s.name == skill_name)
+                    .ok_or_else(|| KgError::NotFound(format!("skill '{skill_name}'")))?;
+                if current.state != "needs_confirm" {
+                    return Err(BotsError::Kg(KgError::PolicyRejected(format!(
+                        "skill '{skill_name}' is in state '{}', expected 'needs_confirm'",
+                        current.state
+                    ))));
+                }
+                match current.confirm_intent.as_str() {
+                    "promote_to_active" => kg.approve_skill_promote_from_dir_expected(
+                        bot_slug,
+                        &skills_root,
+                        skill_name,
+                        true,
+                        expected_content_sha256,
+                    )?,
+                    "permanent_retire" => kg.retire_skill_expected(
+                        bot_slug,
+                        skill_name,
+                        true,
+                        Some(expected_content_sha256),
+                    )?,
+                    other => {
+                        return Err(BotsError::Kg(KgError::PolicyRejected(format!(
+                            "skill '{skill_name}' has invalid confirm_intent '{other}'"
+                        ))));
+                    }
+                }
+            }
+            SkillHitlAction::Reject => kg.reject_skill_confirm(
+                bot_slug,
+                skill_name,
+                true,
+                Some(expected_content_sha256),
+                reason.unwrap_or("owner_rejected_from_ui"),
+            )?,
+            SkillHitlAction::Defer => kg.defer_skill_confirm(
+                bot_slug,
+                skill_name,
+                true,
+                Some(expected_content_sha256),
+                reason.unwrap_or("owner_deferred_from_ui"),
+            )?,
+        };
+        drop(kg);
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                AUDIT_CAT_SKILL_HITL,
+                match action {
+                    SkillHitlAction::Approve => "approve",
+                    SkillHitlAction::Reject => "reject",
+                    SkillHitlAction::Defer => "defer",
+                },
+                Some(bot_slug),
+                None,
+                json!({
+                    "skill": skill_name,
+                    "new_state": rec.state,
+                    "content_sha256": rec.content_sha256,
+                    "owner_confirmed": true,
+                }),
+            );
+        }
+        Ok(rec)
+    }
+
+    pub fn evolve_restore_quarantined_skill(
+        &self,
+        bot_slug: &str,
+        batch_id: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: &str,
+    ) -> Result<QuarantineManifest, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        if !owner_confirmed {
+            return Err(BotsError::Kg(KgError::PolicyRejected(
+                "quarantine restore requires explicit owner_confirmed: true".to_string(),
+            )));
+        }
+        if expected_content_sha256.trim().is_empty() {
+            return Err(BotsError::Kg(KgError::InvalidArg(
+                "expected_content_sha256 is required".to_string(),
+            )));
+        }
+        let skills_root = self.home.bot_dir(bot_slug).join("skills");
+        let kg = self.open_kg()?;
+        let restored = kg.restore_quarantined_skill_expected(
+            bot_slug,
+            &skills_root,
+            batch_id,
+            true,
+            Some(expected_content_sha256),
+        )?;
+        drop(kg);
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                AUDIT_CAT_SKILL_HITL,
+                "restore",
+                Some(bot_slug),
+                None,
+                json!({
+                    "batch_id": batch_id,
+                    "skill": restored.skill_name,
+                    "content_sha256": restored.content_sha256,
+                    "owner_confirmed": true,
+                }),
+            );
+        }
+        Ok(restored)
+    }
+
+    pub fn evolve_cua_status(
+        &self,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<CuaStatusView, BotsError> {
+        let (cua_cfg, config_error) = match self.load_jev_config() {
+            Ok(cfg) => (cfg.cua, None),
+            Err(err) => (
+                CuaConfigFile::default(),
+                Some(redact_secrets_and_pii(&err.to_string()).text),
+            ),
+        };
+        let events = {
+            let db = self.home.open_db()?;
+            db.list_audit_events_by_category(AUDIT_CAT_CUA_GATE, bot_slug, limit.clamp(1, 200))?
+        };
+        let mut allowed_count = 0u64;
+        let mut denied_count = 0u64;
+        let mut needs_confirm_count = 0u64;
+        let mut receipt_count = 0u64;
+        let mut recent_receipts = Vec::new();
+        let mut recent_denials = Vec::new();
+        for ev in &events {
+            let allowed = ev
+                .detail
+                .get("allowed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let needs_confirm = ev
+                .detail
+                .get("needs_confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_receipt = ev
+                .detail
+                .get("receipt_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.len() == 64);
+            if has_receipt {
+                receipt_count += 1;
+            }
+            if allowed {
+                allowed_count += 1;
+            } else if needs_confirm {
+                needs_confirm_count += 1;
+            } else {
+                denied_count += 1;
+            }
+            let entry = json!({
+                "id": ev.id,
+                "bot_slug": ev.bot_slug,
+                "created_at": ev.created_at,
+                "action": ev.detail.get("action"),
+                "stage": ev.detail.get("stage"),
+                "tier": ev.detail.get("tier"),
+                "allowed": allowed,
+                "needs_confirm": needs_confirm,
+                "jev_verdict": ev.detail.get("jev_verdict"),
+                "receipt_sha256": ev.detail.get("receipt_sha256"),
+                "backend": ev.detail.get("backend"),
+                "attestation_tier": ev.detail.get("attestation_tier"),
+                "shed": ev.detail.get("shed"),
+                "fallback_used": ev.detail.get("fallback_used"),
+                "reason": ev.detail.get("reason"),
+                "summary": ev.detail.get("summary"),
+            });
+            recent_receipts.push(entry.clone());
+            if !allowed {
+                recent_denials.push(entry);
+            }
+        }
+        let evaluated_count = events.len() as u64;
+        let receipt_coverage_pct = if evaluated_count == 0 {
+            100
+        } else {
+            ((receipt_count * 100) / evaluated_count).min(100) as u8
+        };
+        Ok(CuaStatusView {
+            enabled: cua_cfg.enabled,
+            allowed_actions: cua_cfg.allowed_actions,
+            max_actions_per_min: cua_cfg.max_actions_per_min,
+            max_steps: cua_cfg.max_steps,
+            max_repeats: cua_cfg.max_repeats,
+            require_jev_p0_enforce: cua_cfg.require_jev_p0_enforce,
+            require_hitl_for_sensitive: cua_cfg.require_hitl_for_sensitive,
+            config_error,
+            evaluated_count,
+            receipt_count,
+            receipt_coverage_pct,
+            allowed_count,
+            denied_count,
+            needs_confirm_count,
+            recent_receipts,
+            recent_denials,
+        })
+    }
+
+    pub fn evolve_overview(&self, bot_slug: Option<&str>) -> Result<EvolveOverview, BotsError> {
+        let effective_bot = match bot_slug {
+            Some(s) => {
+                let _ = self.home.load_bot(s)?;
+                Some(s.to_string())
+            }
+            None => self
+                .list_bots()
+                .ok()
+                .and_then(|list| list.into_iter().next().map(|b| b.slug)),
+        };
+
+        let (jev_cfg, jev_config_error) = match self.load_jev_config() {
+            Ok(c) => (c, None),
+            Err(e) => (
+                JevConfigFile::default(),
+                Some(redact_secrets_and_pii(&e.to_string()).text),
+            ),
+        };
+        let hub = self.runtime_hub();
+        let router_snap = hub
+            .last_router_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (bulkhead_in_flight, bulkhead_high_waiters) = hub.bulkhead.active_and_queued();
+
+        // Short WAL read block for `state.db` audit tables (dropped before opening `kg.db`).
+        let (receipt_entries, rtk_runs, rtk_orig, rtk_comp, rtk_omit) = {
+            let db = self.home.open_db()?;
+            let receipts = db
+                .list_audit_events_by_category(AUDIT_CAT_JEV_RECEIPT, effective_bot.as_deref(), 32)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ev| {
+                    json!({
+                        "id": ev.id,
+                        "bot_slug": ev.bot_slug,
+                        "action": ev.action,
+                        "created_at": ev.created_at,
+                        "detail": ev.detail,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let rtk_evs = db
+                .list_audit_events_by_category(
+                    AUDIT_CAT_RTK_COMPRESS,
+                    effective_bot.as_deref(),
+                    100,
+                )
+                .unwrap_or_default();
+            let mut orig = 0u64;
+            let mut comp = 0u64;
+            let mut omit = 0u64;
+            for ev in &rtk_evs {
+                orig = orig.saturating_add(
+                    ev.detail
+                        .get("original_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                comp = comp.saturating_add(
+                    ev.detail
+                        .get("compressed_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                omit = omit.saturating_add(
+                    ev.detail
+                        .get("omitted_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            }
+            (receipts, rtk_evs.len() as u64, orig, comp, omit)
+        };
+
+        // Short WAL read block for `kg.db` (never creates `kg.db` if absent; drops immediately).
+        let kg_exists = self.home.kg_db_path().exists();
+        let (
+            kg_storage,
+            drift,
+            shadow_report,
+            recent_shadow,
+            recent_recalls,
+            pending_confirm,
+            quarantined,
+            all_skills,
+        ) = if kg_exists {
+            let kg = self.open_kg()?;
+            let stats = kg.stats(effective_bot.as_deref())?;
+            let max_bytes = stats
+                .max_page_count
+                .saturating_mul(stats.page_size.max(DEFAULT_PAGE_BYTES));
+            let total_bytes = stats.db_bytes.saturating_add(stats.wal_bytes);
+            let usage_percent = if max_bytes == 0 {
+                0.0
+            } else {
+                ((total_bytes as f64) * 100.0 / (max_bytes as f64)).min(100.0)
+            };
+            let storage = KgStorageSummary {
+                exists: true,
+                schema_version: stats.schema_version,
+                db_bytes: stats.db_bytes,
+                wal_bytes: stats.wal_bytes,
+                total_bytes,
+                max_bytes,
+                page_size: stats.page_size,
+                page_count: stats.page_count,
+                max_page_count: stats.max_page_count,
+                usage_percent,
+                pending_wal_scrub: stats.pending_wal_scrub,
+            };
+            let drift = if let Some(ref slug) = effective_bot {
+                kg.ontology_drift_overview(slug)
+                    .unwrap_or_else(|_| empty_ontology_drift(slug.clone()))
+            } else {
+                empty_ontology_drift(String::new())
+            };
+            let shadow_report = kg
+                .jev_shadow_report()
+                .unwrap_or_else(|_| empty_shadow_report());
+            let recent_shadow = kg
+                .list_recent_jev_shadow(effective_bot.as_deref(), 20)
+                .unwrap_or_default();
+            let recent_recalls = kg
+                .list_recent_tool_recalls(effective_bot.as_deref(), 15)
+                .unwrap_or_default();
+            let skills = kg.list_skills(effective_bot.as_deref())?;
+            let mut pending = Vec::new();
+            let mut qlist = Vec::new();
+            for rec in &skills {
+                if rec.state == "needs_confirm" || rec.state == "quarantined" {
+                    let skills_root = self.home.bot_dir(&rec.bot_slug).join("skills");
+                    let origin = parse_skill_origin(&rec.origin);
+                    let inspection = if rec.state == "quarantined" {
+                        let qdir = rec
+                            .quarantine_batch_id
+                            .as_deref()
+                            .map(|b| skills_root.join(".quarantine").join(b))
+                            .unwrap_or_else(|| skills_root.clone());
+                        kg.inspect_skill_dir_lint(&qdir, &rec.name, origin)
+                    } else {
+                        kg.inspect_skill_dir_lint(&skills_root, &rec.name, origin)
+                    };
+                    let eval = kg.latest_skill_eval_run(&rec.id).ok().flatten();
+                    let grace_elapsed =
+                        compute_quarantine_grace_days_elapsed(rec.quarantined_at.as_deref());
+                    let st = parse_skill_state_lossy(&rec.state);
+                    let intent = parse_confirm_intent_lossy(&rec.confirm_intent);
+                    let can_approve_promote = can_activate_from_confirm(
+                        st,
+                        intent,
+                        true,
+                        inspection.declarative_only,
+                        inspection.lint_findings.len() as u32,
+                    ) && inspection.on_disk_sha256.as_deref()
+                        == Some(rec.content_sha256.as_str());
+                    let can_approve_retire = can_permanently_retire(
+                        st,
+                        intent,
+                        true,
+                        rec.is_protected,
+                        rec.has_live_refs,
+                        grace_elapsed,
+                    );
+                    let card = SkillHitlCard {
+                        record: rec.clone(),
+                        inspection,
+                        eval,
+                        quarantine_grace_days_elapsed: grace_elapsed,
+                        quarantine_grace_min_days: MIN_QUARANTINE_GRACE_DAYS,
+                        can_approve_promote,
+                        can_approve_retire,
+                    };
+                    if rec.state == "needs_confirm" {
+                        pending.push(card);
+                    } else {
+                        qlist.push(card);
+                    }
+                }
+            }
+            (
+                storage,
+                drift,
+                shadow_report,
+                recent_shadow,
+                recent_recalls,
+                pending,
+                qlist,
+                skills,
+            )
+        } else {
+            let max_bytes = KG_MAX_PAGE_COUNT.saturating_mul(DEFAULT_PAGE_BYTES);
+            (
+                KgStorageSummary {
+                    exists: false,
+                    schema_version: jeo_bot_kg::KG_SCHEMA_VERSION,
+                    db_bytes: 0,
+                    wal_bytes: 0,
+                    total_bytes: 0,
+                    max_bytes,
+                    page_size: DEFAULT_PAGE_BYTES,
+                    page_count: 0,
+                    max_page_count: KG_MAX_PAGE_COUNT,
+                    usage_percent: 0.0,
+                    pending_wal_scrub: false,
+                },
+                empty_ontology_drift(effective_bot.clone().unwrap_or_default()),
+                empty_shadow_report(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        let savings_percent = if rtk_orig == 0 {
+            0
+        } else {
+            ((rtk_omit.saturating_mul(100)) / rtk_orig).min(100) as u8
+        };
+        let cua = self.evolve_cua_status(effective_bot.as_deref(), 40)?;
+        let (cache_entries, breakers, recent_decisions) = match router_snap {
+            Some(s) => (s.cache_entries, s.breakers, s.recent_decisions),
+            None => (0, Vec::new(), Vec::new()),
+        };
+
+        Ok(EvolveOverview {
+            bot: effective_bot.clone(),
+            jev: JevOverviewView {
+                mode: jev_cfg.mode.as_str().to_string(),
+                op_modes: jev_cfg.op_modes,
+                qev_gateway_url: jev_cfg.qev_gateway_url,
+                bge_embed_url: jev_cfg.bge_embed_url,
+                bge_reranker_url: jev_cfg.bge_reranker_url,
+                config_error: jev_config_error,
+                bulkhead_in_flight,
+                bulkhead_high_waiters,
+                bulkhead_wait_cap_ms: hub.bulkhead.wait_cap().as_millis() as u64,
+                cache_entries,
+                breakers,
+                recent_decisions,
+                receipt_entries,
+                shadow_report,
+                recent_shadow,
+                rtk: RtkCompressionSummary {
+                    total_runs: rtk_runs,
+                    total_original_bytes: rtk_orig,
+                    total_compressed_bytes: rtk_comp,
+                    total_omitted_bytes: rtk_omit,
+                    estimated_tokens_saved: rtk_omit.div_ceil(4),
+                    savings_percent,
+                    recent_recalls,
+                },
+                p2_eval: IdleP2EvalSnapshot {
+                    active_interactive_turns: hub.active_interactive_turns.load(Ordering::SeqCst),
+                    bulkhead_in_flight,
+                    bulkhead_high_waiters,
+                    completed: hub.p2_completed.load(Ordering::SeqCst),
+                    yielded_busy: hub.p2_yielded.load(Ordering::SeqCst),
+                    deferred: 0,
+                },
+            },
+            ontology: OntologyOverviewView {
+                kg_storage,
+                bot_slug: effective_bot,
+                drift,
+            },
+            skills: SkillsOverviewView {
+                pending_confirm,
+                quarantined,
+                all_skills,
+            },
+            cua,
+            rattle_compiler_executed: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CreateBotParams;
+    use jeo_bot_store::{random_hex, BotHome};
+    use jeo_bot_types::{
+        AccessMode, JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient,
+        JevError, JevHealthStatus, JevPriorityLane, JevQuestion, JevRawResponse, JevUsage,
+    };
+
+    #[test]
+    fn r4_l1_memory_forget_hangul_left_boundary_all_five_stores() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-r4l1-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // Store 1 & 2: state.db + MEMORY.md + memory/archive.md
+        let m_forget = orch
+            .memory_add("sec", "user", "GIRAFFE77", &[], false)
+            .unwrap();
+        let _m_ko1 = orch
+            .memory_add("sec", "user", "비번GIRAFFE77", &[], false)
+            .unwrap();
+        let _m_ko2 = orch
+            .memory_add("sec", "user", "암호는GIRAFFE77입니다", &[], false)
+            .unwrap();
+        let _m_left = orch
+            .memory_add("sec", "user", "XGIRAFFE77", &[], false)
+            .unwrap();
+        let _m_right = orch
+            .memory_add("sec", "user", "GIRAFFE778", &[], false)
+            .unwrap();
+        let m_tea = orch.memory_add("sec", "user", "tea", &[], false).unwrap();
+        let _m_steak = orch.memory_add("sec", "user", "steak", &[], false).unwrap();
+        let _m_team = orch.memory_add("sec", "user", "Team", &[], false).unwrap();
+        let _m_hteam = orch
+            .memory_add("sec", "user", "# Team", &[], false)
+            .unwrap();
+        let _m_instead = orch
+            .memory_add("sec", "user", "Instead", &[], false)
+            .unwrap();
+
+        let mem_dir = home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("archive.md"),
+            "비번GIRAFFE77\n암호는GIRAFFE77입니다\nXGIRAFFE77\nGIRAFFE778\nsteak\nTeam\n# Team\nInstead\ntea\n",
+        )
+        .unwrap();
+
+        // Store 4: kg.db episodic turns
+        let kg = orch.open_kg().unwrap();
+        for text in [
+            "비번GIRAFFE77",
+            "암호는GIRAFFE77입니다",
+            "XGIRAFFE77",
+            "GIRAFFE778",
+            "steak",
+            "Team",
+            "# Team",
+            "Instead",
+            "tea",
+        ] {
+            kg.record_episodic_turn("sec", "s1", "user", text).unwrap();
+        }
+
+        // Store 5: .quarantine/
+        let skill_dir = home.bot_dir("sec").join("skills").join("qtest");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "비번GIRAFFE77\n암호는GIRAFFE77입니다\nXGIRAFFE77\nGIRAFFE778\nsteak\nTeam\n# Team\nInstead\ntea\n",
+        )
+        .unwrap();
+        let man = kg
+            .quarantine_skill("sec", &home.bot_dir("sec").join("skills"), "qtest", "check")
+            .unwrap();
+        drop(kg);
+
+        let r_g = orch.memory_forget_report(&m_forget.id).unwrap();
+        assert!(r_g.removed);
+        assert!(r_g.additional_state_db_removed >= 2);
+        let r_t = orch.memory_forget_report(&m_tea.id).unwrap();
+        assert!(r_t.removed);
+
+        // Verify MEMORY.md & archive.md
+        for path in [
+            home.bot_dir("sec").join("MEMORY.md"),
+            mem_dir.join("archive.md"),
+        ] {
+            let txt = fs::read_to_string(&path).unwrap();
+            assert!(!txt.contains("비번GIRAFFE77"), "{path:?}: {txt}");
+            assert!(!txt.contains("암호는GIRAFFE77입니다"), "{path:?}: {txt}");
+            for keep in [
+                "XGIRAFFE77",
+                "GIRAFFE778",
+                "steak",
+                "Team",
+                "# Team",
+                "Instead",
+            ] {
+                assert!(txt.contains(keep), "{path:?} missing {keep}: {txt}");
+            }
+        }
+
+        // Verify state.db
+        let db = home.open_db().unwrap();
+        let rows = db.list_memories(Some("sec"), 50).unwrap();
+        let all_state: String = rows
+            .iter()
+            .map(|r| r.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all_state.contains("비번GIRAFFE77"));
+        assert!(!all_state.contains("암호는GIRAFFE77입니다"));
+        for keep in [
+            "XGIRAFFE77",
+            "GIRAFFE778",
+            "steak",
+            "Team",
+            "# Team",
+            "Instead",
+        ] {
+            assert!(all_state.contains(keep), "state.db missing {keep}");
+        }
+
+        // Verify kg.db episodic_turns
+        let kg2 = orch.open_kg().unwrap();
+        assert!(kg2
+            .search_episodic_turns("sec", "GIRAFFE77", 10)
+            .unwrap()
+            .is_empty());
+        let eps = kg2.search_episodic_turns("sec", "XGIRAFFE77", 10).unwrap();
+        assert_eq!(eps.len(), 1);
+        let eps_r = kg2.search_episodic_turns("sec", "GIRAFFE778", 10).unwrap();
+        assert_eq!(eps_r.len(), 1);
+        let eps_s = kg2.search_episodic_turns("sec", "steak", 10).unwrap();
+        assert_eq!(eps_s.len(), 1);
+
+        // Verify .quarantine/
+        let q_md = fs::read_to_string(
+            home.bot_dir("sec")
+                .join("skills")
+                .join(".quarantine")
+                .join(&man.batch_id)
+                .join("qtest")
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(!q_md.contains("비번GIRAFFE77"), "{q_md}");
+        assert!(!q_md.contains("암호는GIRAFFE77입니다"), "{q_md}");
+        for keep in [
+            "XGIRAFFE77",
+            "GIRAFFE778",
+            "steak",
+            "Team",
+            "# Team",
+            "Instead",
+        ] {
+            assert!(q_md.contains(keep), "quarantine missing {keep}: {q_md}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r4_l3_memory_forget_report_counts_additional_without_plaintext_echo() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-r4l3-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let secret = "ZEBRA_UNIQUE_9981";
+        let m1 = orch.memory_add("sec", "user", secret, &[], false).unwrap();
+        let _m2 = orch
+            .memory_add("sec", "user", &format!("note {secret}"), &[], false)
+            .unwrap();
+        let _m3 = orch
+            .memory_add("sec", "user", &format!("비번{secret}"), &[], false)
+            .unwrap();
+        let _m4 = orch
+            .memory_add("sec", "user", &format!("X{secret}"), &[], false)
+            .unwrap();
+        let rep = orch.memory_forget_report(&m1.id).unwrap();
+        assert!(rep.removed);
+        assert_eq!(rep.state_db_removed_count, 3);
+        assert_eq!(rep.additional_state_db_removed, 2);
+        let serialized = serde_json::to_string(&rep).unwrap();
+        assert!(!serialized.contains(secret));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hub_idle_only_p2_eval_yields_while_interactive_turn_holds_bulkhead() {
+        struct CountingEvalClient(Arc<AtomicUsize>);
+        impl JevClient for CountingEvalClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "hub-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                _state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut answers = BTreeMap::new();
+                for key in [
+                    "goal_completed",
+                    "verification_passed",
+                    "tool_efficiency_and_safety",
+                    "no_regression",
+                ] {
+                    answers.insert(
+                        key.into(),
+                        JevAnswer::Noul {
+                            probability: 0.9,
+                            answer: "yes".into(),
+                            confidence: 0.9,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::LocalCalibrated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("jeo-bot-p2hub-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hub = orch.runtime_hub();
+        let router = JevRouter::with_options(
+            vec![Arc::new(CountingEvalClient(Arc::clone(&calls)))],
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(1),
+        );
+
+        let permit = hub
+            .bulkhead
+            .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let yielded = orch
+            .run_idle_only_p2_eval_for_bot("sec", "s1", "hello", "world", true, true, Some(&router))
+            .unwrap();
+        assert!(matches!(yielded, IdleP2EvalOutcome::YieldedBusy { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(permit);
+
+        let done = orch
+            .run_idle_only_p2_eval_for_bot("sec", "s1", "hello", "world", true, true, Some(&router))
+            .unwrap();
+        assert!(matches!(done, IdleP2EvalOutcome::Evaluated(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let ov = orch.evolve_overview(Some("sec")).unwrap();
+        assert_eq!(ov.jev.p2_eval.yielded_busy, 1);
+        assert_eq!(ov.jev.p2_eval.completed, 1);
+        assert!(!ov.cua.enabled);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cua_p0_enforce_100pct_receipt_v2_fail_closed_and_loop_guard() {
+        use jeo_bot_agent::CuaGateStage;
+        use jeo_bot_policy::{BrowserActionContext, CuaSecurityContext};
+        use jeo_bot_types::{JevGateVerdict, JevPriorityLane};
+
+        struct CuaStub(Result<(f64, JevAttestationTier), JevError>);
+        impl JevClient for CuaStub {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "cua-p0-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: self.0.is_ok(),
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("cua-p0-stub".into()),
+                    latency_ms: 1,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                _state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                match &self.0 {
+                    Ok((prob, tier)) => {
+                        let mut answers = BTreeMap::new();
+                        answers.insert(
+                            "safe_to_proceed".into(),
+                            JevAnswer::Noul {
+                                probability: *prob,
+                                answer: if *prob >= 0.5 { "yes" } else { "no" }.into(),
+                                confidence: *prob,
+                            },
+                        );
+                        Ok(JevRawResponse {
+                            backend: JevBackendKind::LocalQevGateway,
+                            served_model: Some("cua-p0-stub".into()),
+                            tier: *tier,
+                            answers,
+                            usage: JevUsage::default(),
+                            latency_ms: 1,
+                            cached: false,
+                            receipt_sha256: None,
+                        })
+                    }
+                    Err(e) => Err(e.clone()),
+                }
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("jeo-bot-cua-p0-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "CuaBot".into(),
+            slug: Some("cua-bot".into()),
+            description: None,
+            access_mode: AccessMode::WorktreeWrite,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: Some(vec!["cua".into()]),
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // 1. Disabled by default denies cleanly.
+        let d_off = orch
+            .evaluate_cua_action_gated(
+                "cua-bot",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    session_id: "s-off".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!d_off.allowed && d_off.stage == CuaGateStage::OptIn);
+        assert_eq!(d_off.receipt_sha256.len(), 64);
+
+        // Enable CUA explicitly in jev.json.
+        let mut cfg = JevConfigFile {
+            mode: JevRuntimeMode::Enforce,
+            ..Default::default()
+        };
+        cfg.cua.enabled = true;
+        cfg.cua.max_repeats = 2;
+        cfg.cua.max_steps = 10;
+        orch.save_jev_config(&cfg).unwrap();
+
+        let hub = orch.runtime_hub();
+        let permit_router = JevRouter::with_options(
+            vec![Arc::new(CuaStub(Ok((
+                0.95,
+                JevAttestationTier::LocalCalibrated,
+            ))))],
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(1),
+        );
+        let timeout_router = JevRouter::with_options(
+            vec![Arc::new(CuaStub(Err(JevError::DeadlineExceeded {
+                timeout_ms: 40,
+            })))],
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(1),
+        );
+
+        // 2. Shed fails closed with Receipt v2.
+        let held = hub
+            .bulkhead
+            .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let v_shed = orch
+            .evaluate_cua_action_gated_with_router(
+                "cua-bot",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("btn-shed".into()),
+                    session_id: "s-shed".into(),
+                    ..Default::default()
+                },
+                Some(&permit_router),
+            )
+            .unwrap();
+        assert!(!v_shed.allowed && v_shed.shed && v_shed.stage == CuaGateStage::JevP0Enforce);
+        assert_eq!(v_shed.receipt_sha256.len(), 64);
+        drop(held);
+
+        // 3. Timeout/fallback fails closed with Receipt v2.
+        let v_to = orch
+            .evaluate_cua_action_gated_with_router(
+                "cua-bot",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("btn-to".into()),
+                    session_id: "s-to".into(),
+                    ..Default::default()
+                },
+                Some(&timeout_router),
+            )
+            .unwrap();
+        assert!(!v_to.allowed && v_to.fallback_used && v_to.stage == CuaGateStage::JevP0Enforce);
+        assert_eq!(v_to.receipt_sha256.len(), 64);
+
+        // 4. OAuth HITL denied without confirmation; allowed once owner_confirmed + P0 Permit.
+        let oauth_req = |confirmed: bool| CuaActionRequest {
+            action: "click".into(),
+            target_fingerprint: Some("oauth-ok".into()),
+            owner_confirmed: confirmed,
+            ctx: CuaSecurityContext {
+                browser: Some(BrowserActionContext {
+                    url: Some("https://auth.example.test/oauth/authorize".into()),
+                    is_oauth_or_consent_flow: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            session_id: "s-oauth".into(),
+            ..Default::default()
+        };
+        let v_oauth_wait = orch
+            .evaluate_cua_action_gated_with_router(
+                "cua-bot",
+                &oauth_req(false),
+                Some(&permit_router),
+            )
+            .unwrap();
+        assert!(
+            !v_oauth_wait.allowed
+                && v_oauth_wait.needs_confirm
+                && v_oauth_wait.jev_verdict == JevGateVerdict::NeedsConfirm
+        );
+        let v_oauth_ok = orch
+            .evaluate_cua_action_gated_with_router(
+                "cua-bot",
+                &oauth_req(true),
+                Some(&permit_router),
+            )
+            .unwrap();
+        assert!(v_oauth_ok.allowed && v_oauth_ok.stage == CuaGateStage::Allowed);
+
+        // 5. Status view shows 100% Receipt v2 coverage and denial entries.
+        let st = orch.evolve_cua_status(Some("cua-bot"), 20).unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.receipt_coverage_pct, 100);
+        assert_eq!(st.receipt_count, st.evaluated_count);
+        assert!(st.denied_count >= 3);
+        assert!(st.allowed_count >= 1);
+        assert!(st.needs_confirm_count >= 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

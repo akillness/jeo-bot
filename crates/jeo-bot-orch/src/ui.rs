@@ -19,11 +19,11 @@ use crate::{
     RateLimiters, RuntimeIngressConfig, MIN_NON_LOOPBACK_TOKEN_LEN,
 };
 use jeo_bot_bots::{
-    AskOptions, BotOrchestrator, BotsError, EditBotParams, ProviderKind, SubmitTaskOptions,
-    TaskExecutor,
+    AskOptions, BotOrchestrator, BotsError, EditBotParams, KgError, ProviderKind, SkillHitlAction,
+    SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
-use jeo_bot_policy::{constant_time_eq, redact_secrets, validate_bot_slug};
+use jeo_bot_policy::{constant_time_eq, redact_secrets, redact_secrets_and_pii, validate_bot_slug};
 use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
     parse_execution_mode, BotConfig, ExecutionMode, RouterProfile, TaskRecord, TaskState,
@@ -47,7 +47,20 @@ pub const MAX_UI_SESSIONS: usize = 64;
 pub const UI_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MIN_LOOPBACK_TOKEN_LEN: usize = 16;
 pub const UI_SESSION_COOKIE_NAME: &str = "jeo_ui_session";
+pub const UI_CSRF_HEADER_NAME: &str = "x-jeo-csrf-token";
 pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+const EVOLVE_HASH_FIELDS: &[&str] = &[
+    "content_sha256",
+    "on_disk_sha256",
+    "expected_content_sha256",
+    "jev_receipt_sha256",
+    "receipt_sha256",
+    "schema_hash",
+    "charter_sha256",
+    "recall_sha256",
+    "csrf_token",
+];
 
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
@@ -98,7 +111,7 @@ impl Default for UiServeConfig {
 }
 
 pub(crate) struct UiSessionStore {
-    sessions: VecDeque<(String, Instant)>,
+    sessions: VecDeque<(String, String, Instant)>,
     session_ttl: Duration,
 }
 
@@ -116,33 +129,40 @@ impl UiSessionStore {
     }
 
     fn prune_expired(&mut self, now: Instant) {
-        self.sessions.retain(|(_, expires_at)| *expires_at > now);
+        self.sessions.retain(|(_, _, expires_at)| *expires_at > now);
     }
 
-    fn insert(&mut self, sid: String) {
+    fn insert(&mut self, sid: String, csrf_token: String) {
         let now = Instant::now();
         self.prune_expired(now);
         while self.sessions.len() >= MAX_UI_SESSIONS {
             self.sessions.pop_front();
         }
-        self.sessions.push_back((sid, now + self.session_ttl));
+        self.sessions
+            .push_back((sid, csrf_token, now + self.session_ttl));
     }
 
     fn verify_constant_time(&mut self, candidate: &str) -> bool {
+        self.verify_and_get_csrf(candidate).is_some()
+    }
+
+    fn verify_and_get_csrf(&mut self, candidate: &str) -> Option<String> {
         let now = Instant::now();
         self.prune_expired(now);
         let cand_bytes = candidate.as_bytes();
-        let mut matched = false;
-        for (sid, _) in &self.sessions {
-            matched |= constant_time_eq(cand_bytes, sid.as_bytes());
+        let mut matched_csrf: Option<String> = None;
+        for (sid, csrf, _) in &self.sessions {
+            if constant_time_eq(cand_bytes, sid.as_bytes()) {
+                matched_csrf = Some(csrf.clone());
+            }
         }
-        matched
+        matched_csrf
     }
 
     fn revoke(&mut self, candidate: &str) {
         let cand_bytes = candidate.as_bytes();
         self.sessions
-            .retain(|(sid, _)| !constant_time_eq(cand_bytes, sid.as_bytes()));
+            .retain(|(sid, _, _)| !constant_time_eq(cand_bytes, sid.as_bytes()));
     }
 }
 
@@ -157,9 +177,11 @@ pub(crate) struct UiServerState {
     pub(crate) dry_run: bool,
     pub(crate) executor: Option<Arc<TaskExecutor>>,
     pub(crate) sessions: Mutex<UiSessionStore>,
+    pub(crate) bearer_csrf_token: String,
     pub(crate) bot_profiles: Mutex<BTreeMap<String, RouterProfile>>,
     pub(crate) bot_reset_after: Mutex<BTreeMap<String, u64>>,
     pub(crate) bot_state_version: AtomicU64,
+    pub(crate) evolve_state_version: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
 }
@@ -173,17 +195,32 @@ impl UiServerState {
         shutdown: Arc<AtomicBool>,
         active_token_scrub: Option<String>,
     ) -> Self {
+        let bearer_csrf_token = random_hex(32).unwrap_or_default();
         Self {
             bound_addr,
             active_bot,
             dry_run,
             executor,
             sessions: Mutex::new(UiSessionStore::new()),
+            bearer_csrf_token,
             bot_profiles: Mutex::new(BTreeMap::new()),
             bot_reset_after: Mutex::new(BTreeMap::new()),
             bot_state_version: AtomicU64::new(0),
+            evolve_state_version: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
+        }
+    }
+
+    fn resolve_expected_csrf(&self, auth: &UiAuthKind) -> Option<String> {
+        match auth {
+            UiAuthKind::Bearer => {
+                (!self.bearer_csrf_token.is_empty()).then(|| self.bearer_csrf_token.clone())
+            }
+            UiAuthKind::Cookie(sid) => {
+                let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                store.verify_and_get_csrf(sid)
+            }
         }
     }
 
@@ -1555,6 +1592,55 @@ fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
     redact_secrets(&after_split).text
 }
 
+pub(crate) fn sanitize_and_redact_evolve_text(s: &str, active_token: Option<&str>) -> String {
+    let base = sanitize_and_redact_text(s, active_token);
+    redact_secrets_and_pii(&base).text
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn sanitize_and_redact_evolve_json(v: &Value, active_token: Option<&str>) -> Value {
+    sanitize_and_redact_evolve_json_inner(v, None, active_token)
+}
+
+fn sanitize_and_redact_evolve_json_inner(
+    v: &Value,
+    field_key: Option<&str>,
+    active_token: Option<&str>,
+) -> Value {
+    match v {
+        Value::String(s) => {
+            let preserve_hash = field_key.is_some_and(|k| EVOLVE_HASH_FIELDS.contains(&k))
+                && is_hex64(s)
+                && !active_token.is_some_and(|tok| contains_active_token(s, tok));
+            if preserve_hash {
+                Value::String(s.clone())
+            } else {
+                Value::String(sanitize_and_redact_evolve_text(s, active_token))
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_and_redact_evolve_json_inner(item, field_key, active_token))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, val) in map {
+                let clean_key = sanitize_and_redact_evolve_text(k, active_token);
+                let clean_val =
+                    sanitize_and_redact_evolve_json_inner(val, Some(k.as_str()), active_token);
+                out.insert(clean_key, clean_val);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn sanitize_and_redact_json(v: &Value, active_token: Option<&str>) -> Value {
     match v {
         Value::String(s) => Value::String(sanitize_and_redact_text(s, active_token)),
@@ -1643,6 +1729,87 @@ fn write_ui_json_scrub(
         "application/json; charset=utf-8",
         &body,
         extra_headers,
+    )
+}
+
+fn write_ui_json_evolve_scrub(
+    stream: &TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    extra_headers: &[(&str, &str)],
+    active_token: Option<&str>,
+) -> Result<(), std::io::Error> {
+    let sanitized = sanitize_and_redact_evolve_json(payload, active_token);
+    let body = serde_json::to_vec(&sanitized).unwrap_or_else(|_| b"{}".to_vec());
+    write_ui_bytes(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        &body,
+        extra_headers,
+    )
+}
+
+fn extract_and_verify_csrf(headers: &BTreeMap<String, String>, expected_csrf: &str) -> bool {
+    if expected_csrf.is_empty() {
+        return false;
+    }
+    let primary = headers.get(UI_CSRF_HEADER_NAME).map(|s| s.trim());
+    let alt = headers.get("x-csrf-token").map(|s| s.trim());
+    if primary.is_none() && alt.is_none() {
+        return false;
+    }
+    let exp = expected_csrf.as_bytes();
+    if let Some(p) = primary {
+        if p.is_empty() || !constant_time_eq(p.as_bytes(), exp) {
+            return false;
+        }
+    }
+    if let Some(a) = alt {
+        if a.is_empty() || !constant_time_eq(a.as_bytes(), exp) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/ui/logout"
+            | "/api/ui/tasks"
+            | "/api/ui/evolve/ontology/rollback"
+            | "/api/ui/evolve/skills/decision"
+            | "/api/ui/evolve/skills/restore"
+    ) || (path.starts_with("/api/ui/tasks/")
+        && (path.ends_with("/confirm") || path.ends_with("/cancel")))
+        || (path.starts_with("/api/ui/bots/")
+            && (path.ends_with("/config") || path.ends_with("/reset-chat")))
+}
+
+fn is_post_only_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/ui/logout"
+            | "/api/ui/evolve/ontology/rollback"
+            | "/api/ui/evolve/skills/decision"
+            | "/api/ui/evolve/skills/restore"
+    )
+}
+
+fn is_get_only_evolve_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/ui/evolve/overview"
+            | "/api/ui/evolve/jev"
+            | "/api/ui/evolve/ontology"
+            | "/api/ui/evolve/skills"
+            | "/api/ui/evolve/cua"
     )
 }
 
@@ -1914,6 +2081,45 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
+    let Some(expected_csrf) = ui_state.resolve_expected_csrf(&auth_kind) else {
+        return respond_ui_unauth_rate_limited(stream, limiters, peer_ip, "unauthorized");
+    };
+
+    // 7b. Enforce exact HTTP methods on mutating/read-only routes (never GET-triggered mutations)
+    if is_post_only_route(path) && method != "POST" {
+        return write_ui_json_scrub(
+            stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "method_not_allowed" }),
+            &[("Allow", "POST")],
+            Some(server_token),
+        );
+    }
+    if is_get_only_evolve_route(path) && method != "GET" {
+        return write_ui_json_scrub(
+            stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "method_not_allowed" }),
+            &[("Allow", "GET")],
+            Some(server_token),
+        );
+    }
+
+    // 7c. Per-session constant-time CSRF check on EVERY mutating POST route (except /api/ui/auth)
+    if is_csrf_protected_mutation(method, path) && !extract_and_verify_csrf(headers, &expected_csrf)
+    {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "invalid_or_missing_csrf_token" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
     // 8. Logout endpoint (`POST /api/ui/logout`)
     if method == "POST" && path == "/api/ui/logout" {
         if let Ok(Some(sid)) = extract_session_cookie(headers) {
@@ -1994,7 +2200,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("GET", "/api/ui/state") => {
             let payload = read_ui_state_payload(home, ui_state, false);
             match payload {
-                Ok(v) => write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token)),
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("csrf_token".to_string(), json!(expected_csrf));
+                        obj.insert("csrf_header".to_string(), json!("X-Jeo-Csrf-Token"));
+                    }
+                    write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token))
+                }
                 Err(e) => write_ui_json_scrub(
                     stream,
                     500,
@@ -2004,6 +2216,30 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(server_token),
                 ),
             }
+        }
+        ("GET", "/api/ui/evolve/overview") => {
+            handle_ui_evolve_overview(home, stream, &query_params, server_token)
+        }
+        ("GET", "/api/ui/evolve/jev") => {
+            handle_ui_evolve_slice(home, stream, &query_params, server_token, "jev")
+        }
+        ("GET", "/api/ui/evolve/ontology") => {
+            handle_ui_evolve_slice(home, stream, &query_params, server_token, "ontology")
+        }
+        ("GET", "/api/ui/evolve/skills") => {
+            handle_ui_evolve_slice(home, stream, &query_params, server_token, "skills")
+        }
+        ("GET", "/api/ui/evolve/cua") => {
+            handle_ui_evolve_cua(home, stream, &query_params, server_token)
+        }
+        ("POST", "/api/ui/evolve/ontology/rollback") => {
+            handle_ui_evolve_ontology_rollback(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/evolve/skills/decision") => {
+            handle_ui_evolve_skill_decision(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/evolve/skills/restore") => {
+            handle_ui_evolve_skill_restore(home, stream, ui_state, &body, server_token)
         }
         ("GET", "/api/ui/tasks") => handle_ui_list_tasks(home, stream, &query_params, server_token),
         ("POST", "/api/ui/tasks") => {
@@ -2234,16 +2470,33 @@ fn handle_ui_auth<R: BufRead>(
             );
         }
     };
+    let csrf_token = match random_hex(32) {
+        Ok(s) => s,
+        Err(_) => {
+            return write_ui_json(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": "session_generation_failed" }),
+                &[],
+            );
+        }
+    };
     {
         let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        store.insert(sid.clone());
+        store.insert(sid.clone(), csrf_token.clone());
     }
     let set_cookie = format!("{UI_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/");
     write_ui_json(
         stream,
         200,
         "OK",
-        &json!({ "ok": true, "authenticated": true }),
+        &json!({
+            "ok": true,
+            "authenticated": true,
+            "csrf_token": csrf_token,
+            "csrf_header": "X-Jeo-Csrf-Token",
+        }),
         &[("Set-Cookie", set_cookie.as_str())],
     )
 }
@@ -2426,6 +2679,13 @@ fn read_ui_state_payload(
     if let Some(tasks) = tasks_opt {
         obj.insert("tasks".to_string(), json!(tasks));
     }
+    if include_tasks {
+        let evolve_val = match orch.evolve_overview(ui_state.active_bot.as_deref()) {
+            Ok(ov) => json!(ov),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        obj.insert("evolve".to_string(), evolve_val);
+    }
     Ok(Value::Object(obj))
 }
 
@@ -2571,6 +2831,549 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         BotsError::InvalidArg(msg) => (400, "Bad Request", msg),
         BotsError::BotPaused(s) => (400, "Bad Request", format!("bot '{s}' is paused")),
         other => (500, "Internal Server Error", other.to_string()),
+    }
+}
+
+fn map_evolve_error(err: BotsError) -> (u16, &'static str, String) {
+    match err {
+        BotsError::Kg(KgError::Integrity(msg)) | BotsError::Kg(KgError::DriftHalted(msg)) => {
+            (409, "Conflict", msg)
+        }
+        BotsError::Kg(KgError::PolicyRejected(msg)) => {
+            if msg.contains("owner_confirmed") || msg.contains("protected") {
+                (403, "Forbidden", msg)
+            } else {
+                (409, "Conflict", msg)
+            }
+        }
+        BotsError::Kg(KgError::NotFound(msg)) => (404, "Not Found", msg),
+        BotsError::Kg(KgError::InvalidArg(msg)) => (400, "Bad Request", msg),
+        BotsError::Kg(KgError::Sqlite(e)) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("locked") || lower.contains("busy") {
+                (503, "Service Unavailable", msg)
+            } else {
+                (500, "Internal Server Error", msg)
+            }
+        }
+        BotsError::Kg(other) => (500, "Internal Server Error", other.to_string()),
+        other => map_bots_error(other),
+    }
+}
+
+fn parse_evolve_bot_query(
+    home: &BotHome,
+    query: &BTreeMap<String, String>,
+) -> Result<Option<String>, (u16, &'static str, &'static str)> {
+    let Some(raw) = query
+        .get("bot")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if validate_bot_slug(trimmed).is_err() {
+        return Err((400, "Bad Request", "invalid_bot_slug"));
+    }
+    if home.load_bot(trimmed).is_err() {
+        return Err((404, "Not Found", "bot_not_found"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn resolve_evolve_mutation_bot(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    parsed: &Value,
+) -> Result<String, (u16, &'static str, String)> {
+    let bot_slug = parsed
+        .get("bot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| ui_state.active_bot.clone())
+        .or_else(|| {
+            home.list_bots()
+                .ok()
+                .and_then(|l| l.into_iter().next().map(|b| b.slug))
+        })
+        .unwrap_or_default();
+    if bot_slug.is_empty() || validate_bot_slug(&bot_slug).is_err() {
+        return Err((400, "Bad Request", "invalid_or_missing_bot".to_string()));
+    }
+    if home.load_bot(&bot_slug).is_err() {
+        return Err((404, "Not Found", format!("bot not found: {bot_slug}")));
+    }
+    Ok(bot_slug)
+}
+
+fn handle_ui_evolve_overview(
+    home: &BotHome,
+    stream: &TcpStream,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let bot = match parse_evolve_bot_query(home, query) {
+        Ok(b) => b,
+        Err((status, reason, err)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": err }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_overview(bot.as_deref()) {
+        Ok(ov) => {
+            write_ui_json_evolve_scrub(stream, 200, "OK", &json!(ov), &[], Some(server_token))
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_slice(
+    home: &BotHome,
+    stream: &TcpStream,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+    slice: &str,
+) -> Result<(), std::io::Error> {
+    let bot = match parse_evolve_bot_query(home, query) {
+        Ok(b) => b,
+        Err((status, reason, err)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": err }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_overview(bot.as_deref()) {
+        Ok(ov) => {
+            let body = match slice {
+                "jev" => json!({
+                    "bot": ov.bot,
+                    "jev": ov.jev,
+                    "rattle_compiler_executed": ov.rattle_compiler_executed,
+                }),
+                "ontology" => json!({
+                    "bot": ov.bot,
+                    "ontology": ov.ontology,
+                }),
+                _ => json!({
+                    "bot": ov.bot,
+                    "skills": ov.skills,
+                }),
+            };
+            write_ui_json_evolve_scrub(stream, 200, "OK", &body, &[], Some(server_token))
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_cua(
+    home: &BotHome,
+    stream: &TcpStream,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let bot = match parse_evolve_bot_query(home, query) {
+        Ok(b) => b,
+        Err((status, reason, err)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": err }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let limit = match query.get("limit").filter(|s| !s.trim().is_empty()) {
+        None => 40usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n.clamp(1, 200),
+            Err(_) => {
+                return write_ui_json_evolve_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_limit" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+    };
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_cua_status(bot.as_deref(), limit) {
+        Ok(cua) => write_ui_json_evolve_scrub(
+            stream,
+            200,
+            "OK",
+            &json!({ "bot": bot, "cua": cua }),
+            &[],
+            Some(server_token),
+        ),
+        Err(err) => {
+            let (status, reason, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_ontology_rollback(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let bot_slug = match resolve_evolve_mutation_bot(home, ui_state, &parsed) {
+        Ok(b) => b,
+        Err((status, reason, msg)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let version = parsed
+        .get("version")
+        .or_else(|| parsed.get("snapshot_version"))
+        .and_then(Value::as_i64);
+    let Some(target_version) = version.filter(|&v| v > 0) else {
+        return write_ui_json_evolve_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "snapshot version must be a positive integer" }),
+            &[],
+            Some(server_token),
+        );
+    };
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_rollback_ontology(&bot_slug, target_version) {
+        Ok(rolled) => {
+            ui_state.evolve_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_evolve_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "bot": bot_slug,
+                    "target_version": target_version,
+                    "rolled_back": rolled,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_skill_decision(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if parsed.get("owner_confirmed").and_then(Value::as_bool) != Some(true) {
+        return write_ui_json_evolve_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "owner_confirmed: true is required for skill HITL decisions" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let bot_slug = match resolve_evolve_mutation_bot(home, ui_state, &parsed) {
+        Ok(b) => b,
+        Err((status, reason, msg)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let skill_name = parsed
+        .get("skill")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if skill_name.is_empty()
+        || skill_name.contains('/')
+        || skill_name.contains('\\')
+        || skill_name.contains("..")
+    {
+        return write_ui_json_evolve_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_or_missing_skill" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let action_raw = parsed.get("action").and_then(Value::as_str).unwrap_or("");
+    let action = match SkillHitlAction::from_str(action_raw) {
+        Ok(a) => a,
+        Err(msg) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let expected_sha = parsed
+        .get("expected_content_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !is_hex64(expected_sha) {
+        return write_ui_json_evolve_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "expected_content_sha256 must be a 64-character hex SHA-256" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let reason = parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_and_redact_evolve_text(s, Some(server_token)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_skill_hitl_decision(
+        &bot_slug,
+        skill_name,
+        action,
+        true,
+        expected_sha,
+        reason.as_deref(),
+    ) {
+        Ok(rec) => {
+            ui_state.evolve_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_evolve_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "bot": bot_slug, "skill": rec }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason_text, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason_text,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_skill_restore(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if parsed.get("owner_confirmed").and_then(Value::as_bool) != Some(true) {
+        return write_ui_json_evolve_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "owner_confirmed: true is required for quarantine restore" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let bot_slug = match resolve_evolve_mutation_bot(home, ui_state, &parsed) {
+        Ok(b) => b,
+        Err((status, reason, msg)) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let batch_id = parsed
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if batch_id.is_empty()
+        || batch_id.contains('/')
+        || batch_id.contains('\\')
+        || batch_id.contains("..")
+    {
+        return write_ui_json_evolve_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_or_missing_batch_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let expected_sha = parsed
+        .get("expected_content_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !is_hex64(expected_sha) {
+        return write_ui_json_evolve_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "expected_content_sha256 must be a 64-character hex SHA-256" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.evolve_restore_quarantined_skill(&bot_slug, batch_id, true, expected_sha) {
+        Ok(manifest) => {
+            ui_state.evolve_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_evolve_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "bot": bot_slug, "manifest": manifest }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason_text, msg) = map_evolve_error(err);
+            write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason_text,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
     }
 }
 
@@ -3407,6 +4210,24 @@ fn write_ui_sse_frame(
     stream.flush()
 }
 
+fn write_ui_sse_frame_evolve(
+    mut stream: &TcpStream,
+    event_name: &str,
+    event_id: Option<u64>,
+    payload: &Value,
+    active_token: Option<&str>,
+) -> Result<(), std::io::Error> {
+    let sanitized = sanitize_and_redact_evolve_json(payload, active_token);
+    let data = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
+    let mut frame = format!("event: {event_name}\n");
+    if let Some(id) = event_id {
+        frame.push_str(&format!("id: {id}\n"));
+    }
+    frame.push_str(&format!("data: {data}\n\n"));
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()
+}
+
 fn compute_bots_fingerprint(
     home: &BotHome,
     ui_state: &UiServerState,
@@ -3477,11 +4298,14 @@ fn handle_ui_sse(
         .unwrap_or(0);
     let mut last_bots_fp = compute_bots_fingerprint(home, ui_state);
     let mut last_bot_scan = Instant::now();
+    let mut last_evolve_ver = ui_state.evolve_state_version.load(Ordering::SeqCst);
+    let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
+    let mut last_evolve_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
     }
-    write_ui_sse_frame(stream, "snapshot", Some(cursor_id), &snapshot, scrub)?;
+    write_ui_sse_frame_evolve(stream, "snapshot", Some(cursor_id), &snapshot, scrub)?;
 
     let mut last_ping = Instant::now();
     loop {
@@ -3567,6 +4391,35 @@ fn handle_ui_sse(
                     {
                         return Ok(());
                     }
+                }
+            }
+        }
+
+        let evolve_ver = ui_state.evolve_state_version.load(Ordering::SeqCst);
+        if evolve_ver != last_evolve_ver || last_evolve_scan.elapsed() >= Duration::from_secs(1) {
+            last_evolve_scan = Instant::now();
+            let cur_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
+            if evolve_ver != last_evolve_ver || cur_wm != last_evolve_wm {
+                last_evolve_ver = evolve_ver;
+                last_evolve_wm = cur_wm;
+                if !ui_state.is_sse_auth_still_valid(&auth) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                let evolve_payload = match BotOrchestrator::new(home.clone())
+                    .evolve_overview(ui_state.active_bot.as_deref())
+                {
+                    Ok(ov) => json!(ov),
+                    Err(e) => json!({ "error": e.to_string() }),
+                };
+                if !ui_state.is_sse_auth_still_valid(&auth) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                if write_ui_sse_frame_evolve(stream, "evolve_update", None, &evolve_payload, scrub)
+                    .is_err()
+                {
+                    return Ok(());
                 }
             }
         }
@@ -3734,6 +4587,19 @@ mod tests {
 
     fn http_body(resp: &str) -> &str {
         resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+    }
+
+    fn fetch_csrf_bearer(addr: SocketAddr, token: &str) -> String {
+        let host = format!("127.0.0.1:{}", addr.port());
+        let resp = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&resp), 200, "fetch_csrf_bearer failed: {resp}");
+        let v: Value = serde_json::from_str(http_body(&resp)).unwrap();
+        v["csrf_token"].as_str().unwrap().to_string()
     }
 
     fn assert_security_headers(resp: &str) {
@@ -3937,7 +4803,7 @@ mod tests {
             assert_security_headers(&resp);
         }
 
-        // Auth cookie flow (HttpOnly; SameSite=Strict; Path=/) + SSE + logout
+        // Auth cookie flow (HttpOnly; SameSite=Strict; Path=/) + CSRF + SSE + logout
         let auth_body = format!(r#"{{"token":"{token}"}}"#);
         let auth_resp = send_http(
             addr,
@@ -3948,6 +4814,11 @@ mod tests {
         );
         assert_eq!(http_status(&auth_resp), 200);
         assert_security_headers(&auth_resp);
+        let auth_json: Value = serde_json::from_str(http_body(&auth_resp)).unwrap();
+        let csrf = auth_json["csrf_token"]
+            .as_str()
+            .expect("csrf_token")
+            .to_string();
         let set_cookie = http_header(&auth_resp, "set-cookie").expect("set-cookie header");
         assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
         assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
@@ -3973,11 +4844,20 @@ mod tests {
         assert_security_headers(&first);
         drop(sse);
 
-        // Logout revokes cookie session
-        let logout = send_http(
+        // Logout without CSRF fails closed with 403
+        let logout_no_csrf = send_http(
             addr,
             &format!(
                 "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&logout_no_csrf), 403);
+
+        // Logout with CSRF revokes cookie session
+        let logout = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Length: 0\r\n\r\n"
             ),
         );
         assert_eq!(http_status(&logout), 200);
@@ -4055,7 +4935,7 @@ mod tests {
         assert_eq!(http_status(&s3), 503, "{s3}");
         assert!(http_body(&s3).contains("sse_busy"));
 
-        // While SSE is at 100% capacity, /healthz, /api/ui/state, and /v1/models all succeed!
+        // While SSE is at 100% capacity, /healthz, /api/ui/state, /api/ui/evolve/overview, and /v1/models all succeed!
         let h = send_http(
             addr,
             &format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n"),
@@ -4066,6 +4946,11 @@ mod tests {
             &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
         );
         assert_eq!(http_status(&st), 200);
+        let ev = send_http(
+            addr,
+            &format!("GET /api/ui/evolve/overview HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&ev), 200);
         let models = send_http(
             addr,
             &format!(
@@ -4090,6 +4975,7 @@ mod tests {
     fn bot_config_n1_xhigh_reset_chat_xss_secret_redaction_and_confirm() {
         let (base, _home, addr, token, shutdown, handle, exec) = setup_ui_home("api");
         let host = format!("127.0.0.1:{}", addr.port());
+        let csrf = fetch_csrf_bearer(addr, &token);
 
         // Static DOM audit: zero unsafe DOM sinks or external CDNs
         for (name, src) in [
@@ -4143,7 +5029,7 @@ mod tests {
         let bad_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_cfg}",
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_cfg}",
                 bad_cfg.len()
             ),
         );
@@ -4154,7 +5040,7 @@ mod tests {
         let cfg_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_cfg}",
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_cfg}",
                 ok_cfg.len()
             ),
         );
@@ -4174,7 +5060,7 @@ mod tests {
         let sub_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
                 sub_body.len()
             ),
         );
@@ -4198,7 +5084,7 @@ mod tests {
         let conf1 = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks/{tid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
+                "POST /api/ui/tasks/{tid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
                 conf_body.len()
             ),
         );
@@ -4206,7 +5092,7 @@ mod tests {
         let conf2 = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks/{tid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
+                "POST /api/ui/tasks/{tid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
                 conf_body.len()
             ),
         );
@@ -4216,7 +5102,7 @@ mod tests {
         let reset = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/sec/reset-chat HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+                "POST /api/ui/bots/sec/reset-chat HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Length: 0\r\n\r\n"
             ),
         );
         assert_eq!(http_status(&reset), 200);
@@ -4234,6 +5120,7 @@ mod tests {
     fn concurrent_tui_and_web_ui_executors_share_v4_queue_and_isolate_dry_run() {
         let (base, home, addr, token, shutdown, handle, ui_exec) = setup_ui_home("dual");
         let host = format!("127.0.0.1:{}", addr.port());
+        let csrf = fetch_csrf_bearer(addr, &token);
         let tui_exec =
             TaskExecutor::start_with_options(BotOrchestrator::new(home.clone()), None, true)
                 .unwrap();
@@ -4267,7 +5154,7 @@ mod tests {
             let resp = send_http(
                 addr,
                 &format!(
-                    "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 ),
             );
@@ -4287,7 +5174,7 @@ mod tests {
         let c_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{c_body}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{c_body}",
                 c_body.len()
             ),
         );
@@ -4300,7 +5187,7 @@ mod tests {
         let conf_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks/{cid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
+                "POST /api/ui/tasks/{cid}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
                 conf_body.len()
             ),
         );
@@ -4420,6 +5307,7 @@ mod tests {
         // 2. HTTP-level regressions
         let (base, _home, addr, token, shutdown, handle, exec) = setup_ui_home("adv");
         let host = format!("127.0.0.1:{}", addr.port());
+        let csrf = fetch_csrf_bearer(addr, &token);
 
         // Duplicate Sec-Fetch-Site / Content-Type -> 400
         let dup_sfs = send_http(
@@ -4484,7 +5372,7 @@ mod tests {
         let sub_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_sec}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_sec}",
                 body_sec.len()
             ),
         );
@@ -4506,7 +5394,7 @@ mod tests {
             let r = send_http(
                 addr,
                 &format!(
-                    "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 ),
             );
@@ -4576,11 +5464,12 @@ mod tests {
         });
 
         // 1. Omitted mode on submit
+        let csrf = fetch_csrf_bearer(addr, &token);
         let b1 = r#"{"bot":"auto","prompt":"hello omitted","dry_run":true}"#;
         let r1 = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b1}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b1}",
                 b1.len()
             ),
         );
@@ -4594,7 +5483,7 @@ mod tests {
         let r2 = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b2}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b2}",
                 b2.len()
             ),
         );
@@ -4625,7 +5514,7 @@ mod tests {
         let cfg_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/auto/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_body}",
+                "POST /api/ui/bots/auto/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_body}",
                 cfg_body.len()
             ),
         );
@@ -4720,6 +5609,7 @@ mod tests {
         );
         assert_eq!(http_status(&st_resp), 200);
         let st_json: Value = serde_json::from_str(http_body(&st_resp)).unwrap();
+        let csrf = st_json["csrf_token"].as_str().unwrap().to_string();
         assert!(st_json["bots"][0]["thinking"].is_null());
         assert_eq!(st_json["bots"][0]["effective_thinking"], "high");
         assert_eq!(st_json["bots"][0]["thinking_source"], "global");
@@ -4729,7 +5619,7 @@ mod tests {
         let sub_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
                 sub_body.len()
             ),
         );
@@ -4745,7 +5635,7 @@ mod tests {
             let r = send_http(
                 addr,
                 &format!(
-                    "POST /api/ui/bots/inh/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    "POST /api/ui/bots/inh/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 ),
             );
@@ -4832,17 +5722,23 @@ mod tests {
                 ),
             );
             assert_eq!(http_status(&resp), 200);
-            http_header(&resp, "set-cookie")
+            let csrf = serde_json::from_str::<Value>(http_body(&resp)).unwrap()["csrf_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let cookie = http_header(&resp, "set-cookie")
                 .unwrap()
                 .split(';')
                 .next()
                 .unwrap()
                 .trim()
-                .to_string()
+                .to_string();
+            (cookie, csrf)
         };
+        let bearer_csrf = fetch_csrf_bearer(addr, &token);
 
         // 1. Logout terminates open cookie SSE stream, blocks new events, and releases slot
-        let cookie1 = get_cookie();
+        let (cookie1, csrf1) = get_cookie();
         let mut sse1 = TcpStream::connect(addr).unwrap();
         sse1.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\n\r\n")
@@ -4855,7 +5751,7 @@ mod tests {
         let logout = send_http(
             addr,
             &format!(
-                "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\nContent-Length: 0\r\n\r\n"
+                "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie1}\r\nX-Jeo-Csrf-Token: {csrf1}\r\nContent-Length: 0\r\n\r\n"
             ),
         );
         assert_eq!(http_status(&logout), 200);
@@ -4864,7 +5760,7 @@ mod tests {
         let sub_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {bearer_csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
                 sub_body.len()
             ),
         );
@@ -4882,7 +5778,7 @@ mod tests {
             .lock()
             .unwrap()
             .set_ttl(Duration::from_millis(120));
-        let cookie2 = get_cookie();
+        let (cookie2, _csrf2) = get_cookie();
         let mut sse2 = TcpStream::connect(addr).unwrap();
         sse2.write_all(
             format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie2}\r\n\r\n")
@@ -4897,7 +5793,7 @@ mod tests {
         let sub_resp2 = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body2}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {bearer_csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body2}",
                 sub_body2.len()
             ),
         );
@@ -4989,6 +5885,7 @@ mod tests {
         // L1 + L2 end-to-end HTTP + SSE + bot.json / state.db persistence checks
         let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home("l1l2");
         let host = format!("127.0.0.1:{}", addr.port());
+        let csrf = fetch_csrf_bearer(addr, &token);
 
         // Pre-seed bot.json description with active token; /config must scrub it from response
         let mut bot_cfg = home.load_bot("sec").unwrap();
@@ -4997,7 +5894,7 @@ mod tests {
         let scrub_cfg = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{{\"thinking\":\"hi\"}}"
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{{\"thinking\":\"hi\"}}"
             ),
         );
         assert_eq!(http_status(&scrub_cfg), 400);
@@ -5006,7 +5903,7 @@ mod tests {
         let ok_cfg = send_http(
             addr,
             &format!(
-                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_cfg_body}",
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_cfg_body}",
                 ok_cfg_body.len()
             ),
         );
@@ -5023,7 +5920,7 @@ mod tests {
             let r = send_http(
                 addr,
                 &format!(
-                    "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                    "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 ),
             );
@@ -5044,7 +5941,7 @@ mod tests {
         let r_tm = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_task_model}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_task_model}",
                 bad_task_model.len()
             ),
         );
@@ -5077,7 +5974,7 @@ mod tests {
         let sub_resp = send_http(
             addr,
             &format!(
-                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
+                "POST /api/ui/tasks HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sub_body}",
                 sub_body.len()
             ),
         );
@@ -5606,5 +6503,718 @@ mod tests {
             aiza_fixed_out.contains("BenignNextLineValue123"),
             "{aiza_fixed_out:?}"
         );
+    }
+
+    #[test]
+    fn phase_c_redteam_origin_csrf_method_sse_budget_and_logout_evolve_close() {
+        let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home("pc-sec");
+        let port = addr.port();
+        let host = format!("127.0.0.1:{port}");
+        let csrf = fetch_csrf_bearer(addr, &token);
+
+        // Seed ontology v1 -> v2 so rollback target exists
+        let s1_ver = {
+            let kg = BotOrchestrator::new(home.clone()).open_kg().unwrap();
+            let _ = kg.ensure_bootstrap_ontology("sec").unwrap();
+            let s1 = kg
+                .record_ontology_snapshot("sec", "v1-phase-c-snap", None, "owner")
+                .unwrap();
+            let _ = kg
+                .add_ontology_type("sec", "WidgetPhaseC", None, &[])
+                .unwrap();
+            let _ = kg
+                .record_ontology_snapshot("sec", "v2-widget", Some(s1.version), "owner")
+                .unwrap();
+            s1.version
+        };
+
+        let rb_payload = format!(r#"{{"bot":"sec","version":{s1_ver}}}"#);
+        let all_phase_c_routes = [
+            ("GET", "/api/ui/evolve/overview", ""),
+            ("GET", "/api/ui/evolve/jev", ""),
+            ("GET", "/api/ui/evolve/ontology", ""),
+            ("GET", "/api/ui/evolve/skills", ""),
+            ("GET", "/api/ui/evolve/cua", ""),
+            (
+                "POST",
+                "/api/ui/evolve/ontology/rollback",
+                rb_payload.as_str(),
+            ),
+            (
+                "POST",
+                "/api/ui/evolve/skills/decision",
+                r#"{"bot":"sec","skill":"s","action":"approve","owner_confirmed":true,"expected_content_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+            ),
+            (
+                "POST",
+                "/api/ui/evolve/skills/restore",
+                r#"{"bot":"sec","batch_id":"b","owner_confirmed":true,"expected_content_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+            ),
+        ];
+
+        let bad_origins = [
+            "https://evil.example".to_string(),
+            "http://127.0.0.1.evil.test".to_string(),
+            format!("http://127.0.0.1.evil.test:{port}"),
+            "http://localhost:9999".to_string(),
+        ];
+        for (method, path, body) in all_phase_c_routes {
+            for origin in &bad_origins {
+                let req = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let resp = send_http(addr, &req);
+                assert_eq!(
+                    http_status(&resp),
+                    403,
+                    "{method} {path} origin={origin} -> {resp}"
+                );
+                assert_security_headers(&resp);
+            }
+            let sfs_req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert_eq!(http_status(&send_http(addr, &sfs_req)), 403, "sfs {path}");
+        }
+
+        // Mutating routes reject GET with 405; read-only evolve routes reject POST with 405
+        for p in [
+            "/api/ui/logout",
+            "/api/ui/evolve/ontology/rollback",
+            "/api/ui/evolve/skills/decision",
+            "/api/ui/evolve/skills/restore",
+        ] {
+            let resp = send_http(
+                addr,
+                &format!(
+                    "GET {p} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&resp), 405, "GET {p} must be 405");
+        }
+        for p in [
+            "/api/ui/evolve/overview",
+            "/api/ui/evolve/jev",
+            "/api/ui/evolve/ontology",
+            "/api/ui/evolve/skills",
+            "/api/ui/evolve/cua",
+        ] {
+            let resp = send_http(
+                addr,
+                &format!(
+                    "POST {p} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&resp), 405, "POST {p} must be 405");
+        }
+
+        // Missing/wrong/mismatched-dual CSRF headers -> 403 on ALL mutating POST routes
+        for p in [
+            "/api/ui/logout",
+            "/api/ui/tasks",
+            "/api/ui/tasks/1/confirm",
+            "/api/ui/tasks/1/cancel",
+            "/api/ui/bots/sec/config",
+            "/api/ui/bots/sec/reset-chat",
+            "/api/ui/evolve/ontology/rollback",
+            "/api/ui/evolve/skills/decision",
+            "/api/ui/evolve/skills/restore",
+        ] {
+            let no_csrf = send_http(
+                addr,
+                &format!(
+                    "POST {p} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            );
+            assert_eq!(http_status(&no_csrf), 403, "missing CSRF on {p}");
+            let bad_dual = send_http(
+                addr,
+                &format!(
+                    "POST {p} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nX-CSRF-Token: wrong\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            );
+            assert_eq!(http_status(&bad_dual), 403, "mismatched dual CSRF on {p}");
+        }
+
+        // Cookie logout immediately terminates SSE so evolve_update is never delivered
+        let auth_body = format!(r#"{{"token":"{token}"}}"#);
+        let auth_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/auth HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{auth_body}",
+                auth_body.len()
+            ),
+        );
+        let cookie_csrf = serde_json::from_str::<Value>(http_body(&auth_resp)).unwrap()
+            ["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = http_header(&auth_resp, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.write_all(
+            format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+        assert!(
+            snap.contains("\"evolve\""),
+            "snapshot must include evolve: {snap}"
+        );
+        let logout = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/logout HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie_pair}\r\nX-Jeo-Csrf-Token: {cookie_csrf}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&logout), 200);
+        let rb_body = format!(r#"{{"bot":"sec","version":{s1_ver}}}"#);
+        let rb_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/ontology/rollback HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rb_body}",
+                rb_body.len()
+            ),
+        );
+        assert_eq!(http_status(&rb_resp), 200, "{rb_resp}");
+        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut after = String::new();
+        let _ = sse.read_to_string(&mut after);
+        assert!(
+            !after.contains("evolve_update"),
+            "logged-out SSE leaked evolve_update: {after}"
+        );
+        drop(sse);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase_c_redteam_skill_hitl_ontology_rollback_fail_closed_and_sse_updates() {
+        let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home("pc-hitl");
+        let host = format!("127.0.0.1:{}", addr.port());
+        let csrf = fetch_csrf_bearer(addr, &token);
+        let skills_root = home.bot_dir("sec").join("skills");
+        let promo_dir = skills_root.join("promo-skill");
+        fs::create_dir_all(&promo_dir).unwrap();
+        let valid_md = "---\nname: promo-skill\ndescription: Safe declarative test skill\n---\nSummarize notes cleanly.\n";
+        fs::write(promo_dir.join("SKILL.md"), valid_md).unwrap();
+
+        let (promo_sha, q_retire_sha, qr_batch_id, qr_sha, dr_sha, prot_sha, live_sha, s1_ver) = {
+            let kg = BotOrchestrator::new(home.clone()).open_kg().unwrap();
+            let _ = kg.ensure_bootstrap_ontology("sec").unwrap();
+            let s1 = kg
+                .record_ontology_snapshot("sec", "v1-phase-c-snap", None, "owner")
+                .unwrap();
+            let _ = kg.add_ontology_type("sec", "AlphaType", None, &[]).unwrap();
+            let _ = kg
+                .record_ontology_snapshot("sec", "v2-alpha", Some(s1.version), "owner")
+                .unwrap();
+            let insp = kg.inspect_skill_dir_lint(
+                &skills_root,
+                "promo-skill",
+                jeo_bot_policy::SkillOrigin::AutoLearned,
+            );
+            let promo_hash = insp.on_disk_sha256.expect("valid declarative skill hash");
+            let rec = kg
+                .register_skill(
+                    "sec",
+                    "promo-skill",
+                    "Safe declarative test skill",
+                    jeo_bot_policy::SkillState::NeedsConfirm,
+                    jeo_bot_policy::ConfirmIntent::PromoteToActive,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    false,
+                    &promo_hash,
+                    None,
+                )
+                .unwrap();
+            kg.record_skill_eval_run(
+                &rec.id,
+                &"c".repeat(64),
+                0,
+                9500,
+                9200,
+                400,
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                true,
+            )
+            .unwrap();
+
+            // Seed unmet 14d retire candidate (`q-skill`)
+            let qdir = skills_root.join("q-skill");
+            fs::create_dir_all(&qdir).unwrap();
+            fs::write(
+                qdir.join("SKILL.md"),
+                "---\nname: q-skill\ndescription: Q skill\n---\nBody.\n",
+            )
+            .unwrap();
+            let q_hash = kg
+                .inspect_skill_dir_lint(
+                    &skills_root,
+                    "q-skill",
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                )
+                .on_disk_sha256
+                .expect("q-skill hash");
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "q-skill",
+                    "Q skill",
+                    jeo_bot_policy::SkillState::Active,
+                    jeo_bot_policy::ConfirmIntent::NoConfirm,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    false,
+                    &q_hash,
+                    None,
+                )
+                .unwrap();
+            let manifest = kg
+                .quarantine_skill("sec", &skills_root, "q-skill", "drift")
+                .unwrap();
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "q-skill",
+                    "Q skill",
+                    jeo_bot_policy::SkillState::NeedsConfirm,
+                    jeo_bot_policy::ConfirmIntent::PermanentRetire,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    false,
+                    &manifest.content_sha256,
+                    None,
+                )
+                .unwrap();
+
+            // Separate quarantined skill kept in `quarantined` state for restore endpoint tests
+            let qrdir = skills_root.join("q-restore-skill");
+            fs::create_dir_all(&qrdir).unwrap();
+            fs::write(
+                qrdir.join("SKILL.md"),
+                "---\nname: q-restore-skill\ndescription: Restore target\n---\nBody.\n",
+            )
+            .unwrap();
+            let qr_hash = kg
+                .inspect_skill_dir_lint(
+                    &skills_root,
+                    "q-restore-skill",
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                )
+                .on_disk_sha256
+                .expect("q-restore-skill hash");
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "q-restore-skill",
+                    "Restore target",
+                    jeo_bot_policy::SkillState::Active,
+                    jeo_bot_policy::ConfirmIntent::NoConfirm,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    false,
+                    &qr_hash,
+                    None,
+                )
+                .unwrap();
+            let qr_manifest = kg
+                .quarantine_skill("sec", &skills_root, "q-restore-skill", "check_restore")
+                .unwrap();
+
+            // Defer/reject candidate skill (`defer-reject-skill`)
+            let drdir = skills_root.join("defer-reject-skill");
+            fs::create_dir_all(&drdir).unwrap();
+            fs::write(
+                drdir.join("SKILL.md"),
+                "---\nname: defer-reject-skill\ndescription: Defer and reject test\n---\nBody.\n",
+            )
+            .unwrap();
+            let dr_hash = kg
+                .inspect_skill_dir_lint(
+                    &skills_root,
+                    "defer-reject-skill",
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                )
+                .on_disk_sha256
+                .expect("defer-reject-skill hash");
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "defer-reject-skill",
+                    "Defer and reject test",
+                    jeo_bot_policy::SkillState::NeedsConfirm,
+                    jeo_bot_policy::ConfirmIntent::PromoteToActive,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    false,
+                    &dr_hash,
+                    None,
+                )
+                .unwrap();
+
+            // Protected skill & live-refs skill (must fail closed on permanent_retire)
+            let p_hash = "d".repeat(64);
+            let l_hash = "e".repeat(64);
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "prot-skill",
+                    "Protected skill",
+                    jeo_bot_policy::SkillState::NeedsConfirm,
+                    jeo_bot_policy::ConfirmIntent::PermanentRetire,
+                    jeo_bot_policy::SkillOrigin::HumanAuthored,
+                    "protected",
+                    true,
+                    false,
+                    &p_hash,
+                    None,
+                )
+                .unwrap();
+            let _ = kg
+                .register_skill(
+                    "sec",
+                    "live-skill",
+                    "Live-ref skill",
+                    jeo_bot_policy::SkillState::NeedsConfirm,
+                    jeo_bot_policy::ConfirmIntent::PermanentRetire,
+                    jeo_bot_policy::SkillOrigin::AutoLearned,
+                    "standard",
+                    false,
+                    true,
+                    &l_hash,
+                    None,
+                )
+                .unwrap();
+            (
+                rec.content_sha256,
+                manifest.content_sha256,
+                qr_manifest.batch_id,
+                qr_manifest.content_sha256,
+                dr_hash,
+                p_hash,
+                l_hash,
+                s1.version,
+            )
+        };
+
+        // Open SSE before HITL transitions
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.write_all(
+            format!("GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(2));
+
+        // 1. owner_confirmed=false rejected (403)
+        let body_no_owner = serde_json::to_string(&json!({
+            "bot": "sec",
+            "skill": "promo-skill",
+            "action": "approve",
+            "owner_confirmed": false,
+            "expected_content_sha256": promo_sha,
+        }))
+        .unwrap();
+        let r_no_owner = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_no_owner}",
+                body_no_owner.len()
+            ),
+        );
+        assert_eq!(http_status(&r_no_owner), 403, "{r_no_owner}");
+
+        // 2. TOCTOU hash mismatch rejected (409)
+        let wrong_sha = "b".repeat(64);
+        let body_bad_sha = serde_json::to_string(&json!({
+            "bot": "sec",
+            "skill": "promo-skill",
+            "action": "approve",
+            "owner_confirmed": true,
+            "expected_content_sha256": wrong_sha,
+        }))
+        .unwrap();
+        let r_bad_sha = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_bad_sha}",
+                body_bad_sha.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_sha), 409, "{r_bad_sha}");
+
+        // 3. Unmet 14d quarantine grace period, protected skill, and live-refs rejected on permanent_retire
+        for (skill_name, sha) in [
+            ("q-skill", q_retire_sha.as_str()),
+            ("prot-skill", prot_sha.as_str()),
+            ("live-skill", live_sha.as_str()),
+        ] {
+            let body_retire = serde_json::to_string(&json!({
+                "bot": "sec",
+                "skill": skill_name,
+                "action": "approve",
+                "owner_confirmed": true,
+                "expected_content_sha256": sha,
+            }))
+            .unwrap();
+            let r_retire = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_retire}",
+                    body_retire.len()
+                ),
+            );
+            assert!(
+                matches!(http_status(&r_retire), 403 | 409),
+                "{skill_name} -> {r_retire}"
+            );
+        }
+
+        // 4. Tampering with .sh script fails closed even with matching DB sha
+        fs::write(promo_dir.join("run.sh"), "#!/bin/sh\necho nope\n").unwrap();
+        let body_approve = serde_json::to_string(&json!({
+            "bot": "sec",
+            "skill": "promo-skill",
+            "action": "approve",
+            "owner_confirmed": true,
+            "expected_content_sha256": promo_sha,
+        }))
+        .unwrap();
+        let r_tamper = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_approve}",
+                body_approve.len()
+            ),
+        );
+        assert_eq!(http_status(&r_tamper), 409, "{r_tamper}");
+        fs::remove_file(promo_dir.join("run.sh")).unwrap();
+
+        // 5. Valid owner-confirmed approve succeeds -> active + SSE evolve_update
+        let r_ok = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_approve}",
+                body_approve.len()
+            ),
+        );
+        assert_eq!(http_status(&r_ok), 200, "{r_ok}");
+        let ok_json: Value = serde_json::from_str(http_body(&r_ok)).unwrap();
+        assert_eq!(ok_json["skill"]["state"], "active");
+        let sse_hit = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(2));
+        assert!(sse_hit.contains("event: evolve_update"), "{sse_hit}");
+
+        // 6. Defer keeps needs_confirm; Reject transitions to rejected
+        let defer_body = serde_json::to_string(&json!({
+            "bot": "sec",
+            "skill": "defer-reject-skill",
+            "action": "defer",
+            "owner_confirmed": true,
+            "expected_content_sha256": dr_sha,
+            "reason": "later review",
+        }))
+        .unwrap();
+        let r_defer = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{defer_body}",
+                defer_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_defer), 200, "{r_defer}");
+        assert_eq!(
+            serde_json::from_str::<Value>(http_body(&r_defer)).unwrap()["skill"]["state"],
+            "needs_confirm"
+        );
+        let reject_body = serde_json::to_string(&json!({
+            "bot": "sec",
+            "skill": "defer-reject-skill",
+            "action": "reject",
+            "owner_confirmed": true,
+            "expected_content_sha256": dr_sha,
+            "reason": "owner declined",
+        }))
+        .unwrap();
+        let r_reject = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/decision HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reject_body}",
+                reject_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_reject), 200, "{r_reject}");
+        assert_eq!(
+            serde_json::from_str::<Value>(http_body(&r_reject)).unwrap()["skill"]["state"],
+            "rejected"
+        );
+
+        // 7. Quarantine restore rejects owner_confirmed=false (403) and bad hash (409), accepts valid hash (200)
+        let bad_rest = serde_json::to_string(&json!({
+            "bot": "sec",
+            "batch_id": qr_batch_id,
+            "owner_confirmed": false,
+            "expected_content_sha256": qr_sha,
+        }))
+        .unwrap();
+        let r_bad_rest = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/restore HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_rest}",
+                bad_rest.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_rest), 403);
+        let bad_hash_rest = serde_json::to_string(&json!({
+            "bot": "sec",
+            "batch_id": qr_batch_id,
+            "owner_confirmed": true,
+            "expected_content_sha256": "f".repeat(64),
+        }))
+        .unwrap();
+        let r_bad_hash_rest = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/restore HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_hash_rest}",
+                bad_hash_rest.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_hash_rest), 409, "{r_bad_hash_rest}");
+        let ok_rest = serde_json::to_string(&json!({
+            "bot": "sec",
+            "batch_id": qr_batch_id,
+            "owner_confirmed": true,
+            "expected_content_sha256": qr_sha,
+        }))
+        .unwrap();
+        let r_ok_rest = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/skills/restore HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_rest}",
+                ok_rest.len()
+            ),
+        );
+        assert_eq!(http_status(&r_ok_rest), 200, "{r_ok_rest}");
+
+        // 8. Ontology rollback validates version > 0 and restores atomically
+        let bad_rb = r#"{"bot":"sec","version":0}"#;
+        let r_bad_rb = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/ontology/rollback HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_rb}",
+                bad_rb.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_rb), 400);
+        let ok_rb = format!(r#"{{"bot":"sec","version":{s1_ver}}}"#);
+        let r_ok_rb = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/ontology/rollback HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_rb}",
+                ok_rb.len()
+            ),
+        );
+        assert_eq!(http_status(&r_ok_rb), 200, "{r_ok_rb}");
+
+        drop(sse);
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+
+        // 8. Corrupt kg.db fails closed on evolve_overview
+        fs::write(home.kg_db_path(), b"not-a-valid-sqlite-database").unwrap();
+        assert!(BotOrchestrator::new(home)
+            .evolve_overview(Some("sec"))
+            .is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase_c_redteam_dom_xss_and_evolve_secret_ansi_bidi_pii_scrub() {
+        // Static DOM audit across updated Phase C assets
+        for (name, src) in [
+            ("index.html", UI_INDEX_HTML),
+            ("app.js", UI_APP_JS),
+            ("app.css", UI_APP_CSS),
+        ] {
+            assert!(!src.contains("http://"), "{name} contains http://");
+            assert!(!src.contains("https://"), "{name} contains https://");
+        }
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "javascript:",
+        ] {
+            assert!(
+                !UI_APP_JS.contains(forbidden),
+                "app.js contains {forbidden}"
+            );
+            assert!(
+                !UI_INDEX_HTML.contains(forbidden),
+                "index.html contains {forbidden}"
+            );
+        }
+        for evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
+            assert!(
+                !UI_INDEX_HTML.to_ascii_lowercase().contains(evt),
+                "index.html contains {evt}"
+            );
+            assert!(
+                !UI_APP_JS.to_ascii_lowercase().contains(evt),
+                "app.js contains {evt}"
+            );
+        }
+        assert!(UI_APP_JS.contains("X-Jeo-Csrf-Token"));
+        assert!(UI_APP_JS.contains("evolve_update"));
+        assert!(UI_INDEX_HTML.contains("tab-evolve"));
+
+        // Evolve JSON scrub preserves 64-hex hashes while redacting secrets, ANSI, C1, BiDi, PII, and active token
+        let active_tok = "PHASECACTIVEUISESSIONTOKEN0123456789";
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dirty = json!({
+            "content_sha256": valid_sha,
+            "jev_receipt_sha256": valid_sha,
+            "csrf_token": valid_sha,
+            "note": format!(
+                "\x1b]52;c;abc\x07\u{009d}osc\u{009c}\u{202e}sk-ant-\x1b[0mapi03-PCSECRET1234567890 {active_tok} user@example.com 010-1234-5678"
+            ),
+            "reason": "ghp_Ab1Cd2Ef3Gh4Ij5Kl6Mn\n7Op8Qr9St0UvWxYz",
+        });
+        let clean = sanitize_and_redact_evolve_json(&dirty, Some(active_tok));
+        assert_eq!(clean["content_sha256"], valid_sha);
+        assert_eq!(clean["jev_receipt_sha256"], valid_sha);
+        assert_eq!(clean["csrf_token"], valid_sha);
+        let note = clean["note"].as_str().unwrap();
+        assert!(!note.contains("PCSECRET1234567890"), "{note}");
+        assert!(!note.contains(active_tok), "{note}");
+        assert!(!note.contains('\x1b'), "{note}");
+        assert!(!note.contains('\u{202e}'), "{note}");
+        assert!(!note.contains("user@example.com"), "{note}");
+        assert!(!note.contains("010-1234-5678"), "{note}");
+        let reason = clean["reason"].as_str().unwrap();
+        assert!(!reason.contains("7Op8Qr9St0UvWxYz"), "{reason}");
     }
 }

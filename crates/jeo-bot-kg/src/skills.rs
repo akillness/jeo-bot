@@ -114,6 +114,35 @@ pub struct QuarantineManifest {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillEvalRunRecord {
+    pub id: String,
+    pub skill_id: String,
+    pub charter_sha256: String,
+    pub d3_stage1_lost: u32,
+    pub d3_stage2_preserved_bps: u32,
+    pub rubric_score_bps: u32,
+    pub comparative_delta_bps: i32,
+    pub jev_receipt_sha256: Option<String>,
+    pub passed: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDiskInspection {
+    pub on_disk_present: bool,
+    pub on_disk_sha256: Option<String>,
+    pub declarative_only: bool,
+    pub lint_findings: Vec<String>,
+}
+
+pub fn compute_quarantine_grace_days_elapsed(quarantined_at: Option<&str>) -> u32 {
+    quarantined_at
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0) as u32)
+        .unwrap_or(0)
+}
+
 pub fn skill_state_str(state: SkillState) -> &'static str {
     match state {
         SkillState::Observed => "observed",
@@ -634,17 +663,296 @@ impl KgDb {
         skill_name: &str,
         owner_confirmed: bool,
     ) -> Result<SkillRegistryRecord, KgError> {
+        self.retire_skill_expected(bot_slug, skill_name, owner_confirmed, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_skill_eval_run(
+        &self,
+        skill_id: &str,
+        charter_sha256: &str,
+        d3_stage1_lost: u32,
+        d3_stage2_preserved_bps: u32,
+        rubric_score_bps: u32,
+        comparative_delta_bps: i32,
+        jev_receipt_sha256: Option<&str>,
+        passed: bool,
+    ) -> Result<SkillEvalRunRecord, KgError> {
+        let id = format!("eval-{}", random_hex(5)?);
+        let ts = now_iso();
+        self.with_immediate("sp_skill_eval_run", |conn| {
+            conn.execute(
+                "INSERT INTO skill_eval_runs(
+                    id, skill_id, charter_sha256, d3_stage1_lost, d3_stage2_preserved_bps,
+                    rubric_score_bps, comparative_delta_bps, jev_receipt_sha256, passed, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    skill_id,
+                    charter_sha256,
+                    d3_stage1_lost as i64,
+                    d3_stage2_preserved_bps as i64,
+                    rubric_score_bps as i64,
+                    comparative_delta_bps as i64,
+                    jev_receipt_sha256,
+                    i64::from(passed),
+                    ts
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(SkillEvalRunRecord {
+            id,
+            skill_id: skill_id.to_string(),
+            charter_sha256: charter_sha256.to_string(),
+            d3_stage1_lost,
+            d3_stage2_preserved_bps,
+            rubric_score_bps,
+            comparative_delta_bps,
+            jev_receipt_sha256: jev_receipt_sha256.map(str::to_string),
+            passed,
+            created_at: ts,
+        })
+    }
+
+    pub fn latest_skill_eval_run(
+        &self,
+        skill_id: &str,
+    ) -> Result<Option<SkillEvalRunRecord>, KgError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, skill_id, charter_sha256, d3_stage1_lost, d3_stage2_preserved_bps,
+                        rubric_score_bps, comparative_delta_bps, jev_receipt_sha256, passed, created_at
+                 FROM skill_eval_runs
+                 WHERE skill_id = ?1
+                 ORDER BY rowid DESC LIMIT 1",
+                params![skill_id],
+                |r| {
+                    Ok(SkillEvalRunRecord {
+                        id: r.get(0)?,
+                        skill_id: r.get(1)?,
+                        charter_sha256: r.get(2)?,
+                        d3_stage1_lost: r.get::<_, i64>(3)?.max(0) as u32,
+                        d3_stage2_preserved_bps: r.get::<_, i64>(4)?.max(0) as u32,
+                        rubric_score_bps: r.get::<_, i64>(5)?.max(0) as u32,
+                        comparative_delta_bps: r.get::<_, i64>(6)? as i32,
+                        jev_receipt_sha256: r.get(7)?,
+                        passed: r.get::<_, i64>(8)? != 0,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Non-mutating disk inspection for HITL cards. Fails closed into findings rather than erroring.
+    pub fn inspect_skill_dir_lint(
+        &self,
+        skills_root: &Path,
+        skill_name: &str,
+        origin: SkillOrigin,
+    ) -> SkillDiskInspection {
+        if let Err(err) = validate_skill_name(skill_name) {
+            return SkillDiskInspection {
+                on_disk_present: false,
+                on_disk_sha256: None,
+                declarative_only: false,
+                lint_findings: vec![err.to_string()],
+            };
+        }
+        let skill_dir = match ensure_direct_child_real_dir(skills_root, skill_name) {
+            Ok(d) => d,
+            Err(err) => {
+                return SkillDiskInspection {
+                    on_disk_present: false,
+                    on_disk_sha256: None,
+                    declarative_only: false,
+                    lint_findings: vec![err.to_string()],
+                };
+            }
+        };
+        let mut findings = Vec::new();
+        let mut file_digests: BTreeMap<String, String> = BTreeMap::new();
+        let mut declarative_only = true;
+        fn walk_inspect(
+            root: &Path,
+            dir: &Path,
+            origin: SkillOrigin,
+            declarative_only: &mut bool,
+            findings: &mut Vec<String>,
+            out: &mut BTreeMap<String, String>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                *declarative_only = false;
+                findings.push("unreadable skill directory".to_string());
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| "escaped".to_string());
+                if meta.file_type().is_symlink() {
+                    *declarative_only = false;
+                    findings.push(format!("symlink forbidden: {rel}"));
+                    continue;
+                }
+                if rel
+                    .split('/')
+                    .any(|seg| seg == "node_modules" || seg == "..")
+                {
+                    *declarative_only = false;
+                    findings.push(format!("forbidden path segment: {rel}"));
+                    continue;
+                }
+                if meta.is_dir() {
+                    walk_inspect(root, &path, origin, declarative_only, findings, out);
+                } else if meta.is_file() {
+                    if !is_declarative_skill_path(&rel) {
+                        *declarative_only = false;
+                        findings.push(format!("non-declarative artifact: {rel}"));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if meta.permissions().mode() & 0o111 != 0 {
+                            *declarative_only = false;
+                            findings.push(format!("executable permission bit set: {rel}"));
+                        }
+                    }
+                    let Ok(bytes) = fs::read(&path) else {
+                        *declarative_only = false;
+                        findings.push(format!("unreadable file: {rel}"));
+                        continue;
+                    };
+                    if has_binary_magic_bytes(&bytes) {
+                        *declarative_only = false;
+                        findings.push(format!("binary magic detected: {rel}"));
+                        continue;
+                    }
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            for f in lint_skill_content_for_origin(text, origin) {
+                                findings.push(format!("{rel}: {} ({})", f.class, f.detail));
+                            }
+                        }
+                        Err(_) => {
+                            *declarative_only = false;
+                            findings.push(format!("non-UTF-8 file: {rel}"));
+                        }
+                    }
+                    out.insert(rel, sha256_hex(&bytes));
+                }
+            }
+        }
+        walk_inspect(
+            &skill_dir,
+            &skill_dir,
+            origin,
+            &mut declarative_only,
+            &mut findings,
+            &mut file_digests,
+        );
+        let on_disk_sha256 = if file_digests.is_empty() {
+            declarative_only = false;
+            findings.push("skill directory is empty".to_string());
+            None
+        } else {
+            let mut combined = String::new();
+            for (rel, digest) in &file_digests {
+                combined.push_str(rel);
+                combined.push(':');
+                combined.push_str(digest);
+                combined.push('\n');
+            }
+            Some(sha256_hex(combined.as_bytes()))
+        };
+        SkillDiskInspection {
+            on_disk_present: true,
+            on_disk_sha256,
+            declarative_only,
+            lint_findings: findings,
+        }
+    }
+
+    /// Fail-closed HITL promotion verifying explicit `owner_confirmed`, declarative-only tree,
+    /// zero blocking lint findings, and TOCTOU `expected_content_sha256` match against disk AND DB.
+    pub fn approve_skill_promote_from_dir_expected(
+        &self,
+        bot_slug: &str,
+        skills_root: &Path,
+        skill_name: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: &str,
+    ) -> Result<SkillRegistryRecord, KgError> {
+        validate_skill_name(skill_name)?;
+        if !owner_confirmed {
+            return Err(KgError::PolicyRejected(
+                "skill promotion requires explicit owner_confirmed confirmation".into(),
+            ));
+        }
+        let expected = expected_content_sha256.trim();
+        if expected.is_empty() {
+            return Err(KgError::InvalidArg(
+                "expected_content_sha256 cannot be empty".into(),
+            ));
+        }
+        let skill_dir = ensure_direct_child_real_dir(skills_root, skill_name).map_err(|e| {
+            KgError::PolicyRejected(format!(
+                "cannot approve missing or unsafe skill directory '{skill_name}': {e}"
+            ))
+        })?;
+        let (actual_hash, _) =
+            verify_and_hash_declarative_skill_tree(&skill_dir, SkillOrigin::AutoLearned)?;
+        if !ct_eq(actual_hash.as_bytes(), expected.as_bytes()) {
+            return Err(KgError::Integrity(format!(
+                "TOCTOU content_sha256 mismatch for '{skill_name}' (expected {expected}, disk {actual_hash})"
+            )));
+        }
+        self.approve_skill_promote(
+            bot_slug,
+            skill_name,
+            owner_confirmed,
+            true,
+            0,
+            Some(&actual_hash),
+        )
+    }
+
+    /// H8 + Phase C: Permanently retire a skill only after >= 14 days elapsed since authoritative
+    /// DB `quarantined_at`, enforcing optional TOCTOU `expected_content_sha256` match.
+    pub fn retire_skill_expected(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: Option<&str>,
+    ) -> Result<SkillRegistryRecord, KgError> {
+        validate_skill_name(skill_name)?;
         let ts = now_iso();
         let id = self.with_immediate("sp_skill_retire", |conn| {
             let rec: SkillRegistryRecord = load_skill_by_name(conn, bot_slug, skill_name)?;
+            if let Some(exp) = expected_content_sha256 {
+                let clean = exp.trim();
+                if clean.is_empty()
+                    || rec.content_sha256.is_empty()
+                    || !ct_eq(clean.as_bytes(), rec.content_sha256.as_bytes())
+                {
+                    return Err(KgError::Integrity(format!(
+                        "TOCTOU content_sha256 mismatch for '{skill_name}' (expected {clean}, db {})",
+                        rec.content_sha256
+                    )));
+                }
+            }
             let state = parse_skill_state(&rec.state)?;
             let intent = parse_confirm_intent(&rec.confirm_intent)?;
-            let quarantine_days = rec
-                .quarantined_at
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0) as u32)
-                .unwrap_or(0);
+            let quarantine_days =
+                compute_quarantine_grace_days_elapsed(rec.quarantined_at.as_deref());
             if !can_permanently_retire(
                 state,
                 intent,
@@ -654,7 +962,7 @@ impl KgDb {
                 quarantine_days,
             ) {
                 return Err(KgError::PolicyRejected(format!(
-                    "permanent retirement requires NeedsConfirm+PermanentRetire, --confirm-owner, unprotected, no live refs, and >= 14d quarantine (db_quarantine_days={quarantine_days})"
+                    "permanent retirement requires NeedsConfirm+PermanentRetire, owner_confirmed, unprotected, no live refs, and >= 14d quarantine (db_quarantine_days={quarantine_days})"
                 )));
             }
             transition_skill_inner(
@@ -671,6 +979,177 @@ impl KgDb {
             Ok(rec.id)
         })?;
         self.get_skill_by_id(&id)
+    }
+
+    pub fn reject_skill_confirm(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: Option<&str>,
+        reason: &str,
+    ) -> Result<SkillRegistryRecord, KgError> {
+        validate_skill_name(skill_name)?;
+        if !owner_confirmed {
+            return Err(KgError::PolicyRejected(
+                "skill rejection requires explicit owner_confirmed confirmation".into(),
+            ));
+        }
+        let clean_reason = redact_secrets_and_pii(reason).text;
+        let ts = now_iso();
+        let id = self.with_immediate("sp_skill_reject_confirm", |conn| {
+            let rec: SkillRegistryRecord = load_skill_by_name(conn, bot_slug, skill_name)?;
+            if let Some(exp) = expected_content_sha256 {
+                let clean = exp.trim();
+                if clean.is_empty()
+                    || rec.content_sha256.is_empty()
+                    || !ct_eq(clean.as_bytes(), rec.content_sha256.as_bytes())
+                {
+                    return Err(KgError::Integrity(format!(
+                        "TOCTOU content_sha256 mismatch for '{skill_name}' (expected {clean}, db {})",
+                        rec.content_sha256
+                    )));
+                }
+            }
+            let state = parse_skill_state(&rec.state)?;
+            let intent = parse_confirm_intent(&rec.confirm_intent)?;
+            if state != SkillState::NeedsConfirm {
+                return Err(KgError::PolicyRejected(format!(
+                    "skill '{skill_name}' is in state '{}', expected 'needs_confirm'",
+                    rec.state
+                )));
+            }
+            let next_state = match intent {
+                ConfirmIntent::PromoteToActive => SkillState::Rejected,
+                ConfirmIntent::PermanentRetire => SkillState::Quarantined,
+                ConfirmIntent::NoConfirm => {
+                    return Err(KgError::PolicyRejected(
+                        "skill has no pending confirm intent".into(),
+                    ));
+                }
+            };
+            let note = if clean_reason.trim().is_empty() {
+                "owner_rejected_confirm"
+            } else {
+                clean_reason.trim()
+            };
+            transition_skill_inner(
+                conn,
+                &rec.id,
+                state,
+                next_state,
+                ConfirmIntent::NoConfirm,
+                note,
+                true,
+                "owner",
+                &ts,
+            )?;
+            Ok(rec.id)
+        })?;
+        self.get_skill_by_id(&id)
+    }
+
+    pub fn defer_skill_confirm(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: Option<&str>,
+        reason: &str,
+    ) -> Result<SkillRegistryRecord, KgError> {
+        validate_skill_name(skill_name)?;
+        if !owner_confirmed {
+            return Err(KgError::PolicyRejected(
+                "skill deferral requires explicit owner_confirmed confirmation".into(),
+            ));
+        }
+        let clean_reason = redact_secrets_and_pii(reason).text;
+        let ts = now_iso();
+        let id = self.with_immediate("sp_skill_defer_confirm", |conn| {
+            let rec: SkillRegistryRecord = load_skill_by_name(conn, bot_slug, skill_name)?;
+            if let Some(exp) = expected_content_sha256 {
+                let clean = exp.trim();
+                if clean.is_empty()
+                    || rec.content_sha256.is_empty()
+                    || !ct_eq(clean.as_bytes(), rec.content_sha256.as_bytes())
+                {
+                    return Err(KgError::Integrity(format!(
+                        "TOCTOU content_sha256 mismatch for '{skill_name}' (expected {clean}, db {})",
+                        rec.content_sha256
+                    )));
+                }
+            }
+            let state = parse_skill_state(&rec.state)?;
+            let intent = parse_confirm_intent(&rec.confirm_intent)?;
+            if state != SkillState::NeedsConfirm {
+                return Err(KgError::PolicyRejected(format!(
+                    "skill '{skill_name}' is in state '{}', expected 'needs_confirm'",
+                    rec.state
+                )));
+            }
+            let note = if clean_reason.trim().is_empty() {
+                "owner_deferred_confirm"
+            } else {
+                clean_reason.trim()
+            };
+            transition_skill_inner(
+                conn,
+                &rec.id,
+                state,
+                SkillState::NeedsConfirm,
+                intent,
+                note,
+                true,
+                "owner",
+                &ts,
+            )?;
+            Ok(rec.id)
+        })?;
+        self.get_skill_by_id(&id)
+    }
+
+    pub fn restore_quarantined_skill_expected(
+        &self,
+        bot_slug: &str,
+        skills_root: &Path,
+        batch_id: &str,
+        owner_confirmed: bool,
+        expected_content_sha256: Option<&str>,
+    ) -> Result<QuarantineManifest, KgError> {
+        if !owner_confirmed {
+            return Err(KgError::PolicyRejected(
+                "quarantine restore via HITL requires explicit owner_confirmed confirmation".into(),
+            ));
+        }
+        validate_batch_id(batch_id)?;
+        if let Some(exp) = expected_content_sha256 {
+            let clean = exp.trim();
+            if clean.is_empty() {
+                return Err(KgError::InvalidArg(
+                    "expected_content_sha256 cannot be empty".into(),
+                ));
+            }
+            let db_hash: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT content_sha256 FROM skill_registry
+                     WHERE bot_slug = ?1 AND quarantine_batch_id = ?2 AND state = 'quarantined'",
+                    params![bot_slug, batch_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(db_hash) = db_hash else {
+                return Err(KgError::NotFound(format!(
+                    "quarantined skill batch '{batch_id}' for bot '{bot_slug}'"
+                )));
+            };
+            if db_hash.is_empty() || !ct_eq(clean.as_bytes(), db_hash.as_bytes()) {
+                return Err(KgError::Integrity(format!(
+                    "TOCTOU content_sha256 mismatch for quarantine batch '{batch_id}' (expected {clean}, db {db_hash})"
+                )));
+            }
+        }
+        self.restore_quarantined_skill(bot_slug, skills_root, batch_id)
     }
 
     /// Atomically move a skill directory into `<skills_root>/.quarantine/<batch-id>/<skill>`

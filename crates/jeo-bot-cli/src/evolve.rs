@@ -89,18 +89,171 @@ fn parse_args(
 
 pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(group) = args.first().map(String::as_str) else {
-        return Err("usage: jeo-bot evolve <kg|skill|jev|code> <subcommand> [options]".to_string());
+        return Err(
+            "usage: jeo-bot evolve <status|cua-status|kg|skill|jev|code> [subcommand] [options]"
+                .to_string(),
+        );
     };
     let rest = &args[1..];
     match group {
+        "status" => handle_status(orch, rest),
+        "cua-status" => handle_cua_status(orch, rest),
         "kg" => handle_kg(orch, rest),
         "skill" => handle_skill(orch, rest),
         "jev" => handle_jev(orch, rest),
         "code" => handle_code(orch, rest),
         other => Err(format!(
-            "unknown evolve group '{other}' (expected: kg, skill, jev, code)"
+            "unknown evolve group '{other}' (expected: status, cua-status, kg, skill, jev, code)"
         )),
     }
+}
+
+fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let p = parse_args(args, &["--json"], &["--bot"])?;
+    if !p.positionals.is_empty() {
+        return Err("usage: jeo-bot evolve status [--bot <slug>] [--json]".to_string());
+    }
+    let bot = p.get("--bot");
+    if let Some(slug) = bot {
+        let _ = orch.home.load_bot(slug).map_err(|e| e.to_string())?;
+    }
+    let overview = orch.evolve_overview(bot).map_err(|e| e.to_string())?;
+    if p.has("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&overview).map_err(|e| e.to_string())?
+        );
+    } else {
+        let drift = &overview.ontology.drift;
+        let st = &overview.ontology.kg_storage;
+        println!(
+            "Self-Evolving Status (bot={} rattleCompilerExecuted={})",
+            overview.bot.as_deref().unwrap_or("none"),
+            overview.rattle_compiler_executed
+        );
+        println!(
+            "  JEV:      mode={} bulkhead_in_flight={} high_waiters={} breakers={} decisions={} receipts={}",
+            overview.jev.mode,
+            overview.jev.bulkhead_in_flight,
+            overview.jev.bulkhead_high_waiters,
+            overview.jev.breakers.len(),
+            overview.jev.recent_decisions.len(),
+            overview.jev.receipt_entries.len(),
+        );
+        println!(
+            "  RTK:      runs={} saved={}B (~{} tok, {}%)",
+            overview.jev.rtk.total_runs,
+            overview.jev.rtk.total_omitted_bytes,
+            overview.jev.rtk.estimated_tokens_saved,
+            overview.jev.rtk.savings_percent,
+        );
+        println!(
+            "  P2 eval:  active_interactive={} completed={} yielded_busy={}",
+            overview.jev.p2_eval.active_interactive_turns,
+            overview.jev.p2_eval.completed,
+            overview.jev.p2_eval.yielded_busy,
+        );
+        println!(
+            "  Ontology: types={} preds={} entities={} edges={} drift={:.3} halted={} violations={} snapshots={}",
+            drift.active_types,
+            drift.active_predicates,
+            drift.entities,
+            drift.relations,
+            drift.drift_score,
+            drift.drift_halted,
+            drift.violations.len(),
+            drift.snapshots.len(),
+        );
+        println!(
+            "  kg.db:    v{} exists={} {}B/{}B ({:.1}%) pages={}/{}",
+            st.schema_version,
+            st.exists,
+            st.total_bytes,
+            st.max_bytes,
+            st.usage_percent,
+            st.page_count,
+            st.max_page_count,
+        );
+        println!(
+            "  Skills:   needs_confirm={} quarantined={} total={}",
+            overview.skills.pending_confirm.len(),
+            overview.skills.quarantined.len(),
+            overview.skills.all_skills.len(),
+        );
+        println!(
+            "  CUA:      enabled={} evaluated={} receipts={} ({}%) allowed={} denied={} needs_confirm={}",
+            overview.cua.enabled,
+            overview.cua.evaluated_count,
+            overview.cua.receipt_count,
+            overview.cua.receipt_coverage_pct,
+            overview.cua.allowed_count,
+            overview.cua.denied_count,
+            overview.cua.needs_confirm_count,
+        );
+    }
+    Ok(())
+}
+
+fn handle_cua_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let p = parse_args(args, &["--json"], &["--bot", "--limit"])?;
+    if !p.positionals.is_empty() {
+        return Err(
+            "usage: jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]".to_string(),
+        );
+    }
+    let bot = p.get("--bot");
+    if let Some(slug) = bot {
+        let _ = orch.home.load_bot(slug).map_err(|e| e.to_string())?;
+    }
+    let limit = p
+        .get("--limit")
+        .map(|s| s.parse::<usize>().map_err(|_| "invalid --limit value"))
+        .transpose()?
+        .unwrap_or(40)
+        .clamp(1, 200);
+    let view = orch
+        .evolve_cua_status(bot, limit)
+        .map_err(|e| e.to_string())?;
+    if p.has("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "CUA Gate: enabled={} require_jev_p0_enforce={} require_hitl={} rate={}/min steps={} repeats={}",
+            view.enabled,
+            view.require_jev_p0_enforce,
+            view.require_hitl_for_sensitive,
+            view.max_actions_per_min,
+            view.max_steps,
+            view.max_repeats,
+        );
+        println!(
+            "  Evaluated: {} | Receipts: {} ({}%) | Allowed: {} | Denied: {} | NeedsConfirm: {}",
+            view.evaluated_count,
+            view.receipt_count,
+            view.receipt_coverage_pct,
+            view.allowed_count,
+            view.denied_count,
+            view.needs_confirm_count,
+        );
+        if let Some(ref err) = view.config_error {
+            println!("  Config error: {err}");
+        }
+        if !view.recent_denials.is_empty() {
+            println!("  Recent denials: {}", view.recent_denials.len());
+            for d in view.recent_denials.iter().take(10) {
+                println!(
+                    "    - {} stage={} reason={}",
+                    d.get("action").and_then(|v| v.as_str()).unwrap_or("?"),
+                    d.get("stage").and_then(|v| v.as_str()).unwrap_or("?"),
+                    d.get("reason").and_then(|v| v.as_str()).unwrap_or("?"),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -660,6 +813,12 @@ mod tests {
         assert!(handle_evolve(&orch, &s(&["skill", "list"])).is_ok());
         assert!(handle_evolve(&orch, &s(&["kg", "stats", "--bot", "sec"])).is_ok());
         assert!(handle_evolve(&orch, &s(&["kg", "stats"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["status", "--bot", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["cua-status", "--bot", "ghostbot"])).is_err());
+        assert!(handle_evolve(&orch, &s(&["status", "--bot", "sec", "--json"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["cua-status", "--bot", "sec", "--json"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["status"])).is_ok());
+        assert!(handle_evolve(&orch, &s(&["cua-status"])).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,4 +1,4 @@
-# Self-Evolving Architecture (Phase B)
+# Self-Evolving Architecture (Phase B + Phase C)
 
 > **Formal Verification Honesty**: `rattleCompilerExecuted: false`. Static parity between `rattle/crates/*` and `crates/jeo-bot-policy` is checked by `node scripts/check-rattle-parity.mjs`, while formal `rattle`/`antt` compilation requires x86-64 Linux + Bazel.
 
@@ -29,13 +29,22 @@ All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`)
 - Corrupt `jev.json` surfaces an error in `ask`, `complete_chat` (router path), and `authorize_tool_guarded` instead of silently degrading to `off`.
 - `jeo-bot evolve kg|skill|jev|code` commands validate bot existence; `skill approve` verifies live on-disk `content_sha256` (fail-closed if missing); `skill retire` computes quarantine days strictly from DB `quarantined_at`.
 
-**Library-ready (Phase C follow-ups — no automatic runtime caller yet):**
-- Automatic `tool_output_recall` capture during live tool execution (library API `put_tool_output_recall` is tested and ready).
-- Automated skill drafting, sandboxed evaluation, and promotion-proposal pipeline (`skill_eval_runs` / `Drafted -> NeedsConfirm`).
+**Phase C additions (dashboard, gated CUA, idle-only P2 eval, R4 lows):**
+- Embedded `jeo-bot ui` `Self-Evolving` tab with REST (`/api/ui/evolve/{overview,jev,ontology,skills,cua}` + CSRF-protected POST `ontology/rollback`, `skills/decision`, `skills/restore`), short-WAL-read SSE (`snapshot.evolve` / `evolve_update`), `X-Jeo-Csrf-Token` enforced on every mutating `POST /api/ui/*` route, `redact_secrets_and_pii` scrubbing, and `textContent`-only EN/KO dark/light cards.
+- Gated Jev Browser / CUA opt-in (`jev.json` `cua.enabled = false` by default) executing in strict fail-closed order: Opt-in -> hardened `CuaRiskEvaluator` (`chrome://`/`file://`/`about:`/`javascript:`/`data:`, password inputs, cross-origin form posts, OAuth/payment HITL, `probe_failed` denying `base_tier >= Elevated` incl. `click`/`double_click`/`drag`, obfuscated `cmd+v` `r\m -rf` / `base64 -d | sh`) -> live-wired `ToolGate` -> live-wired `LoopGuard` -> Jev `P0 enforce` emitting `100%` `Receipt v2` coverage (fail closed on shed/timeout/non-allow).
+- Idle-only P2 background evaluation runner (Use Case #5) yielding whenever an interactive `P0`/`P1` turn holds `active_interactive_turns` or the shared `PriorityBulkhead`.
+- `R4-L1`: Hangul immediately preceding an ASCII alphanumeric key is treated as a left token boundary in `contains_normalized_key_on_token_boundary` (e.g. `비번GIRAFFE77`, `암호는GIRAFFE77입니다` forgotten across all 5 stores while `XGIRAFFE77`, `GIRAFFE778`, and `tea` -> `steak`/`Team`/`# Team`/`Instead` stay intact).
+- `R4-L3`: `jeo-bot memory forget` reports `removed_count` / `additional_removed` for extra matching `state.db` facts without echoing secret plaintext.
+
+**Library-ready (follow-ups — no automatic runtime caller yet):**
+- Automatic `tool_output_recall` capture during live tool execution (library API `put_tool_output_recall` and `compress_and_record_tool_output` are tested and ready).
+- Automated skill drafting and sandboxed promotion-proposal generator.
 - Automatic external `open-ontologies` MCP bridge invocation (adapter is implemented and disabled by default).
 
 ## CLI (`jeo-bot evolve`)
 
+- `jeo-bot evolve status [--bot <slug>] [--json]`
+- `jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
 - `jeo-bot evolve kg stats [--bot <slug>] [--json]`
 - `jeo-bot evolve kg search <bot> <query> [--budget <chars>] [--json]`
 - `jeo-bot evolve kg ontology <bot> [--json]`

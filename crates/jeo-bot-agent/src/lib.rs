@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod code_search;
+pub mod cua;
 pub mod hooks;
 pub mod skill_router;
 pub use code_search::*;
+pub use cua::*;
 pub use hooks::*;
 pub use skill_router::*;
 

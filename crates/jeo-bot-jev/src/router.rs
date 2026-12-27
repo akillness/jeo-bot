@@ -14,10 +14,47 @@ use jeo_bot_types::{
     JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient, JevError,
     JevGateVerdict, JevOperation, JevPriorityLane, JevQuestion, JevRawResponse,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+pub const JEV_DECISION_TRACE_CAP: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevDecisionTraceEntry {
+    pub op: String,
+    pub lane: String,
+    pub backend: String,
+    pub model: String,
+    pub tier: String,
+    pub verdict: String,
+    pub receipt_sha256: String,
+    pub shed: bool,
+    pub fallback_used: bool,
+    pub cached: bool,
+    pub latency_ms: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevBreakerSnapshot {
+    pub backend: String,
+    pub state: String,
+    pub consecutive_failures: u32,
+    pub backoff_step: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevRouterStatusSnapshot {
+    pub bulkhead_in_flight: bool,
+    pub bulkhead_high_waiters: usize,
+    pub bulkhead_wait_cap_ms: u64,
+    pub cache_entries: usize,
+    pub breakers: Vec<JevBreakerSnapshot>,
+    pub recent_decisions: Vec<JevDecisionTraceEntry>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JevDecisionOutcome {
@@ -34,6 +71,7 @@ pub struct JevRouter {
     bulkhead: PriorityBulkhead,
     breakers: Mutex<BTreeMap<JevBackendKind, CircuitBreaker>>,
     cache: Mutex<BoundedLruCache>,
+    recent_decisions: Mutex<VecDeque<JevDecisionTraceEntry>>,
     max_pre_llm_budget: Duration,
 }
 
@@ -77,8 +115,75 @@ impl JevRouter {
             bulkhead,
             breakers: Mutex::new(breakers),
             cache: Mutex::new(cache),
+            recent_decisions: Mutex::new(VecDeque::new()),
             max_pre_llm_budget,
         }
+    }
+
+    pub fn status_snapshot(&self) -> JevRouterStatusSnapshot {
+        let now = Instant::now();
+        let (bulkhead_in_flight, bulkhead_high_waiters) = self.bulkhead.active_and_queued();
+        let breakers = lock_unpoison(&self.breakers)
+            .iter()
+            .map(|(kind, cb)| {
+                let (state, consecutive_failures, backoff_step) = cb.snapshot_at(now);
+                let state_s = match state {
+                    CircuitState::Closed => "closed",
+                    CircuitState::Open => "open",
+                    CircuitState::HalfOpen => "half_open",
+                };
+                JevBreakerSnapshot {
+                    backend: kind.as_str().to_string(),
+                    state: state_s.to_string(),
+                    consecutive_failures,
+                    backoff_step,
+                }
+            })
+            .collect();
+        let recent_decisions = lock_unpoison(&self.recent_decisions)
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        JevRouterStatusSnapshot {
+            bulkhead_in_flight,
+            bulkhead_high_waiters,
+            bulkhead_wait_cap_ms: self.bulkhead.wait_cap().as_millis() as u64,
+            cache_entries: self.cache_len(),
+            breakers,
+            recent_decisions,
+        }
+    }
+
+    fn record_trace(&self, ctx: &JevCallContext<'_>, outcome: &JevDecisionOutcome) {
+        let lane_s = match ctx.lane {
+            JevPriorityLane::P0 => "P0",
+            JevPriorityLane::P1 => "P1",
+            JevPriorityLane::P2 => "P2",
+        };
+        let entry = JevDecisionTraceEntry {
+            op: ctx.op.as_str().to_string(),
+            lane: lane_s.to_string(),
+            backend: outcome.response.backend.as_str().to_string(),
+            model: outcome
+                .response
+                .served_model
+                .clone()
+                .unwrap_or_else(|| outcome.response.backend.as_str().to_string()),
+            tier: outcome.response.tier.as_str().to_string(),
+            verdict: outcome.verdict.as_str().to_string(),
+            receipt_sha256: outcome.receipt_sha256.clone(),
+            shed: outcome.shed,
+            fallback_used: outcome.fallback_used,
+            cached: outcome.response.cached,
+            latency_ms: outcome.response.latency_ms,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let mut ring = lock_unpoison(&self.recent_decisions);
+        while ring.len() >= JEV_DECISION_TRACE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
     }
 
     pub fn bulkhead(&self) -> &PriorityBulkhead {
@@ -122,7 +227,8 @@ impl JevRouter {
                     questions,
                 );
                 if let Some(cached) = cache.get(&key) {
-                    return finalize_outcome(
+                    drop(cache);
+                    let outcome = finalize_outcome(
                         cached,
                         ctx,
                         proposal_digest,
@@ -130,6 +236,8 @@ impl JevRouter {
                         false,
                         false,
                     );
+                    self.record_trace(ctx, &outcome);
+                    return outcome;
                 }
             }
         }
@@ -203,7 +311,7 @@ impl JevRouter {
                         );
                         lock_unpoison(&self.cache).insert(key, response.clone());
                     }
-                    return finalize_outcome(
+                    let outcome = finalize_outcome(
                         response,
                         ctx,
                         proposal_digest,
@@ -211,6 +319,8 @@ impl JevRouter {
                         false,
                         false,
                     );
+                    self.record_trace(ctx, &outcome);
+                    return outcome;
                 }
                 Err(ref err) if is_caller_or_validation_error(err, attempt_budget) => {
                     {
@@ -248,14 +358,16 @@ impl JevRouter {
                 cached: false,
                 receipt_sha256: None,
             });
-        finalize_outcome(
+        let outcome = finalize_outcome(
             fallback_resp,
             ctx,
             proposal_digest,
             self.fallback.driver_name(),
             shed,
             true,
-        )
+        );
+        self.record_trace(ctx, &outcome);
+        outcome
     }
 }
 

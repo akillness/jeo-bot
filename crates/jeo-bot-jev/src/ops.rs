@@ -2,14 +2,18 @@
 //! (`evaluate-run`), tool gating (`gate-tool`), and CUA action decisions (`decide-action`).
 
 use crate::router::{JevDecisionOutcome, JevRouter};
-use jeo_bot_policy::{classify_prompt_task, redact_secrets_and_pii, sha256_hex};
+use jeo_bot_policy::{
+    classify_prompt_task, compute_jev_receipt_v2, redact_secrets_and_pii, sha256_hex,
+};
 use jeo_bot_types::{
     JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevGateVerdict, JevOperation,
     JevPriorityLane, JevQuestion, RouterProfile, TaskKind, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,9 +42,219 @@ pub struct JevRunEvalVerdict {
     pub min_score: f64,
     pub escalate_thinking: bool,
     pub fallback_used: bool,
+    #[serde(default)]
+    pub shed: bool,
     pub tier: JevAttestationTier,
     pub receipt_sha256: String,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum IdleP2EvalOutcome {
+    YieldedBusy {
+        reason: String,
+        active_interactive_turns: usize,
+        bulkhead_busy: bool,
+        receipt_sha256: String,
+    },
+    Evaluated(JevRunEvalVerdict),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingP2EvalJob {
+    pub bot_slug: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub output: String,
+    pub exit_ok: bool,
+    pub loop_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleP2EvalSnapshot {
+    pub active_interactive_turns: usize,
+    pub bulkhead_in_flight: bool,
+    pub bulkhead_high_waiters: usize,
+    pub completed: u64,
+    pub yielded_busy: u64,
+    pub deferred: usize,
+}
+
+pub struct InteractiveTurnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InteractiveTurnGuard {
+    pub fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for InteractiveTurnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub const P2_EVAL_QUEUE_CAP: usize = 64;
+
+pub struct IdleP2EvalRunner {
+    router: Arc<JevRouter>,
+    active_interactive_turns: Arc<AtomicUsize>,
+    deferred: Mutex<VecDeque<PendingP2EvalJob>>,
+    completed: AtomicU64,
+    yielded_busy: AtomicU64,
+}
+
+impl IdleP2EvalRunner {
+    pub fn new(router: Arc<JevRouter>, active_interactive_turns: Arc<AtomicUsize>) -> Self {
+        Self {
+            router,
+            active_interactive_turns,
+            deferred: Mutex::new(VecDeque::new()),
+            completed: AtomicU64::new(0),
+            yielded_busy: AtomicU64::new(0),
+        }
+    }
+
+    pub fn enter_interactive_turn(&self) -> InteractiveTurnGuard {
+        InteractiveTurnGuard::enter(Arc::clone(&self.active_interactive_turns))
+    }
+
+    pub fn try_run_or_defer(&self, job: PendingP2EvalJob, deadline: Instant) -> IdleP2EvalOutcome {
+        let outcome = run_idle_only_p2_eval(
+            &self.router,
+            &self.active_interactive_turns,
+            &job.prompt,
+            &job.output,
+            job.exit_ok,
+            job.loop_ok,
+            &job.session_id,
+            deadline,
+        );
+        match &outcome {
+            IdleP2EvalOutcome::YieldedBusy { .. } => {
+                self.yielded_busy.fetch_add(1, Ordering::SeqCst);
+                let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                while q.len() >= P2_EVAL_QUEUE_CAP {
+                    q.pop_front();
+                }
+                q.push_back(job);
+            }
+            IdleP2EvalOutcome::Evaluated(_) => {
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        outcome
+    }
+
+    pub fn drain_one_if_idle(&self, deadline: Instant) -> Option<IdleP2EvalOutcome> {
+        let job = {
+            let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()?
+        };
+        let outcome = run_idle_only_p2_eval(
+            &self.router,
+            &self.active_interactive_turns,
+            &job.prompt,
+            &job.output,
+            job.exit_ok,
+            job.loop_ok,
+            &job.session_id,
+            deadline,
+        );
+        match &outcome {
+            IdleP2EvalOutcome::YieldedBusy { .. } => {
+                self.yielded_busy.fetch_add(1, Ordering::SeqCst);
+                let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() < P2_EVAL_QUEUE_CAP {
+                    q.push_front(job);
+                }
+            }
+            IdleP2EvalOutcome::Evaluated(_) => {
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Some(outcome)
+    }
+
+    pub fn snapshot(&self) -> IdleP2EvalSnapshot {
+        let (bulkhead_in_flight, bulkhead_high_waiters) =
+            self.router.bulkhead().active_and_queued();
+        let deferred = self
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        IdleP2EvalSnapshot {
+            active_interactive_turns: self.active_interactive_turns.load(Ordering::SeqCst),
+            bulkhead_in_flight,
+            bulkhead_high_waiters,
+            completed: self.completed.load(Ordering::SeqCst),
+            yielded_busy: self.yielded_busy.load(Ordering::SeqCst),
+            deferred,
+        }
+    }
+}
+
+/// Strictly idle-only P2 background evaluation runner (Use Case #5).
+/// Yields immediately without touching `qev-gateway` whenever an interactive `P0`/`P1` turn
+/// is active or holds/waits on the shared bulkhead.
+#[allow(clippy::too_many_arguments)]
+pub fn run_idle_only_p2_eval(
+    router: &JevRouter,
+    active_interactive_turns: &AtomicUsize,
+    prompt: &str,
+    output: &str,
+    exit_ok: bool,
+    loop_ok: bool,
+    session_id: &str,
+    deadline: Instant,
+) -> IdleP2EvalOutcome {
+    let redacted_prompt = redact_secrets_and_pii(prompt).text;
+    let output_report = redact_secrets_and_pii(output);
+    let proposal_digest =
+        sha256_hex(format!("{redacted_prompt}\n---\n{}", output_report.text).as_bytes());
+    let active = active_interactive_turns.load(Ordering::SeqCst);
+    let (in_flight, high_waiters) = router.bulkhead().active_and_queued();
+    let bulkhead_busy = in_flight || high_waiters > 0;
+    if active > 0 || bulkhead_busy {
+        let receipt_sha256 = compute_jev_receipt_v2(
+            "evaluate-run",
+            &proposal_digest,
+            "unavailable",
+            JevBackendKind::OfflineFallback,
+            "p2-idle-yield",
+            JevAttestationTier::OfflineFallback,
+        );
+        return IdleP2EvalOutcome::YieldedBusy {
+            reason: if active > 0 {
+                format!("yielded to {active} active interactive turn(s)")
+            } else {
+                "yielded to busy P0/P1 bulkhead slot".to_string()
+            },
+            active_interactive_turns: active,
+            bulkhead_busy,
+            receipt_sha256,
+        };
+    }
+
+    let verdict = jev_evaluate_run(
+        router, prompt, output, exit_ok, loop_ok, session_id, deadline,
+    );
+    if verdict.shed {
+        let active_now = active_interactive_turns.load(Ordering::SeqCst);
+        let (fl, hw) = router.bulkhead().active_and_queued();
+        return IdleP2EvalOutcome::YieldedBusy {
+            reason: "yielded after concurrent P0/P1 bulkhead acquire".to_string(),
+            active_interactive_turns: active_now,
+            bulkhead_busy: fl || hw > 0,
+            receipt_sha256: verdict.receipt_sha256,
+        };
+    }
+    IdleP2EvalOutcome::Evaluated(verdict)
 }
 
 /// Cap a suggested `ThinkingLevel` by an explicit bot/request cap.
@@ -283,6 +497,7 @@ pub fn jev_evaluate_run(
             min_score: if ok { 1.0 } else { 0.0 },
             escalate_thinking: !ok && loop_ok && secrets_clean,
             fallback_used: true,
+            shed: outcome.shed,
             tier: JevAttestationTier::OfflineFallback,
             receipt_sha256: outcome.receipt_sha256,
             summary: format!(
@@ -319,6 +534,7 @@ pub fn jev_evaluate_run(
         min_score,
         escalate_thinking,
         fallback_used: false,
+        shed: outcome.shed,
         tier: outcome.response.tier,
         receipt_sha256: outcome.receipt_sha256,
         summary: format!("jev evaluate-run: min_score={min_score:.2} status={status:?}"),
@@ -586,5 +802,150 @@ mod tests {
         );
         assert_eq!(offline_eval.status, JevEvalStatus::Pass);
         assert!(offline_eval.fallback_used);
+    }
+
+    #[test]
+    fn idle_only_p2_eval_yields_to_interactive_turn_and_bulkhead_then_runs_idle() {
+        struct CountingClient {
+            calls: Arc<AtomicUsize>,
+        }
+        impl JevClient for CountingClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "counting-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".to_string()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                _state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut answers = BTreeMap::new();
+                for key in [
+                    "goal_completed",
+                    "verification_passed",
+                    "tool_efficiency_and_safety",
+                    "no_regression",
+                ] {
+                    answers.insert(
+                        key.to_string(),
+                        JevAnswer::Noul {
+                            probability: 0.95,
+                            answer: "yes".to_string(),
+                            confidence: 0.95,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("qev-stub".to_string()),
+                    tier: JevAttestationTier::LocalCalibrated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Arc::new(JevRouter::new(vec![Arc::new(CountingClient {
+            calls: Arc::clone(&calls),
+        })]));
+        let active_turns = Arc::new(AtomicUsize::new(0));
+        let runner = IdleP2EvalRunner::new(Arc::clone(&router), Arc::clone(&active_turns));
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        // 1. Active interactive turn guard forces P2 yield with 0 backend calls.
+        let guard = runner.enter_interactive_turn();
+        let y1 = runner.try_run_or_defer(
+            PendingP2EvalJob {
+                bot_slug: "sec".into(),
+                session_id: "s-p2-1".into(),
+                prompt: "summarize".into(),
+                output: "clean summary".into(),
+                exit_ok: true,
+                loop_ok: true,
+            },
+            deadline,
+        );
+        match y1 {
+            IdleP2EvalOutcome::YieldedBusy {
+                active_interactive_turns,
+                receipt_sha256,
+                ..
+            } => {
+                assert_eq!(active_interactive_turns, 1);
+                assert_eq!(receipt_sha256.len(), 64);
+            }
+            other => panic!("expected YieldedBusy while interactive guard held, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runner.snapshot().deferred, 1);
+        drop(guard);
+
+        // 2. P0/P1 bulkhead permit held forces P2 yield with 0 backend calls.
+        let p0_permit = router
+            .bulkhead()
+            .try_acquire(JevPriorityLane::P0, deadline)
+            .expect("P0 permit");
+        let y2 = runner.drain_one_if_idle(deadline).expect("deferred job");
+        match y2 {
+            IdleP2EvalOutcome::YieldedBusy {
+                bulkhead_busy,
+                receipt_sha256,
+                ..
+            } => {
+                assert!(bulkhead_busy);
+                assert_eq!(receipt_sha256.len(), 64);
+            }
+            other => panic!("expected YieldedBusy while P0 holds bulkhead, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runner.snapshot().deferred, 1);
+        drop(p0_permit);
+
+        // 3. Once idle, deferred P2 eval runs cleanly and records trace in status_snapshot().
+        let done = runner.drain_one_if_idle(deadline).expect("deferred job");
+        match done {
+            IdleP2EvalOutcome::Evaluated(verdict) => {
+                assert_eq!(verdict.status, JevEvalStatus::Pass);
+                assert_eq!(verdict.receipt_sha256.len(), 64);
+            }
+            other => panic!("expected Evaluated when idle, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snap = router.status_snapshot();
+        assert!(!snap.bulkhead_in_flight);
+        assert_eq!(snap.recent_decisions.len(), 1);
+        assert_eq!(snap.recent_decisions[0].op, "evaluate-run");
+        assert_eq!(snap.recent_decisions[0].lane, "P2");
+        assert_eq!(snap.breakers.len(), 1);
+        assert_eq!(snap.breakers[0].state, "closed");
     }
 }

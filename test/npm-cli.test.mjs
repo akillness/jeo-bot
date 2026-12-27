@@ -1106,10 +1106,37 @@ test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confir
       body: JSON.stringify({ token }),
     });
     assert.equal(authRes.status, 200);
+    const authJson = await authRes.json();
+    assert.equal(typeof authJson.csrf_token, "string");
+    assert.equal(authJson.csrf_token.length, 64);
+    const csrf = authJson.csrf_token;
     const setCookie = authRes.headers.get("set-cookie") || "";
     assert.match(setCookie, /HttpOnly/);
     assert.match(setCookie, /SameSite=Strict/);
     const cookie = setCookie.split(";")[0];
+
+    // Phase C evolve endpoints enforce Origin 403, GET 405 on mutations, and CSRF 403
+    const evolveEvil = await fetch(`${baseUrl}/api/ui/evolve/overview`, {
+      headers: { Origin: "https://evil.example", Cookie: cookie },
+    });
+    assert.equal(evolveEvil.status, 403);
+    const evolveOvRes = await fetch(`${baseUrl}/api/ui/evolve/overview`, {
+      headers: { Cookie: cookie, Origin: baseUrl },
+    });
+    assert.equal(evolveOvRes.status, 200);
+    const evolveOv = await evolveOvRes.json();
+    assert.equal(evolveOv.cua.enabled, false);
+    assert.equal(evolveOv.rattle_compiler_executed, false);
+    const rbGet = await fetch(`${baseUrl}/api/ui/evolve/ontology/rollback`, {
+      headers: { Cookie: cookie, Origin: baseUrl },
+    });
+    assert.equal(rbGet.status, 405);
+    const rbNoCsrf = await fetch(`${baseUrl}/api/ui/evolve/ontology/rollback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, Origin: baseUrl },
+      body: JSON.stringify({ bot: "sec", version: 1 }),
+    });
+    assert.equal(rbNoCsrf.status, 403);
 
     // Open SSE stream via cookie (no query token!)
     const sseRes = await fetch(`${baseUrl}/api/ui/events`, {
@@ -1121,6 +1148,19 @@ test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confir
     const decoder = new TextDecoder();
     let sseText = await readSseUntil(reader, decoder, "", "event: snapshot", 4000);
     assert.match(sseText, /event: snapshot/);
+    assert.ok(sseText.includes('"evolve"'), "snapshot should include evolve payload");
+
+    // Missing CSRF on POST /api/ui/tasks fails closed with 403
+    const noCsrfTask = await fetch(`${baseUrl}/api/ui/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ bot: "sec", prompt: "blocked", dry_run: true }),
+    });
+    assert.equal(noCsrfTask.status, 403);
 
     // Submit confirm-gated task with ANSI-split fake secret and await needs_confirm BEFORE confirming
     const subRes = await fetch(`${baseUrl}/api/ui/tasks`, {
@@ -1129,6 +1169,7 @@ test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confir
         "Content-Type": "application/json",
         Cookie: cookie,
         Origin: baseUrl,
+        "X-Jeo-Csrf-Token": csrf,
       },
       body: JSON.stringify({
         bot: "sec",
@@ -1152,6 +1193,7 @@ test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confir
         "Content-Type": "application/json",
         Cookie: cookie,
         Origin: baseUrl,
+        "X-Jeo-Csrf-Token": csrf,
       },
       body: JSON.stringify({ choice_index: 0 }),
     });
@@ -1199,6 +1241,70 @@ test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confir
       child.stdout?.destroy();
       child.stderr?.destroy();
     }
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 README checks", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-phase-c-"));
+  try {
+    const { env, workspace: ws } = makeIsolatedEnv(tmpBase);
+    assert.equal(runCli(["init", "--json"], env).status, 0);
+    assert.equal(
+      runCli(
+        ["create", "sec", "--workspace", ws, "--provider", "mock", "--json"],
+        env,
+      ).status,
+      0,
+    );
+
+    const stRes = runCli(["evolve", "status", "--bot", "sec", "--json"], env);
+    assert.equal(stRes.status, 0, stRes.stderr);
+    const st = JSON.parse(stRes.stdout);
+    assert.equal(st.cua.enabled, false);
+    assert.equal(st.rattle_compiler_executed, false);
+
+    const cuaRes = runCli(["evolve", "cua-status", "--bot", "sec", "--json"], env);
+    assert.equal(cuaRes.status, 0, cuaRes.stderr);
+    const cua = JSON.parse(cuaRes.stdout);
+    assert.equal(cua.enabled, false);
+    assert.equal(cua.receipt_coverage_pct, 100);
+
+    // R4-L1 + R4-L3: Hangul left boundary + additional count without plaintext echo
+    const add1 = JSON.parse(runCli(["memory", "add", "sec", "GIRAFFE77", "--json"], env).stdout);
+    assert.equal(runCli(["memory", "add", "sec", "비번GIRAFFE77", "--json"], env).status, 0);
+    assert.equal(runCli(["memory", "add", "sec", "암호는GIRAFFE77입니다", "--json"], env).status, 0);
+    assert.equal(runCli(["memory", "add", "sec", "XGIRAFFE77", "--json"], env).status, 0);
+    assert.equal(runCli(["memory", "add", "sec", "GIRAFFE778", "--json"], env).status, 0);
+
+    const memId = add1.id || add1.entry?.id;
+    assert.ok(memId, `expected memory id in ${JSON.stringify(add1)}`);
+    const fgRes = runCli(["memory", "forget", memId, "--json"], env);
+    assert.equal(fgRes.status, 0, fgRes.stderr);
+    assert.ok(!fgRes.stdout.includes("GIRAFFE77"), "forget output must not echo secret plaintext");
+    const fg = JSON.parse(fgRes.stdout);
+    assert.equal(fg.ok, true);
+    assert.equal(fg.removed_count, 3);
+    assert.equal(fg.additional_removed, 2);
+
+    const left = runCli(["memory", "list", "--bot", "sec", "--json"], env).stdout;
+    assert.ok(left.includes("XGIRAFFE77"));
+    assert.ok(left.includes("GIRAFFE778"));
+    assert.ok(!left.includes("비번GIRAFFE77"));
+    assert.ok(!left.includes("암호는GIRAFFE77입니다"));
+
+    // R4-L5: README.md and README.ko.md reflect 11 crates, kg.db v1, and all 6 Rattle spec crates
+    for (const file of ["README.md", "README.ko.md"]) {
+      const content = fs.readFileSync(path.join(root, file), "utf8");
+      assert.ok(!content.includes("9-Crate"), `${file} still mentions 9-Crate`);
+      assert.ok(!content.includes("all 9 crates"), `${file} still mentions all 9 crates`);
+      assert.ok(content.includes("skill_lifecycle_fsm"), `${file} missing skill_lifecycle_fsm`);
+      assert.ok(content.includes("kg.db"), `${file} missing kg.db`);
+      assert.ok(content.includes("rattleCompilerExecuted: false"), `${file} missing honesty note`);
+      assert.ok(content.includes("140"), `${file} missing 140 parity count`);
+      assert.ok(content.includes("36"), `${file} missing 36 transitions count`);
+    }
+  } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });

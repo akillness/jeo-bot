@@ -153,9 +153,13 @@
             <span id="tab-detail-label">Task Detail &amp; Events</span>
             <span id="tab-detail-id" class="tab-id-pill" hidden></span>
           </button>
+          <button type="button" id="tab-evolve" class="workspace-tab" role="tab" aria-selected="false">
+            <span id="tab-evolve-label">Self-Evolving</span>
+            <span id="tab-evolve-badge" class="tab-alert-pill" hidden>0</span>
+          </button>
         </div>
 
-        <div class="panels-grid">
+        <div id="panels-grid" class="panels-grid">
           <section id="panel-thread" class="panel panel-thread is-active-panel" aria-labelledby="tab-thread-label">
             <div class="panel-header">
               <div class="panel-header-title">
@@ -203,6 +207,49 @@
             <div id="detail-scroll" class="detail-scroll">
               <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
               <div id="detail-content" class="detail-content" hidden></div>
+            </div>
+          </section>
+
+          <section id="panel-evolve" class="panel panel-evolve" aria-labelledby="tab-evolve-label" hidden>
+            <div class="panel-header">
+              <div class="panel-header-title">
+                <h2 id="evolve-title" class="panel-title">Self-Evolving Control Plane</h2>
+                <span id="evolve-bot-pill" class="meta-pill" hidden></span>
+              </div>
+              <button type="button" id="evolve-refresh-btn" class="btn btn-ghost btn-xs">Refresh</button>
+            </div>
+            <div id="evolve-scroll" class="evolve-scroll">
+              <div id="evolve-alert-banner" class="evolve-banner" role="alert" hidden></div>
+              <div class="evolve-grid">
+                <div id="evolve-skills-card" class="evolve-card">
+                  <div class="evolve-card-head">
+                    <h3 id="evolve-skills-title" class="evolve-card-title">Skill HITL Approvals</h3>
+                    <span id="evolve-skills-badge" class="badge badge-neutral">0</span>
+                  </div>
+                  <div id="evolve-skills-body" class="evolve-card-body"></div>
+                </div>
+                <div id="evolve-ontology-card" class="evolve-card">
+                  <div class="evolve-card-head">
+                    <h3 id="evolve-ontology-title" class="evolve-card-title">Ontology Drift &amp; Snapshots</h3>
+                    <span id="evolve-ontology-badge" class="badge badge-neutral">v1</span>
+                  </div>
+                  <div id="evolve-ontology-body" class="evolve-card-body"></div>
+                </div>
+                <div id="evolve-jev-card" class="evolve-card">
+                  <div class="evolve-card-head">
+                    <h3 id="evolve-jev-title" class="evolve-card-title">JEV Routing Trace &amp; RTK</h3>
+                    <span id="evolve-jev-badge" class="badge badge-neutral">off</span>
+                  </div>
+                  <div id="evolve-jev-body" class="evolve-card-body"></div>
+                </div>
+                <div id="evolve-cua-card" class="evolve-card">
+                  <div class="evolve-card-head">
+                    <h3 id="evolve-cua-title" class="evolve-card-title">Browser / CUA Gate</h3>
+                    <span id="evolve-cua-badge" class="badge badge-neutral">disabled</span>
+                  </div>
+                  <div id="evolve-cua-body" class="evolve-card-body"></div>
+                </div>
+              </div>
             </div>
           </section>
         </div>

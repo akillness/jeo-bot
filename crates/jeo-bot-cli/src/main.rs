@@ -1385,21 +1385,30 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot memory forget <id>".to_string())?;
-            let removed = orch.memory_forget(&id).map_err(|e| e.to_string())?;
+            let report = orch.memory_forget_report(&id).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "ok": removed, "id": id })).unwrap()
+                    serde_json::to_string_pretty(&json!({
+                        "ok": report.removed,
+                        "id": id,
+                        "removed_count": report.state_db_removed_count,
+                        "additional_removed": report.additional_state_db_removed,
+                    }))
+                    .unwrap()
                 );
+            } else if report.removed {
+                if report.additional_state_db_removed > 0 {
+                    println!(
+                        "Forgot memory '{id}' (removed {} matching state.db fact(s), including {} additional)",
+                        report.state_db_removed_count,
+                        report.additional_state_db_removed
+                    );
+                } else {
+                    println!("Forgot memory '{id}'");
+                }
             } else {
-                println!(
-                    "{}",
-                    if removed {
-                        format!("Forgot memory '{id}'")
-                    } else {
-                        format!("Memory '{id}' not found")
-                    }
-                );
+                println!("Memory '{id}' not found");
             }
             Ok(())
         }
@@ -2921,7 +2930,7 @@ COMMANDS:
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
-  evolve kg|skill|jev|code <subcmd>          Self-evolving KG, ontology, skill ledger, JEV status, and code index
+  evolve status|cua-status|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress

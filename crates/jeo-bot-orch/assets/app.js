@@ -143,7 +143,61 @@
       toastLoadFailed: "Request failed",
       networkError: "Network error — server unreachable",
       thinkingInheritPrefix: "default (",
-      reasonCancelledUi: "cancelled from Web UI"
+      reasonCancelledUi: "cancelled from Web UI",
+      tabEvolve: "Self-Evolving",
+      evolveTitle: "Self-Evolving Control Plane",
+      evolveRefresh: "Refresh",
+      evolveSkillsTitle: "Skill HITL Approvals",
+      evolveOntologyTitle: "Ontology Drift & Snapshots",
+      evolveJevTitle: "JEV Routing Trace & RTK",
+      evolveCuaTitle: "Browser / CUA Gate",
+      evolveEmpty: "No self-evolving telemetry recorded yet.",
+      evolveNoSkills: "No pending NeedsConfirm or quarantined skills.",
+      evolveNoSnapshots: "No ontology snapshots yet.",
+      evolveNoDecisions: "No recent JEV decisions.",
+      evolveNoReceipts: "No Receipt v2 entries yet.",
+      evolveNoDenials: "No CUA denials recorded.",
+      evolveDriftHalted: "DRIFT HALTED — auto-promotion suspended. Review violations and roll back if needed.",
+      evolveOwnerConfirm: "I confirm as owner (HITL)",
+      evolveOwnerConfirmRequired: "Check the owner confirmation box first.",
+      evolveApprove: "Approve",
+      evolveReject: "Reject",
+      evolveDefer: "Defer",
+      evolveRestore: "Restore",
+      evolveRollback: "Rollback",
+      evolvePending: "Pending Confirm",
+      evolveQuarantined: "Quarantined",
+      evolveTypes: "Types",
+      evolvePredicates: "Predicates",
+      evolveEntities: "Entities",
+      evolveEdges: "Edges",
+      evolveDrift: "Drift",
+      evolveKgSize: "kg.db Cap",
+      evolveViolations: "Violations",
+      evolveSnapshots: "Ring-16 Snapshots",
+      evolveMode: "Mode",
+      evolveBulkhead: "Bulkhead",
+      evolveBreakers: "Breakers",
+      evolveRtkSaved: "RTK Saved",
+      evolveP2Eval: "Idle P2 Eval",
+      evolveRecentDecisions: "Recent Decisions",
+      evolveReceipts: "Receipt v2 Audit",
+      evolveCuaEnabled: "Opt-in",
+      evolveCuaDisabled: "disabled",
+      evolveCuaEnabledBadge: "enabled",
+      evolveCuaCoverage: "Receipt Coverage",
+      evolveCuaAllowed: "Allowed",
+      evolveCuaDenied: "Denied",
+      evolveCuaConfirm: "Needs Confirm",
+      evolveDenials: "Recent Denials",
+      evolveLintFindings: "Lint",
+      evolveGrace: "Grace",
+      evolveEval: "Eval",
+      evolveHashMismatch: "ON-DISK HASH MISMATCH",
+      evolveToastSkillDone: "Skill decision applied: ",
+      evolveToastRestored: "Quarantined skill restored: ",
+      evolveToastRollback: "Ontology rolled back to v",
+      evolveRattleNote: "rattleCompilerExecuted: false"
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -268,7 +322,61 @@
       toastLoadFailed: "요청 실패",
       networkError: "네트워크 오류 — 서버에 연결할 수 없습니다",
       thinkingInheritPrefix: "기본값 (",
-      reasonCancelledUi: "Web UI에서 취소됨"
+      reasonCancelledUi: "Web UI에서 취소됨",
+      tabEvolve: "자가 진화",
+      evolveTitle: "자가 진화 제어 평면",
+      evolveRefresh: "새로고침",
+      evolveSkillsTitle: "스킬 HITL 승인",
+      evolveOntologyTitle: "온톨로지 드리프트 & 스냅샷",
+      evolveJevTitle: "JEV 라우팅 추적 & RTK",
+      evolveCuaTitle: "브라우저 / CUA 게이트",
+      evolveEmpty: "아직 기록된 자가 진화 텔레메트리가 없습니다.",
+      evolveNoSkills: "승인 대기 또는 격리된 스킬이 없습니다.",
+      evolveNoSnapshots: "온톨로지 스냅샷이 아직 없습니다.",
+      evolveNoDecisions: "최근 JEV 결정 기록이 없습니다.",
+      evolveNoReceipts: "Receipt v2 감사 기록이 아직 없습니다.",
+      evolveNoDenials: "CUA 거부 기록이 없습니다.",
+      evolveDriftHalted: "드리프트 중단됨 — 자동 승격이 일시정지되었습니다. 위반 사항을 확인하고 필요 시 롤백하세요.",
+      evolveOwnerConfirm: "소유자로서 직접 확인함 (HITL)",
+      evolveOwnerConfirmRequired: "먼저 소유자 확인 체크박스를 선택하세요.",
+      evolveApprove: "승인",
+      evolveReject: "거절",
+      evolveDefer: "보류",
+      evolveRestore: "복원",
+      evolveRollback: "롤백",
+      evolvePending: "승인 대기",
+      evolveQuarantined: "격리됨",
+      evolveTypes: "타입",
+      evolvePredicates: "술어",
+      evolveEntities: "엔티티",
+      evolveEdges: "엣지",
+      evolveDrift: "드리프트",
+      evolveKgSize: "kg.db 용량",
+      evolveViolations: "불변성 위반",
+      evolveSnapshots: "Ring-16 스냅샷",
+      evolveMode: "모드",
+      evolveBulkhead: "벌크헤드",
+      evolveBreakers: "서킷 브레이커",
+      evolveRtkSaved: "RTK 절감",
+      evolveP2Eval: "유휴 P2 평가",
+      evolveRecentDecisions: "최근 라우팅 결정",
+      evolveReceipts: "Receipt v2 감사",
+      evolveCuaEnabled: "옵트인",
+      evolveCuaDisabled: "비활성",
+      evolveCuaEnabledBadge: "활성",
+      evolveCuaCoverage: "영수증 커버리지",
+      evolveCuaAllowed: "허용",
+      evolveCuaDenied: "거부",
+      evolveCuaConfirm: "승인 필요",
+      evolveDenials: "최근 거부 기록",
+      evolveLintFindings: "린트",
+      evolveGrace: "유예",
+      evolveEval: "평가",
+      evolveHashMismatch: "디스크 해시 불일치",
+      evolveToastSkillDone: "스킬 결정 완료: ",
+      evolveToastRestored: "격리 스킬 복원 완료: ",
+      evolveToastRollback: "온톨로지 롤백 완료 v",
+      evolveRattleNote: "rattleCompilerExecuted: false"
     }
   };
 
@@ -277,6 +385,7 @@
     theme: "dark",
     themeExplicit: false,
     authenticated: false,
+    csrfToken: "",
     bots: [],
     activeBot: null,
     selectedBot: "",
@@ -285,6 +394,9 @@
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
     executor: { enabled: false, dry_run: false, in_flight: 0 },
+    evolve: null,
+    evolveOwnerChecks: new Map(),
+    evolveBusy: new Set(),
     thinkingLevels: DEFAULT_THINKING.slice(),
     profiles: DEFAULT_PROFILES.slice(),
     schemaVersion: 4,
@@ -364,8 +476,29 @@
     tabDetail: document.getElementById("tab-detail"),
     tabDetailLabel: document.getElementById("tab-detail-label"),
     tabDetailId: document.getElementById("tab-detail-id"),
+    tabEvolve: document.getElementById("tab-evolve"),
+    tabEvolveLabel: document.getElementById("tab-evolve-label"),
+    tabEvolveBadge: document.getElementById("tab-evolve-badge"),
+    panelsGrid: document.getElementById("panels-grid"),
     panelThread: document.getElementById("panel-thread"),
     panelDetail: document.getElementById("panel-detail"),
+    panelEvolve: document.getElementById("panel-evolve"),
+    evolveTitle: document.getElementById("evolve-title"),
+    evolveBotPill: document.getElementById("evolve-bot-pill"),
+    evolveRefreshBtn: document.getElementById("evolve-refresh-btn"),
+    evolveAlertBanner: document.getElementById("evolve-alert-banner"),
+    evolveSkillsTitle: document.getElementById("evolve-skills-title"),
+    evolveSkillsBadge: document.getElementById("evolve-skills-badge"),
+    evolveSkillsBody: document.getElementById("evolve-skills-body"),
+    evolveOntologyTitle: document.getElementById("evolve-ontology-title"),
+    evolveOntologyBadge: document.getElementById("evolve-ontology-badge"),
+    evolveOntologyBody: document.getElementById("evolve-ontology-body"),
+    evolveJevTitle: document.getElementById("evolve-jev-title"),
+    evolveJevBadge: document.getElementById("evolve-jev-badge"),
+    evolveJevBody: document.getElementById("evolve-jev-body"),
+    evolveCuaTitle: document.getElementById("evolve-cua-title"),
+    evolveCuaBadge: document.getElementById("evolve-cua-badge"),
+    evolveCuaBody: document.getElementById("evolve-cua-body"),
     threadTitle: document.getElementById("thread-title"),
     threadBotPill: document.getElementById("thread-bot-pill"),
     threadMeta: document.getElementById("thread-meta"),
@@ -625,6 +758,13 @@
     dom.confirmSectionTitle.textContent = t("needsConfirmTitle");
     dom.tabThreadLabel.textContent = t("tabThread");
     dom.tabDetailLabel.textContent = t("tabDetail");
+    dom.tabEvolveLabel.textContent = t("tabEvolve");
+    dom.evolveTitle.textContent = t("evolveTitle");
+    dom.evolveRefreshBtn.textContent = t("evolveRefresh");
+    dom.evolveSkillsTitle.textContent = t("evolveSkillsTitle");
+    dom.evolveOntologyTitle.textContent = t("evolveOntologyTitle");
+    dom.evolveJevTitle.textContent = t("evolveJevTitle");
+    dom.evolveCuaTitle.textContent = t("evolveCuaTitle");
     dom.threadTitle.textContent = t("threadTitle");
     dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
     dom.requireConfirmLabel.textContent = t("requireConfirmLabel");
@@ -692,7 +832,11 @@
 
   async function apiFetch(path, options) {
     const opts = options || {};
+    const method = (opts.method || "GET").toUpperCase();
     const headers = { Accept: "application/json" };
+    if (method !== "GET" && method !== "HEAD" && path !== "/api/ui/auth" && state.csrfToken) {
+      headers["X-Jeo-Csrf-Token"] = state.csrfToken;
+    }
     let body = undefined;
     if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -701,7 +845,7 @@
     let res = null;
     try {
       res = await fetch(path, {
-        method: opts.method || "GET",
+        method: method,
         credentials: "same-origin",
         headers: headers,
         body: body
@@ -739,10 +883,14 @@
   }
 
   function clearSessionData() {
+    state.csrfToken = "";
     state.bots = [];
     state.activeBot = null;
     state.selectedBot = "";
     state.router = null;
+    state.evolve = null;
+    state.evolveOwnerChecks.clear();
+    state.evolveBusy.clear();
     state.latestEventId = 0;
     state.tasksById.clear();
     state.taskEventsById.clear();
@@ -762,6 +910,7 @@
 
   function showAuthOverlay(errorText) {
     state.authenticated = false;
+    state.csrfToken = "";
     closeSse();
     updateSseBadge("auth");
     if (errorText) {
@@ -863,6 +1012,12 @@
     }
     if (typeof payload.schema_version === "number") {
       state.schemaVersion = payload.schema_version;
+    }
+    if (typeof payload.csrf_token === "string" && payload.csrf_token) {
+      state.csrfToken = payload.csrf_token;
+    }
+    if (payload.evolve && typeof payload.evolve === "object") {
+      state.evolve = payload.evolve;
     }
     if (typeof payload.latest_event_id === "number" && payload.latest_event_id > state.latestEventId) {
       state.latestEventId = payload.latest_event_id;
@@ -1639,6 +1794,426 @@
     dom.detailContent.appendChild(evtSec);
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MiB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+    return n + " B";
+  }
+
+  function addEvolveKv(grid, label, value) {
+    const card = el("div", "kv-card");
+    card.appendChild(el("span", "kv-label", label));
+    card.appendChild(el("span", "kv-value", safeStr(value)));
+    grid.appendChild(card);
+  }
+
+  function renderEvolve() {
+    const ev = state.evolve;
+    if (!ev || ev.error) {
+      dom.tabEvolveBadge.hidden = true;
+      dom.evolveAlertBanner.hidden = !ev || !ev.error;
+      if (ev && ev.error) {
+        dom.evolveAlertBanner.textContent = safeStr(ev.error);
+      }
+      dom.evolveBotPill.hidden = true;
+      clearNode(dom.evolveSkillsBody);
+      clearNode(dom.evolveOntologyBody);
+      clearNode(dom.evolveJevBody);
+      clearNode(dom.evolveCuaBody);
+      dom.evolveSkillsBody.appendChild(el("div", "empty-state", t("evolveEmpty")));
+      dom.evolveOntologyBody.appendChild(el("div", "empty-state", t("evolveEmpty")));
+      dom.evolveJevBody.appendChild(el("div", "empty-state", t("evolveEmpty")));
+      dom.evolveCuaBody.appendChild(el("div", "empty-state", t("evolveEmpty")));
+      return;
+    }
+
+    const botLabel = ev.bot ? "@" + safeStr(ev.bot) : "";
+    dom.evolveBotPill.hidden = !botLabel;
+    dom.evolveBotPill.textContent = botLabel;
+
+    const skills = ev.skills || { pending_confirm: [], quarantined: [], all_skills: [] };
+    const pending = Array.isArray(skills.pending_confirm) ? skills.pending_confirm : [];
+    const quarantined = Array.isArray(skills.quarantined) ? skills.quarantined : [];
+    const onto = ev.ontology || {};
+    const drift = onto.drift || {};
+    const storage = onto.kg_storage || {};
+    const jev = ev.jev || {};
+    const cua = ev.cua || {};
+
+    const alertCount = pending.length + (drift.drift_halted ? 1 : 0);
+    dom.tabEvolveBadge.hidden = alertCount === 0;
+    dom.tabEvolveBadge.textContent = String(alertCount);
+
+    if (drift.drift_halted) {
+      dom.evolveAlertBanner.hidden = false;
+      dom.evolveAlertBanner.textContent = t("evolveDriftHalted") + " (" + Number(drift.drift_score || 0).toFixed(3) + ")";
+    } else {
+      dom.evolveAlertBanner.hidden = true;
+      dom.evolveAlertBanner.textContent = "";
+    }
+
+    // 1. Skill HITL Approvals
+    dom.evolveSkillsBadge.textContent = String(pending.length);
+    dom.evolveSkillsBadge.className = "badge " + (pending.length > 0 ? "badge-confirm" : "badge-neutral");
+    clearNode(dom.evolveSkillsBody);
+    if (pending.length === 0 && quarantined.length === 0) {
+      dom.evolveSkillsBody.appendChild(el("div", "empty-state", t("evolveNoSkills")));
+    } else {
+      if (pending.length > 0) {
+        dom.evolveSkillsBody.appendChild(el("h4", "evolve-subhead", t("evolvePending")));
+        for (let i = 0; i < pending.length; i += 1) {
+          const cardData = pending[i];
+          const rec = cardData.record || {};
+          const insp = cardData.inspection || {};
+          const evalRun = cardData.eval || null;
+          const checkKey = "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name);
+          const item = el("div", "evolve-item is-confirm");
+          const top = el("div", "evolve-item-row");
+          top.appendChild(el("strong", "", safeStr(rec.name)));
+          top.appendChild(el("span", "meta-pill", safeStr(rec.confirm_intent || "needs_confirm")));
+          item.appendChild(top);
+
+          item.appendChild(el("div", "evolve-hash", "sha256: " + safeStr(rec.content_sha256)));
+          if (insp.on_disk_sha256 && insp.on_disk_sha256 !== rec.content_sha256) {
+            item.appendChild(el("span", "badge badge-confirm", t("evolveHashMismatch")));
+          }
+          const lintCount = Array.isArray(insp.lint_findings) ? insp.lint_findings.length : 0;
+          const metaLine = [
+            t("evolveLintFindings") + ": " + lintCount,
+            t("evolveGrace") + ": " + Number(cardData.quarantine_grace_days_elapsed || 0) + "/" + Number(cardData.quarantine_grace_min_days || 14) + "d"
+          ];
+          if (evalRun) {
+            metaLine.push(
+              t("evolveEval") + ": D3=" + Number(evalRun.d3_preserved_bps || 0) + "bps rubric=" +
+              Number(evalRun.rubric_bps || 0) + "bps delta=" + Number(evalRun.comparative_delta_bps || 0) + "bps"
+            );
+          }
+          item.appendChild(el("div", "task-card-title", metaLine.join(" · ")));
+          if (evalRun && evalRun.jev_receipt_sha256) {
+            item.appendChild(el("div", "evolve-hash", "receipt: " + safeStr(evalRun.jev_receipt_sha256)));
+          }
+
+          const cbLabel = el("label", "checkbox-label");
+          const cb = el("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(state.evolveOwnerChecks.get(checkKey));
+          cb.addEventListener("change", (function (k, box) {
+            return function () { state.evolveOwnerChecks.set(k, box.checked); };
+          })(checkKey, cb));
+          cbLabel.appendChild(cb);
+          cbLabel.appendChild(el("span", "", t("evolveOwnerConfirm")));
+          item.appendChild(cbLabel);
+
+          const actions = el("div", "evolve-actions");
+          const busy = state.evolveBusy.has(checkKey);
+          [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"], ["defer", "evolveDefer", "btn-ghost"]].forEach(function (spec) {
+            const btn = el("button", "btn " + spec[2] + " btn-xs", t(spec[1]));
+            btn.type = "button";
+            btn.disabled = busy;
+            btn.addEventListener("click", (function (bSlug, sName, sha, act, k) {
+              return function () { submitSkillDecision(bSlug, sName, sha, act, k); };
+            })(safeStr(rec.bot_slug), safeStr(rec.name), safeStr(rec.content_sha256), spec[0], checkKey));
+            actions.appendChild(btn);
+          });
+          item.appendChild(actions);
+          dom.evolveSkillsBody.appendChild(item);
+        }
+      }
+
+      if (quarantined.length > 0) {
+        dom.evolveSkillsBody.appendChild(el("h4", "evolve-subhead", t("evolveQuarantined")));
+        for (let i = 0; i < quarantined.length; i += 1) {
+          const q = quarantined[i];
+          const rec = q.record || {};
+          const batchId = safeStr(rec.quarantine_batch_id);
+          const checkKey = "restore:" + safeStr(rec.bot_slug) + ":" + batchId;
+          const item = el("div", "evolve-item");
+          const top = el("div", "evolve-item-row");
+          top.appendChild(el("strong", "", safeStr(rec.name)));
+          top.appendChild(el("span", "meta-pill", batchId || "quarantined"));
+          item.appendChild(top);
+          item.appendChild(el("div", "evolve-hash", "sha256: " + safeStr(rec.content_sha256)));
+          const cbLabel = el("label", "checkbox-label");
+          const cb = el("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(state.evolveOwnerChecks.get(checkKey));
+          cb.addEventListener("change", (function (k, box) {
+            return function () { state.evolveOwnerChecks.set(k, box.checked); };
+          })(checkKey, cb));
+          cbLabel.appendChild(cb);
+          cbLabel.appendChild(el("span", "", t("evolveOwnerConfirm")));
+          item.appendChild(cbLabel);
+
+          const btn = el("button", "btn btn-primary btn-xs", t("evolveRestore"));
+          btn.type = "button";
+          btn.disabled = !batchId || state.evolveBusy.has(checkKey);
+          btn.addEventListener("click", (function (bSlug, bId, sha, k) {
+            return function () { submitSkillRestore(bSlug, bId, sha, k); };
+          })(safeStr(rec.bot_slug), batchId, safeStr(rec.content_sha256), checkKey));
+          item.appendChild(btn);
+          dom.evolveSkillsBody.appendChild(item);
+        }
+      }
+    }
+
+    // 2. Ontology Drift & Snapshots
+    dom.evolveOntologyBadge.textContent = "v" + Number(storage.schema_version || 1);
+    dom.evolveOntologyBadge.className = "badge " + (drift.drift_halted ? "badge-confirm" : "badge-neutral");
+    clearNode(dom.evolveOntologyBody);
+    const ontoGrid = el("div", "evolve-kv-grid");
+    addEvolveKv(ontoGrid, t("evolveTypes"), Number(drift.active_types || 0));
+    addEvolveKv(ontoGrid, t("evolvePredicates"), Number(drift.active_predicates || 0));
+    addEvolveKv(ontoGrid, t("evolveEntities"), Number(drift.entities || 0));
+    addEvolveKv(ontoGrid, t("evolveEdges"), Number(drift.relations || 0));
+    addEvolveKv(ontoGrid, t("evolveDrift"), Number(drift.drift_score || 0).toFixed(3));
+    addEvolveKv(ontoGrid, t("evolveKgSize"), formatBytes(storage.total_bytes) + " / " + formatBytes(storage.max_bytes || 268435456));
+    dom.evolveOntologyBody.appendChild(ontoGrid);
+
+    const pct = Math.max(0, Math.min(100, Number(storage.usage_percent || 0)));
+    const bar = el("div", "evolve-progress");
+    const fill = el("div", "evolve-progress-fill" + (pct >= 90 ? " is-danger" : (pct >= 80 ? " is-warn" : "")));
+    fill.style.width = pct.toFixed(1) + "%";
+    bar.appendChild(fill);
+    dom.evolveOntologyBody.appendChild(bar);
+
+    const violations = Array.isArray(drift.violations) ? drift.violations : [];
+    if (violations.length > 0) {
+      dom.evolveOntologyBody.appendChild(el("h4", "evolve-subhead", t("evolveViolations") + " (" + violations.length + ")"));
+      for (let i = 0; i < violations.length; i += 1) {
+        dom.evolveOntologyBody.appendChild(el("div", "evolve-item is-deny", safeStr(violations[i].kind) + ": " + safeStr(violations[i].detail)));
+      }
+    }
+
+    dom.evolveOntologyBody.appendChild(el("h4", "evolve-subhead", t("evolveSnapshots")));
+    const snaps = Array.isArray(drift.snapshots) ? drift.snapshots : [];
+    if (snaps.length === 0) {
+      dom.evolveOntologyBody.appendChild(el("div", "empty-state", t("evolveNoSnapshots")));
+    } else {
+      const snapList = el("div", "evolve-list");
+      for (let i = 0; i < snaps.length; i += 1) {
+        const s = snaps[i];
+        const row = el("div", "evolve-item");
+        const top = el("div", "evolve-item-row");
+        top.appendChild(el("strong", "", "v" + s.version + " · " + safeStr(s.label)));
+        const rKey = "rollback:" + safeStr(ev.bot) + ":" + s.version;
+        const rbBtn = el("button", "btn btn-ghost btn-xs", t("evolveRollback"));
+        rbBtn.type = "button";
+        rbBtn.disabled = state.evolveBusy.has(rKey);
+        rbBtn.addEventListener("click", (function (bSlug, ver, k) {
+          return function () { submitOntologyRollback(bSlug, ver, k); };
+        })(safeStr(ev.bot || state.selectedBot), Number(s.version), rKey));
+        top.appendChild(rbBtn);
+        row.appendChild(top);
+        row.appendChild(el("div", "evolve-hash", safeStr(s.schema_hash) + " · drift=" + Number(s.drift_score || 0).toFixed(3)));
+        snapList.appendChild(row);
+      }
+      dom.evolveOntologyBody.appendChild(snapList);
+    }
+
+    // 3. JEV Routing Trace & RTK
+    dom.evolveJevBadge.textContent = safeStr(jev.mode || "off");
+    dom.evolveJevBadge.className = "badge " + (jev.mode && jev.mode !== "off" ? "badge-live" : "badge-neutral");
+    clearNode(dom.evolveJevBody);
+    const rtk = jev.rtk || {};
+    const p2 = jev.p2_eval || {};
+    const jevGrid = el("div", "evolve-kv-grid");
+    addEvolveKv(jevGrid, t("evolveMode"), jev.mode || "off");
+    addEvolveKv(jevGrid, t("evolveBulkhead"), (jev.bulkhead_in_flight ? "busy" : "idle") + " (q=" + Number(jev.bulkhead_high_waiters || 0) + ")");
+    addEvolveKv(jevGrid, t("evolveBreakers"), Array.isArray(jev.breakers) ? jev.breakers.length : 0);
+    addEvolveKv(jevGrid, t("evolveRtkSaved"), formatBytes(rtk.total_omitted_bytes) + " (~" + Number(rtk.estimated_tokens_saved || 0) + "t)");
+    addEvolveKv(jevGrid, t("evolveP2Eval"), "ok=" + Number(p2.completed || 0) + " yield=" + Number(p2.yielded_busy || 0));
+    dom.evolveJevBody.appendChild(jevGrid);
+
+    const decisions = Array.isArray(jev.recent_decisions) ? jev.recent_decisions : [];
+    dom.evolveJevBody.appendChild(el("h4", "evolve-subhead", t("evolveRecentDecisions")));
+    if (decisions.length === 0) {
+      dom.evolveJevBody.appendChild(el("div", "empty-state", t("evolveNoDecisions")));
+    } else {
+      const decList = el("div", "evolve-list");
+      for (let i = 0; i < Math.min(decisions.length, 10); i += 1) {
+        const d = decisions[i];
+        const row = el("div", "evolve-item");
+        row.appendChild(el("div", "evolve-item-row", safeStr(d.task_class || "turn") + " → " + safeStr(d.backend || "fallback") + " (" + Number(d.latency_ms || 0) + "ms)"));
+        if (d.receipt_sha256) {
+          row.appendChild(el("div", "evolve-hash", safeStr(d.receipt_sha256)));
+        }
+        decList.appendChild(row);
+      }
+      dom.evolveJevBody.appendChild(decList);
+    }
+
+    const receipts = Array.isArray(jev.receipt_entries) ? jev.receipt_entries : [];
+    dom.evolveJevBody.appendChild(el("h4", "evolve-subhead", t("evolveReceipts") + " (" + receipts.length + ")"));
+    if (receipts.length === 0) {
+      dom.evolveJevBody.appendChild(el("div", "empty-state", t("evolveNoReceipts")));
+    } else {
+      const rList = el("div", "evolve-list");
+      for (let i = 0; i < Math.min(receipts.length, 8); i += 1) {
+        const r = receipts[i];
+        const detail = r.detail || {};
+        const row = el("div", "evolve-item");
+        row.appendChild(el("div", "", safeStr(r.action) + " · " + safeStr(detail.backend || "") + " · " + safeStr(detail.verdict || "")));
+        if (detail.receipt_sha256) {
+          row.appendChild(el("div", "evolve-hash", safeStr(detail.receipt_sha256)));
+        }
+        rList.appendChild(row);
+      }
+      dom.evolveJevBody.appendChild(rList);
+    }
+    dom.evolveJevBody.appendChild(el("div", "evolve-hash", t("evolveRattleNote")));
+
+    // 4. Browser / CUA Gate
+    dom.evolveCuaBadge.textContent = cua.enabled ? t("evolveCuaEnabledBadge") : t("evolveCuaDisabled");
+    dom.evolveCuaBadge.className = "badge " + (cua.enabled ? "badge-live" : "badge-neutral");
+    clearNode(dom.evolveCuaBody);
+    const cuaGrid = el("div", "evolve-kv-grid");
+    addEvolveKv(cuaGrid, t("evolveCuaEnabled"), cua.enabled ? t("yes") : t("no"));
+    addEvolveKv(cuaGrid, t("evolveCuaCoverage"), Number(cua.receipt_coverage_pct !== undefined ? cua.receipt_coverage_pct : 100) + "%");
+    addEvolveKv(cuaGrid, t("evolveCuaAllowed"), Number(cua.allowed_count || 0));
+    addEvolveKv(cuaGrid, t("evolveCuaDenied"), Number(cua.denied_count || 0));
+    addEvolveKv(cuaGrid, t("evolveCuaConfirm"), Number(cua.needs_confirm_count || 0));
+    dom.evolveCuaBody.appendChild(cuaGrid);
+
+    const denials = Array.isArray(cua.recent_denials) ? cua.recent_denials : [];
+    dom.evolveCuaBody.appendChild(el("h4", "evolve-subhead", t("evolveDenials")));
+    if (denials.length === 0) {
+      dom.evolveCuaBody.appendChild(el("div", "empty-state", t("evolveNoDenials")));
+    } else {
+      const dList = el("div", "evolve-list");
+      for (let i = 0; i < Math.min(denials.length, 10); i += 1) {
+        const d = denials[i];
+        const row = el("div", "evolve-item is-deny");
+        row.appendChild(el("div", "", safeStr(d.action) + " · stage=" + safeStr(d.stage) + " · " + safeStr(d.reason)));
+        if (d.receipt_sha256) {
+          row.appendChild(el("div", "evolve-hash", safeStr(d.receipt_sha256)));
+        }
+        dList.appendChild(row);
+      }
+      dom.evolveCuaBody.appendChild(dList);
+    }
+  }
+
+  async function loadEvolveOverview() {
+    const query = state.selectedBot ? "?bot=" + encodeURIComponent(state.selectedBot) : "";
+    const res = await apiFetch("/api/ui/evolve/overview" + query);
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      return;
+    }
+    state.evolve = res.data;
+    renderEvolve();
+  }
+
+  async function submitSkillDecision(botSlug, skillName, expectedSha, action, key) {
+    if (!state.evolveOwnerChecks.get(key)) {
+      showToast(t("evolveOwnerConfirmRequired"), "warn");
+      return;
+    }
+    if (state.evolveBusy.has(key)) {
+      return;
+    }
+    state.evolveBusy.add(key);
+    renderEvolve();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/evolve/skills/decision", {
+        method: "POST",
+        body: {
+          bot: botSlug,
+          skill: skillName,
+          action: action,
+          owner_confirmed: true,
+          expected_content_sha256: expectedSha
+        }
+      });
+    } finally {
+      state.evolveBusy.delete(key);
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderEvolve();
+      return;
+    }
+    state.evolveOwnerChecks.delete(key);
+    showToast(t("evolveToastSkillDone") + skillName + " (" + action + ")", "success");
+    await loadEvolveOverview();
+  }
+
+  async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
+    if (!state.evolveOwnerChecks.get(key)) {
+      showToast(t("evolveOwnerConfirmRequired"), "warn");
+      return;
+    }
+    if (state.evolveBusy.has(key)) {
+      return;
+    }
+    state.evolveBusy.add(key);
+    renderEvolve();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/evolve/skills/restore", {
+        method: "POST",
+        body: {
+          bot: botSlug,
+          batch_id: batchId,
+          owner_confirmed: true,
+          expected_content_sha256: expectedSha
+        }
+      });
+    } finally {
+      state.evolveBusy.delete(key);
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderEvolve();
+      return;
+    }
+    state.evolveOwnerChecks.delete(key);
+    showToast(t("evolveToastRestored") + batchId, "success");
+    await loadEvolveOverview();
+  }
+
+  async function submitOntologyRollback(botSlug, version, key) {
+    if (state.evolveBusy.has(key)) {
+      return;
+    }
+    state.evolveBusy.add(key);
+    renderEvolve();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/evolve/ontology/rollback", {
+        method: "POST",
+        body: { bot: botSlug, version: version }
+      });
+    } finally {
+      state.evolveBusy.delete(key);
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderEvolve();
+      return;
+    }
+    showToast(t("evolveToastRollback") + version, "success");
+    await loadEvolveOverview();
+  }
+
   function renderAll(forceScrollThread) {
     renderCounts();
     renderTaskList();
@@ -1646,17 +2221,28 @@
     renderBotStrip();
     renderThread(forceScrollThread === true);
     renderDetail();
+    renderEvolve();
   }
 
   function setActiveTab(tab) {
-    state.activeTab = tab === "detail" ? "detail" : "thread";
+    state.activeTab = tab === "detail" ? "detail" : (tab === "evolve" ? "evolve" : "thread");
     const isThread = state.activeTab === "thread";
+    const isDetail = state.activeTab === "detail";
+    const isEvolve = state.activeTab === "evolve";
     dom.tabThread.classList.toggle("is-active", isThread);
     dom.tabThread.setAttribute("aria-selected", isThread ? "true" : "false");
-    dom.tabDetail.classList.toggle("is-active", !isThread);
-    dom.tabDetail.setAttribute("aria-selected", !isThread ? "true" : "false");
+    dom.tabDetail.classList.toggle("is-active", isDetail);
+    dom.tabDetail.setAttribute("aria-selected", isDetail ? "true" : "false");
+    dom.tabEvolve.classList.toggle("is-active", isEvolve);
+    dom.tabEvolve.setAttribute("aria-selected", isEvolve ? "true" : "false");
+    dom.panelsGrid.classList.toggle("is-evolve-mode", isEvolve);
     dom.panelThread.classList.toggle("is-active-panel", isThread);
-    dom.panelDetail.classList.toggle("is-active-panel", !isThread);
+    dom.panelDetail.classList.toggle("is-active-panel", isDetail);
+    dom.panelEvolve.classList.toggle("is-active-panel", isEvolve);
+    dom.panelEvolve.hidden = !isEvolve;
+    if (isEvolve && state.authenticated) {
+      loadEvolveOverview();
+    }
   }
 
   async function selectTask(taskId, maybeSwitchTab) {
@@ -1995,6 +2581,11 @@
       applySnapshot(payload, false);
       return;
     }
+    if (eventName === "evolve_update") {
+      state.evolve = payload;
+      renderEvolve();
+      return;
+    }
     if (eventName === "ping") {
       if (state.sseStatus !== "live") {
         updateSseBadge("live");
@@ -2057,7 +2648,7 @@
       updateSseBadge("live");
     });
 
-    ["snapshot", "task_update", "needs_confirm", "bot_update", "ping"].forEach(function (evtName) {
+    ["snapshot", "task_update", "needs_confirm", "bot_update", "evolve_update", "ping"].forEach(function (evtName) {
       source.addEventListener(evtName, function (e) {
         if (typeof e.data === "string") {
           handleSseJson(evtName, e.data);
@@ -2161,6 +2752,9 @@
           body: { token: token }
         });
         if (res.ok) {
+          if (res.data && typeof res.data.csrf_token === "string" && res.data.csrf_token) {
+            state.csrfToken = res.data.csrf_token;
+          }
           hideAuthOverlay();
           await bootstrapSession();
         } else if (res.status === 401) {
@@ -2205,6 +2799,9 @@
       renderBotStrip();
       renderTaskList();
       renderThread(true);
+      if (state.activeTab === "evolve" && state.authenticated) {
+        loadEvolveOverview();
+      }
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -2259,6 +2856,8 @@
 
     dom.tabThread.addEventListener("click", function () { setActiveTab("thread"); });
     dom.tabDetail.addEventListener("click", function () { setActiveTab("detail"); });
+    dom.tabEvolve.addEventListener("click", function () { setActiveTab("evolve"); });
+    dom.evolveRefreshBtn.addEventListener("click", function () { loadEvolveOverview(); });
 
     dom.composerForm.addEventListener("submit", function (e) {
       e.preventDefault();

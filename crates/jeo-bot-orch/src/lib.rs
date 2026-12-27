@@ -5,7 +5,7 @@ mod ui;
 
 pub use ui::{
     bind_ui_server, serve_ui_forever, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
-    MAX_SSE_CONNS, UI_CSP_HEADER, UI_SESSION_COOKIE_NAME,
+    MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
@@ -952,6 +952,8 @@ fn handle_connection(
                 | "host"
                 | "origin"
                 | "sec-fetch-site"
+                | "x-jeo-csrf-token"
+                | "x-csrf-token"
                 | "content-type"
                 | "x-slack-signature"
                 | "x-slack-request-timestamp"

@@ -1434,10 +1434,11 @@ pub fn strip_ko_particle(token: &str) -> &str {
     token
 }
 
-/// R2-H1 + R3-M1: Match `norm_key` inside `raw` strictly on alphanumeric token boundaries,
-/// treating a Hangul character immediately after an ASCII alphanumeric key as a right boundary
-/// and allowing shared Korean particles/copulas on the right boundary so e.g. `"tea"` never
-/// matches `"steak"`, `"Team"`, or `"Instead"`, while `"GIRAFFE77입니다"` matches `"GIRAFFE77"`.
+/// R2-H1 + R3-M1 + R4-L1: Match `norm_key` inside `raw` strictly on alphanumeric token boundaries,
+/// treating a Hangul character immediately before or after an ASCII alphanumeric key as a token
+/// boundary and allowing shared Korean particles/copulas on the right boundary so e.g. `"tea"` never
+/// matches `"steak"`, `"Team"`, or `"Instead"`, while `"비번GIRAFFE77"` and
+/// `"암호는GIRAFFE77입니다"` match `"GIRAFFE77"`.
 pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> bool {
     let target = normalize_memory_fact(norm_key);
     if target.is_empty() || raw.is_empty() {
@@ -1454,6 +1455,10 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
     let matches_boundary = |hay: &str, needle: &str| -> bool {
         let need_left = needle.chars().next().is_some_and(is_word_char);
         let need_right = needle.chars().last().is_some_and(is_word_char);
+        let first_needle_is_ascii_alnum = needle
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
         let last_needle_is_ascii_alnum = needle
             .chars()
             .last()
@@ -1465,11 +1470,10 @@ pub fn contains_normalized_key_on_token_boundary(raw: &str, norm_key: &str) -> b
             };
             let start = cursor + rel;
             let end = start + needle.len();
+            let prev_ch = hay[..start].chars().next_back();
             let left_ok = !need_left
-                || hay[..start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !is_word_char(c));
+                || prev_ch.is_none_or(|c| !is_word_char(c))
+                || (first_needle_is_ascii_alnum && prev_ch.is_some_and(is_hangul_char));
             let next_ch = hay[end..].chars().next();
             let right_ok = !need_right
                 || next_ch.is_none_or(|c| !is_word_char(c))
@@ -3724,6 +3728,15 @@ impl StateDb {
     }
 
     pub fn forget_memory(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .forget_memory_with_count(id)?
+            .map(|(slug, norm_key, _)| (slug, norm_key)))
+    }
+
+    pub fn forget_memory_with_count(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String, usize)>, StoreError> {
         let res = self.with_savepoint("sp_forget_mem", |conn| {
             let found: Option<(String, String)> = conn
                 .query_row(
@@ -3769,7 +3782,7 @@ impl StateDb {
             conn.execute_batch(
                 "INSERT INTO bot_memories_fts(bot_memories_fts) VALUES('optimize');",
             )?;
-            Ok(Some((slug, norm_key)))
+            Ok(Some((slug, norm_key, ids_to_delete.len())))
         })?;
         if res.is_some() && self.db_path.is_some() {
             // Overwrite freed pages and truncate WAL frames best-effort; persist sidecar if busy.
@@ -3830,6 +3843,71 @@ impl StateDb {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_audit_events_by_category(
+        &self,
+        category: &str,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        let lim = limit.clamp(1, 500) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let detail_s: String = r.get(5)?;
+            let detail = serde_json::from_str(&detail_s).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                )
+            })?;
+            Ok(AuditEvent {
+                id: r.get(0)?,
+                category: r.get(1)?,
+                action: r.get(2)?,
+                bot_slug: r.get(3)?,
+                room_id: r.get(4)?,
+                detail,
+                created_at: r.get(6)?,
+            })
+        };
+        if let Some(slug) = bot_slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, category, action, bot_slug, room_id, detail_json, created_at
+                 FROM bot_audit_events
+                 WHERE category = ?1 AND bot_slug = ?2
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![category, slug, lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, category, action, bot_slug, room_id, detail_json, created_at
+                 FROM bot_audit_events
+                 WHERE category = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![category, lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn latest_audit_event_id_for_categories(
+        &self,
+        categories: &[&str],
+    ) -> Result<u64, StoreError> {
+        if categories.is_empty() {
+            return Ok(0);
+        }
+        let mut max_id = 0u64;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COALESCE(MAX(id), 0) FROM bot_audit_events WHERE category = ?1")?;
+        for cat in categories {
+            let id: i64 = stmt.query_row(params![cat], |r| r.get(0))?;
+            max_id = max_id.max(id.max(0) as u64);
+        }
+        Ok(max_id)
     }
 
     pub fn add_channel(&self, cfg: &ChannelConfig) -> Result<ChannelConfig, StoreError> {
@@ -8320,5 +8398,50 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_l1_hangul_left_boundary_and_ascii_preservation() {
+        assert!(contains_normalized_key_on_token_boundary(
+            "비번GIRAFFE77",
+            "GIRAFFE77"
+        ));
+        assert!(contains_normalized_key_on_token_boundary(
+            "암호는GIRAFFE77입니다",
+            "GIRAFFE77"
+        ));
+        assert!(!contains_normalized_key_on_token_boundary(
+            "XGIRAFFE77",
+            "GIRAFFE77"
+        ));
+        assert!(!contains_normalized_key_on_token_boundary(
+            "GIRAFFE778",
+            "GIRAFFE77"
+        ));
+        assert!(!contains_normalized_key_on_token_boundary("steak", "tea"));
+        assert!(!contains_normalized_key_on_token_boundary("Team", "tea"));
+        assert!(!contains_normalized_key_on_token_boundary("# Team", "tea"));
+        assert!(!contains_normalized_key_on_token_boundary("Instead", "tea"));
+    }
+
+    #[test]
+    fn r4_l3_forget_memory_with_count_reports_additional_rows() {
+        let db = StateDb::open_in_memory().unwrap();
+        let m1 = db
+            .add_memory("sec", "user", "alpha-secret-token", &[])
+            .unwrap();
+        let _m2 = db
+            .add_memory("sec", "user", "note alpha-secret-token", &[])
+            .unwrap();
+        let _m3 = db
+            .add_memory("sec", "user", "비번alpha-secret-token", &[])
+            .unwrap();
+        let _m4 = db
+            .add_memory("sec", "user", "Xalpha-secret-token", &[])
+            .unwrap();
+        let (slug, _norm, count) = db.forget_memory_with_count(&m1.id).unwrap().unwrap();
+        assert_eq!(slug, "sec");
+        assert_eq!(count, 3);
+        assert_eq!(db.count_memories("sec").unwrap().0, 1);
     }
 }

@@ -35,10 +35,10 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | 계층 | 적용 내용 |
 |---|---|
 | 연결 예산 | 전용 `MAX_SSE_CONNS = 16` 예산(`MAX_CONNS = 32`, `MAX_PROXY_CONNS = 16`과 완전 분리). 연결 종료·오류·패닉 시 RAII drop guard로 즉시 반환. |
-| Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), 모든 `/api/ui/*` 및 SSE 경로의 `Sec-Fetch-Site` CSRF 가드. 외부 `Origin`은 HTTP `403` 반환. 와일드카드 `*` CORS 없음(`Access-Control-Allow-Origin` 헤더 미전송). |
+| Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`), `Sec-Fetch-Site` 검사 및 모든 변경 `POST /api/ui/*` 경로(`POST /api/ui/auth` 제외)의 상수 시간 세션별 `X-Jeo-Csrf-Token` 헤더 검증을 강제합니다. 외부/유사/다른 포트 `Origin` 및 누락·불일치 CSRF는 HTTP `403`, 변경 경로의 `GET` 요청은 HTTP `405`를 반환합니다. 와일드카드 `*` CORS는 없습니다. |
 | 인증 및 세션 쿠키 | 시작 시 1회 출력되는 CSPRNG 토큰(`getrandom`) 또는 `--token-env <VAR>` 토큰 사용(디스크·SQLite 미저장, 상수 시간 비교). `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
 | 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
-| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM(zero `innerHTML`), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거, REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
+| 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM(zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/인라인 JS), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거(Phase C evolve REST/SSE 페이로드에는 `redact_secrets_and_pii` 추가 적용, 활성 토큰이 아닌 64자리 hex 해시 필드는 보존), REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
 
 ## REST API
 
@@ -55,15 +55,34 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다. |
 | `POST /api/ui/tasks/<id>/cancel` | 비종료 작업을 취소합니다. |
 | `POST /api/ui/bots/<slug>/config` | 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(N1 라우터 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
-| `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v5 스키마 미변경). |
+| `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db` v5 스키마 미변경). `X-Jeo-Csrf-Token` 필수. |
+| `GET /api/ui/evolve/overview` | Phase C 자가 진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
+| `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
+| `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |
+| `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
+| `GET /api/ui/evolve/cua` | 옵트인 CUA 게이트 상태(기본 `enabled = false`), `Receipt v2` 커버리지 %, 최근 영수증 및 거부 로그 조회. `?bot=<slug>&limit=<n>` 선택 지원. |
+| `POST /api/ui/evolve/ontology/rollback` | CSRF 보호 원자적 온톨로지 스냅샷 롤백(`{bot?, version}`, `version > 0`; `GET`은 `405`). SSE `evolve_update` 발행. |
+| `POST /api/ui/evolve/skills/decision` | CSRF 보호 스킬 HITL 결정(`approve\|reject\|defer`). `owner_confirmed: true` 및 `expected_content_sha256` 필수, `jeo-bot-policy::skill_lifecycle_fsm` 및 `jeo-bot-kg` 경유. SSE `evolve_update` 발행. |
+| `POST /api/ui/evolve/skills/restore` | CSRF 보호 `.quarantine/` 복원(`owner_confirmed: true` 및 `expected_content_sha256` 필수). SSE `evolve_update` 발행. |
+
+`POST /api/ui/auth`를 제외한 모든 변경 `POST /api/ui/*` 경로는 `POST /api/ui/auth` 및 `GET /api/ui/state`가 반환하는 세션별 `X-Jeo-Csrf-Token` 헤더가 필수입니다(브라우저 저장소 미저장, JS 메모리에만 보관).
 
 ## SSE 실시간 스트림
 
 `GET /api/ui/events`는 브라우저의 지수 백오프 자동 재연결과 함께 실시간 서버 전송 이벤트를 제공합니다.
 
-- 이벤트 종류: `snapshot`, `task_update`, `needs_confirm`, `bot_update`, `ping`.
-- 짧은 SQLite WAL 읽기만 수행하며 스트리밍 중 읽기 트랜잭션을 열어두지 않습니다.
+- 이벤트 종류: `snapshot`(`evolve` 포함), `task_update`, `needs_confirm`, `bot_update`, `evolve_update`, `ping`.
+- 짧은 SQLite WAL 읽기만 수행하며(`state.db`/`kg.db` 핸들을 프레임 전송·대기 전에 즉시 해제) 스트리밍 중 락을 유지하지 않습니다.
+- `evolve_update`를 포함한 모든 프레임 전송 전에 세션 유효성을 재확인하여 로그아웃 시 열린 쿠키 SSE 스트림이 즉시 종료됩니다.
 - 논블로킹 연결 해제 감지로 닫힌 탭의 `MAX_SSE_CONNS` 슬롯을 즉시 반환합니다.
+
+## 자가 진화 탭 (한/영, 다크/라이트)
+
+내장 `자가 진화` 탭은 `textContent` 전용 4개 카드로 한/영 및 다크/라이트 테마를 지원합니다.
+1. **스킬 HITL 승인**: 명시적 `owner_confirmed` 체크박스, `content_sha256` 및 디스크 해시 불일치 경고, 린트 결과, 평가 지표(`d3_preserved_bps`, `rubric_bps`, `comparative_delta_bps`, `jev_receipt_sha256`), 격리 유예 일수, 승인/거절/보류 버튼 및 `.quarantine/` 복원 카드.
+2. **온톨로지 드리프트 & 스냅샷**: `drift_halted` 경고 배너, 개수 요약, `kg.db` `256 MiB`(`max_page_count = 65536`) 사용률 바, 위반 내역 및 CSRF POST 롤백 버튼.
+3. **JEV 라우팅 추적 & RTK**: 런타임 모드, 벌크헤드/서킷 브레이커 상태, 유휴 P2 평가 카운터, RTK 바이트/토큰 절감 요약, 최근 결정 및 `Receipt v2` 기록.
+4. **브라우저 / CUA 게이트**: 기본 비활성 옵트인 상태, `Receipt v2` 커버리지 %, 허용/거부/`needs_confirm` 수, 최근 거부 기록.
 
 ## `jeo-bot tui` 및 `state.db` v5 실시간 동기화
 

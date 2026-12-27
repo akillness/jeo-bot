@@ -89,6 +89,38 @@ pub struct OntologyVersionSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OntologySnapshotSummary {
+    pub version: i64,
+    pub label: String,
+    pub parent_version: Option<i64>,
+    pub schema_hash: String,
+    pub drift_score: f64,
+    pub conservative_verdict: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub type_count: usize,
+    pub predicate_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OntologyDriftOverview {
+    pub bot_slug: String,
+    pub active_types: usize,
+    pub candidate_types: usize,
+    pub active_predicates: usize,
+    pub entities: u64,
+    pub relations: u64,
+    pub latest_version: Option<i64>,
+    pub latest_schema_hash: Option<String>,
+    pub drift_score: f64,
+    pub reclassified_ratio: f64,
+    pub drift_threshold: f64,
+    pub drift_halted: bool,
+    pub violations: Vec<OntologyViolation>,
+    pub snapshots: Vec<OntologySnapshotSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriftReport {
     pub drift_score: f64,
     pub reclassified_ratio: f64,
@@ -1095,6 +1127,118 @@ impl KgDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_ontology_snapshots(
+        &self,
+        bot_slug: &str,
+    ) -> Result<Vec<OntologySnapshotSummary>, KgError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT v.version, v.label, v.parent_version, v.schema_hash, v.drift_score,
+                    v.conservative_verdict, v.created_by, v.created_at, s.snapshot_json
+             FROM ontology_snapshots s
+             JOIN ontology_versions v ON v.version = s.version
+             WHERE s.bot_slug = ?1 AND v.bot_slug = ?1
+             ORDER BY v.version DESC",
+        )?;
+        let rows = stmt.query_map(params![bot_slug], |r| {
+            let raw: String = r.get(8)?;
+            let parsed = serde_json::from_str::<OntologySnapshotPayload>(&raw).ok();
+            let type_count = parsed.as_ref().map_or(0, |p| {
+                p.types.iter().filter(|t| t.status == "active").count()
+            });
+            let predicate_count = parsed.as_ref().map_or(0, |p| {
+                p.predicates.iter().filter(|p| p.status == "active").count()
+            });
+            Ok(OntologySnapshotSummary {
+                version: r.get(0)?,
+                label: r.get(1)?,
+                parent_version: r.get(2)?,
+                schema_hash: r.get(3)?,
+                drift_score: r.get(4)?,
+                conservative_verdict: r.get(5)?,
+                created_by: r.get(6)?,
+                created_at: r.get(7)?,
+                type_count,
+                predicate_count,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ontology_drift_overview(
+        &self,
+        bot_slug: &str,
+    ) -> Result<OntologyDriftOverview, KgError> {
+        let current = self.current_ontology_snapshot(bot_slug)?;
+        let active_types = current
+            .types
+            .iter()
+            .filter(|t| t.status == "active")
+            .count();
+        let candidate_types = current
+            .types
+            .iter()
+            .filter(|t| t.status == "candidate")
+            .count();
+        let active_predicates = current
+            .predicates
+            .iter()
+            .filter(|p| p.status == "active")
+            .count();
+        let entities: u64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_entities WHERE bot_slug = ?1 AND tombstoned_at IS NULL",
+                params![bot_slug],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        let relations: u64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_relations WHERE bot_slug = ?1 AND tombstoned_at IS NULL AND retracted_at IS NULL",
+                params![bot_slug],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        let snapshots = self.list_ontology_snapshots(bot_slug)?;
+        let latest = snapshots.first();
+        let latest_version = latest.map(|s| s.version);
+        let latest_schema_hash = latest.map(|s| s.schema_hash.clone());
+        let (mut drift_score, mut reclassified_ratio) = (0.0f64, 0.0f64);
+        if let Some(ls) = latest {
+            if let Ok(prev_snap) =
+                self.load_ontology_snapshot_payload_verified(bot_slug, ls.version)
+            {
+                let live_drift = compute_drift_report(&prev_snap, &current, 0, entities as usize);
+                drift_score = live_drift.drift_score;
+                reclassified_ratio = live_drift.reclassified_ratio;
+            }
+            if ls.created_by != "rollback" && ls.drift_score > drift_score {
+                drift_score = ls.drift_score;
+            }
+        }
+        let drift_halted = drift_score > ONTOLOGY_DRIFT_HALT_THRESHOLD
+            || reclassified_ratio > ONTOLOGY_RECLASS_HALT_RATIO;
+        let violations = self.validate_ontology_invariants(bot_slug)?;
+
+        Ok(OntologyDriftOverview {
+            bot_slug: bot_slug.to_string(),
+            active_types,
+            candidate_types,
+            active_predicates,
+            entities,
+            relations,
+            latest_version,
+            latest_schema_hash,
+            drift_score,
+            reclassified_ratio,
+            drift_threshold: ONTOLOGY_DRIFT_HALT_THRESHOLD,
+            drift_halted,
+            violations,
+            snapshots,
+        })
+    }
+
     /// Atomically restore an earlier snapshot belonging to `bot_slug` as a NEW monotonic
     /// ontology version (audit trail preserved, integrity verified, ring-16 enforced,
     /// `conservative_verdict = 'unchecked'`).
@@ -1103,6 +1247,11 @@ impl KgDb {
         bot_slug: &str,
         target_version: i64,
     ) -> Result<OntologyVersionSummary, KgError> {
+        if target_version <= 0 {
+            return Err(KgError::InvalidArg(
+                "snapshot version must be a positive integer".into(),
+            ));
+        }
         let snap = self.load_ontology_snapshot_payload_verified(bot_slug, target_version)?;
         let target_hash = snapshot_hash(&snap);
         let ts = now_iso();

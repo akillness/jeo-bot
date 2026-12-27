@@ -1654,19 +1654,215 @@ button.stat-chip:hover {
   }
 }
 
+/* Self-Evolving Control Plane */
+
+.tab-alert-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--confirm-soft);
+  border: 1px solid var(--confirm-border);
+  color: var(--confirm);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.panel-evolve {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.evolve-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.evolve-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--err-soft);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  color: var(--err);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.evolve-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.evolve-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel-2);
+  overflow: hidden;
+}
+
+.evolve-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.evolve-card-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.evolve-card-body {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.evolve-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 7px;
+}
+
+.evolve-subhead {
+  margin: 4px 0 2px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.evolve-progress {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.evolve-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.evolve-progress-fill.is-warn {
+  background: var(--warn);
+}
+
+.evolve-progress-fill.is-danger {
+  background: var(--err);
+}
+
+.evolve-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.evolve-item.is-confirm {
+  border-color: var(--confirm-border);
+  background: var(--confirm-soft);
+}
+
+.evolve-item.is-deny {
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.evolve-item-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.evolve-hash {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.evolve-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.evolve-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.panels-grid.is-evolve-mode {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+.panels-grid.is-evolve-mode .panel-thread,
+.panels-grid.is-evolve-mode .panel-detail {
+  display: none !important;
+}
+
+.panels-grid.is-evolve-mode .panel-evolve {
+  display: flex !important;
+}
+
 /* Wide Desktop 3-Pane Split */
 
 @media (min-width: 1360px) {
-  .workspace-tabs {
-    display: none;
+  .workspace-tabs #tab-thread,
+  .workspace-tabs #tab-detail {
+    display: inline-flex;
   }
 
   .panels-grid {
     grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr);
   }
 
-  .panel {
+  .panels-grid:not(.is-evolve-mode) .panel-thread,
+  .panels-grid:not(.is-evolve-mode) .panel-detail {
     display: flex;
+  }
+
+  .panels-grid:not(.is-evolve-mode) .panel-evolve {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .evolve-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

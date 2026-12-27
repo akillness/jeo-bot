@@ -2,6 +2,8 @@
 
 pub mod channels;
 pub use channels::*;
+pub mod evolve;
+pub use evolve::*;
 pub mod router;
 pub use router::*;
 pub mod tasks;
@@ -11,18 +13,20 @@ use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
     assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentError,
-    HookPipeline, LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent, TurnHookPhase,
-    TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
+    CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline, CuaGateStage, HookPipeline,
+    LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent, TurnHookPhase, TurnRuntimeGuard,
+    DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
     default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatMessage,
     ClaudeCliStatus, ProviderKind, SmartRouterProvider,
 };
 use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
-use jeo_bot_jev::{
-    HttpJevClient, HttpJevConfig, JevRouter, LocalBgeM3Http, LocalBgeRerankerClient,
-    OfflineFallbackClient,
+pub use jeo_bot_jev::{
+    CompressedCommandOutput, IdleP2EvalOutcome, IdleP2EvalRunner, IdleP2EvalSnapshot,
+    JevRouterStatusSnapshot, OutputCompressor, RawCommandOutput,
 };
+use jeo_bot_jev::{JevRouter, LocalBgeM3Http, LocalBgeRerankerClient};
 pub use jeo_bot_kg::{KgDb, KgError};
 use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
@@ -176,6 +180,13 @@ pub struct ImportSourceEntry {
     pub imported: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryForgetReport {
+    pub removed: bool,
+    pub state_db_removed_count: usize,
+    pub additional_state_db_removed: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportReport {
     pub dry_run: bool,
@@ -251,20 +262,7 @@ impl BotOrchestrator {
     }
 
     pub fn build_jev_router(&self, cfg: &jeo_bot_types::JevConfigFile) -> Option<JevRouter> {
-        if cfg.mode == jeo_bot_types::JevRuntimeMode::Off && cfg.op_modes.is_empty() {
-            return None;
-        }
-        let mut http_cfg = HttpJevConfig::local_qev_gateway();
-        http_cfg.endpoint = cfg.qev_gateway_url.clone();
-        http_cfg.attested_model = cfg.attested_model.clone();
-        http_cfg.calibrated_tpr_bps = cfg.calibrated_tpr_bps;
-        http_cfg.calibrated_tnr_bps = cfg.calibrated_tnr_bps;
-        let mut clients: Vec<std::sync::Arc<dyn jeo_bot_types::JevClient>> = Vec::new();
-        if let Ok(c) = HttpJevClient::new(http_cfg) {
-            clients.push(std::sync::Arc::new(c));
-        }
-        clients.push(std::sync::Arc::new(OfflineFallbackClient::new()));
-        Some(JevRouter::new(clients))
+        self.build_jev_router_with_shared_bulkhead(cfg)
     }
 
     pub fn authorize_tool_guarded(
@@ -1534,10 +1532,18 @@ impl BotOrchestrator {
     }
 
     pub fn memory_forget(&self, id: &str) -> Result<bool, BotsError> {
+        Ok(self.memory_forget_report(id)?.removed)
+    }
+
+    pub fn memory_forget_report(&self, id: &str) -> Result<MemoryForgetReport, BotsError> {
         let db = self.home.open_db()?;
         let Some((slug, norm_key, raw_content)) = db.find_memory_entry_for_forget(id)? else {
             let _ = self.drain_pending_kg_forgets(None)?;
-            return Ok(false);
+            return Ok(MemoryForgetReport {
+                removed: false,
+                state_db_removed_count: 0,
+                additional_state_db_removed: 0,
+            });
         };
         let mem_lease = format!("memory:{slug}");
         if db.try_acquire_lease_fenced(&mem_lease, 30_000)?.is_none() {
@@ -1569,15 +1575,25 @@ impl BotOrchestrator {
         }
         // Only after kg.db & .quarantine succeed, delete from state.db, write .forgotten.json,
         // scrub MEMORY.md + memory/*.md, and clear the durable pending marker.
-        let _ = db.forget_memory(id)?;
+        let mut removed_count = db.forget_memory_with_count(id)?.map_or(0, |(_, _, c)| c);
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            removed_count += db.forget_memories_by_normalized_key(&slug, &raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
+        }
         self.home.remove_memory_lines_matching(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.remove_memory_lines_matching(&slug, &raw_norm)?;
         }
         db.clear_pending_kg_forget(&pending_key)?;
         let _ = db.try_checkpoint_truncate_or_mark_pending();
-        Ok(true)
+        Ok(MemoryForgetReport {
+            removed: true,
+            state_db_removed_count: removed_count,
+            additional_state_db_removed: removed_count.saturating_sub(1),
+        })
     }
 
     pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {

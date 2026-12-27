@@ -28,6 +28,31 @@ pub struct JevShadowReport {
     pub by_op: BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JevShadowEntry {
+    pub id: i64,
+    pub bot_slug: String,
+    pub created_at: String,
+    pub op: String,
+    pub baseline_choice: String,
+    pub jev_choice: String,
+    pub agreement: bool,
+    pub baseline_latency_ms: u64,
+    pub jev_latency_ms: u64,
+    pub jev_confidence: f64,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRecallSummary {
+    pub hash: String,
+    pub bot_slug: String,
+    pub cmd: String,
+    pub exit_code: Option<i32>,
+    pub raw_bytes: usize,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodicTurn {
     pub id: i64,
@@ -215,6 +240,107 @@ impl KgDb {
             avg_confidence: avg_c,
             by_op,
         })
+    }
+
+    pub fn list_recent_jev_shadow(
+        &self,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<JevShadowEntry>, KgError> {
+        let lim = limit.clamp(1, 200) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(JevShadowEntry {
+                id: r.get(0)?,
+                bot_slug: r.get(1)?,
+                created_at: r.get(2)?,
+                op: r.get(3)?,
+                baseline_choice: r.get(4)?,
+                jev_choice: r.get(5)?,
+                agreement: r.get::<_, i64>(6)? != 0,
+                baseline_latency_ms: r.get::<_, i64>(7)?.max(0) as u64,
+                jev_latency_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                jev_confidence: r.get(9)?,
+                tier: r.get(10)?,
+            })
+        };
+        if let Some(slug) = bot_slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, bot_slug, created_at, op, baseline_choice, jev_choice, agreement,
+                        baseline_latency_ms, jev_latency_ms, jev_confidence, tier
+                 FROM jev_shadow_log
+                 WHERE bot_slug = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![slug, lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, bot_slug, created_at, op, baseline_choice, jev_choice, agreement,
+                        baseline_latency_ms, jev_latency_ms, jev_confidence, tier
+                 FROM jev_shadow_log
+                 ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn list_recent_tool_recalls(
+        &self,
+        bot_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ToolRecallSummary>, KgError> {
+        let lim = limit.clamp(1, 200) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(ToolRecallSummary {
+                hash: r.get(0)?,
+                bot_slug: r.get(1)?,
+                cmd: r.get(2)?,
+                exit_code: r.get(3)?,
+                raw_bytes: r.get::<_, i64>(4)?.max(0) as usize,
+                created_at: r.get(5)?,
+            })
+        };
+        if let Some(slug) = bot_slug {
+            let mut stmt = self.conn.prepare(
+                "SELECT hash, bot_slug, cmd, exit_code, length(raw_blob), created_at
+                 FROM tool_output_recall
+                 WHERE bot_slug = ?1
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![slug, lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT hash, bot_slug, cmd, exit_code, length(raw_blob), created_at
+                 FROM tool_output_recall
+                 ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+    }
+
+    pub fn evolve_watermark(&self) -> Result<(i64, i64, i64, i64), KgError> {
+        let skill_tr: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM skill_transitions",
+            [],
+            |r| r.get(0),
+        )?;
+        let onto_ver: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM ontology_versions",
+            [],
+            |r| r.get(0),
+        )?;
+        let shadow_id: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM jev_shadow_log", [], |r| {
+                    r.get(0)
+                })?;
+        let recalls: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM tool_output_recall", [], |r| r.get(0))?;
+        Ok((skill_tr, onto_ver, shadow_id, recalls))
     }
 
     pub fn put_tool_output_recall(

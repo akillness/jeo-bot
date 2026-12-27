@@ -1,4 +1,4 @@
-# 자가진화 아키텍처 (Phase B)
+# 자가진화 아키텍처 (Phase B + Phase C)
 
 > **형식 검증 정직성 고지**: `rattleCompilerExecuted: false`. `node scripts/check-rattle-parity.mjs`는 `rattle/crates/*`와 `crates/jeo-bot-policy` 간의 정적 패리티만 검사하며, 실제 `rattle`/`antt` 형식 증명은 x86-64 Linux + Bazel 환경에서만 실행 가능합니다.
 
@@ -29,13 +29,22 @@
 - 손상된 `jev.json`은 `off`로 조용히 폴백하지 않고 `ask`/라우터/`authorize_tool_guarded`에서 명시적 오류를 반환합니다.
 - `jeo-bot evolve` 명령은 봇 존재 여부를 검증하며, `skill approve`는 디스크 `content_sha256` 일치 검증(미존재 시 거부), `skill retire`는 DB `quarantined_at` 경과일만 사용합니다.
 
-**라이브러리 준비 상태 (Phase C 후속 연결 대상):**
+**Phase C 추가 항목 (웹 대시보드, 옵트인 CUA 게이트, 유휴 전용 P2 평가, R4 수정):**
+- `jeo-bot ui` 내장 `자가 진화` 탭: `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 짧은 WAL 읽기 SSE(`snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, `redact_secrets_and_pii` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
+- 옵트인 Jev 브라우저 / CUA 실행 파이프라인(기본 `cua.enabled = false`): 옵트인 검사 -> 강화된 `CuaRiskEvaluator`(`chrome://`/`file://`/`about:`/`javascript:`/`data:`, 비밀번호 입력, 크로스-오리진 폼, OAuth/결제 HITL, `probe_failed` 시 `click`/`double_click`/`drag` 포함 `base_tier >= Elevated` 전면 거부, 난독화 `cmd+v` `r\m -rf` / `base64 -d | sh` 차단) -> 실시간 연결된 `ToolGate` -> `LoopGuard` -> Jev `P0 enforce`(`100%` `Receipt v2` 커버리지, shed/타임아웃/비허용 시 fail-closed).
+- 유휴 전용 P2 백그라운드 평가 러너(Use Case #5): `P0`/`P1` 대화형 턴(`active_interactive_turns`) 또는 공유 `PriorityBulkhead`가 바쁘면 즉시 양보/지연.
+- `R4-L1`: `contains_normalized_key_on_token_boundary`에서 ASCII 영숫자 키 바로 앞 한글을 왼쪽 토큰 경계로 인정(`비번GIRAFFE77`, `암호는GIRAFFE77입니다` 5개 저장소 모두 삭제; `XGIRAFFE77`, `GIRAFFE778`, `tea` → `steak`/`Team`/`# Team`/`Instead` 보존).
+- `R4-L3`: `jeo-bot memory forget`이 평문 시크릿을 출력하지 않고 추가 삭제된 `state.db` 사실 개수(`removed_count` / `additional_removed`)를 보고.
+
+**라이브러리 준비 상태 (후속 연결 대상):**
 - 실시간 도구 실행 결과의 자동 `tool_output_recall` 캡처.
-- 자동 스킬 초안 작성·샌드박스 평가·승격 제안 파이프라인.
+- 자동 스킬 초안 작성 및 샌드박스 승격 제안 생성기.
 - 외부 `open-ontologies` MCP 브리지 자동 호출(어댑터 구현 완료, 기본 비활성).
 
 ## CLI (`jeo-bot evolve`)
 
+- `jeo-bot evolve status [--bot <slug>] [--json]`
+- `jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
 - `jeo-bot evolve kg stats|search|ontology|rollback|export-turtle`
 - `jeo-bot evolve skill list|quarantine|restore|approve|retire` (`approve`/`retire`는 `--confirm-owner` HITL 플래그 필수; `retire`는 DB `quarantined_at` 기준 계산)
 - `jeo-bot evolve jev status|shadow-report`

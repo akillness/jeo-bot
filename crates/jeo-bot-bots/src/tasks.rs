@@ -968,8 +968,12 @@ fn run_claimed_task(
     });
 
     let start = Instant::now();
-    let mut ask_result = shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts);
-    // Optional JEV `evaluate-run` (P2) with bounded 1-step ThinkingLevel escalation on NeedsWork.
+    let mut ask_result = {
+        let _interactive_guard = shared.orch.enter_interactive_turn_guard();
+        shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts)
+    };
+    // Optional idle-only JEV `evaluate-run` (P2, Use Case #5): strictly yields while any
+    // interactive P0/P1 turn is active or holds the bulkhead.
     let mut eval_event_payload: Option<(String, serde_json::Value)> = None;
     if !ask_opts.dry_run {
         if let Ok(ref resp) = ask_result {
@@ -977,77 +981,97 @@ fn run_claimed_task(
                 Ok(jev_cfg) => {
                     let eval_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::EvaluateRun);
                     if eval_mode != jeo_bot_types::JevRuntimeMode::Off {
-                        if let Some(jev) = shared.orch.build_jev_router(&jev_cfg) {
-                            let eval_start = Instant::now();
-                            let verdict = jeo_bot_jev::jev_evaluate_run(
-                                &jev,
-                                &task.prompt,
-                                &resp.text,
-                                true,
-                                true,
-                                &format!("task-{task_id}"),
-                                Instant::now() + Duration::from_secs(3),
-                            );
-                            let eval_ms = eval_start.elapsed().as_millis() as u64;
-                            if eval_mode == jeo_bot_types::JevRuntimeMode::Shadow {
-                                // M4: Shadow logs comparison only — NEVER triggers retry/escalation.
-                                let jev_choice = match verdict.status {
-                                    jeo_bot_jev::JevEvalStatus::Pass => "pass",
-                                    jeo_bot_jev::JevEvalStatus::NeedsWork => "needs_work",
-                                    jeo_bot_jev::JevEvalStatus::Fail => "fail",
-                                };
-                                if let Ok(kg) = shared.orch.open_kg() {
-                                    let _ = kg.record_jev_shadow(
-                                        &task.bot_slug,
-                                        "evaluate_run",
-                                        "accept",
-                                        jev_choice,
-                                        verdict.status == jeo_bot_jev::JevEvalStatus::Pass,
-                                        0,
-                                        eval_ms,
-                                        verdict.min_score,
-                                        verdict.tier.as_str(),
-                                    );
-                                }
+                        let eval_start = Instant::now();
+                        match shared.orch.run_idle_only_p2_eval_for_bot(
+                            &task.bot_slug,
+                            &format!("task-{task_id}"),
+                            &task.prompt,
+                            &resp.text,
+                            true,
+                            true,
+                            None,
+                        ) {
+                            Ok(jeo_bot_jev::IdleP2EvalOutcome::YieldedBusy {
+                                reason,
+                                receipt_sha256,
+                                ..
+                            }) => {
+                                eval_event_payload = Some((
+                                    reason,
+                                    json!({
+                                        "status": "yielded_busy",
+                                        "mode": eval_mode.as_str(),
+                                        "receipt_sha256": receipt_sha256,
+                                    }),
+                                ));
                             }
-                            eval_event_payload = Some((
-                                verdict.summary.clone(),
-                                json!({
-                                    "status": verdict.status,
-                                    "mode": eval_mode.as_str(),
-                                    "min_score": verdict.min_score,
-                                    "fallback_used": verdict.fallback_used,
-                                    "tier": verdict.tier.as_str(),
-                                    "receipt_sha256": verdict.receipt_sha256,
-                                }),
-                            ));
-                            if eval_mode != jeo_bot_types::JevRuntimeMode::Shadow
-                                && verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
-                                && verdict.escalate_thinking
-                            {
-                                let cur_lvl = resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
-                                let bumped = match cur_lvl {
-                                    ThinkingLevel::Off => ThinkingLevel::Low,
-                                    ThinkingLevel::Low => ThinkingLevel::Medium,
-                                    ThinkingLevel::Medium => ThinkingLevel::High,
-                                    ThinkingLevel::High
-                                    | ThinkingLevel::Max
-                                    | ThinkingLevel::Auto => ThinkingLevel::Max,
-                                };
-                                let capped = match bot.thinking {
-                                    Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
-                                    None => bumped,
-                                };
-                                if capped != cur_lvl {
-                                    let mut retry_opts = ask_opts.clone();
-                                    retry_opts.thinking = Some(capped);
-                                    if let Ok(retry_resp) =
-                                        shared.orch.ask(&task.bot_slug, &task.prompt, &retry_opts)
-                                    {
-                                        ask_result = Ok(retry_resp);
+                            Ok(jeo_bot_jev::IdleP2EvalOutcome::Evaluated(verdict)) => {
+                                let eval_ms = eval_start.elapsed().as_millis() as u64;
+                                if eval_mode == jeo_bot_types::JevRuntimeMode::Shadow {
+                                    let jev_choice = match verdict.status {
+                                        jeo_bot_jev::JevEvalStatus::Pass => "pass",
+                                        jeo_bot_jev::JevEvalStatus::NeedsWork => "needs_work",
+                                        jeo_bot_jev::JevEvalStatus::Fail => "fail",
+                                    };
+                                    if let Ok(kg) = shared.orch.open_kg() {
+                                        let _ = kg.record_jev_shadow(
+                                            &task.bot_slug,
+                                            "evaluate_run",
+                                            "accept",
+                                            jev_choice,
+                                            verdict.status == jeo_bot_jev::JevEvalStatus::Pass,
+                                            0,
+                                            eval_ms,
+                                            verdict.min_score,
+                                            verdict.tier.as_str(),
+                                        );
+                                    }
+                                }
+                                eval_event_payload = Some((
+                                    verdict.summary.clone(),
+                                    json!({
+                                        "status": verdict.status,
+                                        "mode": eval_mode.as_str(),
+                                        "min_score": verdict.min_score,
+                                        "fallback_used": verdict.fallback_used,
+                                        "tier": verdict.tier.as_str(),
+                                        "receipt_sha256": verdict.receipt_sha256,
+                                    }),
+                                ));
+                                if eval_mode != jeo_bot_types::JevRuntimeMode::Shadow
+                                    && verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
+                                    && verdict.escalate_thinking
+                                {
+                                    let cur_lvl =
+                                        resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
+                                    let bumped = match cur_lvl {
+                                        ThinkingLevel::Off => ThinkingLevel::Low,
+                                        ThinkingLevel::Low => ThinkingLevel::Medium,
+                                        ThinkingLevel::Medium => ThinkingLevel::High,
+                                        ThinkingLevel::High
+                                        | ThinkingLevel::Max
+                                        | ThinkingLevel::Auto => ThinkingLevel::Max,
+                                    };
+                                    let capped = match bot.thinking {
+                                        Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
+                                        None => bumped,
+                                    };
+                                    if capped != cur_lvl {
+                                        let mut retry_opts = ask_opts.clone();
+                                        retry_opts.thinking = Some(capped);
+                                        let _retry_guard =
+                                            shared.orch.enter_interactive_turn_guard();
+                                        if let Ok(retry_resp) = shared.orch.ask(
+                                            &task.bot_slug,
+                                            &task.prompt,
+                                            &retry_opts,
+                                        ) {
+                                            ask_result = Ok(retry_resp);
+                                        }
                                     }
                                 }
                             }
+                            Err(_) => {}
                         }
                     }
                 }
