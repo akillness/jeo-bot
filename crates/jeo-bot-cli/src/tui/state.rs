@@ -1,7 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_types::{
-    parse_execution_mode, ExecutionMode, RouterProfile, TaskActivityEvent, TaskCounts,
-    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    parse_execution_mode, AgentRole, ExecutionMode, LoginRouterSnapshot, RouterConfig,
+    RouterProfile, TaskActivityEvent, TaskCounts, TaskEventRecord, TaskRecord, TaskState,
+    ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -19,8 +20,28 @@ pub struct SlashCommandSpec {
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/model",
-        args: "[router:<profile>|<provider>/<model>]",
+        args: "[router:<profile>|agent:<kind>[/<model>]|<provider>/<model>]",
         summary: "Switch execution mode or open model picker",
+    },
+    SlashCommandSpec {
+        name: "/mode",
+        args: "[router:<profile>|agent:<kind>[/<model>]|<provider>/<model>]",
+        summary: "Alias of /model — switch active mode or open picker",
+    },
+    SlashCommandSpec {
+        name: "/agents",
+        args: "[refresh]",
+        summary: "Show logged-in CLI agents and sync model picker",
+    },
+    SlashCommandSpec {
+        name: "/role",
+        args: "[chat|coding]",
+        summary: "Toggle composer role between chat and coding agent",
+    },
+    SlashCommandSpec {
+        name: "/code",
+        args: "<prompt>",
+        summary: "Submit a workspace-scoped coding agent task",
     },
     SlashCommandSpec {
         name: "/thinking",
@@ -146,11 +167,14 @@ pub enum ActiveModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
     SubmitPrompt { prompt: String },
+    SubmitCodingPrompt { prompt: String },
     FollowUp { task_id: u64, prompt: String },
     ConfirmTask { task_id: u64, choice_index: usize },
     CancelTask { task_id: u64 },
     SetMode(ExecutionMode),
+    SetRole(AgentRole),
     SetThinking(ThinkingLevel),
+    ShowAgents { refresh: bool },
     SwitchBot(Option<String>),
     NewConversation,
     RefreshTasks,
@@ -164,6 +188,9 @@ pub struct TuiApp {
     pub active_bot: String,
     pub dry_run: bool,
     pub mode: ExecutionMode,
+    pub role: AgentRole,
+    pub coding_workspace: Option<String>,
+    pub agents_snapshot: Option<LoginRouterSnapshot>,
     pub thinking: ThinkingLevel,
     pub thinking_source: String,
     pub memory_core_lines: usize,
@@ -198,6 +225,9 @@ impl TuiApp {
             active_bot: active_bot.into(),
             dry_run,
             mode,
+            role: AgentRole::Chat,
+            coding_workspace: None,
+            agents_snapshot: None,
             thinking,
             thinking_source: thinking_source.into(),
             memory_core_lines: 0,
@@ -223,6 +253,16 @@ impl TuiApp {
 
     pub fn set_model_choices(&mut self, choices: Vec<ModelPickerItem>) {
         self.model_choices = choices;
+    }
+
+    pub fn apply_agents_snapshot(&mut self, snap: LoginRouterSnapshot) {
+        let agent_items = agent_picker_items_from_snapshot(&snap);
+        self.model_choices
+            .retain(|item| !matches!(item.mode, ExecutionMode::Agent { .. }));
+        let mut merged = agent_items;
+        merged.append(&mut self.model_choices);
+        self.model_choices = merged;
+        self.agents_snapshot = Some(snap);
     }
 
     pub fn replace_tasks(&mut self, tasks: Vec<TaskRecord>) {
@@ -657,6 +697,8 @@ impl TuiApp {
         self.clear_input();
         if trimmed.starts_with('/') {
             self.parse_slash_command(&trimmed)
+        } else if self.role == AgentRole::Coding {
+            vec![TuiAction::SubmitCodingPrompt { prompt: trimmed }]
         } else {
             vec![TuiAction::SubmitPrompt { prompt: trimmed }]
         }
@@ -670,7 +712,7 @@ impl TuiApp {
         let cmd = cmd_raw.to_ascii_lowercase();
 
         match cmd.as_str() {
-            "/model" => {
+            "/model" | "/mode" => {
                 if rest_raw.is_empty() {
                     self.open_model_picker();
                     return Vec::new();
@@ -686,6 +728,48 @@ impl TuiApp {
                         Vec::new()
                     }
                 }
+            }
+            "/agents" => {
+                let refresh = matches!(
+                    rest_raw.to_ascii_lowercase().as_str(),
+                    "refresh" | "reload" | "--refresh"
+                );
+                if !rest_raw.is_empty() && !refresh {
+                    self.set_notice("Usage: /agents [refresh]");
+                    return Vec::new();
+                }
+                vec![TuiAction::ShowAgents { refresh }]
+            }
+            "/role" => {
+                if rest_raw.is_empty() {
+                    let next = match self.role {
+                        AgentRole::Chat => AgentRole::Coding,
+                        AgentRole::Coding => AgentRole::Chat,
+                    };
+                    self.role = next;
+                    self.set_notice(format!("Role set to {}", next.as_str()));
+                    return vec![TuiAction::SetRole(next)];
+                }
+                match AgentRole::from_str(rest_raw) {
+                    Ok(role) => {
+                        self.role = role;
+                        self.set_notice(format!("Role set to {}", role.as_str()));
+                        vec![TuiAction::SetRole(role)]
+                    }
+                    Err(err) => {
+                        self.set_notice(err);
+                        Vec::new()
+                    }
+                }
+            }
+            "/code" => {
+                if rest_raw.is_empty() {
+                    self.set_notice("Usage: /code <prompt>");
+                    return Vec::new();
+                }
+                vec![TuiAction::SubmitCodingPrompt {
+                    prompt: rest_raw.to_string(),
+                }]
             }
             "/profile" => {
                 if rest_raw.is_empty() {
@@ -923,6 +1007,65 @@ impl TuiApp {
         self.input.clear();
         self.cursor_chars = 0;
     }
+}
+
+pub fn agent_picker_items_from_snapshot(snap: &LoginRouterSnapshot) -> Vec<ModelPickerItem> {
+    let mut items = Vec::new();
+    for st in &snap.agents {
+        if !st.logged_in {
+            continue;
+        }
+        for model in &st.models {
+            if !model.available {
+                continue;
+            }
+            items.push(ModelPickerItem {
+                label: format!("agent:{}/{}", st.agent.as_str(), model.id),
+                detail: format!("{} [{}]", st.agent.as_str(), model.source.as_str()),
+                mode: ExecutionMode::agent(st.agent, Some(model.id.clone())),
+            });
+        }
+    }
+    items
+}
+
+pub fn build_picker_items_from_snapshot(
+    router_cfg: Option<&RouterConfig>,
+    snap: Option<&LoginRouterSnapshot>,
+) -> Vec<ModelPickerItem> {
+    let mut items = Vec::new();
+    if let Some(s) = snap {
+        items.extend(agent_picker_items_from_snapshot(s));
+    }
+    if let Some(cfg) = router_cfg {
+        for r in &cfg.routes {
+            if !r.enabled
+                || jeo_bot_types::CliAgentKind::from_provider_name(&r.provider).is_some()
+                || r.provider.eq_ignore_ascii_case("router")
+            {
+                continue;
+            }
+            items.push(ModelPickerItem {
+                label: format!("pinned:{}/{}", r.provider, r.model),
+                detail: format!("cost:{} prio:{}", r.cost_tier.as_str(), r.priority),
+                mode: ExecutionMode::pinned(r.provider.clone(), Some(r.model.clone())),
+            });
+        }
+    }
+    for (prov, model, detail) in [
+        ("anthropic", "claude-sonnet-4-6", "Anthropic API"),
+        ("openai", "gpt-4o-mini", "OpenAI standard"),
+        ("openai", "o3-mini", "OpenAI reasoning"),
+        ("gemini", "gemini-2.5-flash", "Google Gemini"),
+        ("ollama", "llama3.2", "Local Ollama"),
+    ] {
+        items.push(ModelPickerItem {
+            label: format!("pinned:{prov}/{model}"),
+            detail: detail.to_string(),
+            mode: ExecutionMode::pinned(prov, Some(model.to_string())),
+        });
+    }
+    items
 }
 
 pub(crate) fn router_profile_detail(profile: RouterProfile) -> &'static str {

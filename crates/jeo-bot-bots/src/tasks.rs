@@ -560,7 +560,7 @@ impl TaskExecutor {
                     .runtime_opts
                     .entry(task_id)
                     .or_insert_with(|| TaskRuntimeOptions {
-                        ask: AskOptions::default(),
+                        ask: reconstruct_ask_options_from_task(&updated),
                         confirmed: true,
                         confirmed_label: None,
                         require_confirm: false,
@@ -765,6 +765,61 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
     }
 }
 
+fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
+    let mut fallback = AskOptions {
+        dry_run: task.dry_run || task.execution_options.dry_run,
+        thinking: Some(task.requested_thinking),
+        timeout_secs: task.execution_options.timeout_secs,
+        claude_config_dir: task.execution_options.claude_config_dir.clone(),
+        skills_dirs: task
+            .execution_options
+            .skills_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        mock_replies: task.execution_options.mock_replies.clone(),
+        agent: task.execution_options.agent,
+        role: task.execution_options.role,
+        workspace_override: task
+            .execution_options
+            .workspace_override
+            .as_deref()
+            .map(PathBuf::from),
+        confirm_owner: task.execution_options.confirm_owner,
+        ..Default::default()
+    };
+    if !task.mode.trim().eq_ignore_ascii_case("auto") {
+        if let Ok(mode) = jeo_bot_types::parse_execution_mode(&task.mode) {
+            match mode {
+                ExecutionMode::Auto => {}
+                ExecutionMode::Router { profile } => {
+                    fallback.provider = Some(jeo_bot_ai::ProviderKind::Router);
+                    fallback.router_profile = Some(profile);
+                }
+                ExecutionMode::Pinned { provider, model } => {
+                    if let Ok(p) = jeo_bot_ai::ProviderKind::from_str(&provider) {
+                        fallback.provider = Some(p);
+                        fallback.model = model;
+                    }
+                }
+                ExecutionMode::Agent { agent, model } => {
+                    fallback.agent = Some(agent);
+                    fallback.provider = Some(jeo_bot_ai::ProviderKind::from_cli_agent(agent));
+                    fallback.model = model;
+                    fallback.require_agent_login_even_in_dry_run = true;
+                }
+            }
+        }
+    }
+    if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
+        fallback.confirm_owner = true;
+    }
+    if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
+        fallback.dry_run = true;
+    }
+    fallback
+}
+
 fn run_claimed_task(
     shared: &Arc<ExecutorShared>,
     db: &StateDb,
@@ -801,59 +856,8 @@ fn run_claimed_task(
     let (mut ask_opts, already_confirmed, confirmed_label, require_confirm) = match runtime {
         Some(rt) => (rt.ask, rt.confirmed, rt.confirmed_label, rt.require_confirm),
         None => {
-            let mut fallback = AskOptions {
-                dry_run: task.dry_run || task.execution_options.dry_run,
-                thinking: Some(task.requested_thinking),
-                timeout_secs: task.execution_options.timeout_secs,
-                claude_config_dir: task.execution_options.claude_config_dir.clone(),
-                skills_dirs: task
-                    .execution_options
-                    .skills_dirs
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect(),
-                mock_replies: task.execution_options.mock_replies.clone(),
-                agent: task.execution_options.agent,
-                role: task.execution_options.role,
-                workspace_override: task
-                    .execution_options
-                    .workspace_override
-                    .as_deref()
-                    .map(PathBuf::from),
-                confirm_owner: task.execution_options.confirm_owner,
-                ..Default::default()
-            };
-            if !task.mode.trim().eq_ignore_ascii_case("auto") {
-                if let Ok(mode) = jeo_bot_types::parse_execution_mode(&task.mode) {
-                    match mode {
-                        ExecutionMode::Auto => {}
-                        ExecutionMode::Router { profile } => {
-                            fallback.provider = Some(jeo_bot_ai::ProviderKind::Router);
-                            fallback.router_profile = Some(profile);
-                        }
-                        ExecutionMode::Pinned { provider, model } => {
-                            if let Ok(p) = jeo_bot_ai::ProviderKind::from_str(&provider) {
-                                fallback.provider = Some(p);
-                                fallback.model = model;
-                            }
-                        }
-                        ExecutionMode::Agent { agent, model } => {
-                            fallback.agent = Some(agent);
-                            fallback.provider =
-                                Some(jeo_bot_ai::ProviderKind::from_cli_agent(agent));
-                            fallback.model = model;
-                            fallback.require_agent_login_even_in_dry_run = true;
-                        }
-                    }
-                }
-            }
+            let fallback = reconstruct_ask_options_from_task(&task);
             let confirmed = task.confirm_choice_index.is_some();
-            if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
-                fallback.confirm_owner = true;
-            }
-            if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
-                fallback.dry_run = true;
-            }
             (
                 fallback,
                 confirmed,

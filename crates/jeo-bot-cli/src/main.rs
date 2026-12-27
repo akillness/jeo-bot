@@ -1643,40 +1643,12 @@ fn launch_interactive(
     }
 }
 
-fn build_model_choices(orch: &BotOrchestrator) -> Vec<tui::ModelPickerItem> {
-    let mut items = Vec::new();
-    if let Ok(Some(cfg)) = orch.home.load_router_config() {
-        for r in cfg.routes {
-            if !r.enabled
-                || matches!(
-                    ProviderKind::from_str(&r.provider),
-                    Ok(ProviderKind::Router)
-                )
-            {
-                continue;
-            }
-            items.push(tui::ModelPickerItem {
-                label: format!("pinned:{}/{}", r.provider, r.model),
-                detail: format!("cost:{} prio:{}", r.cost_tier.as_str(), r.priority),
-                mode: ExecutionMode::pinned(r.provider, Some(r.model)),
-            });
-        }
-    }
-    for (prov, model, detail) in [
-        ("claude-cli", "sonnet", "local Claude CLI"),
-        ("anthropic", "claude-sonnet-4-6", "Anthropic API"),
-        ("openai", "gpt-4o-mini", "OpenAI standard"),
-        ("openai", "o3-mini", "OpenAI reasoning"),
-        ("gemini", "gemini-2.5-flash", "Google Gemini"),
-        ("ollama", "llama3.2", "Local Ollama"),
-    ] {
-        items.push(tui::ModelPickerItem {
-            label: format!("pinned:{prov}/{model}"),
-            detail: detail.to_string(),
-            mode: ExecutionMode::pinned(prov, Some(model.to_string())),
-        });
-    }
-    items
+fn build_model_choices(
+    orch: &BotOrchestrator,
+    snap: Option<&jeo_bot_types::LoginRouterSnapshot>,
+) -> Vec<tui::ModelPickerItem> {
+    let cfg = orch.home.load_router_config().ok().flatten();
+    tui::state::build_picker_items_from_snapshot(cfg.as_ref(), snap)
 }
 
 fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
@@ -1737,7 +1709,15 @@ fn run_tui_session(
         .into_iter()
         .map(|b| b.slug)
         .collect();
-    app.set_model_choices(build_model_choices(orch));
+    let agents_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+    app.set_model_choices(build_model_choices(orch, Some(&agents_snap)));
+    app.agents_snapshot = Some(agents_snap);
+    if let Ok(bot) = orch.show_bot(&active_bot) {
+        if let Some(r) = bot.role {
+            app.role = r;
+        }
+        app.coding_workspace = bot.coding_workspace.clone().or(Some(bot.workspace));
+    }
     refresh_tui_memory(orch, &mut app);
     if !bot_exists {
         app.notice = Some(format!(
@@ -1950,9 +1930,75 @@ fn run_tui_session(
             ));
             Ok(())
         }
+        tui::TuiAction::SubmitCodingPrompt { prompt } => {
+            if orch.show_bot(&app.active_bot).is_err() {
+                app.notice = Some(format!(
+                    "Bot '@{}' does not exist; run `jeo-bot setup --default-bot {}` first",
+                    app.active_bot, app.active_bot
+                ));
+                return Ok(());
+            }
+            let mut ask = default_opts.clone();
+            ask.role = Some(AgentRole::Coding);
+            ask.workspace_override = app.coding_workspace.as_deref().map(PathBuf::from);
+            ask.thinking = if app.thinking_source == "session" {
+                Some(app.thinking)
+            } else {
+                None
+            };
+            let task = exec
+                .submit_task(
+                    &app.active_bot,
+                    &prompt,
+                    SubmitTaskOptions {
+                        ask,
+                        mode: Some(app.mode.clone()),
+                        title: Some(format!("code: {prompt}")),
+                        parent_task_id: history_parent,
+                        require_confirm: !default_opts.dry_run,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            history_parent = Some(task.id);
+            app.notice = Some(format!("Coding #{} {}", task.id, task.title));
+            Ok(())
+        }
+        tui::TuiAction::SetRole(role) => {
+            default_opts.role = Some(role);
+            app.role = role;
+            app.notice = Some(format!("Role set to {}", role.as_str()));
+            Ok(())
+        }
+        tui::TuiAction::ShowAgents { refresh } => {
+            let snap = orch.auth_status(refresh, default_opts.claude_config_dir.as_deref());
+            let parts: Vec<String> = snap
+                .agents
+                .iter()
+                .map(|st| {
+                    let avail = st.models.iter().filter(|m| m.available).count();
+                    let mark = if st.logged_in {
+                        format!("on({avail})")
+                    } else if st.installed {
+                        "off".to_string()
+                    } else {
+                        "missing".to_string()
+                    };
+                    format!("{}:{mark}", st.agent.as_str())
+                })
+                .collect();
+            let summary = format!(
+                "Agents [{} models | orca:{}] {}",
+                snap.total_available_models,
+                if snap.orca_available { "on" } else { "off" },
+                parts.join(" ")
+            );
+            app.apply_agents_snapshot(snap);
+            app.notice = Some(summary);
+            Ok(())
+        }
         tui::TuiAction::ShowHelp => {
             app.notice = Some(
-                "Ctrl+M /model | Ctrl+T /thinking | Tab focus | Alt+1..9 task | /confirm <id> <n> | /cancel <id> | /quit"
+                "Ctrl+M /mode | Ctrl+T /thinking | /agents | /role | /code <p> | /confirm <id> <n> | /quit"
                     .to_string(),
             );
             Ok(())
@@ -2869,6 +2915,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                 agent,
                 role,
                 orca_account: flag_value(rest, "--orca-account"),
+                coding_workspace: None,
                 thinking,
                 paused,
                 allow_mcp_in_readonly: if has_flag(rest, "--allow-mcp") {

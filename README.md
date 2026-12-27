@@ -114,7 +114,7 @@ jeo-bot doctor          # or: jb doctor
 ### Step 1 — Guided Setup & Diagnostics (`jeo-bot setup` / `jeo-bot doctor`)
 
 ```bash
-# Interactive wizard (detects local Claude CLI login & API key env presence; never prints secret values)
+# Interactive wizard (auto-detects logged-in agy/claude/codex/jeo CLI agents, Orca accounts, & API key env presence; zero API keys needed when any CLI agent is signed in; never prints secret values)
 jeo-bot setup
 
 # Non-interactive setup creating a default router-backed `secretary` bot
@@ -137,7 +137,27 @@ jeo-bot doctor --json
 
 ### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
-Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), `claude-cli` (local `claude auth login` session), `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
+Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), local CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli`, `pi-cli`), direct API providers `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
+
+### Agent Login & Model Router (`jeo-bot auth` / `agents` & `jeo-bot code`)
+
+`jeo-bot` detects login state strictly via each tool's documented official CLI (zero scraped tokens/keychains/private files) and optionally bridges Orca's official `orca account` CLI. Note: **`orca account select` applies to Orca launches; direct CLI invocations require signing into that CLI directly** (`orca_selection_applies_to_direct_cli: false`).
+
+```bash
+# Inspect login state, Orca accounts, and Discovered vs Catalog models (alias: `jeo-bot agents`)
+jeo-bot auth status
+jeo-bot auth models --all
+
+# Run the official interactive login/logout flow (never executed over HTTP) and sync logged-in routes
+jeo-bot auth login claude
+jeo-bot auth select --agent agy --model gemini-4-neon-high --role both
+jeo-bot auth sync-router
+jeo-bot auth logout codex
+
+# Run a workspace-scoped coding agent task (dry-run preview first, then explicit --confirm-owner)
+jeo-bot code "Add unit tests for parser" --workspace "$PWD" --dry-run
+jeo-bot code "Add unit tests for parser" --agent agy --workspace "$PWD" --confirm-owner
+```
 
 ```bash
 # Offline dry-run (no API key or login needed)
@@ -349,12 +369,14 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 
 | Command | Purpose |
 |---|---|
-| `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, default `ThinkingLevel`, & default bot |
-| `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, Claude CLI login (`--effort`), orch backend, policy mirror |
-| `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | Full `ratatui` + `crossterm` terminal UI on TTY (auto-falls back to plain REPL on non-TTY); `Ctrl+M` mode, `Ctrl+T` thinking, `NeedsConfirm` inbox |
-| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | Loopback embedded Orca 3-zone web dashboard (SSE live sync, cookie/CSRF auth, shared `state.db` v5; also `jeo-bot serve --ui`) |
+| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | Sanctioned-only CLI agent login router (`agy`/`claude`/`codex`/`jeo`) & Orca account bridge |
+| `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | Workspace-scoped coding agent run gated by protected-root checks, `ToolGate`, and `Receipt v2` |
+| `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, zero-API-key CLI agent auto-detection, default `ThinkingLevel`, & default bot |
+| `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, CLI agent logins (`agy`/`claude`/`codex`/`jeo` + Orca), orch backend, policy mirror |
+| `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | Full `ratatui` + `crossterm` terminal UI on TTY (auto-falls back to plain REPL on non-TTY); `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` thinking, `NeedsConfirm` inbox |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | Loopback embedded Orca 3-zone web dashboard (Agents Login Router, Coding Agent composer toggle, SSE live sync, cookie/CSRF auth, `state.db` v5; also `jeo-bot serve --ui`) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | Persistent SQLite v5 multi-task queue & atomic `NeedsConfirm` inbox (`MAX_CONCURRENT_TASKS = 4`) |
-| `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
+| `jeo-bot ask <bot> <prompt>` | Single turn (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | Enhanced plain Secretary REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jeo-bot serve [--host 127.0.0.1] [--port 7878] [--ui]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, signed channel ingress, and optional embedded UI |

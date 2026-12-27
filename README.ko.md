@@ -114,7 +114,7 @@ jeo-bot doctor          # 또는: jb doctor
 ### 1단계 — 가이드 설정 및 진단 (`jeo-bot setup` / `jeo-bot doctor`)
 
 ```bash
-# 대화형 마법사 (로컬 Claude CLI 로그인 및 API 키 환경 변수 유무만 감지, 값은 출력하지 않음)
+# 대화형 마법사 (로그인된 agy/claude/codex/jeo CLI 에이전트, Orca 계정, API 키 환경 변수 유무 자동 감지; CLI 로그인만으로 API 키 없이 설정 가능, 값 미출력)
 jeo-bot setup
 
 # 비대화형 설정 + 기본 `router` 기반 `secretary` 봇 생성
@@ -137,7 +137,27 @@ jeo-bot doctor --json
 
 ### 2단계 — 일상 대화, 전체 TUI 및 다중 태스크 큐 (`jeo-bot`, `tui`, `chat`, `ask`)
 
-지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), `claude-cli`(로컬 `claude auth login` 세션), `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
+지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), 로컬 CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli`, `pi-cli`), 직접 API `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
+
+### 에이전트 로그인 · 모델 라우터 (`jeo-bot auth` / `agents` 및 `jeo-bot code`)
+
+`jeo-bot`은 각 도구의 공식 CLI 명령만 사용해 로그인 상태를 감지하며(토큰/키체인/비공개 파일 스크래핑 없음) 선택적으로 Orca의 공식 `orca account` CLI를 연동합니다. 참고: **`orca account select`는 Orca 실행에만 적용되며 직접 CLI 호출은 해당 CLI 로그인이 필요합니다**(`orca_selection_applies_to_direct_cli: false`).
+
+```bash
+# 로그인 상태, Orca 계정, 탐색됨(Discovered) vs 카탈로그(Catalog) 모델 확인 (별칭: `jeo-bot agents`)
+jeo-bot auth status
+jeo-bot auth models --all
+
+# 공식 대화형 로그인/로그아웃 실행 (HTTP 미실행) 및 로그인된 라우트 동기화
+jeo-bot auth login claude
+jeo-bot auth select --agent agy --model gemini-4-neon-high --role both
+jeo-bot auth sync-router
+jeo-bot auth logout codex
+
+# 워크스페이스 제한 코딩 에이전트 실행 (드라이런 미리보기 후 --confirm-owner 승인 실행)
+jeo-bot code "parser 단위 테스트 추가" --workspace "$PWD" --dry-run
+jeo-bot code "parser 단위 테스트 추가" --agent agy --workspace "$PWD" --confirm-owner
+```
 
 ```bash
 # 오프라인 드라이런 (API 키/로그인 불필요)
@@ -349,12 +369,14 @@ jeo-bot evolve jev shadow-report
 
 | 명령어 | 역할 |
 |---|---|
-| `jeo-bot setup` | 스마트 라우터, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
-| `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, Claude CLI 로그인(`--effort`), 오케스트레이션, 정책 미러 점검 |
-| `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | TTY에서 `ratatui` + `crossterm` 전체 TUI 실행(비-TTY 자동 plain 폴백); `Ctrl+M` 모드, `Ctrl+T` 사고수준, `NeedsConfirm` 수신함 |
-| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 Orca 3-영역 웹 대시보드(SSE 실시간 동기화, 쿠키/CSRF 인증, `state.db` v5 공유; `jeo-bot serve --ui` 지원) |
+| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | 공식 CLI 전용 에이전트 로그인 라우터(`agy`/`claude`/`codex`/`jeo`) 및 Orca 계정 브릿지 |
+| `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | 보호 경로 검사, `ToolGate`, `Receipt v2` 적용 워크스페이스 코딩 에이전트 실행 |
+| `jeo-bot setup` | 스마트 라우터, API 키 없는 CLI 에이전트 자동 감지, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
+| `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, CLI 에이전트 로그인(`agy`/`claude`/`codex`/`jeo` + Orca), 오케스트레이션, 정책 미러 점검 |
+| `jeo-bot [--plain\|--no-tui]` / `jeo-bot tui` | TTY에서 `ratatui` + `crossterm` 전체 TUI 실행(비-TTY 자동 plain 폴백); `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` 사고수준, `NeedsConfirm` 수신함 |
+| `jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789]` | 루프백 내장 Orca 3-영역 웹 대시보드(에이전트 로그인 라우터, 코딩 에이전트 입력기 전환, SSE 실시간 동기화, 쿠키/CSRF 인증, `state.db` v5; `jeo-bot serve --ui` 지원) |
 | `jeo-bot tasks list\|show\|submit\|cancel\|confirm` | SQLite v5 다중 작업 큐 및 원자적 `NeedsConfirm` 수신함 (`MAX_CONCURRENT_TASKS = 4`) |
-| `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
+| `jeo-bot ask <bot> <prompt>` | 단발 질의 (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
 | `jeo-bot chat [--bot <slug>] [--live]` | 향상된 plain 비서 REPL (`/model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jeo-bot router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jeo-bot serve [--host 127.0.0.1] [--port 7878] [--ui]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |

@@ -57,6 +57,7 @@
       labelMode: "Mode",
       labelThinking: "Thinking",
       groupProfiles: "Router Profiles",
+      groupAgents: "Logged-in Agents",
       groupRoutes: "Configured Routes",
       groupPresets: "Common Presets",
       groupCurrent: "Current Mode",
@@ -258,7 +259,62 @@
       evolveToastSkillDone: "Skill decision applied: ",
       evolveToastRestored: "Quarantined skill restored: ",
       evolveToastRollback: "Ontology rolled back to v",
-      evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 static parity check only)"
+      evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 static parity check only)",
+      agentsSectionTitle: "Agents & Login Router",
+      agentsSectionSubtitle: "Sanctioned CLI session detection, Orca account bridge, and login-gated model routing. Interactive logins run in your local terminal.",
+      agentsRefreshBtn: "Refresh Agents",
+      agentsSyncBtn: "Sync to Router",
+      agentsRefreshing: "Refreshing…",
+      agentsSyncing: "Syncing…",
+      agentsLoading: "Checking local CLI agent sessions…",
+      agentsEmpty: "No CLI agent status available yet.",
+      agentsLoggedIn: "Logged in",
+      agentsSignedOut: "Signed out",
+      agentsNotInstalled: "Not installed",
+      agentsModelsCount: "models",
+      agentsDiscoveredTag: "discovered",
+      agentsCatalogTag: "catalog",
+      agentsLockedCount: "locked",
+      agentsOrcaReady: "Orca Bridge",
+      agentsOrcaOffline: "Orca Offline",
+      agentsOrcaAccountLabel: "Orca account",
+      agentsOrcaNote: "Orca selection applies to Orca launches; direct CLI requires CLI sign-in.",
+      agentsDefaultModelLabel: "Default model",
+      agentsSetDefault: "Set default",
+      agentsUseNow: "Use now",
+      agentsApplyOrca: "Apply",
+      agentsLoginCmdLabel: "Sign in via terminal",
+      agentsOrcaAddLabel: "Add in Orca",
+      agentsCopyBtn: "Copy",
+      agentsCopied: "Copied command to clipboard.",
+      agentsCopyFallback: "Copy manually: ",
+      agentsReadyProfiles: "Ready profiles",
+      agentsToastRefreshed: "Agent login status refreshed.",
+      agentsToastSynced: "Synced logged-in agents to router.json.",
+      agentsToastSelected: "Updated agent selection.",
+      agentsNoModelsReady: "No unlocked models yet.",
+      agentsSummaryLoggedIn: "logged in",
+      agentsSummaryAvailable: "models ready",
+      roleSwitchAria: "Composer execution role",
+      roleChat: "Chat",
+      roleCoding: "Coding Agent",
+      codingWorkspaceLabel: "Workspace",
+      codingWorkspacePlaceholder: "/path/to/project",
+      codingModeHint: "Write-capable runs create a [1]/[2]/[3] HITL confirmation card.",
+      codingComposerPlaceholder: "Describe the coding task to run in the workspace…",
+      codingSend: "Run Code",
+      codingRunning: "Submitting…",
+      codingPlanTitle: "Coding Agent Dry-Run Plan",
+      codingPlanClose: "Dismiss",
+      codingPlanWorkspace: "Workspace",
+      codingPlanRoute: "Agent / Model",
+      codingPlanThinking: "Thinking",
+      codingPlanCmd: "Command Preview",
+      codingPlanReceipt: "Receipt v2",
+      codingNeedsConfirmToast: "Coding run queued for confirmation #",
+      codingDryRunToast: "Dry-run coding plan ready.",
+      codingWorkspaceRequired: "Enter a coding workspace path first.",
+      codingDoneToast: "Coding run finished."
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -295,6 +351,7 @@
       labelMode: "모드",
       labelThinking: "사고",
       groupProfiles: "라우터 프로필",
+      groupAgents: "로그인된 에이전트",
       groupRoutes: "설정된 라우트",
       groupPresets: "기본 프리셋",
       groupCurrent: "현재 모드",
@@ -496,7 +553,62 @@
       evolveToastSkillDone: "스킬 결정 완료: ",
       evolveToastRestored: "격리 스킬 복원 완료: ",
       evolveToastRollback: "온톨로지 롤백 완료 v",
-      evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 정적 패리티 검사만 수행)"
+      evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 정적 패리티 검사만 수행)",
+      agentsSectionTitle: "에이전트 · 로그인 라우터",
+      agentsSectionSubtitle: "공식 CLI 세션 감지, Orca 계정 브릿지, 로그인 기반 모델 라우팅입니다. 대화형 로그인은 로컬 터미널에서 실행합니다.",
+      agentsRefreshBtn: "에이전트 새로고침",
+      agentsSyncBtn: "라우터 동기화",
+      agentsRefreshing: "확인 중…",
+      agentsSyncing: "동기화 중…",
+      agentsLoading: "로컬 CLI 에이전트 세션을 확인하는 중…",
+      agentsEmpty: "표시할 CLI 에이전트 상태가 없습니다.",
+      agentsLoggedIn: "로그인됨",
+      agentsSignedOut: "로그아웃됨",
+      agentsNotInstalled: "미설치",
+      agentsModelsCount: "모델",
+      agentsDiscoveredTag: "탐색됨",
+      agentsCatalogTag: "카탈로그",
+      agentsLockedCount: "잠김",
+      agentsOrcaReady: "Orca 브릿지",
+      agentsOrcaOffline: "Orca 오프라인",
+      agentsOrcaAccountLabel: "Orca 계정",
+      agentsOrcaNote: "Orca 계정 선택은 Orca 실행에만 적용됩니다. 직접 CLI 실행은 CLI 로그인이 필요합니다.",
+      agentsDefaultModelLabel: "기본 모델",
+      agentsSetDefault: "기본 지정",
+      agentsUseNow: "바로 사용",
+      agentsApplyOrca: "적용",
+      agentsLoginCmdLabel: "터미널 로그인 명령",
+      agentsOrcaAddLabel: "Orca 계정 추가",
+      agentsCopyBtn: "복사",
+      agentsCopied: "명령을 클립보드에 복사했습니다.",
+      agentsCopyFallback: "직접 복사하세요: ",
+      agentsReadyProfiles: "사용 가능 프로필",
+      agentsToastRefreshed: "에이전트 로그인 상태를 새로고침했습니다.",
+      agentsToastSynced: "로그인된 에이전트를 router.json에 동기화했습니다.",
+      agentsToastSelected: "에이전트 선택을 업데이트했습니다.",
+      agentsNoModelsReady: "사용 가능한 모델이 아직 없습니다.",
+      agentsSummaryLoggedIn: "로그인됨",
+      agentsSummaryAvailable: "모델 준비됨",
+      roleSwitchAria: "입력기 실행 역할",
+      roleChat: "대화",
+      roleCoding: "코딩 에이전트",
+      codingWorkspaceLabel: "워크스페이스",
+      codingWorkspacePlaceholder: "/path/to/project",
+      codingModeHint: "쓰기 가능 코딩 실행은 [1]/[2]/[3] HITL 승인 카드를 생성합니다.",
+      codingComposerPlaceholder: "워크스페이스에서 실행할 코딩 작업을 입력하세요…",
+      codingSend: "코드 실행",
+      codingRunning: "전송 중…",
+      codingPlanTitle: "코딩 에이전트 드라이런 계획",
+      codingPlanClose: "닫기",
+      codingPlanWorkspace: "워크스페이스",
+      codingPlanRoute: "에이전트 / 모델",
+      codingPlanThinking: "사고",
+      codingPlanCmd: "명령 미리보기",
+      codingPlanReceipt: "영수증 v2",
+      codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
+      codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
+      codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
+      codingDoneToast: "코딩 작업이 완료되었습니다."
     }
   };
 
@@ -513,6 +625,10 @@
     taskEventsById: new Map(),
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
+    agents: null,
+    agentsBusy: false,
+    composerRole: "chat",
+    lastCodingPlan: null,
     executor: { enabled: false, dry_run: false, in_flight: 0 },
     evolve: null,
     evolveFetchSeq: 0,
@@ -615,6 +731,14 @@
     threadHeaderMeta: document.getElementById("thread-header-meta"),
     threadList: document.getElementById("thread-list"),
     composerForm: document.getElementById("composer-form"),
+    codingPlanCard: document.getElementById("coding-plan-card"),
+    composerRoleSwitch: document.getElementById("composer-role-switch"),
+    roleChatBtn: document.getElementById("role-chat-btn"),
+    roleCodingBtn: document.getElementById("role-coding-btn"),
+    codingWorkspaceBar: document.getElementById("coding-workspace-bar"),
+    labelCodingWorkspace: document.getElementById("label-coding-workspace"),
+    codingWorkspaceInput: document.getElementById("coding-workspace-input"),
+    codingModeHint: document.getElementById("coding-mode-hint"),
     composerParentBar: document.getElementById("composer-parent-bar"),
     composerParentLabel: document.getElementById("composer-parent-label"),
     composerParentClear: document.getElementById("composer-parent-clear"),
@@ -662,6 +786,7 @@
     jevViewTitle: document.getElementById("jev-view-title"),
     jevViewSubtitle: document.getElementById("jev-view-subtitle"),
     jevModeBadge: document.getElementById("jev-mode-badge"),
+    agentsRouterSection: document.getElementById("agents-router-section"),
     jevContent: document.getElementById("jev-content"),
     viewCua: document.getElementById("view-cua"),
     cuaViewTitle: document.getElementById("cua-view-title"),
@@ -1076,11 +1201,16 @@
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
     dom.customPinnedApply.textContent = t("apply");
     dom.customPinnedCancel.textContent = t("cancel");
-    dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
+    dom.composerRoleSwitch.setAttribute("aria-label", t("roleSwitchAria"));
+    dom.roleChatBtn.textContent = t("roleChat");
+    dom.roleCodingBtn.textContent = t("roleCoding");
+    dom.labelCodingWorkspace.textContent = t("codingWorkspaceLabel");
+    dom.codingWorkspaceInput.setAttribute("placeholder", t("codingWorkspacePlaceholder"));
+    dom.codingModeHint.textContent = t("codingModeHint");
+    syncComposerRoleUi();
     dom.requireConfirmLabel.textContent = t("requireConfirmLabel");
     dom.composerHint.textContent = t("composerHint");
     dom.resetChatBtn.textContent = t("resetChat");
-    dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     dom.composerParentClear.setAttribute("aria-label", t("parentClearAria"));
     dom.tasksViewTitle.textContent = t("navTasks");
     dom.tasksViewSubtitle.textContent = t("viewTasksSubtitle");
@@ -1210,6 +1340,10 @@
     state.activeBot = null;
     state.selectedBot = "";
     state.router = null;
+    state.agents = null;
+    state.agentsBusy = false;
+    state.composerRole = "chat";
+    state.lastCodingPlan = null;
     state.evolve = null;
     state.evolveFetchSeq += 1;
     state.evolveOwnerChecks.clear();
@@ -1390,10 +1524,17 @@
     const currentMode = bot ? safeStr(bot.execution_mode) : "";
 
     const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
+    const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
+      ? state.agents.agents.filter(function (a) { return a && a.logged_in === true; })
+      : [];
     const routes = (state.router && Array.isArray(state.router.routes))
       ? state.router.routes.filter(function (r) { return r && r.enabled !== false && r.provider && r.model; })
       : [];
-    const modeSig = state.lang + "|" + profiles.join(",") + "|" +
+    const agentsModePart = loggedInAgents.map(function (a) {
+      const ms = Array.isArray(a.models) ? a.models.filter(function (m) { return m && m.available; }) : [];
+      return a.agent + ":" + ms.map(function (m) { return m.id + "[" + safeStr(m.source) + "]"; }).join("+");
+    }).join(";");
+    const modeSig = state.lang + "|" + profiles.join(",") + "|" + agentsModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
       "|" + currentMode;
 
@@ -1414,6 +1555,32 @@
         }
       }
       dom.modeSelect.appendChild(grpProfiles);
+
+      if (loggedInAgents.length > 0) {
+        const grpAgents = el("optgroup");
+        grpAgents.setAttribute("label", t("groupAgents"));
+        let agentOpts = 0;
+        for (let i = 0; i < loggedInAgents.length; i += 1) {
+          const ag = loggedInAgents[i];
+          const models = Array.isArray(ag.models) ? ag.models : [];
+          for (let j = 0; j < models.length; j += 1) {
+            const m = models[j];
+            if (!m || !m.available || !m.id) continue;
+            const val = "agent:" + ag.agent + "/" + m.id;
+            if (!seen.has(val)) {
+              seen.add(val);
+              const srcTag = m.source === "discovered" ? t("agentsDiscoveredTag") : t("agentsCatalogTag");
+              const opt = el("option", "", ag.agent + " / " + m.id + " [" + srcTag + "]");
+              opt.value = val;
+              grpAgents.appendChild(opt);
+              agentOpts += 1;
+            }
+          }
+        }
+        if (agentOpts > 0) {
+          dom.modeSelect.appendChild(grpAgents);
+        }
+      }
 
       if (routes.length > 0) {
         const grpRoutes = el("optgroup");
@@ -1703,6 +1870,9 @@
     if ((next === "skills" || next === "ontology" || next === "jev" || next === "cua") && state.authenticated) {
       loadEvolveOverview();
     }
+    if (next === "jev" && state.authenticated && !state.agents) {
+      loadAgents(false);
+    }
   }
 
   function switchBot(slug) {
@@ -1723,6 +1893,7 @@
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
     syncSelectors();
+    syncCodingWorkspaceDefault();
     renderEvolveViews();
     renderThread(true);
     renderTaskList();
@@ -3137,9 +3308,289 @@
     dom.cuaContent.appendChild(denCard);
   }
 
+  function syncComposerRoleUi() {
+    const isCoding = state.composerRole === "coding";
+    dom.roleChatBtn.classList.toggle("is-active", !isCoding);
+    dom.roleChatBtn.setAttribute("aria-pressed", isCoding ? "false" : "true");
+    dom.roleCodingBtn.classList.toggle("is-active", isCoding);
+    dom.roleCodingBtn.setAttribute("aria-pressed", isCoding ? "true" : "false");
+    dom.codingWorkspaceBar.hidden = !isCoding;
+    dom.promptInput.setAttribute("placeholder", isCoding ? t("codingComposerPlaceholder") : t("composerPlaceholder"));
+    if (state.composerBusy) {
+      dom.sendBtn.textContent = isCoding ? t("codingRunning") : t("sending");
+    } else {
+      dom.sendBtn.textContent = isCoding ? t("codingSend") : t("send");
+    }
+    if (isCoding) {
+      syncCodingWorkspaceDefault();
+    }
+    renderCodingPlanCard();
+  }
+
+  function syncCodingWorkspaceDefault() {
+    const bot = getSelectedBotObj();
+    if (!bot) return;
+    if (!dom.codingWorkspaceInput.value.trim()) {
+      dom.codingWorkspaceInput.value = safeStr(bot.coding_workspace || bot.workspace || "");
+    }
+  }
+
+  function renderCodingPlanCard() {
+    clearNode(dom.codingPlanCard);
+    if (!state.lastCodingPlan || state.composerRole !== "coding") {
+      dom.codingPlanCard.hidden = true;
+      return;
+    }
+    const info = state.lastCodingPlan;
+    const plan = info.plan || {};
+    dom.codingPlanCard.hidden = false;
+
+    const head = el("div", "card-head");
+    const left = el("div", "confirm-card-idline");
+    left.appendChild(el("span", "badge badge-dry", "dry-run"));
+    left.appendChild(el("span", "card-title", t("codingPlanTitle")));
+    head.appendChild(left);
+    const closeBtn = el("button", "btn btn-ghost btn-xs", t("codingPlanClose"));
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () {
+      state.lastCodingPlan = null;
+      renderCodingPlanCard();
+    });
+    head.appendChild(closeBtn);
+    dom.codingPlanCard.appendChild(head);
+
+    const grid = el("div", "coding-plan-grid");
+    addKv(grid, t("codingPlanRoute"), safeStr(plan.provider) + " / " + safeStr(plan.model));
+    addKv(grid, t("codingPlanWorkspace"), safeStr(plan.workspace));
+    addKv(grid, t("codingPlanThinking"), safeStr(plan.thinking));
+    dom.codingPlanCard.appendChild(grid);
+
+    if (Array.isArray(plan.command_preview) && plan.command_preview.length > 0) {
+      dom.codingPlanCard.appendChild(el("div", "hash-label", t("codingPlanCmd")));
+      dom.codingPlanCard.appendChild(el("pre", "code-block", plan.command_preview.join(" ")));
+    }
+    if (info.receipt_sha256) {
+      dom.codingPlanCard.appendChild(makeHashPill(info.receipt_sha256, t("codingPlanReceipt")));
+    }
+  }
+
+  function copyCliCommand(cmd) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(cmd).then(
+        function () { showToast(t("agentsCopied"), "success"); },
+        function () { showToast(t("agentsCopyFallback") + cmd, "warn"); }
+      );
+    } else {
+      showToast(t("agentsCopyFallback") + cmd, "warn");
+    }
+  }
+
+  function renderAgentsSection() {
+    clearNode(dom.agentsRouterSection);
+    const snap = state.agents;
+
+    const headerCard = el("div", "glass-card");
+    const head = el("div", "card-head");
+    const titleWrap = el("div", "agents-head-copy");
+    titleWrap.appendChild(el("h3", "card-title", t("agentsSectionTitle")));
+    titleWrap.appendChild(el("p", "view-subtitle", t("agentsSectionSubtitle")));
+    head.appendChild(titleWrap);
+
+    const actions = el("div", "agents-head-actions");
+    if (snap) {
+      actions.appendChild(el("span", "badge " + (snap.orca_available ? "badge-live" : "badge-neutral"), snap.orca_available ? t("agentsOrcaReady") : t("agentsOrcaOffline")));
+    }
+    const refreshBtn = el("button", "btn btn-ghost btn-sm", state.agentsBusy ? t("agentsRefreshing") : t("agentsRefreshBtn"));
+    refreshBtn.type = "button";
+    refreshBtn.disabled = state.agentsBusy;
+    refreshBtn.addEventListener("click", refreshAgents);
+    actions.appendChild(refreshBtn);
+
+    const syncBtn = el("button", "btn btn-primary btn-sm", state.agentsBusy ? t("agentsSyncing") : t("agentsSyncBtn"));
+    syncBtn.type = "button";
+    syncBtn.disabled = state.agentsBusy;
+    syncBtn.addEventListener("click", syncAgentsRouter);
+    actions.appendChild(syncBtn);
+    head.appendChild(actions);
+    headerCard.appendChild(head);
+
+    if (!snap) {
+      headerCard.appendChild(el("div", "empty-state", t("agentsLoading")));
+      dom.agentsRouterSection.appendChild(headerCard);
+      return;
+    }
+
+    const agentsList = Array.isArray(snap.agents) ? snap.agents : [];
+    const loggedInCount = Array.isArray(snap.logged_in_agents) ? snap.logged_in_agents.length : 0;
+    const summaryRow = el("div", "agents-summary-row");
+    summaryRow.appendChild(el("span", "meta-pill is-bot", loggedInCount + " / " + agentsList.length + " " + t("agentsSummaryLoggedIn")));
+    summaryRow.appendChild(el("span", "meta-pill", Number(snap.total_available_models || 0) + " " + t("agentsSummaryAvailable")));
+    if (Array.isArray(snap.ready_router_profiles) && snap.ready_router_profiles.length > 0) {
+      summaryRow.appendChild(el("span", "meta-pill", t("agentsReadyProfiles") + ": " + snap.ready_router_profiles.join(", ")));
+    }
+    headerCard.appendChild(summaryRow);
+    dom.agentsRouterSection.appendChild(headerCard);
+
+    if (agentsList.length === 0) {
+      dom.agentsRouterSection.appendChild(el("div", "empty-state", t("agentsEmpty")));
+      return;
+    }
+
+    const grid = el("div", "agents-grid");
+    for (let i = 0; i < agentsList.length; i += 1) {
+      const ag = agentsList[i];
+      const card = el("div", "glass-card agent-card" + (ag.logged_in ? " is-online" : ""));
+
+      const cHead = el("div", "agent-card-head");
+      const nameWrap = el("div", "agent-title-wrap");
+      nameWrap.appendChild(el("strong", "agent-name", safeStr(ag.display_name || ag.agent)));
+      nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ag.agent)));
+      cHead.appendChild(nameWrap);
+
+      let badgeCls = "badge-neutral";
+      let badgeTxt = t("agentsNotInstalled");
+      if (ag.logged_in) {
+        badgeCls = "badge-live";
+        badgeTxt = t("agentsLoggedIn");
+      } else if (ag.installed) {
+        badgeCls = "badge-confirm";
+        badgeTxt = t("agentsSignedOut");
+      }
+      cHead.appendChild(el("span", "badge " + badgeCls, badgeTxt));
+      card.appendChild(cHead);
+
+      const meta = el("div", "agent-meta-row");
+      if (ag.auth_source) {
+        meta.appendChild(el("span", "meta-pill", safeStr(ag.auth_source)));
+      }
+      if (ag.account_label) {
+        meta.appendChild(el("span", "meta-pill is-bot", safeStr(ag.account_label)));
+      }
+      if (ag.version) {
+        meta.appendChild(el("span", "meta-pill", truncate(ag.version, 22)));
+      }
+      const models = Array.isArray(ag.models) ? ag.models : [];
+      const availModels = models.filter(function (m) { return m && m.available; });
+      const lockedCount = models.length - availModels.length;
+      const discCount = availModels.filter(function (m) { return m.source === "discovered"; }).length;
+      const catCount = availModels.length - discCount;
+      meta.appendChild(el(
+        "span",
+        "meta-pill",
+        availModels.length + " " + t("agentsModelsCount") +
+          (availModels.length > 0 ? " (" + discCount + " " + t("agentsDiscoveredTag") + " / " + catCount + " " + t("agentsCatalogTag") + ")" : "") +
+          (lockedCount > 0 ? " · " + lockedCount + " " + t("agentsLockedCount") : "")
+      ));
+      card.appendChild(meta);
+
+      if (ag.logged_in && availModels.length > 0) {
+        const modelRow = el("div", "agent-select-row");
+        const modelSel = el("select", "select-input agent-select");
+        modelSel.setAttribute("aria-label", ag.agent + " " + t("agentsDefaultModelLabel"));
+        for (let m = 0; m < availModels.length; m += 1) {
+          const item = availModels[m];
+          const srcTag = item.source === "discovered" ? t("agentsDiscoveredTag") : t("agentsCatalogTag");
+          const opt = el("option", "", item.id + " [" + srcTag + "]");
+          opt.value = item.id;
+          if (item.id === ag.default_model || item.is_default) {
+            opt.selected = true;
+          }
+          modelSel.appendChild(opt);
+        }
+        modelRow.appendChild(modelSel);
+
+        const setBtn = el("button", "btn btn-ghost btn-xs", t("agentsSetDefault"));
+        setBtn.type = "button";
+        setBtn.disabled = state.agentsBusy;
+        setBtn.addEventListener("click", (function (agentId, selEl) {
+          return function () {
+            selectAgentOption({ agent: agentId, model: selEl.value, role: "both" });
+          };
+        })(ag.agent, modelSel));
+        modelRow.appendChild(setBtn);
+
+        const useBtn = el("button", "btn btn-primary btn-xs", t("agentsUseNow"));
+        useBtn.type = "button";
+        useBtn.disabled = !getSelectedBotObj();
+        useBtn.addEventListener("click", (function (agentId, selEl) {
+          return function () {
+            updateBotConfig({ mode: "agent:" + agentId + "/" + selEl.value });
+          };
+        })(ag.agent, modelSel));
+        modelRow.appendChild(useBtn);
+        card.appendChild(modelRow);
+      } else if (ag.logged_in) {
+        card.appendChild(el("div", "agent-orca-note", t("agentsNoModelsReady")));
+      }
+
+      const orcaAccounts = Array.isArray(ag.orca_accounts) ? ag.orca_accounts : [];
+      if (snap.orca_available && orcaAccounts.length > 0) {
+        const orcaWrap = el("div", "agent-orca-box");
+        const orcaRow = el("div", "agent-select-row");
+        orcaRow.appendChild(el("span", "compact-label", t("agentsOrcaAccountLabel")));
+        const acctSel = el("select", "select-input agent-select");
+        acctSel.setAttribute("aria-label", ag.agent + " " + t("agentsOrcaAccountLabel"));
+        for (let a = 0; a < orcaAccounts.length; a += 1) {
+          const acct = orcaAccounts[a];
+          const opt = el("option", "", safeStr(acct.masked_label || acct.id));
+          opt.value = safeStr(acct.id);
+          if (acct.active || acct.selected) {
+            opt.selected = true;
+          }
+          acctSel.appendChild(opt);
+        }
+        orcaRow.appendChild(acctSel);
+        const applyBtn = el("button", "btn btn-ghost btn-xs", t("agentsApplyOrca"));
+        applyBtn.type = "button";
+        applyBtn.disabled = state.agentsBusy;
+        applyBtn.addEventListener("click", (function (agentId, selEl) {
+          return function () {
+            selectAgentOption({ agent: agentId, account: selEl.value });
+          };
+        })(ag.agent, acctSel));
+        orcaRow.appendChild(applyBtn);
+        orcaWrap.appendChild(orcaRow);
+        orcaWrap.appendChild(el("div", "agent-orca-note", t("agentsOrcaNote")));
+        card.appendChild(orcaWrap);
+      }
+
+      if (!ag.logged_in && ag.login_hint) {
+        const cmdBox = el("div", "agent-cmd-box");
+        cmdBox.appendChild(el("span", "compact-label", t("agentsLoginCmdLabel")));
+        const cmdRow = el("div", "agent-cmd-row");
+        cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
+        const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", (function (cmd) {
+          return function () { copyCliCommand(cmd); };
+        })(safeStr(ag.login_hint)));
+        cmdRow.appendChild(copyBtn);
+        cmdBox.appendChild(cmdRow);
+
+        if (ag.orca_add_hint) {
+          cmdBox.appendChild(el("span", "compact-label", t("agentsOrcaAddLabel")));
+          const oRow = el("div", "agent-cmd-row");
+          oRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.orca_add_hint)));
+          const oCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
+          oCopy.type = "button";
+          oCopy.addEventListener("click", (function (cmd) {
+            return function () { copyCliCommand(cmd); };
+          })(safeStr(ag.orca_add_hint)));
+          oRow.appendChild(oCopy);
+          cmdBox.appendChild(oRow);
+        }
+        card.appendChild(cmdBox);
+      }
+
+      grid.appendChild(card);
+    }
+    dom.agentsRouterSection.appendChild(grid);
+  }
+
   function renderEvolveViews() {
     renderSkillsView(state.evolve);
     renderOntologyView(state.evolve);
+    renderAgentsSection();
     renderJevView(state.evolve);
     renderCuaView(state.evolve);
     renderSidebar();
@@ -3152,7 +3603,132 @@
     renderThread(forceScrollThread === true);
     renderTaskList();
     renderDetail();
+    renderCodingPlanCard();
     renderEvolveViews();
+  }
+
+  async function loadAgents(forceRefresh) {
+    const query = forceRefresh ? "?refresh=1" : "";
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/agents" + query);
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      return;
+    }
+    state.agents = res.data;
+    if (res.data && res.data.router) {
+      state.router = res.data.router;
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+  }
+
+  async function refreshAgents() {
+    if (state.agentsBusy) return;
+    state.agentsBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/agents/refresh", { method: "POST", body: {} });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.agentsBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    state.agents = res.data;
+    if (res.data && res.data.router) {
+      state.router = res.data.router;
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+    showToast(t("agentsToastRefreshed"), "success");
+  }
+
+  async function syncAgentsRouter() {
+    if (state.agentsBusy) return;
+    state.agentsBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: {} });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.agentsBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.agents) {
+      state.agents = res.data.agents;
+    }
+    if (res.data && res.data.router) {
+      state.router = res.data.router;
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+    renderSidebar();
+    showToast(t("agentsToastSynced"), "success");
+  }
+
+  async function selectAgentOption(payload) {
+    if (state.agentsBusy) return;
+    state.agentsBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/agents/select", { method: "POST", body: payload });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.agentsBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.agents) {
+      state.agents = res.data.agents;
+    }
+    if (res.data && res.data.router) {
+      state.router = res.data.router;
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+    renderSidebar();
+    showToast(t("agentsToastSelected"), "success");
   }
 
   async function loadEvolveOverview() {
@@ -3519,7 +4095,8 @@
 
     state.composerBusy = true;
     dom.sendBtn.disabled = true;
-    dom.sendBtn.textContent = t("sending");
+    const isCoding = state.composerRole === "coding";
+    dom.sendBtn.textContent = isCoding ? t("codingRunning") : t("sending");
 
     let res = null;
     try {
@@ -3535,41 +4112,79 @@
         return;
       }
 
-      const payload = {
-        bot: bot.slug,
-        prompt: prompt,
-        dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
-      };
-      const parentId = resolveComposerParentId();
-      if (parentId !== null) {
-        payload.parent_task_id = parentId;
-      }
-      const selectedThinking = dom.thinkingSelect.value;
-      if (selectedThinking) {
-        payload.thinking = selectedThinking;
-      }
-      const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
-      if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
-        // Omit router:default (for both explicit router bots and bots inheriting router.json)
-        // so live JEV route-model runs instead of forcing an explicit profile override.
-        if (modeVal !== "router:default") {
-          payload.mode = modeVal;
+      if (isCoding) {
+        const ws = dom.codingWorkspaceInput.value.trim();
+        if (!ws) {
+          showToast(t("codingWorkspaceRequired"), "warn");
+          dom.codingWorkspaceInput.focus();
+          return;
         }
-      }
-      if (dom.requireConfirmCheckbox.checked) {
-        payload.require_confirm = true;
-      }
+        const codePayload = {
+          bot: bot.slug,
+          prompt: prompt,
+          workspace: ws,
+          dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
+        };
+        const parentId = resolveComposerParentId();
+        if (parentId !== null) {
+          codePayload.parent_task_id = parentId;
+        }
+        const selectedThinking = dom.thinkingSelect.value;
+        if (selectedThinking) {
+          codePayload.thinking = selectedThinking;
+        }
+        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        if (modeVal && modeVal.indexOf("agent:") === 0) {
+          const rest = modeVal.slice(6);
+          const slashIdx = rest.indexOf("/");
+          if (slashIdx > 0) {
+            codePayload.agent = rest.slice(0, slashIdx);
+            codePayload.model = rest.slice(slashIdx + 1);
+          } else if (rest) {
+            codePayload.agent = rest;
+          }
+        }
+        res = await apiFetch("/api/ui/code", {
+          method: "POST",
+          body: codePayload
+        });
+      } else {
+        const payload = {
+          bot: bot.slug,
+          prompt: prompt,
+          dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
+        };
+        const parentId = resolveComposerParentId();
+        if (parentId !== null) {
+          payload.parent_task_id = parentId;
+        }
+        const selectedThinking = dom.thinkingSelect.value;
+        if (selectedThinking) {
+          payload.thinking = selectedThinking;
+        }
+        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
+          // Omit router:default (for both explicit router bots and bots inheriting router.json)
+          // so live JEV route-model runs instead of forcing an explicit profile override.
+          if (modeVal !== "router:default") {
+            payload.mode = modeVal;
+          }
+        }
+        if (dom.requireConfirmCheckbox.checked) {
+          payload.require_confirm = true;
+        }
 
-      res = await apiFetch("/api/ui/tasks", {
-        method: "POST",
-        body: payload
-      });
+        res = await apiFetch("/api/ui/tasks", {
+          method: "POST",
+          body: payload
+        });
+      }
     } catch (_err) {
       res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.composerBusy = false;
       dom.sendBtn.disabled = false;
-      dom.sendBtn.textContent = t("send");
+      dom.sendBtn.textContent = state.composerRole === "coding" ? t("codingSend") : t("send");
     }
 
     if (!res) {
@@ -3586,7 +4201,22 @@
     dom.promptInput.value = "";
     state.replyParentId = null;
     state.parentCleared = false;
-    if (res.data && res.data.task) {
+    if (isCoding) {
+      if (res.data && res.data.task) {
+        const task = res.data.task;
+        upsertTask(task);
+        state.selectedTaskId = task.id;
+        state.lastCodingPlan = null;
+        applyCounts(null);
+        showToast(t("codingNeedsConfirmToast") + task.id, "warn");
+      } else if (res.data && res.data.dry_run && res.data.result) {
+        state.lastCodingPlan = res.data.result;
+        showToast(t("codingDryRunToast"), "success");
+      } else {
+        state.lastCodingPlan = null;
+        showToast(t("codingDoneToast"), "success");
+      }
+    } else if (res.data && res.data.task) {
       const task = res.data.task;
       upsertTask(task);
       state.selectedTaskId = task.id;
@@ -3807,6 +4437,7 @@
       if (ok && state.authenticated) {
         connectSse();
         loadEvolveOverview();
+        loadAgents(false);
       }
     } catch (_err) {
       updateSseBadge("disconnected");
@@ -3925,6 +4556,7 @@
       }
       await loadTasksInitial();
       await loadEvolveOverview();
+      await loadAgents(false);
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -3972,6 +4604,16 @@
     dom.taskSearchInput.addEventListener("input", function () {
       state.searchQuery = dom.taskSearchInput.value;
       renderTaskList();
+    });
+
+    dom.roleChatBtn.addEventListener("click", function () {
+      state.composerRole = "chat";
+      syncComposerRoleUi();
+    });
+
+    dom.roleCodingBtn.addEventListener("click", function () {
+      state.composerRole = "coding";
+      syncComposerRoleUi();
     });
 
     dom.composerParentClear.addEventListener("click", function () {

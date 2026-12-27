@@ -126,6 +126,7 @@ pub struct EditBotParams {
     pub agent: Option<CliAgentKind>,
     pub role: Option<AgentRole>,
     pub orca_account: Option<String>,
+    pub coding_workspace: Option<String>,
     /// `None` keeps existing value, `Some(None)` clears to inherit global default,
     /// and `Some(Some(level))` saves a per-bot default.
     pub thinking: Option<Option<ThinkingLevel>>,
@@ -238,6 +239,7 @@ pub fn starter_soul(template_id: &str, name: &str) -> String {
 pub struct BotOrchestrator {
     pub home: BotHome,
     ai: AiRouter,
+    binary_overrides: jeo_bot_ai::AgentBinaryOverrides,
 }
 
 impl BotOrchestrator {
@@ -245,7 +247,17 @@ impl BotOrchestrator {
         Self {
             home,
             ai: AiRouter::new(),
+            binary_overrides: jeo_bot_ai::AgentBinaryOverrides::default(),
         }
+    }
+
+    pub fn with_binary_overrides(mut self, bins: jeo_bot_ai::AgentBinaryOverrides) -> Self {
+        self.binary_overrides = bins;
+        self
+    }
+
+    pub fn binary_overrides(&self) -> &jeo_bot_ai::AgentBinaryOverrides {
+        &self.binary_overrides
     }
 
     pub fn init(&self) -> Result<(), BotsError> {
@@ -637,6 +649,21 @@ impl BotOrchestrator {
                 Some(acct.trim().to_string())
             };
         }
+        if let Some(raw_cw) = params.coding_workspace {
+            let trimmed = raw_cw.trim();
+            if trimmed.is_empty() {
+                bot.coding_workspace = None;
+            } else {
+                let forbidden = self.home.forbidden_roots();
+                let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+                let canon = jeo_bot_policy::validate_coding_workspace_path(
+                    Path::new(trimmed),
+                    &forbidden_refs,
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                bot.coding_workspace = Some(canon.to_string_lossy().to_string());
+            }
+        }
         if let Some(th) = params.thinking {
             bot.thinking = th;
         }
@@ -848,7 +875,8 @@ impl BotOrchestrator {
                 .clone()
                 .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from(&bot.workspace));
-            let res = self.run_coding_agent_task(
+            let res = self.run_coding_agent_task_with_bins(
+                &self.binary_overrides,
                 prompt,
                 &CodingTaskOptions {
                     agent: explicit_agent,

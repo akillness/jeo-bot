@@ -1,7 +1,7 @@
 use super::state::{
     matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, TuiApp,
 };
-use jeo_bot_types::{TaskEventRecord, TaskRecord, TaskState, ThinkingLevel};
+use jeo_bot_types::{AgentRole, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -84,68 +84,143 @@ fn pane_border_style(focused: bool) -> Style {
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let mut spans = vec![Span::styled(
-        format!("@{}", app.active_bot),
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )];
-    if app.dry_run {
-        spans.push(Span::raw(" "));
+    let mut spans = Vec::new();
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let role_tag = if app.role == AgentRole::Coding {
+        " [code]"
+    } else {
+        ""
+    };
+    if inner_w < 98 {
+        let dry_tag = if app.dry_run { " [dry]" } else { "" };
+        let counts_str = format!(
+            "R:{} C:{} D:{}",
+            app.counts.running, app.counts.needs_confirm, app.counts.done
+        );
+        let fixed_w = app.active_bot.len()
+            + 1
+            + dry_tag.len()
+            + role_tag.len()
+            + 3
+            + 3
+            + 6
+            + app.thinking.as_str().len()
+            + 3
+            + counts_str.len();
+        let mode_budget = inner_w.saturating_sub(fixed_w).max(6);
+        let mode_str = truncate_width(&app.mode.to_string(), mode_budget);
         spans.push(Span::styled(
-            "[dry-run]",
+            format!("@{}", app.active_bot),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ));
-    }
-    spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-    spans.push(Span::styled(
-        app.mode.to_string(),
-        Style::default().fg(Color::Green),
-    ));
-    spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-    spans.push(Span::styled(
-        format!("think:{}", app.thinking),
-        Style::default().fg(Color::Magenta),
-    ));
-    spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-    spans.push(Span::styled(
-        format!("RUN:{}", app.counts.running),
-        Style::default().fg(Color::Cyan),
-    ));
-    spans.push(Span::raw(" · "));
-    spans.push(Span::styled(
-        format!("CONFIRM:{}", app.counts.needs_confirm),
-        if app.counts.needs_confirm > 0 {
+        if app.dry_run {
+            spans.push(Span::styled(
+                dry_tag,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !role_tag.is_empty() {
+            spans.push(Span::styled(
+                role_tag,
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(mode_str, Style::default().fg(Color::Green)));
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("think:{}", app.thinking),
+            Style::default().fg(Color::Magenta),
+        ));
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            counts_str,
+            if app.counts.needs_confirm > 0 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ));
+    } else {
+        spans.push(Span::styled(
+            format!("@{}", app.active_bot),
             Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        },
-    ));
-    spans.push(Span::raw(" · "));
-    spans.push(Span::styled(
-        format!("DONE:{}", app.counts.done),
-        Style::default().fg(Color::Green),
-    ));
-    if app.counts.failed > 0 {
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if app.dry_run {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                "[dry-run]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !role_tag.is_empty() {
+            spans.push(Span::styled(
+                role_tag,
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            app.mode.to_string(),
+            Style::default().fg(Color::Green),
+        ));
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("think:{}", app.thinking),
+            Style::default().fg(Color::Magenta),
+        ));
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("RUN:{}", app.counts.running),
+            Style::default().fg(Color::Cyan),
+        ));
         spans.push(Span::raw(" · "));
         spans.push(Span::styled(
-            format!("FAIL:{}", app.counts.failed),
-            Style::default().fg(Color::Red),
+            format!("CONFIRM:{}", app.counts.needs_confirm),
+            if app.counts.needs_confirm > 0 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
         ));
+        spans.push(Span::raw(" · "));
+        spans.push(Span::styled(
+            format!("DONE:{}", app.counts.done),
+            Style::default().fg(Color::Green),
+        ));
+        if app.counts.failed > 0 {
+            spans.push(Span::raw(" · "));
+            spans.push(Span::styled(
+                format!("FAIL:{}", app.counts.failed),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        let saved_str = match app.token_saved_pct {
+            Some(pct) => format!("{pct}%"),
+            None => "—".to_string(),
+        };
+        spans.push(Span::raw(format!(
+            "mem:{}L/{}R · saved:{saved_str}",
+            app.memory_core_lines, app.memory_recall_count
+        )));
     }
-    spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-    let saved_str = match app.token_saved_pct {
-        Some(pct) => format!("{pct}%"),
-        None => "—".to_string(),
-    };
-    spans.push(Span::raw(format!(
-        "mem:{}L/{}R · saved:{saved_str}",
-        app.memory_core_lines, app.memory_recall_count
-    )));
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -670,17 +745,20 @@ fn draw_model_picker(
         .title(" Select Model / Profile (Ctrl+M) ")
         .title_bottom(" Up/Down · Enter Select · Esc Cancel ");
 
+    let inner_w = popup.width.saturating_sub(4) as usize;
     let rows: Vec<ListItem<'_>> = items
         .iter()
         .map(|item| {
             let active = if item.mode == app.mode { " *" } else { "" };
+            let label_full = format!("{}{active}", item.label);
+            let label_budget = inner_w.saturating_mul(2) / 3;
+            let label_str = truncate_width(&label_full, label_budget.max(12));
+            let detail_budget = inner_w.saturating_sub(Span::raw(&label_str).width() + 2);
+            let detail_str = truncate_width(&item.detail, detail_budget);
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{}{active}", item.label),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(label_str, Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled("  ", Style::default()),
-                Span::styled(&item.detail, Style::default().fg(Color::DarkGray)),
+                Span::styled(detail_str, Style::default().fg(Color::DarkGray)),
             ]))
         })
         .collect();

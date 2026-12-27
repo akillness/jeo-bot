@@ -695,4 +695,175 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase2_tui_agents_mode_role_code_and_80col_width_safety() {
+        use jeo_bot_types::{
+            AgentAuthStatus, AgentModelInfo, AgentRole, AuthSource, CliAgentKind,
+            LoginRouterSnapshot, ModelSource,
+        };
+
+        let mut app = TuiApp::new(
+            "coder",
+            false,
+            ExecutionMode::Router {
+                profile: RouterProfile::Coding,
+            },
+            ThinkingLevel::Medium,
+            "session",
+        );
+
+        let snap = LoginRouterSnapshot {
+            checked_at: "2026-12-27T00:00:00Z".to_string(),
+            orca_available: true,
+            orca_error: None,
+            agents: vec![
+                AgentAuthStatus {
+                    agent: CliAgentKind::Agy,
+                    display_name: "Antigravity CLI".to_string(),
+                    installed: true,
+                    version: Some("1.6.4".to_string()),
+                    logged_in: true,
+                    cli_session_logged_in: true,
+                    auth_source: AuthSource::CliSession,
+                    auth_method: Some("oauth".to_string()),
+                    account_label: Some("a***@example.test".to_string()),
+                    default_model: Some("gemini-4-neon-high".to_string()),
+                    models: vec![AgentModelInfo {
+                        agent: CliAgentKind::Agy,
+                        id: "gemini-4-neon-high".to_string(),
+                        display_name: "Gemini Neon (High)".to_string(),
+                        source: ModelSource::Discovered,
+                        available: true,
+                        is_default: true,
+                        roles: vec![AgentRole::Chat, AgentRole::Coding],
+                        supports_thinking: true,
+                        locked_reason: None,
+                    }],
+                    orca_accounts: Vec::new(),
+                    orca_active_account: None,
+                    orca_selection_applies_to_direct_cli: false,
+                    auth_note: None,
+                    remediation: None,
+                    supports_chat: true,
+                    supports_coding: true,
+                    supports_model_discovery: true,
+                },
+                AgentAuthStatus {
+                    agent: CliAgentKind::Claude,
+                    display_name: "Claude Code CLI".to_string(),
+                    installed: true,
+                    version: Some("2.1.0".to_string()),
+                    logged_in: false,
+                    cli_session_logged_in: false,
+                    auth_source: AuthSource::None,
+                    auth_method: None,
+                    account_label: None,
+                    default_model: None,
+                    models: vec![AgentModelInfo {
+                        agent: CliAgentKind::Claude,
+                        id: "sonnet".to_string(),
+                        display_name: "Claude Sonnet".to_string(),
+                        source: ModelSource::Catalog,
+                        available: false,
+                        is_default: false,
+                        roles: vec![AgentRole::Chat, AgentRole::Coding],
+                        supports_thinking: true,
+                        locked_reason: Some("signed out".to_string()),
+                    }],
+                    orca_accounts: Vec::new(),
+                    orca_active_account: None,
+                    orca_selection_applies_to_direct_cli: false,
+                    auth_note: None,
+                    remediation: Some("run jeo-bot auth login claude".to_string()),
+                    supports_chat: true,
+                    supports_coding: true,
+                    supports_model_discovery: false,
+                },
+            ],
+            logged_in_agents: vec![CliAgentKind::Agy],
+            total_available_models: 1,
+        };
+
+        app.apply_agents_snapshot(snap);
+        assert!(app
+            .model_choices
+            .iter()
+            .any(|c| c.label == "agent:agy/gemini-4-neon-high" && c.detail.contains("discovered")));
+        assert!(!app.model_choices.iter().any(|c| c.label.contains("claude")));
+
+        // /agents & /agents refresh
+        for (cmd, want_refresh) in [("/agents", false), ("/agents refresh", true)] {
+            app.input = cmd.to_string();
+            app.cursor_chars = cmd.chars().count();
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                vec![TuiAction::ShowAgents {
+                    refresh: want_refresh
+                }]
+            );
+        }
+
+        // /mode alias switches to logged-in agent model
+        app.input = "/mode agent:agy/gemini-4-neon-high".to_string();
+        app.cursor_chars = app.input.chars().count();
+        let mode_actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            mode_actions,
+            vec![TuiAction::SetMode(ExecutionMode::agent(
+                CliAgentKind::Agy,
+                Some("gemini-4-neon-high".to_string())
+            ))]
+        );
+        app.mode = ExecutionMode::agent(CliAgentKind::Agy, Some("gemini-4-neon-high".to_string()));
+
+        // /code submits coding prompt directly
+        app.input = "/code add unit tests".to_string();
+        app.cursor_chars = app.input.chars().count();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::SubmitCodingPrompt {
+                prompt: "add unit tests".to_string()
+            }]
+        );
+
+        // /role coding toggles plain input to SubmitCodingPrompt
+        app.input = "/role coding".to_string();
+        app.cursor_chars = app.input.chars().count();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::SetRole(AgentRole::Coding)]
+        );
+        assert_eq!(app.role, AgentRole::Coding);
+        app.input = "fix lint error".to_string();
+        app.cursor_chars = app.input.chars().count();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::SubmitCodingPrompt {
+                prompt: "fix lint error".to_string()
+            }]
+        );
+
+        // 80-column render safety for header and model picker modal
+        let screen80 = render_to_string(&app, 80, 24);
+        assert!(screen80.contains("@coder"), "{screen80}");
+        assert!(screen80.contains("[code]"), "{screen80}");
+        assert!(screen80.contains("think:medium"), "{screen80}");
+        for line in screen80.lines() {
+            assert!(
+                Span::raw(line).width() <= 80,
+                "80-col line overflow: {line:?}"
+            );
+        }
+
+        app.open_model_picker();
+        let picker80 = render_to_string(&app, 80, 24);
+        assert!(picker80.contains("agent:agy/"), "{picker80}");
+        for line in picker80.lines() {
+            assert!(
+                Span::raw(line).width() <= 80,
+                "80-col picker overflow: {line:?}"
+            );
+        }
+    }
 }

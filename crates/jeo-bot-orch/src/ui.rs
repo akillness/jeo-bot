@@ -18,21 +18,27 @@ use crate::{
     parse_content_length, try_acquire_slot, unix_now_secs, ActiveConnGuard, OrchError,
     RateLimiters, RuntimeIngressConfig, MIN_NON_LOOPBACK_TOKEN_LEN,
 };
+use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
-    AskOptions, BotOrchestrator, BotsError, EditBotParams, KgError, ProviderKind, SkillHitlAction,
-    SubmitTaskOptions, TaskExecutor,
+    AskOptions, AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, CodingTaskOptions,
+    EditBotParams, KgError, ProviderKind, SkillHitlAction, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
-use jeo_bot_policy::{constant_time_eq, redact_secrets, redact_secrets_and_pii, validate_bot_slug};
+use jeo_bot_policy::{
+    constant_time_eq, redact_secrets, redact_secrets_and_pii, validate_agent_model_id,
+    validate_bot_slug, validate_cli_agent_name, validate_coding_workspace_path,
+    validate_orca_account_selector,
+};
 use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
-    parse_execution_mode, BotConfig, ExecutionMode, RouterProfile, TaskRecord, TaskState,
-    ThinkingLevel,
+    parse_execution_mode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
+    RouterProfile, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,6 +190,7 @@ pub(crate) struct UiServerState {
     pub(crate) evolve_state_version: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
+    pub(crate) agent_bins: AgentBinaryOverrides,
 }
 
 impl UiServerState {
@@ -194,6 +201,26 @@ impl UiServerState {
         executor: Option<Arc<TaskExecutor>>,
         shutdown: Arc<AtomicBool>,
         active_token_scrub: Option<String>,
+    ) -> Self {
+        Self::with_token_scrub_and_bins(
+            bound_addr,
+            active_bot,
+            dry_run,
+            executor,
+            shutdown,
+            active_token_scrub,
+            AgentBinaryOverrides::default(),
+        )
+    }
+
+    pub(crate) fn with_token_scrub_and_bins(
+        bound_addr: SocketAddr,
+        active_bot: Option<String>,
+        dry_run: bool,
+        executor: Option<Arc<TaskExecutor>>,
+        shutdown: Arc<AtomicBool>,
+        active_token_scrub: Option<String>,
+        agent_bins: AgentBinaryOverrides,
     ) -> Self {
         let bearer_csrf_token = random_hex(32).unwrap_or_default();
         Self {
@@ -209,6 +236,7 @@ impl UiServerState {
             evolve_state_version: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
+            agent_bins,
         }
     }
 
@@ -1783,6 +1811,10 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         path,
         "/api/ui/logout"
             | "/api/ui/tasks"
+            | "/api/ui/agents/refresh"
+            | "/api/ui/agents/select"
+            | "/api/ui/agents/sync-router"
+            | "/api/ui/code"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
@@ -1796,6 +1828,10 @@ fn is_post_only_route(path: &str) -> bool {
     matches!(
         path,
         "/api/ui/logout"
+            | "/api/ui/agents/refresh"
+            | "/api/ui/agents/select"
+            | "/api/ui/agents/sync-router"
+            | "/api/ui/code"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
@@ -1805,7 +1841,8 @@ fn is_post_only_route(path: &str) -> bool {
 fn is_get_only_evolve_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/ui/evolve/overview"
+        "/api/ui/agents"
+            | "/api/ui/evolve/overview"
             | "/api/ui/evolve/jev"
             | "/api/ui/evolve/ontology"
             | "/api/ui/evolve/skills"
@@ -2231,6 +2268,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 ),
             }
         }
+        ("GET", "/api/ui/agents") => {
+            handle_ui_agents_list(home, stream, ui_state, &query_params, server_token)
+        }
+        ("POST", "/api/ui/agents/refresh") => {
+            handle_ui_agents_refresh(home, stream, ui_state, server_token)
+        }
+        ("POST", "/api/ui/agents/select") => {
+            handle_ui_agents_select(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/agents/sync-router") => {
+            handle_ui_agents_sync_router(home, stream, ui_state, server_token)
+        }
+        ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {
             handle_ui_evolve_overview(home, stream, &query_params, server_token)
         }
@@ -2515,11 +2565,774 @@ fn handle_ui_auth<R: BufRead>(
     )
 }
 
+fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
+    BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
+}
+
+fn mask_email_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let is_token = |c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@' | '*')
+        };
+        if !is_token(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && is_token(chars[i]) {
+            i += 1;
+        }
+        let tok: String = chars[start..i].iter().collect();
+        if let Some((local, domain)) = tok.split_once('@') {
+            if !domain.is_empty() && domain.contains('.') && !domain.contains('@') {
+                let prefix = local
+                    .chars()
+                    .next()
+                    .map(|c| format!("{c}***"))
+                    .unwrap_or_else(|| "***".to_string());
+                out.push_str(&prefix);
+                out.push('@');
+                out.push_str(domain);
+                continue;
+            }
+        }
+        out.push_str(&tok);
+    }
+    out
+}
+
+fn scrub_host_paths(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in ["/Users/", "/home/"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel;
+            let after_marker = start + marker.len();
+            let seg_end = out[after_marker..]
+                .find(|c: char| {
+                    c == '/'
+                        || c.is_whitespace()
+                        || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                })
+                .map(|r| after_marker + r)
+                .unwrap_or(out.len());
+            if seg_end > after_marker {
+                out.replace_range(start..seg_end, "~");
+                cursor = start + 1;
+            } else {
+                cursor = after_marker;
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_agent_text(raw: &str) -> String {
+    scrub_host_paths(&mask_email_in_text(raw))
+}
+
+fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) -> Value {
+    let logged_in_set: BTreeSet<CliAgentKind> = snap.logged_in_agents.iter().copied().collect();
+    let (_, router_summary) = build_router_summary(home);
+    let mut ready_profiles: BTreeSet<String> = BTreeSet::new();
+    if let Ok(Some(cfg)) = home.load_router_config() {
+        for r in &cfg.routes {
+            if !r.enabled {
+                continue;
+            }
+            let ready = match CliAgentKind::from_provider_name(&r.provider) {
+                Some(kind) => logged_in_set.contains(&kind),
+                None => true,
+            };
+            if ready {
+                for p in &r.profiles {
+                    ready_profiles.insert(p.as_str().to_string());
+                }
+            }
+        }
+    }
+    if !logged_in_set.is_empty() {
+        ready_profiles.insert("default".to_string());
+        ready_profiles.insert("coding".to_string());
+    }
+
+    let agents_json: Vec<Value> = snap
+        .agents
+        .iter()
+        .map(|st| {
+            let models: Vec<Value> = st
+                .models
+                .iter()
+                .map(|m| {
+                    json!({
+                        "agent": m.agent.as_str(),
+                        "id": m.id,
+                        "display_name": sanitize_agent_text(&m.display_name),
+                        "source": m.source.as_str(),
+                        "available": m.available,
+                        "is_default": m.is_default,
+                        "roles": m.roles.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+                        "supports_thinking": m.supports_thinking,
+                        "locked_reason": m.locked_reason.as_deref().map(sanitize_agent_text),
+                    })
+                })
+                .collect();
+            let orca_accounts: Vec<Value> = st
+                .orca_accounts
+                .iter()
+                .map(|acct| {
+                    let safe_id = if acct.id.contains('@') {
+                        mask_email_in_text(&acct.id)
+                    } else {
+                        sanitize_agent_text(&acct.id)
+                    };
+                    let masked_label = match (acct.label.as_deref(), acct.email.as_deref()) {
+                        (Some(lbl), Some(em)) if !lbl.trim().is_empty() => {
+                            let ml = sanitize_agent_text(lbl.trim());
+                            let me = mask_email_in_text(em.trim());
+                            if ml.contains(&me) {
+                                ml
+                            } else {
+                                format!("{ml} ({me})")
+                            }
+                        }
+                        (Some(lbl), _) if !lbl.trim().is_empty() => sanitize_agent_text(lbl.trim()),
+                        (_, Some(em)) if !em.trim().is_empty() => mask_email_in_text(em.trim()),
+                        _ => safe_id.clone(),
+                    };
+                    json!({
+                        "id": safe_id,
+                        "masked_label": masked_label,
+                        "auth_method": acct.auth_method.as_deref().map(sanitize_agent_text),
+                        "active": acct.active,
+                        "selected": acct.selected,
+                    })
+                })
+                .collect();
+            let orca_add_hint = if st.agent.supports_orca_add() {
+                st.agent
+                    .orca_agent_id()
+                    .map(|id| format!("orca account add --agent {id}"))
+            } else {
+                None
+            };
+            json!({
+                "agent": st.agent.as_str(),
+                "provider": st.agent.provider_name(),
+                "display_name": st.display_name,
+                "installed": st.installed,
+                "version": st.version.as_deref().map(sanitize_agent_text),
+                "logged_in": st.logged_in,
+                "cli_session_logged_in": st.cli_session_logged_in,
+                "auth_source": st.auth_source.as_str(),
+                "auth_method": st.auth_method.as_deref().map(sanitize_agent_text),
+                "account_label": st.account_label.as_deref().map(sanitize_agent_text),
+                "default_model": st.default_model,
+                "models": models,
+                "orca_accounts": orca_accounts,
+                "orca_active_account": st.orca_active_account.as_deref().map(sanitize_agent_text),
+                "orca_selection_applies_to_direct_cli": false,
+                "auth_note": st.auth_note.as_deref().map(sanitize_agent_text),
+                "remediation": st.remediation.as_deref().map(sanitize_agent_text),
+                "supports_chat": st.supports_chat,
+                "supports_coding": st.supports_coding,
+                "supports_model_discovery": st.supports_model_discovery,
+                "login_hint": format!("jeo-bot auth login {}", st.agent.as_str()),
+                "native_login_hint": st.agent.login_hint(),
+                "orca_add_hint": orca_add_hint,
+            })
+        })
+        .collect();
+
+    json!({
+        "checked_at": snap.checked_at,
+        "orca_available": snap.orca_available,
+        "orca_error": snap.orca_error.as_deref().map(sanitize_agent_text),
+        "logged_in_agents": snap.logged_in_agents.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+        "total_available_models": snap.total_available_models,
+        "ready_router_profiles": ready_profiles.into_iter().collect::<Vec<_>>(),
+        "agents": agents_json,
+        "router": router_summary,
+    })
+}
+
+fn handle_ui_agents_list(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let refresh = query
+        .get("refresh")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let orch = make_orch(home, ui_state);
+    let snap = orch.auth_status(refresh, None);
+    let payload = build_sanitized_agents_payload(home, &snap);
+    write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+}
+
+fn handle_ui_agents_refresh(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let orch = make_orch(home, ui_state);
+    let snap = orch.auth_status(true, None);
+    ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+    let payload = build_sanitized_agents_payload(home, &snap);
+    write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+}
+
+fn handle_ui_agents_select(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_agent = parsed
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_account = match parsed.get("account") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_account_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_model = match parsed.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_model_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_role = match parsed.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_role_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if [Some(raw_agent), raw_account, raw_model, raw_role]
+        .into_iter()
+        .flatten()
+        .any(|val| contains_active_token(val, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let agent = match validate_cli_agent_name(raw_agent) {
+        Ok(a) => a,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let model = match raw_model.map(validate_agent_model_id).transpose() {
+        Ok(m) => m,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let account = match raw_account.map(validate_orca_account_selector).transpose() {
+        Ok(a) => a,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let role = match raw_role.map(AuthSelectRole::from_str).transpose() {
+        Ok(Some(r)) => r,
+        Ok(None) => AuthSelectRole::Both,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let orch = make_orch(home, ui_state);
+    match orch.auth_select(AuthSelectParams {
+        agent,
+        account,
+        model,
+        role,
+        claude_config_dir: None,
+    }) {
+        Ok(sel) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let snap = orch.auth_status(true, None);
+            let agents_payload = build_sanitized_agents_payload(home, &snap);
+            let (_, router_summary) = build_router_summary(home);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "selection": {
+                        "agent": sel.agent.as_str(),
+                        "role": sel.role.as_str(),
+                        "selected_model": sel.selected_model,
+                        "orca_account_selected": sel.orca_account_selected.as_deref().map(sanitize_agent_text),
+                        "orca_applies_to_direct_cli": false,
+                        "orca_note": sel.orca_note.as_deref().map(sanitize_agent_text),
+                        "updated_routes": sel.updated_routes,
+                        "router_file": "router.json",
+                    },
+                    "agents": agents_payload,
+                    "router": router_summary,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": sanitize_agent_text(&msg) }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_agents_sync_router(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let orch = make_orch(home, ui_state);
+    match orch.auth_sync_router(None) {
+        Ok(sync) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let snap = orch.auth_status(false, None);
+            let agents_payload = build_sanitized_agents_payload(home, &snap);
+            let (_, router_summary) = build_router_summary(home);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "sync": {
+                        "added_routes": sync.added_routes,
+                        "kept_existing_routes": sync.kept_existing_routes,
+                        "skipped_logged_out": sync.skipped_logged_out.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+                        "total_routes": sync.total_routes,
+                        "router_file": "router.json",
+                    },
+                    "agents": agents_payload,
+                    "router": router_summary,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": sanitize_agent_text(&msg) }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_code(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = make_orch(home, ui_state);
+
+    let bot_slug = match resolve_evolve_mutation_bot(home, ui_state, &parsed) {
+        Ok(slug) => slug,
+        Err((status, reason, msg)) => {
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let bot_cfg = match orch.show_bot(&bot_slug) {
+        Ok(b) => b,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let prompt_raw = parsed.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let prompt = sanitize_and_redact_text(prompt_raw, Some(server_token))
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "prompt_cannot_be_empty" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let raw_agent = match parsed.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_agent_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_model = match parsed.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_model_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_workspace = match parsed.get("workspace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_workspace_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if [raw_agent, raw_model, raw_workspace]
+        .into_iter()
+        .flatten()
+        .any(|val| contains_active_token(val, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let agent = match raw_agent.map(validate_cli_agent_name).transpose() {
+        Ok(a) => a,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let model = match raw_model.map(validate_agent_model_id).transpose() {
+        Ok(m) => m,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(Some(lvl)) => lvl,
+        Ok(None) => None,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let parent_task_id = match parsed.get("parent_task_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(id) if id > 0 => Some(id),
+            _ => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_parent_task_id" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+    };
+    let ws_raw = raw_workspace
+        .or(bot_cfg.coding_workspace.as_deref())
+        .or(Some(bot_cfg.workspace.as_str()).filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    let forbidden = home.forbidden_roots();
+    let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+    let canonical_ws = match validate_coding_workspace_path(Path::new(ws_raw), &forbidden_refs) {
+        Ok(p) => p,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": sanitize_agent_text(&e.to_string()) }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+
+    // Never allow HTTP requests to bypass HITL owner confirmation; users confirm via
+    // `POST /api/ui/tasks/{id}/confirm` using the 1-based [1]/[2]/[3] choice card.
+    let res = match orch.run_coding_agent_task(
+        &prompt,
+        &CodingTaskOptions {
+            agent,
+            model,
+            workspace: canonical_ws,
+            bot_slug: Some(bot_slug.clone()),
+            thinking,
+            profile: Some(RouterProfile::Coding),
+            timeout_secs: None,
+            parent_task_id,
+            dry_run: effective_dry_run,
+            confirm_owner: false,
+            claude_config_dir: None,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": sanitize_agent_text(&msg) }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let task_val = if let Some(tid) = res.task_id {
+        home.open_db()
+            .ok()
+            .and_then(|db| db.get_task(tid).ok().flatten())
+            .map(|t| json!(t))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let sanitized_plan = json!({
+        "agent": res.plan.agent.as_str(),
+        "provider": res.plan.provider,
+        "model": res.plan.model,
+        "workspace": sanitize_agent_text(&res.plan.workspace),
+        "role": res.plan.role.as_str(),
+        "thinking": res.plan.thinking.as_str(),
+        "command_preview": res.plan.command_preview.iter().map(|s| sanitize_agent_text(s)).collect::<Vec<_>>(),
+        "requires_confirmation": res.plan.requires_confirmation,
+    });
+    let result_json = json!({
+        "ok": res.ok,
+        "dry_run": res.dry_run,
+        "needs_confirm": res.needs_confirm,
+        "task_id": res.task_id,
+        "plan": sanitized_plan,
+        "output": sanitize_agent_text(&res.output),
+        "exit_code": res.exit_code,
+        "fallback_used": res.fallback_used,
+        "receipt_sha256": res.receipt_sha256,
+        "latency_ms": res.latency_ms,
+        "error": res.error.as_deref().map(sanitize_agent_text),
+    });
+
+    let (status, reason) = if res.task_id.is_some() {
+        (201, "Created")
+    } else {
+        (200, "OK")
+    };
+    write_ui_json_scrub(
+        stream,
+        status,
+        reason,
+        &json!({
+            "ok": res.task_id.is_some() || res.ok,
+            "dry_run": res.dry_run,
+            "needs_confirm": res.needs_confirm,
+            "task_id": res.task_id,
+            "task": task_val,
+            "result": result_json,
+        }),
+        &[],
+        Some(server_token),
+    )
+}
+
 fn compute_bot_execution_mode(
     bot: &BotConfig,
     has_router: bool,
     profiles: &BTreeMap<String, RouterProfile>,
 ) -> String {
+    if let Some(kind) = bot.agent.or_else(|| {
+        bot.provider
+            .as_deref()
+            .and_then(CliAgentKind::from_provider_name)
+    }) {
+        return match bot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(m) => format!("agent:{}/{m}", kind.as_str()),
+            None => format!("agent:{}", kind.as_str()),
+        };
+    }
     match bot.provider.as_deref() {
         Some("router") => {
             let prof = profiles.get(&bot.slug).copied().unwrap_or_default();
@@ -2567,6 +3380,10 @@ fn build_bot_summary(
         "access_mode": bot.access_mode.as_str(),
         "provider": bot.provider,
         "model": bot.model,
+        "agent": bot.agent.map(|a| a.as_str()),
+        "role": bot.role.map(|r| r.as_str()),
+        "workspace": sanitize_agent_text(&bot.workspace),
+        "coding_workspace": bot.coding_workspace.as_deref().map(sanitize_agent_text),
         "thinking": bot.thinking.map(|t| t.as_str()),
         "effective_thinking": effective_thinking.as_str(),
         "thinking_source": thinking_source,
@@ -2589,6 +3406,8 @@ fn build_router_summary(home: &BotHome) -> (bool, Value) {
                     json!({
                         "provider": r.provider,
                         "model": r.model,
+                        "agent": r.agent.map(|a| a.as_str()),
+                        "role": r.role.map(|rl| rl.as_str()),
                         "cost_tier": r.cost_tier.as_str(),
                         "priority": r.priority,
                         "enabled": r.enabled,
@@ -3528,11 +4347,28 @@ fn handle_ui_submit_task(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let raw_agent = parsed
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_role = parsed
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if [raw_mode, raw_provider, raw_profile, raw_model]
-        .into_iter()
-        .flatten()
-        .any(|val| contains_active_token(val, server_token))
+    if [
+        raw_mode,
+        raw_provider,
+        raw_profile,
+        raw_model,
+        raw_agent,
+        raw_role,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|val| contains_active_token(val, server_token))
     {
         return write_ui_json_scrub(
             stream,
@@ -3544,9 +4380,38 @@ fn handle_ui_submit_task(
         );
     }
 
+    let parsed_agent = match raw_agent.map(validate_cli_agent_name).transpose() {
+        Ok(a) => a,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let parsed_role = match raw_role.map(AgentRole::from_str).transpose() {
+        Ok(r) => r,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
     let mut ask = AskOptions {
         dry_run: effective_dry_run,
         thinking,
+        agent: parsed_agent,
+        role: parsed_role,
         ..Default::default()
     };
     let explicit_mode: Option<ExecutionMode> = if let Some(m_str) = raw_mode {
@@ -3892,12 +4757,66 @@ fn handle_ui_bot_config(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    let agent_present = parsed.get("agent").is_some();
+    let raw_agent_opt = match parsed.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_agent_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let role_present = parsed.get("role").is_some();
+    let raw_role_opt = match parsed.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_role_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let coding_ws_present = parsed.get("coding_workspace").is_some();
+    let raw_coding_ws = match parsed.get("coding_workspace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_coding_workspace_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
 
-    if [raw_mode, raw_provider, raw_profile]
-        .into_iter()
-        .flatten()
-        .any(|val| contains_active_token(val, server_token))
+    if [
+        raw_mode,
+        raw_provider,
+        raw_profile,
+        raw_agent_opt,
+        raw_role_opt,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|val| contains_active_token(val, server_token))
         || (model_present && contains_active_token(raw_model_str, server_token))
+        || raw_coding_ws
+            .as_deref()
+            .is_some_and(|w| contains_active_token(w, server_token))
     {
         return write_ui_json_scrub(
             stream,
@@ -3911,6 +4830,45 @@ fn handle_ui_bot_config(
 
     let mut new_provider: Option<String> = None;
     let mut new_model: Option<String> = None;
+    let mut new_agent: Option<CliAgentKind> = match raw_agent_opt {
+        Some(a) => match validate_cli_agent_name(a) {
+            Ok(kind) => Some(kind),
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e.to_string() }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+        None => None,
+    };
+    let mut clear_agent = agent_present && raw_agent_opt.is_none();
+    let new_role: Option<AgentRole> = match raw_role_opt {
+        Some(r) => match AgentRole::from_str(r) {
+            Ok(rl) => Some(rl),
+            Err(msg) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+        None => None,
+    };
+    let clear_role = role_present && raw_role_opt.is_none();
+    let new_coding_ws: Option<String> = if coding_ws_present {
+        Some(raw_coding_ws.unwrap_or_default())
+    } else {
+        None
+    };
     let mut new_profile: Option<RouterProfile> = None;
     let mut clear_provider_to_auto = false;
     let mut clear_profile = false;
@@ -3945,12 +4903,16 @@ fn handle_ui_bot_config(
         match mode {
             ExecutionMode::Auto => {
                 clear_provider_to_auto = true;
+                clear_agent = true;
+                new_agent = None;
                 new_profile = Some(RouterProfile::Default);
                 new_model = Some(String::new());
             }
             ExecutionMode::Router { profile } => {
                 new_provider = Some("router".to_string());
                 new_model = Some(String::new());
+                new_agent = None;
+                clear_agent = true;
                 new_profile = Some(profile);
             }
             ExecutionMode::Pinned { provider, model } => {
@@ -3979,9 +4941,13 @@ fn handle_ui_bot_config(
                 }
                 new_provider = Some(kind.as_str().to_string());
                 new_model = Some(model.unwrap_or_default());
+                new_agent = CliAgentKind::from_provider_name(kind.as_str());
+                clear_agent = new_agent.is_none();
                 clear_profile = true;
             }
             ExecutionMode::Agent { agent, model } => {
+                new_agent = Some(agent);
+                clear_agent = false;
                 new_provider = Some(agent.provider_name().to_string());
                 new_model = Some(model.unwrap_or_default());
                 clear_profile = true;
@@ -4052,9 +5018,10 @@ fn handle_ui_bot_config(
             workspace: None,
             model: new_model,
             provider: new_provider,
-            agent: None,
-            role: None,
+            agent: new_agent,
+            role: new_role,
             orca_account: None,
+            coding_workspace: new_coding_ws,
             thinking: thinking_patch,
             paused: None,
             allow_mcp_in_readonly: None,
@@ -4076,14 +5043,22 @@ fn handle_ui_bot_config(
             );
         }
     };
-    if clear_provider_to_auto {
-        let (has_router, _) = build_router_summary(home);
-        updated.provider = if has_router {
-            Some("router".to_string())
-        } else {
-            None
-        };
-        updated.model = None;
+    if clear_provider_to_auto || clear_agent || clear_role {
+        if clear_provider_to_auto {
+            let (has_router, _) = build_router_summary(home);
+            updated.provider = if has_router {
+                Some("router".to_string())
+            } else {
+                None
+            };
+            updated.model = None;
+        }
+        if clear_agent {
+            updated.agent = None;
+        }
+        if clear_role {
+            updated.role = None;
+        }
         if let Ok(saved) = home.save_bot(&updated) {
             updated = saved;
         }
@@ -7641,6 +8616,431 @@ mod tests {
             after_default > after_coding,
             "expected router:coding -> router:default switch to resume JEV route-model: before={after_coding} after={after_default}"
         );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase2_agents_login_router_privacy_csrf_and_coding_hitl_e2e() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let write_exec = |dir: &Path, name: &str, body: &str| -> String {
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().to_string()
+        };
+
+        let base = std::env::temp_dir().join(format!("jeo-bot-ui-p2-{}", random_hex(6).unwrap()));
+        let ws_ro = base.join("ws-ro");
+        let ws_code = base.join("ws-code");
+        let bins_dir = base.join("bins");
+        fs::create_dir_all(&ws_ro).unwrap();
+        fs::create_dir_all(&ws_code).unwrap();
+        fs::create_dir_all(&bins_dir).unwrap();
+
+        let fake_agy = write_exec(
+            &bins_dir,
+            "agy",
+            r#"case "${1:-}" in
+  --version) echo "1.6.4";;
+  login) echo "Signed in as alice@example.test (Google OAuth).";;
+  models) printf 'gemini-4-neon-high  Gemini Neon (High)\ngemini-4-flash  Gemini Flash\n';;
+  -p) printf '{"status":"SUCCESS","response":"CODED_BY_AGY","model":"gemini-4-neon-high"}\n';;
+esac"#,
+        );
+        let fake_claude = write_exec(
+            &bins_dir,
+            "claude",
+            r#"case "${1:-}" in
+  --version) echo "2.1.354";;
+  auth) echo '{"loggedIn":false}'; exit 1;;
+esac"#,
+        );
+        let fake_codex = write_exec(
+            &bins_dir,
+            "codex",
+            r#"case "${1:-}" in
+  --version) echo "codex-cli 0.172.0";;
+  login) echo "Logged in using ChatGPT";;
+esac"#,
+        );
+        let fake_jeo = write_exec(
+            &bins_dir,
+            "jeo",
+            r#"case "${1:-}" in
+  --version) echo "1.0.30";;
+  auth) echo "Logged in";;
+  provider) printf 'openai  gpt-5-mini  ready\n';;
+  status) echo "ok";;
+esac"#,
+        );
+        let fake_orca = write_exec(
+            &bins_dir,
+            "orca",
+            r#"case "${1:-} ${2:-}" in
+  "account list")
+    printf '{"ok":true,"claude":{"accounts":[{"id":"acct-c1","email":"alice@example.test","label":"Work","authMethod":"oauth","active":true}],"activeAccountId":"acct-c1"}}\n'
+    ;;
+  "account select")
+    printf '{"ok":true,"agent":"claude","selected":"acct-c1"}\n'
+    ;;
+  *) exit 1;;
+esac"#,
+        );
+        let fake_missing = bins_dir.join("missing-bin").to_string_lossy().to_string();
+
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Agy, fake_agy)
+            .with_bin(CliAgentKind::Claude, fake_claude)
+            .with_bin(CliAgentKind::Codex, fake_codex)
+            .with_bin(CliAgentKind::Jeo, fake_jeo)
+            .with_bin(CliAgentKind::Gemini, fake_missing.clone())
+            .with_bin(CliAgentKind::OpenCode, fake_missing.clone())
+            .with_bin(CliAgentKind::Pi, fake_missing)
+            .with_orca_bin(fake_orca);
+
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Coder".into(),
+            slug: Some("coder".into()),
+            description: Some("Coding agent bot".into()),
+            access_mode: AccessMode::WorktreeWrite,
+            workspace: ws_code.clone(),
+            model: None,
+            provider: Some("router".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            thinking: Some(ThinkingLevel::High),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Reader".into(),
+            slug: Some("reader".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws_ro,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let token = "PHASE2AGENTSTOKEN0123456789ABCDEF01234".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let exec = Arc::new(
+            TaskExecutor::start_with_options(
+                BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone()),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let e_c = Arc::clone(&exec);
+        let s_c = Arc::clone(&shutdown);
+        let b_c = bins.clone();
+        let handle = thread::spawn(move || {
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
+                addr,
+                Some("coder".into()),
+                false,
+                Some(e_c),
+                Arc::clone(&s_c),
+                Some(t_c.clone()),
+                b_c,
+            ));
+            let runtime = RuntimeIngressConfig {
+                sse_poll_interval: Duration::from_millis(40),
+                sse_ping_interval: Duration::from_secs(10),
+                ui: Some(ui_state),
+                shutdown: Some(s_c),
+                ..Default::default()
+            };
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 300, None, runtime);
+        });
+
+        let csrf = fetch_csrf_bearer(addr, &token);
+
+        // 1. Auth 401 & evil Origin 403 & method 405 & CSRF 403 matrix
+        for path in [
+            "/api/ui/agents",
+            "/api/ui/agents/refresh",
+            "/api/ui/agents/select",
+            "/api/ui/agents/sync-router",
+            "/api/ui/code",
+        ] {
+            let method = if path == "/api/ui/agents" {
+                "GET"
+            } else {
+                "POST"
+            };
+            let unauth = send_http(
+                addr,
+                &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n"),
+            );
+            assert_eq!(http_status(&unauth), 401, "unauth {method} {path}");
+            let bad_origin = send_http(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&bad_origin), 403, "origin {method} {path}");
+            let wrong_method = if method == "GET" { "POST" } else { "GET" };
+            let r_m = send_http(
+                addr,
+                &format!(
+                    "{wrong_method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&r_m), 405, "method {wrong_method} {path}");
+            if method == "POST" {
+                let no_csrf = send_http(
+                    addr,
+                    &format!(
+                        "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                    ),
+                );
+                assert_eq!(http_status(&no_csrf), 403, "csrf {path}");
+            }
+        }
+
+        // 2. GET /api/ui/agents masks emails, omits raw email field, reports Orca scope honestly
+        let agents_resp = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/agents?refresh=1 HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&agents_resp), 200, "{agents_resp}");
+        let agents_body = http_body(&agents_resp);
+        assert!(
+            !agents_body.contains("alice@example.test"),
+            "raw email leaked: {agents_body}"
+        );
+        assert!(
+            agents_body.contains("a***@example.test"),
+            "masked email missing: {agents_body}"
+        );
+        let agents_json: Value = serde_json::from_str(agents_body).unwrap();
+        assert_eq!(agents_json["orca_available"], true);
+        let claude_entry = agents_json["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == "claude")
+            .unwrap();
+        assert_eq!(claude_entry["logged_in"], false);
+        assert_eq!(claude_entry["orca_selection_applies_to_direct_cli"], false);
+        assert!(claude_entry["orca_accounts"][0].get("email").is_none());
+        assert_eq!(
+            claude_entry["login_hint"],
+            json!("jeo-bot auth login claude")
+        );
+
+        // 3. POST /refresh, /select, /sync-router
+        let r_ref = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/agents/refresh HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert_eq!(http_status(&r_ref), 200, "{r_ref}");
+        assert!(!http_body(&r_ref).contains("alice@example.test"));
+
+        let sel_body = r#"{"agent":"agy","model":"gemini-4-flash","role":"both"}"#;
+        let r_sel = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/agents/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sel_body}",
+                sel_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_sel), 200, "{r_sel}");
+        let sel_json: Value = serde_json::from_str(http_body(&r_sel)).unwrap();
+        assert_eq!(sel_json["selection"]["selected_model"], "gemini-4-flash");
+        assert_eq!(sel_json["selection"]["orca_applies_to_direct_cli"], false);
+
+        let r_sync = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/agents/sync-router HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert_eq!(http_status(&r_sync), 200, "{r_sync}");
+        let sync_json: Value = serde_json::from_str(http_body(&r_sync)).unwrap();
+        assert_eq!(sync_json["ok"], true);
+        assert!(sync_json["sync"]["total_routes"].as_u64().unwrap() >= 2);
+
+        // 4. POST /api/ui/code rejects protected roots, previews dry-run, and creates NeedsConfirm
+        //    even if client sends confirm_owner=true; confirming executes fake agy CLI to done.
+        let bad_ws_body = serde_json::to_string(&json!({
+            "bot": "coder",
+            "prompt": "touch config",
+            "workspace": home.root.to_string_lossy(),
+            "dry_run": true,
+        }))
+        .unwrap();
+        let r_bad_ws = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/code HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_ws_body}",
+                bad_ws_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_ws), 400, "{r_bad_ws}");
+
+        let dry_body = serde_json::to_string(&json!({
+            "bot": "coder",
+            "prompt": "add tests",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "workspace": ws_code.to_string_lossy(),
+            "dry_run": true,
+        }))
+        .unwrap();
+        let r_dry = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/code HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dry_body}",
+                dry_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_dry), 200, "{r_dry}");
+        let dry_json: Value = serde_json::from_str(http_body(&r_dry)).unwrap();
+        assert_eq!(dry_json["dry_run"], true);
+        assert_eq!(dry_json["result"]["plan"]["agent"], "agy");
+        assert!(dry_json["result"]["receipt_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
+
+        // Live coding request MUST ignore confirm_owner: true from HTTP body -> NeedsConfirm
+        let live_body = serde_json::to_string(&json!({
+            "bot": "coder",
+            "prompt": "implement parser",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "workspace": ws_code.to_string_lossy(),
+            "dry_run": false,
+            "confirm_owner": true,
+        }))
+        .unwrap();
+        let r_live = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/code HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{live_body}",
+                live_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_live), 201, "{r_live}");
+        let live_json: Value = serde_json::from_str(http_body(&r_live)).unwrap();
+        assert_eq!(live_json["needs_confirm"], true);
+        let task_id = live_json["task_id"].as_u64().unwrap();
+        assert_eq!(live_json["task"]["state"], "needs_confirm");
+
+        // Confirm [1] Proceed (choice_index: 0) -> executes fake agy CLI to done!
+        let conf_body = r#"{"choice_index":0}"#;
+        let r_conf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/tasks/{task_id}/confirm HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{conf_body}",
+                conf_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_conf), 200, "{r_conf}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_task = loop {
+            let get = send_http(
+                addr,
+                &format!(
+                    "GET /api/ui/tasks/{task_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(http_status(&get), 200, "{get}");
+            let v: Value = serde_json::from_str(http_body(&get)).unwrap();
+            let st = v["task"]["state"].as_str().unwrap_or("");
+            if st == "done" || st == "failed" || st == "cancelled" {
+                break v["task"].clone();
+            }
+            assert!(Instant::now() < deadline, "coding task timed out: {v}");
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(final_task["state"], "done", "{final_task}");
+        assert!(
+            final_task["result_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CODED_BY_AGY"),
+            "{final_task}"
+        );
+
+        // 5. Bot config supports agent:<kind>/<model>, role, coding_workspace, and clearing back to router:default
+        let cfg_agent = serde_json::to_string(&json!({
+            "mode": "agent:agy/gemini-4-neon-high",
+            "role": "coding",
+            "coding_workspace": ws_code.to_string_lossy(),
+        }))
+        .unwrap();
+        let r_cfg1 = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/coder/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_agent}",
+                cfg_agent.len()
+            ),
+        );
+        assert_eq!(http_status(&r_cfg1), 200, "{r_cfg1}");
+        let c1: Value = serde_json::from_str(http_body(&r_cfg1)).unwrap();
+        assert_eq!(c1["execution_mode"], "agent:agy/gemini-4-neon-high");
+        assert_eq!(c1["bot"]["agent"], "agy");
+        assert_eq!(c1["bot"]["role"], "coding");
+
+        let cfg_rtr = r#"{"mode":"router:default","role":null}"#;
+        let r_cfg2 = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/coder/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_rtr}",
+                cfg_rtr.len()
+            ),
+        );
+        assert_eq!(http_status(&r_cfg2), 200, "{r_cfg2}");
+        let c2: Value = serde_json::from_str(http_body(&r_cfg2)).unwrap();
+        assert_eq!(c2["execution_mode"], "router:default");
+        assert!(c2["bot"]["agent"].is_null());
+        assert!(c2["bot"]["role"].is_null());
+
+        // 6. Verify static assets include Phase 2 sections without style= or .style.
+        assert!(UI_INDEX_HTML.contains("agents-router-section"));
+        assert!(UI_INDEX_HTML.contains("coding-workspace-bar"));
+        assert!(!UI_INDEX_HTML.contains("style="));
+        assert!(!UI_APP_JS.contains(".style."));
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

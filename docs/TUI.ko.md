@@ -4,7 +4,7 @@
 
 ## 화면 구성
 
-- **상단 상태 헤더**: 활성 `@bot`(오프라인 시 `[dry-run]`), 실행 모드(`router:<profile>` 또는 `pinned:<provider>/<model>`), `think:<level>`(테두리에 출처 `session` / `bot` / `global` 표시), 실시간 작업 카운터(`RUN · CONFIRM · DONE`), 메모리·토큰 절감 요약.
+- **상단 상태 헤더**: 활성 `@bot`(오프라인 시 `[dry-run]`, `AgentRole::Coding` 활성 시 `[code]`), 실행 모드(`router:<profile>`, `agent:<kind>/<model>` 또는 `pinned:<provider>/<model>`), `think:<level>`(테두리에 출처 `session` / `bot` / `global` 표시), 실시간 작업 카운터(넓은 터미널 `RUN · CONFIRM · DONE`, 80열 터미널은 잘림 없는 압축 `R/C/D` 및 폭 제한 모드 표시), 메모리·토큰 절감 요약.
 - **좌측 사이드바 (`Tasks & Inbox`)**: 스크롤 가능한 `#id` 작업 목록 — 스피너(`RUN`), 상태 배지(`QUEUE`, `RUN`, `CONFIRM`, `DONE`, `FAIL`, `CANC`), 폴백 배지(`↺<n>`), 잘린 제목 표시.
 - **우측 메인 패널**: 연결된 응답 카드(`#id`, 제목, provider/model, 실효 `thinking_level`, `thinking_note`, 지연시간, 폴백 수), `NeedsConfirm` 작업용 번호형 확인 카드, 스크롤 가능한 프롬프트/응답 본문, 최근 실시간 단계·폴백 이벤트 로그.
 - **하단 입력창**: UTF-8 / 한글 안전 비침범(non-clobbering) 입력 버퍼(백그라운드 이벤트가 입력 중인 텍스트를 덮어쓰지 않음) 및 `/` 슬래시 명령 힌트 팔레트.
@@ -25,8 +25,10 @@
 
 ## 슬래시 명령
 
-`/model`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/model`, `/mode`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
+- `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`·직접 API 프리셋과 함께 로그인된 CLI 에이전트 모델(`agent:<kind>/<model>`, `[discovered]`/`[catalog]` 표시, 로그아웃 에이전트 제외)을 동적으로 포함합니다.
+- `/agents [refresh]`는 설치·로그인된 CLI 에이전트와 사용 가능 모델 수를 요약하고 선택기를 즉시 동기화합니다. `/role [chat|coding]`은 일반 입력을 대화와 워크스페이스 코딩 실행 간에 전환하며, `/code <prompt>`는 코딩 작업을 즉시 제출합니다(1-based HITL 승인 적용).
 - `/confirm <id> <n>`은 확인 카드와 동일한 **1-based** 번호를 사용하며, SQLite `BEGIN IMMEDIATE` 트랜잭션 아래 원자적으로 처리되어 오인 승인이나 중복 승인을 차단합니다.
 
 ## `ThinkingLevel` (3단계 우선순위 및 프로바이더 매핑)

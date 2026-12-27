@@ -4,7 +4,7 @@
 
 ## Layout
 
-- **Top status header**: active `@bot` (with `[dry-run]` when offline), execution mode (`router:<profile>` or `pinned:<provider>/<model>`), `think:<level>` (plus provenance `session` / `bot` / `global` in the border), live task counters (`RUN · CONFIRM · DONE`), and memory/savings summary.
+- **Top status header**: active `@bot` (with `[dry-run]` when offline and `[code]` when `AgentRole::Coding` is active), execution mode (`router:<profile>`, `agent:<kind>/<model>`, or `pinned:<provider>/<model>`), `think:<level>` (plus provenance `session` / `bot` / `global` in the border), live task counters (`RUN · CONFIRM · DONE` on wide terminals; compact `R/C/D` and width-clamped mode on 80-column terminals), and memory/savings summary.
 - **Left sidebar (`Tasks & Inbox`)**: scrollable `#id` task queue showing animated spinner (`RUN`), colored status pill (`QUEUE`, `RUN`, `CONFIRM`, `DONE`, `FAIL`, `CANC`), fallback badge (`↺<n>`), and truncated title.
 - **Right main pane**: correlated answer card (`#id`, title, provider/model, effective `thinking_level`, `thinking_note`, latency, fallbacks), interactive numbered confirmation card for `NeedsConfirm` tasks, scrollable prompt/response body, and recent live stage/fallback event log.
 - **Bottom input bar**: UTF-8 / CJK-safe non-clobbering input buffer (background task events never disturb in-progress typing) with dynamic `/` slash-command hints.
@@ -25,8 +25,10 @@
 
 ## Slash Commands
 
-`/model`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/model`, `/mode`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
+- `/mode` is an alias of `/model`, and the `Ctrl+M` picker dynamically includes logged-in CLI agent models (`agent:<kind>/<model>` tagged `[discovered]` or `[catalog]`, excluding signed-out agents) alongside `router:<profile>` and direct API presets.
+- `/agents [refresh]` displays installed/logged-in CLI agents and available model counts, syncing the model picker in place; `/role [chat|coding]` toggles plain prompt submission between chat and workspace-scoped coding runs, and `/code <prompt>` submits a coding-agent task directly (with 1-based HITL confirmation).
 - `/confirm <id> <n>` uses **1-based** numbering matching the confirmation card options and is executed atomically under SQLite `BEGIN IMMEDIATE` so wrong-task or duplicate approvals are rejected.
 
 ## `ThinkingLevel` (3-Tier Precedence & Provider Mapping)

@@ -142,7 +142,7 @@ impl BotOrchestrator {
         refresh: bool,
         claude_config_dir: Option<&str>,
     ) -> LoginRouterSnapshot {
-        self.auth_status_with_bins(&AgentBinaryOverrides::default(), refresh, claude_config_dir)
+        self.auth_status_with_bins(&self.binary_overrides, refresh, claude_config_dir)
     }
 
     pub fn auth_status_with_bins(
@@ -162,7 +162,7 @@ impl BotOrchestrator {
         claude_config_dir: Option<&str>,
     ) -> Vec<AgentModelInfo> {
         self.auth_models_with_bins(
-            &AgentBinaryOverrides::default(),
+            &self.binary_overrides,
             agent,
             include_all,
             refresh,
@@ -203,7 +203,7 @@ impl BotOrchestrator {
         sync_router: bool,
     ) -> Result<AuthLoginResult, BotsError> {
         self.auth_login_with_bins(
-            &AgentBinaryOverrides::default(),
+            &self.binary_overrides,
             agent,
             via_orca,
             device_auth,
@@ -237,7 +237,7 @@ impl BotOrchestrator {
     }
 
     pub fn auth_logout(&self, agent: CliAgentKind) -> Result<AuthLogoutResult, BotsError> {
-        self.auth_logout_with_bins(&AgentBinaryOverrides::default(), agent)
+        self.auth_logout_with_bins(&self.binary_overrides, agent)
     }
 
     pub fn auth_logout_with_bins(
@@ -256,7 +256,7 @@ impl BotOrchestrator {
     }
 
     pub fn auth_select(&self, params: AuthSelectParams) -> Result<AuthSelectResult, BotsError> {
-        self.auth_select_with_bins(&AgentBinaryOverrides::default(), params)
+        self.auth_select_with_bins(&self.binary_overrides, params)
     }
 
     pub fn auth_select_with_bins(
@@ -367,7 +367,7 @@ impl BotOrchestrator {
         &self,
         claude_config_dir: Option<&str>,
     ) -> Result<SyncRouterResult, BotsError> {
-        self.auth_sync_router_with_bins(&AgentBinaryOverrides::default(), claude_config_dir)
+        self.auth_sync_router_with_bins(&self.binary_overrides, claude_config_dir)
     }
 
     pub fn auth_sync_router_with_bins(
@@ -461,7 +461,7 @@ impl BotOrchestrator {
         prompt: &str,
         opts: &CodingTaskOptions,
     ) -> Result<CodingRunResult, BotsError> {
-        self.run_coding_agent_task_with_bins(&AgentBinaryOverrides::default(), prompt, opts)
+        self.run_coding_agent_task_with_bins(&self.binary_overrides, prompt, opts)
     }
 
     pub fn run_coding_agent_task_with_bins(
