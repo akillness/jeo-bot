@@ -22,7 +22,7 @@ use jeo_bot_bots::{
     AskOptions, BotOrchestrator, BotsError, EditBotParams, ProviderKind, SubmitTaskOptions,
     TaskExecutor,
 };
-use jeo_bot_policy::env_filter::is_invisible_or_bidi_char;
+use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{constant_time_eq, redact_secrets, validate_bot_slug};
 use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
@@ -663,6 +663,8 @@ fn strip_ansi_and_controls(s: &str) -> String {
     out
 }
 
+const MAX_JWT_LEN: usize = 8192;
+
 struct CompactView {
     compact: String,
     orig_starts: Vec<usize>,
@@ -674,9 +676,114 @@ fn is_split_separator(ch: char) -> bool {
         || is_invisible_or_bidi_char(ch)
 }
 
+fn gap_has_line_break(gap: &str) -> bool {
+    gap.chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+}
+
 fn gap_has_line_or_tab(gap: &str) -> bool {
     gap.chars()
         .any(|c| matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))
+}
+
+fn gap_has_whitespace(gap: &str) -> bool {
+    gap.chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\t' | ' ' | '\u{2028}' | '\u{2029}'))
+}
+
+fn starts_with_list_marker(text: &str, orig_pos: usize) -> bool {
+    let rest = &text[orig_pos..];
+    rest.starts_with("- ") || rest.starts_with("-\t")
+}
+
+fn chunk_followed_by_assignment(text: &str, orig_after: usize) -> bool {
+    let rest = text[orig_after..].trim_start_matches([' ', '\t']);
+    rest.starts_with('=') || rest.starts_with(':')
+}
+
+fn is_iso_locale_tag(chunk: &[u8]) -> bool {
+    if chunk.len() == 5 {
+        return chunk[0].is_ascii_lowercase()
+            && chunk[1].is_ascii_lowercase()
+            && matches!(chunk[2], b'-' | b'_')
+            && chunk[3].is_ascii_uppercase()
+            && chunk[4].is_ascii_uppercase();
+    }
+    if chunk.len() == 10 {
+        return chunk[0].is_ascii_lowercase()
+            && chunk[1].is_ascii_lowercase()
+            && matches!(chunk[2], b'-' | b'_')
+            && chunk[3].is_ascii_uppercase()
+            && chunk[4].is_ascii_lowercase()
+            && chunk[5].is_ascii_lowercase()
+            && chunk[6].is_ascii_lowercase()
+            && matches!(chunk[7], b'-' | b'_')
+            && chunk[8].is_ascii_uppercase()
+            && chunk[9].is_ascii_uppercase();
+    }
+    false
+}
+
+fn multiline_tail_looks_like_secret(prefix: &[u8], tail: &[u8]) -> bool {
+    let mut digits = 0usize;
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut underscores = 0usize;
+    let mut hyphens = 0usize;
+    let mut lower_to_upper = 0usize;
+    let mut upper_to_upper = 0usize;
+    let mut case_transitions = 0usize;
+    let mut prev_letter: Option<bool> = None;
+
+    for &b in tail {
+        if b.is_ascii_digit() {
+            digits += 1;
+            prev_letter = None;
+        } else if b.is_ascii_uppercase() {
+            upper += 1;
+            match prev_letter {
+                Some(false) => {
+                    lower_to_upper += 1;
+                    case_transitions += 1;
+                }
+                Some(true) => {
+                    upper_to_upper += 1;
+                }
+                None => {}
+            }
+            prev_letter = Some(true);
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+            if prev_letter == Some(true) {
+                case_transitions += 1;
+            }
+            prev_letter = Some(false);
+        } else {
+            if b == b'_' {
+                underscores += 1;
+            } else if b == b'-' {
+                hyphens += 1;
+            }
+            prev_letter = None;
+        }
+    }
+
+    let letters = upper + lower;
+    if digits >= 1 && letters >= 1 {
+        return !(underscores >= 2 && upper == 0 && digits < 2);
+    }
+    if prefix.starts_with(b"xox") && digits >= 6 {
+        return true;
+    }
+    digits == 0
+        && underscores == 0
+        && hyphens <= 1
+        && upper >= 4
+        && lower >= 4
+        && upper * 10 >= letters * 3
+        && lower * 10 >= letters * 3
+        && lower_to_upper >= 3
+        && (upper_to_upper >= 2 || case_transitions * 2 >= letters)
 }
 
 fn is_ascii_ident_byte(b: u8) -> bool {
@@ -727,17 +834,23 @@ fn prefix_gaps_ok(
     pos: usize,
     prefix_len: usize,
     allow_plain_space_in_prefix: bool,
-) -> bool {
-    if allow_plain_space_in_prefix {
-        return true;
-    }
+) -> Option<bool> {
+    let mut crossed_ws = false;
     for idx in (pos + 1)..(pos + prefix_len) {
         let gap = &text[view.orig_ends[idx - 1]..view.orig_starts[idx]];
-        if !gap.is_empty() && !gap_has_line_or_tab(gap) {
-            return false;
+        if !gap.is_empty() {
+            if gap_has_whitespace(gap) {
+                crossed_ws = true;
+            }
+            if gap_has_line_break(gap) && starts_with_list_marker(text, view.orig_starts[idx]) {
+                return None;
+            }
+            if !allow_plain_space_in_prefix && !gap_has_line_or_tab(gap) {
+                return None;
+            }
         }
     }
-    true
+    Some(crossed_ws)
 }
 
 fn next_contiguous_chunk<'a>(
@@ -759,35 +872,6 @@ fn next_contiguous_chunk<'a>(
         end += 1;
     }
     &bytes[start..end]
-}
-
-fn chunk_looks_like_secret_continuation(
-    chunk: &[u8],
-    prev_chunk_len: usize,
-    prev_ended_delim: bool,
-) -> bool {
-    if chunk.is_empty() {
-        return false;
-    }
-    if prev_ended_delim {
-        return true;
-    }
-    let mut has_upper = 0usize;
-    let mut has_lower = false;
-    for &b in chunk {
-        if b.is_ascii_digit() || b == b'_' || b == b'-' {
-            return true;
-        }
-        if b.is_ascii_uppercase() {
-            has_upper += 1;
-        } else if b.is_ascii_lowercase() {
-            has_lower = true;
-        }
-    }
-    if (has_upper > 0 && has_lower) || has_upper >= 2 {
-        return true;
-    }
-    prev_chunk_len <= 4 && chunk.len() <= 4
 }
 
 fn chunk_looks_like_space_secret_part(chunk: &[u8]) -> bool {
@@ -820,70 +904,71 @@ fn match_prefixed_token(
     if !orig_start_boundary_ok(text, view.orig_starts[pos]) {
         return None;
     }
-    if !prefix_gaps_ok(view, text, pos, prefix.len(), allow_plain_space_in_prefix) {
-        return None;
-    }
+    let mut crossed_ws =
+        prefix_gaps_ok(view, text, pos, prefix.len(), allow_plain_space_in_prefix)?;
 
     let max_end = (pos + fixed_exact_tail.map_or(256, |n| prefix.len() + n)).min(bytes.len());
     let mut k = pos + prefix.len();
     let mut tail_len = 0usize;
-    let mut cur_chunk_start = pos;
 
     while k < max_end {
         if !allow_tail_byte(bytes[k]) {
             break;
         }
         let gap = &text[view.orig_ends[k - 1]..view.orig_starts[k]];
-        if !gap.is_empty() {
-            let prev_chunk_len = k - cur_chunk_start;
-            let prev_ended_delim = bytes[k - 1] == b'-' || bytes[k - 1] == b'_';
-            cur_chunk_start = k;
-            let line_sep = gap_has_line_or_tab(gap);
-            let next_chunk = next_contiguous_chunk(view, text, k, allow_tail_byte);
-            if fixed_exact_tail.is_some() || tail_len < min_tail {
-                if !line_sep && !chunk_looks_like_space_secret_part(next_chunk) {
-                    break;
-                }
-            } else if line_sep {
-                if !chunk_looks_like_secret_continuation(
-                    next_chunk,
-                    prev_chunk_len,
-                    prev_ended_delim,
-                ) {
-                    break;
-                }
-            } else if !chunk_looks_like_space_secret_part(next_chunk) {
+        if !gap.is_empty() && gap_has_whitespace(gap) {
+            let has_lb = gap_has_line_break(gap);
+            if has_lb && starts_with_list_marker(text, view.orig_starts[k]) {
                 break;
             }
+            if prefix == b"sk-" && tail_len == 2 && &bytes[pos + 3..pos + 5] == b"SK" {
+                break;
+            }
+            let next_chunk = next_contiguous_chunk(view, text, k, allow_tail_byte);
+            if next_chunk.is_empty()
+                || is_iso_locale_tag(next_chunk)
+                || chunk_followed_by_assignment(text, view.orig_ends[k + next_chunk.len() - 1])
+            {
+                break;
+            }
+            if fixed_exact_tail.is_none() && tail_len >= min_tail {
+                if has_lb || !chunk_looks_like_space_secret_part(next_chunk) {
+                    break;
+                }
+            } else if !gap_has_line_or_tab(gap) && !chunk_looks_like_space_secret_part(next_chunk) {
+                break;
+            }
+            crossed_ws = true;
         }
         k += 1;
         tail_len += 1;
     }
 
-    if let Some(exact) = fixed_exact_tail {
-        (tail_len == exact).then_some(k)
+    let len_ok = if let Some(exact) = fixed_exact_tail {
+        tail_len == exact
     } else {
-        (tail_len >= min_tail).then_some(k)
+        tail_len >= min_tail
+    };
+    if !len_ok {
+        return None;
     }
+    if crossed_ws && !multiline_tail_looks_like_secret(prefix, &bytes[pos + prefix.len()..k]) {
+        return None;
+    }
+    Some(k)
 }
 
-fn match_jwt(view: &CompactView, text: &str, pos: usize) -> Option<usize> {
-    let bytes = view.compact.as_bytes();
-    if !bytes[pos..].starts_with(b"eyJ") {
-        return None;
-    }
-    if !orig_start_boundary_ok(text, view.orig_starts[pos]) {
-        return None;
-    }
-    if !prefix_gaps_ok(view, text, pos, 3, false) {
-        return None;
-    }
+enum JwtMatchOutcome {
+    Matched(usize),
+    FailedSkipTo(usize),
+}
 
-    let max_end = (pos + 2048).min(bytes.len());
+fn match_jwt(view: &CompactView, text: &str, pos: usize, d1: usize) -> JwtMatchOutcome {
+    let bytes = view.compact.as_bytes();
+    let max_end = (pos + MAX_JWT_LEN).min(bytes.len());
     let mut k = pos + 3;
     let mut seg_lens = [3usize, 0usize, 0usize];
     let mut dot_idx = 0usize;
-    let mut cur_chunk_start = pos;
 
     while k < max_end {
         let b = bytes[k];
@@ -891,25 +976,20 @@ fn match_jwt(view: &CompactView, text: &str, pos: usize) -> Option<usize> {
             break;
         }
         let gap = &text[view.orig_ends[k - 1]..view.orig_starts[k]];
-        if !gap.is_empty() {
-            let prev_chunk_len = k - cur_chunk_start;
-            let prev_ended_delim =
-                bytes[k - 1] == b'.' || bytes[k - 1] == b'-' || bytes[k - 1] == b'_';
-            cur_chunk_start = k;
-            let line_sep = gap_has_line_or_tab(gap);
-            let next_chunk = next_contiguous_chunk(view, text, k, is_jwt_byte);
+        if !gap.is_empty() && gap_has_whitespace(gap) {
             if dot_idx == 2 && seg_lens[2] >= 3 {
-                if !line_sep
-                    || b == b'.'
-                    || !chunk_looks_like_secret_continuation(
-                        next_chunk,
-                        prev_chunk_len,
-                        prev_ended_delim,
-                    )
-                {
-                    break;
-                }
-            } else if !line_sep
+                break;
+            }
+            if gap_has_line_break(gap) && starts_with_list_marker(text, view.orig_starts[k]) {
+                break;
+            }
+            let next_chunk = next_contiguous_chunk(view, text, k, is_jwt_byte);
+            if next_chunk.is_empty()
+                || chunk_followed_by_assignment(text, view.orig_ends[k + next_chunk.len() - 1])
+            {
+                break;
+            }
+            if !gap_has_line_or_tab(gap)
                 && !next_chunk.starts_with(b".")
                 && !chunk_looks_like_space_secret_part(next_chunk)
             {
@@ -920,12 +1000,12 @@ fn match_jwt(view: &CompactView, text: &str, pos: usize) -> Option<usize> {
         if b == b'.' {
             if dot_idx == 0 {
                 if seg_lens[0] < 8 {
-                    return None;
+                    return JwtMatchOutcome::FailedSkipTo(k + 1);
                 }
                 dot_idx = 1;
             } else if dot_idx == 1 {
                 if seg_lens[1] < 4 {
-                    return None;
+                    return JwtMatchOutcome::FailedSkipTo(d1 + 1);
                 }
                 dot_idx = 2;
             } else {
@@ -937,7 +1017,13 @@ fn match_jwt(view: &CompactView, text: &str, pos: usize) -> Option<usize> {
         k += 1;
     }
 
-    (dot_idx == 2 && seg_lens[0] >= 8 && seg_lens[1] >= 4 && seg_lens[2] >= 3).then_some(k)
+    if dot_idx == 2 && seg_lens[0] >= 8 && seg_lens[1] >= 4 && seg_lens[2] >= 3 {
+        JwtMatchOutcome::Matched(k)
+    } else if k >= d1 {
+        JwtMatchOutcome::FailedSkipTo(d1 + 1)
+    } else {
+        JwtMatchOutcome::FailedSkipTo(k)
+    }
 }
 
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -974,13 +1060,19 @@ fn match_pem_block(view: &CompactView, pos: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn redact_split_secrets_and_token(text: &str, active_token: Option<&str>) -> String {
+fn find_split_secret_and_token_ranges(
+    text: &str,
+    active_token: Option<&str>,
+) -> Vec<(usize, usize)> {
     if text.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let view = build_compact_view(text);
     let bytes = view.compact.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut jwt_dots: Option<Vec<usize>> = None;
+    let mut jwt_dot_cursor = 0usize;
+    let mut jwt_skip_until = 0usize;
 
     if let Some(tok) = active_token.filter(|t| !t.is_empty()) {
         let tok_compact: String = tok.chars().filter(|c| !is_split_separator(*c)).collect();
@@ -1088,7 +1180,47 @@ fn redact_split_secrets_and_token(text: &str, active_token: Option<&str>) -> Str
                     Some(16),
                 )
             }),
-            b'e' => match_jwt(&view, text, pos),
+            b'e' => {
+                if pos >= jwt_skip_until
+                    && bytes[pos..].starts_with(b"eyJ")
+                    && orig_start_boundary_ok(text, view.orig_starts[pos])
+                    && prefix_gaps_ok(&view, text, pos, 3, false).is_some()
+                {
+                    let dots = jwt_dots.get_or_insert_with(|| {
+                        bytes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, &b)| (b == b'.').then_some(idx))
+                            .collect()
+                    });
+                    while jwt_dot_cursor < dots.len() && dots[jwt_dot_cursor] < pos + 3 {
+                        jwt_dot_cursor += 1;
+                    }
+                    if jwt_dot_cursor + 1 < dots.len() {
+                        let d1 = dots[jwt_dot_cursor];
+                        let d2 = dots[jwt_dot_cursor + 1];
+                        if d1 >= pos + 8
+                            && d2 >= d1 + 5
+                            && d2 + 4 <= bytes.len()
+                            && (d2 + 4) - pos <= MAX_JWT_LEN
+                        {
+                            match match_jwt(&view, text, pos, d1) {
+                                JwtMatchOutcome::Matched(end) => Some(end),
+                                JwtMatchOutcome::FailedSkipTo(skip) => {
+                                    jwt_skip_until = jwt_skip_until.max(skip);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             b'-' => match_pem_block(&view, pos),
             _ => None,
         };
@@ -1100,25 +1232,31 @@ fn redact_split_secrets_and_token(text: &str, active_token: Option<&str>) -> Str
         }
     }
 
-    if ranges.is_empty() {
+    ranges
+}
+
+fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
+}
+
+fn apply_merged_redaction_ranges(text: &str, merged: &[(usize, usize)]) -> String {
+    if merged.is_empty() {
         return text.to_string();
     }
-
-    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
-
     let mut rebuilt = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for (start, end) in merged {
+    for &(start, end) in merged {
         rebuilt.push_str(&text[cursor..start]);
         rebuilt.push_str("[redacted]");
         cursor = end;
@@ -1140,11 +1278,72 @@ fn contains_active_token(s: &str, active_token: &str) -> bool {
 }
 
 /// Strip ANSI/C1/invisible/BiDi/control chars FIRST so escape sequences cannot split secret tokens,
-/// run the single linear O(N) prefix/PEM/JWT/active-token scanner across split separators, and
-/// then run single-line `redact_secrets` without joining adjacent keyword lines.
+/// run the single linear O(N) prefix/PEM/JWT/active-token scanner across split separators, union
+/// any originally-dropped `redact_secrets` assignment/cross-line drops so the split scanner can
+/// only add redactions, and then run single-line `redact_secrets` without joining keyword lines.
 fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
     let cleaned = strip_ansi_and_controls(s);
-    let after_split = redact_split_secrets_and_token(&cleaned, active_token);
+    let mut ranges = find_split_secret_and_token_ranges(&cleaned, active_token);
+    if ranges.is_empty() {
+        return redact_secrets(&cleaned).text;
+    }
+    merge_ranges(&mut ranges);
+
+    let orig_redacted = redact_secrets(&cleaned);
+    if orig_redacted.redacted_lines > 0 {
+        let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut range_idx = 0usize;
+        let mut line_start = 0usize;
+        let mut redacted_lines_iter = orig_redacted.text.split('\n');
+        for raw_line in cleaned.split('\n') {
+            let line_end = line_start + raw_line.len();
+            let orig_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            while range_idx < ranges.len() && ranges[range_idx].1 <= line_start {
+                range_idx += 1;
+            }
+            let mut has_overlap = false;
+            let mut needs_full_line = false;
+            let mut j = range_idx;
+            while j < ranges.len() && ranges[j].0 < line_end {
+                let (rs, re) = ranges[j];
+                has_overlap = true;
+                if rs < line_start
+                    || re > line_end
+                    || orig_line.contains('=')
+                    || orig_line.contains(':')
+                {
+                    needs_full_line = true;
+                    break;
+                }
+                j += 1;
+            }
+            if orig_redacted.dropped_key_blocks == 0 {
+                if let Some(red_line) = redacted_lines_iter.next() {
+                    if needs_full_line
+                        && line_end > line_start
+                        && orig_line != red_line
+                        && red_line == REDACTED_LINE_MARKER
+                    {
+                        extra_ranges.push((line_start, line_end));
+                    }
+                }
+            } else if needs_full_line
+                && has_overlap
+                && line_end > line_start
+                && !orig_line.contains("-----BEGIN ")
+                && redact_secrets(orig_line).redacted_lines > 0
+            {
+                extra_ranges.push((line_start, line_end));
+            }
+            line_start = line_end + 1;
+        }
+        if !extra_ranges.is_empty() {
+            ranges.extend(extra_ranges);
+            merge_ranges(&mut ranges);
+        }
+    }
+
+    let after_split = apply_merged_redaction_ranges(&cleaned, &ranges);
     redact_secrets(&after_split).text
 }
 
@@ -4846,6 +5045,183 @@ mod tests {
         assert!(
             snap_elapsed < Duration::from_secs(2),
             "30x400-line SSE snapshots exceeded 2s budget: {snap_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn r3_m1_complete_keys_and_jwt_never_swallow_following_secret_assignments() {
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        let ghp_tail = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYz";
+        let sk_tail = "proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYz";
+        let jwt_head = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let jwt_body = "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3RVc2VyIn0";
+        let jwt_sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt = format!("{jwt_head}.{jwt_body}.{jwt_sig}");
+
+        let cases = [
+            (
+                format!("ghp_{ghp_tail}\nDB_PASSWORD=hunter2hunter2"),
+                ghp_tail,
+            ),
+            (
+                format!("sk-{sk_tail}\nDB_PASSWORD: hunter2hunter2"),
+                sk_tail,
+            ),
+            (format!("{jwt}\nCLIENT_SECRET=hunter2hunter2"), jwt_sig),
+            (
+                format!("ghp_{ghp_tail}\n\nDB_PASSWORD=hunter2hunter2"),
+                ghp_tail,
+            ),
+            (
+                format!("- ghp_{ghp_tail}\n- DB_PASSWORD=hunter2hunter2"),
+                ghp_tail,
+            ),
+            (
+                format!("Here is ghp_{ghp_tail}.\ndb_password=hunter2hunter2"),
+                ghp_tail,
+            ),
+            (
+                format!("Here is ghp_{ghp_tail}. db_password=hunter2hunter2"),
+                ghp_tail,
+            ),
+        ];
+
+        for (input, key_tail) in cases {
+            let out = sanitize_and_redact_text(&input, Some(active_tok));
+            assert!(
+                !out.contains("hunter2hunter2"),
+                "leaked DB/client secret for {input:?} -> {out:?}"
+            );
+            assert!(
+                !out.contains(key_tail),
+                "leaked key tail for {input:?} -> {out:?}"
+            );
+        }
+
+        // Complete key followed by a benign next line must not swallow the benign line.
+        let benign_after = format!("ghp_{ghp_tail}\nBenignNextLineValue123");
+        let benign_after_out = sanitize_and_redact_text(&benign_after, Some(active_tok));
+        assert!(!benign_after_out.contains(ghp_tail), "{benign_after_out:?}");
+        assert!(
+            benign_after_out.contains("BenignNextLineValue123"),
+            "{benign_after_out:?}"
+        );
+
+        // Assignment whose value splits across a newline still redacts both lines.
+        let split_assign = "api_key: sk-ant-\napi03-SPLITSECRET1234567890";
+        let split_assign_out = sanitize_and_redact_text(split_assign, Some(active_tok));
+        assert!(
+            !split_assign_out.contains("SPLITSECRET1234567890"),
+            "{split_assign_out:?}"
+        );
+    }
+
+    #[test]
+    fn r3_m2_locale_lists_and_bare_prefix_prose_preserved_byte_for_byte() {
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        let benign_cases = [
+            "cs-CZ\nsk-SK\nsl-SI\nes-ES\nde-DE\nfr-FR\nit-IT",
+            "- en-US\n- sk-SK\n- sl-SI\n- sv-SE\n- tr-TR",
+            "keys start with sk-\nAuthenticationMiddleware should validate",
+            "tokens use ghp_\nclassic_personal_access_tokens only",
+            "sk-SK sl-SI es-ES de-DE",
+            "sk-SK\n1234567890123456",
+            "tokens use ghp_ classic_personal_access_tokens only",
+        ];
+        for sample in benign_cases {
+            let out = sanitize_and_redact_text(sample, Some(active_tok));
+            assert_eq!(out, sample, "benign locale/prose case was corrupted");
+        }
+
+        // Genuine split secrets (including digitless high-entropy mixed-case) stay redacted.
+        let real_split_ghp = "my token is ghp_\n1234567890abcdef1234";
+        let ghp_out = sanitize_and_redact_text(real_split_ghp, Some(active_tok));
+        assert!(!ghp_out.contains("1234567890abcdef1234"), "{ghp_out:?}");
+        assert!(ghp_out.contains("my token is"), "{ghp_out:?}");
+
+        let real_split_mixed = "sk-proj-\nAbCdEfGhIjKlMnOpQrStUvWx";
+        let mixed_out = sanitize_and_redact_text(real_split_mixed, Some(active_tok));
+        assert!(
+            !mixed_out.contains("AbCdEfGhIjKlMnOpQrStUvWx"),
+            "{mixed_out:?}"
+        );
+    }
+
+    #[test]
+    fn r3_l1_long_split_jwt_over_2048_chars_and_45k_eyj_linear_perf() {
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        let header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let payload_unit = "AbCdEf0123456789_-"; // 18 bytes
+        let payload = payload_unit.repeat(148); // 2,664 bytes (~2.7 KB total JWT)
+        let sig = "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-ABCDE"; // 43 bytes
+        assert!(header.len() + 1 + payload.len() + 1 + sig.len() > 2600);
+
+        for sep in ["\n", "\n\t", "\u{2028}"] {
+            let single_split = format!(
+                "PREFIX_OK {header}.{p1}{sep}{p2}.{sig} SUFFIX_OK",
+                p1 = &payload[..1200],
+                p2 = &payload[1200..],
+            );
+            let out_single = sanitize_and_redact_text(&single_split, Some(active_tok));
+            assert!(!out_single.contains(&payload[..40]), "{sep:?}");
+            assert!(!out_single.contains(&payload[1200..1240]), "{sep:?}");
+            assert!(!out_single.contains(sig), "{sep:?}");
+            assert!(
+                out_single.contains("PREFIX_OK") && out_single.contains("SUFFIX_OK"),
+                "{sep:?} -> {out_single:?}"
+            );
+
+            let mut wrapped_payload = String::new();
+            for chunk in payload.as_bytes().chunks(64) {
+                if !wrapped_payload.is_empty() {
+                    wrapped_payload.push_str(sep);
+                }
+                wrapped_payload.push_str(std::str::from_utf8(chunk).unwrap());
+            }
+            let wrapped = format!("PREFIX_OK {header}.{wrapped_payload}.{sig} SUFFIX_OK");
+            let out_wrapped = sanitize_and_redact_text(&wrapped, Some(active_tok));
+            assert!(!out_wrapped.contains(&payload[..40]), "wrapped {sep:?}");
+            assert!(
+                !out_wrapped.contains(&payload[payload.len() - 40..]),
+                "wrapped {sep:?}"
+            );
+            assert!(!out_wrapped.contains(sig), "wrapped {sep:?}");
+            assert!(
+                out_wrapped.contains("PREFIX_OK") && out_wrapped.contains("SUFFIX_OK"),
+                "wrapped {sep:?} -> {out_wrapped:?}"
+            );
+        }
+
+        // 45,000 lines of `eyJ` must complete in linear time.
+        let eyj_45k = "eyJ\n".repeat(45_000);
+        let t0 = Instant::now();
+        let eyj_out = sanitize_and_redact_text(&eyj_45k, Some(active_tok));
+        let eyj_elapsed = t0.elapsed();
+        assert_eq!(eyj_out, eyj_45k, "45k eyJ lines must be untouched");
+        eprintln!(
+            "r3_perf 45k eyJ lines ({} bytes): {:.2} ms",
+            eyj_45k.len(),
+            eyj_elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            eyj_elapsed < Duration::from_secs(2),
+            "45k eyJ lines exceeded 2s budget: {eyj_elapsed:?}"
+        );
+
+        // Adversarial ~45 KB `eyJ` + periodic non-matching dots payload stays linear.
+        let adv_eyj = "eyJ\n.abcd.xy ".repeat(3_500);
+        let t1 = Instant::now();
+        let adv_out = sanitize_and_redact_text(&adv_eyj, Some(active_tok));
+        let adv_elapsed = t1.elapsed();
+        assert_eq!(adv_out, adv_eyj, "adversarial eyJ+dots must be untouched");
+        eprintln!(
+            "r3_perf adversarial eyJ+dots ({} bytes): {:.2} ms",
+            adv_eyj.len(),
+            adv_elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            adv_elapsed < Duration::from_secs(2),
+            "adversarial eyJ+dots exceeded 2s budget: {adv_elapsed:?}"
         );
     }
 }
