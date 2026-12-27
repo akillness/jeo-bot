@@ -255,17 +255,13 @@ impl BotHome {
         Some(CrossProcessTurnGuard { path })
     }
 
-    /// Count live cross-process active turns, reaping dead-PID or stale (>15 min) lockfiles.
+    /// Count live cross-process active turns, reaping ONLY dead-PID or malformed/corrupt
+    /// lockfiles. Live-PID lockfiles are NEVER reaped regardless of age (N3).
     pub fn count_active_cross_process_turns(&self) -> usize {
-        const STALE_TURN_MS: u64 = 15 * 60 * 1000;
         let dir = self.active_turns_dir();
         let Ok(entries) = fs::read_dir(&dir) else {
             return 0;
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let mut live = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -283,9 +279,7 @@ impl BotHome {
             let pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
             let ts_ms = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
             match (pid, ts_ms) {
-                (Some(p), Some(ts))
-                    if is_pid_alive(p) && now_ms.saturating_sub(ts) <= STALE_TURN_MS =>
-                {
+                (Some(p), Some(_ts)) if p > 0 && is_pid_alive(p) => {
                     live += 1;
                 }
                 _ => {
@@ -8633,6 +8627,40 @@ mod tests {
             assert_eq!(home.count_active_cross_process_turns(), 1);
             assert!(!stale_path.exists());
         }
+        assert_eq!(home.count_active_cross_process_turns(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n3_live_pid_lockfile_is_never_reaped_regardless_of_age() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-n3-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.clone());
+        let dir = home.active_turns_dir();
+        fs::create_dir_all(&dir).unwrap();
+
+        let my_pid = std::process::id();
+        let old_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+            .saturating_sub(2_000_000); // ~33 minutes old (> former 15m TTL)
+        let old_live_path = dir.join(format!("turn-{my_pid}-99.lock"));
+        fs::write(&old_live_path, format!("{my_pid}\n{old_ts}\n")).unwrap();
+
+        let dead_path = dir.join("turn-999999-1.lock");
+        fs::write(&dead_path, "999999\n1000\n").unwrap();
+
+        let corrupt_path = dir.join("turn-bad-2.lock");
+        fs::write(&corrupt_path, "not-a-pid\n").unwrap();
+
+        assert_eq!(home.count_active_cross_process_turns(), 1);
+        assert!(
+            old_live_path.exists(),
+            "live-PID lockfile must never be reaped regardless of age"
+        );
+        assert!(!dead_path.exists(), "dead-PID lockfile must be reaped");
+        assert!(!corrupt_path.exists(), "malformed lockfile must be reaped");
+        let _ = fs::remove_file(&old_live_path);
         assert_eq!(home.count_active_cross_process_turns(), 0);
         let _ = fs::remove_dir_all(&base);
     }

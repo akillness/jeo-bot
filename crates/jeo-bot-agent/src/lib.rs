@@ -488,7 +488,9 @@ impl ToolGate {
                 "bot is paused".to_string(),
             ));
         }
-        if !is_tool_allowed(bot.access_mode, tool) {
+        let mcp_readonly_ok =
+            tool.trim().to_ascii_lowercase().starts_with("mcp:") && bot.allow_mcp_in_readonly;
+        if !mcp_readonly_ok && !is_tool_allowed(bot.access_mode, tool) {
             return Err(AgentError::ToolDenied(
                 tool.to_string(),
                 bot.slug.clone(),
@@ -516,6 +518,18 @@ impl ToolGate {
         ctx: &CuaSecurityContext,
     ) -> CuaRiskDecision {
         self.cua.evaluate(action, chord, text, ctx)
+    }
+
+    pub fn check_cua_with_confirmation(
+        &mut self,
+        action: &str,
+        chord: Option<&str>,
+        text: Option<&str>,
+        ctx: &CuaSecurityContext,
+        owner_confirmed: bool,
+    ) -> CuaRiskDecision {
+        self.cua
+            .evaluate_with_confirmation(action, chord, text, ctx, owner_confirmed)
     }
 
     /// Gate a tool call with hard static policy FIRST, then optional JEV `gate-tool` (`P0`),

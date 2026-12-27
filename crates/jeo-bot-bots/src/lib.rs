@@ -28,15 +28,18 @@ pub use jeo_bot_jev::{
 };
 use jeo_bot_jev::{JevRouter, LocalBgeM3Http, LocalBgeRerankerClient};
 pub use jeo_bot_kg::{KgDb, KgError};
-use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
+use jeo_bot_mcp::{
+    call_http_tool, call_stdio_tool, list_bot_mcp_summaries, load_bot_tools, qualify_mcp_tool,
+    McpError, McpServerSummary, OpenOntologiesBridge,
+};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
-    is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply, plan_tick_batch,
-    redact_and_collapse_single_line, redact_secrets, scan_risk_findings, should_deliver,
-    slugify_bot_name, transition_after_failure, validate_env_var_name, CandidateJob,
-    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS,
-    DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K,
-    DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
+    is_mcp_allowed, is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply,
+    plan_tick_batch, redact_and_collapse_single_line, redact_secrets, scan_risk_findings,
+    should_deliver, slugify_bot_name, transition_after_failure, validate_env_var_name,
+    CandidateJob, ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding,
+    CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
@@ -282,17 +285,29 @@ impl BotOrchestrator {
         tool: &str,
         args_summary: &str,
     ) -> Result<jeo_bot_types::JevGateVerdict, BotsError> {
+        self.authorize_tool_guarded_with_router(slug, tool, args_summary, None)
+    }
+
+    pub fn authorize_tool_guarded_with_router(
+        &self,
+        slug: &str,
+        tool: &str,
+        args_summary: &str,
+        router_override: Option<&JevRouter>,
+    ) -> Result<jeo_bot_types::JevGateVerdict, BotsError> {
         let bot = self.home.load_bot(slug)?;
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
         let jev_cfg = self.load_jev_config()?;
         let mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::GateTool);
-        let jev_router = if mode != jeo_bot_types::JevRuntimeMode::Off {
-            self.build_jev_router(&jev_cfg)
-        } else {
-            None
-        };
+        let built_router =
+            if router_override.is_none() && mode != jeo_bot_types::JevRuntimeMode::Off {
+                self.build_jev_router(&jev_cfg)
+            } else {
+                None
+            };
+        let jev_ref = router_override.or(built_router.as_deref());
         let enforce = mode == jeo_bot_types::JevRuntimeMode::Enforce;
         let guard = TurnRuntimeGuard::default();
         // M4: In Shadow mode, do NOT let JEV alter gate outcome — evaluate hard checks only and log shadow decision.
@@ -305,10 +320,10 @@ impl BotOrchestrator {
                 &bot,
                 tool,
                 args_summary,
-                jev_router.as_deref(),
+                jev_ref,
                 false,
             )?;
-            if let Some(ref jev) = jev_router {
+            if let Some(jev) = jev_ref {
                 self.record_router_snapshot(jev);
             }
             if let Some(ref outcome) = shadow_outcome {
@@ -335,10 +350,10 @@ impl BotOrchestrator {
             &bot,
             tool,
             args_summary,
-            jev_router.as_deref(),
+            jev_ref,
             enforce,
         )?;
-        if let Some(ref jev) = jev_router {
+        if let Some(jev) = jev_ref {
             self.record_router_snapshot(jev);
         }
         if let Some(ref out) = outcome {
@@ -352,6 +367,123 @@ impl BotOrchestrator {
             )));
         }
         Ok(verdict)
+    }
+
+    /// Execute a configured per-bot MCP tool call strictly gated by `authorize_tool_guarded`
+    /// (recording `gate-tool` `Receipt v2` rows when JEV `gate_tool` is enabled).
+    pub fn mcp_call_tool(
+        &self,
+        slug: &str,
+        server_name: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        owner_confirmed: bool,
+    ) -> Result<serde_json::Value, BotsError> {
+        let bot = self.home.load_bot(slug)?;
+        if bot.paused {
+            return Err(BotsError::BotPaused(slug.to_string()));
+        }
+        if !is_mcp_allowed(bot.access_mode, bot.paused, bot.allow_mcp_in_readonly) {
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                qualify_mcp_tool(server_name, tool_name),
+                bot.slug.clone(),
+                format!(
+                    "access mode '{}' forbids MCP unless allow_mcp_in_readonly is set",
+                    bot.access_mode.as_str()
+                ),
+            )));
+        }
+        let tools_file = load_bot_tools(&self.home, slug)?;
+        let Some(server) = tools_file.servers.get(server_name) else {
+            return Err(BotsError::InvalidArg(format!(
+                "MCP server '{server_name}' is not configured for bot '{slug}'"
+            )));
+        };
+        let qualified = qualify_mcp_tool(server_name, tool_name);
+        let args_summary = jeo_bot_policy::sanitize_for_storage_and_display(
+            &serde_json::to_string(arguments).unwrap_or_default(),
+        );
+        let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
+        if verdict == jeo_bot_types::JevGateVerdict::NeedsConfirm && !owner_confirmed {
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                qualified,
+                bot.slug,
+                "JEV gate-tool requires explicit owner confirmation".to_string(),
+            )));
+        }
+        let res = match server {
+            jeo_bot_types::McpServerConfig::Stdio {
+                enabled,
+                command,
+                args,
+                env_refs,
+                tools_allow,
+                ..
+            } => {
+                if !enabled {
+                    return Err(BotsError::Mcp(McpError::Unavailable(format!(
+                        "MCP server '{server_name}' is disabled"
+                    ))));
+                }
+                call_stdio_tool(
+                    server_name,
+                    command,
+                    args,
+                    env_refs,
+                    tool_name,
+                    arguments,
+                    tools_allow.as_deref(),
+                    None,
+                )?
+            }
+            jeo_bot_types::McpServerConfig::Http {
+                enabled,
+                url,
+                header_secret_refs,
+                tools_allow,
+            } => {
+                if !enabled {
+                    return Err(BotsError::Mcp(McpError::Unavailable(format!(
+                        "MCP server '{server_name}' is disabled"
+                    ))));
+                }
+                call_http_tool(
+                    server_name,
+                    url,
+                    header_secret_refs,
+                    tool_name,
+                    arguments,
+                    tools_allow.as_deref(),
+                    None,
+                )?
+            }
+        };
+        Ok(res)
+    }
+
+    /// Execute an `open-ontologies` MCP bridge operation strictly gated by `authorize_tool_guarded`
+    /// so `gate-tool` `Receipt v2` rows are recorded before calling the bridge.
+    pub fn call_open_ontologies_op(
+        &self,
+        slug: &str,
+        bridge: &OpenOntologiesBridge,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        owner_confirmed: bool,
+    ) -> Result<serde_json::Value, BotsError> {
+        let qualified = format!("mcp:open-ontologies:{tool_name}");
+        let args_summary = jeo_bot_policy::sanitize_for_storage_and_display(
+            &serde_json::to_string(arguments).unwrap_or_default(),
+        );
+        let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
+        if verdict == jeo_bot_types::JevGateVerdict::NeedsConfirm && !owner_confirmed {
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                qualified,
+                slug.to_string(),
+                "JEV gate-tool requires explicit owner confirmation".to_string(),
+            )));
+        }
+        Ok(bridge.call_op(tool_name, arguments)?)
     }
 
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {

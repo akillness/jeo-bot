@@ -1466,96 +1466,158 @@ fn handle_connection(
             };
             let id = parsed.get("id").cloned().unwrap_or(Value::Null);
             let rpc_method = parsed["method"].as_str().unwrap_or("");
-            let params_val = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-            let result = match rpc_method {
+            let params_val = match parsed.get("params") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return write_http_json(
+                        &stream,
+                        400,
+                        "Bad Request",
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "params must be a JSON object" }
+                        }),
+                        None,
+                    );
+                }
+            };
+            enum RpcErr {
+                InvalidParams(String),
+                MethodError(String),
+            }
+            let req_str = |k: &str| -> Result<String, RpcErr> {
+                match params_val.get(k) {
+                    Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+                    Some(Value::String(_)) | None | Some(Value::Null) => Err(
+                        RpcErr::InvalidParams(format!("missing required params.{k}")),
+                    ),
+                    Some(_) => Err(RpcErr::InvalidParams(format!(
+                        "params.{k} must be a string"
+                    ))),
+                }
+            };
+            let opt_str = |k: &str| -> Result<Option<String>, RpcErr> {
+                match params_val.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(RpcErr::InvalidParams(format!(
+                        "params.{k} must be a string"
+                    ))),
+                }
+            };
+            let opt_bool = |k: &str| -> Result<Option<bool>, RpcErr> {
+                match params_val.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(RpcErr::InvalidParams(format!(
+                        "params.{k} must be a boolean"
+                    ))),
+                }
+            };
+            let opt_u32 = |k: &str| -> Result<Option<u32>, RpcErr> {
+                match params_val.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Number(n)) => n
+                        .as_u64()
+                        .and_then(|u| u32::try_from(u).ok())
+                        .map(Some)
+                        .ok_or_else(|| {
+                            RpcErr::InvalidParams(format!("params.{k} must be a u32 integer"))
+                        }),
+                    Some(_) => Err(RpcErr::InvalidParams(format!(
+                        "params.{k} must be a u32 integer"
+                    ))),
+                }
+            };
+            let result: Result<Value, RpcErr> = match rpc_method {
                 "health" => Ok(json!({ "status": "ok" })),
                 "bots.list" => orch
                     .list_bots()
                     .map(|b| json!({ "bots": b }))
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| RpcErr::MethodError(e.to_string())),
                 "rooms.list" => orch
                     .room_list()
                     .map(|r| json!({ "rooms": r }))
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| RpcErr::MethodError(e.to_string())),
                 "policy.verify" => Ok(json!(run_policy_verification())),
                 "orch.status" => Ok(json!(orch_status(home, None))),
-                "cua.evaluate" => (|| -> Result<Value, String> {
-                    let bot = params_val
-                        .get("bot")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "missing required params.bot".to_string())?;
-                    let action = params_val
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "missing required params.action".to_string())?;
-                    let opt_str = |k: &str| -> Option<String> {
-                        params_val
-                            .get(k)
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
+                "tool.gate" => (|| -> Result<Value, RpcErr> {
+                    let bot = req_str("bot")?;
+                    let tool = req_str("tool")?;
+                    let args_summary = opt_str("args_summary")?.unwrap_or_default();
+                    let _turn_guard = orch.enter_interactive_turn_guard();
+                    let verdict = orch
+                        .authorize_tool_guarded(&bot, &tool, &args_summary)
+                        .map_err(|e| RpcErr::MethodError(e.to_string()))?;
+                    Ok(json!({ "bot": bot, "tool": tool, "verdict": verdict.as_str() }))
+                })(),
+                "mcp.call" => (|| -> Result<Value, RpcErr> {
+                    let bot = req_str("bot")?;
+                    let server = req_str("server")?;
+                    let tool = req_str("tool")?;
+                    let arguments = match params_val.get("arguments") {
+                        None | Some(Value::Null) => json!({}),
+                        Some(v) if v.is_object() => v.clone(),
+                        Some(_) => {
+                            return Err(RpcErr::InvalidParams(
+                                "params.arguments must be a JSON object".to_string(),
+                            ));
+                        }
                     };
-                    let has_browser = params_val.get("url").is_some()
-                        || params_val.get("page_origin").is_some()
-                        || params_val.get("form_action_origin").is_some()
-                        || params_val.get("target_is_password_input").is_some()
-                        || params_val.get("is_oauth_or_consent_flow").is_some()
-                        || params_val.get("is_payment_flow").is_some();
-                    let browser = has_browser.then(|| jeo_bot_policy::BrowserActionContext {
-                        url: opt_str("url"),
-                        page_origin: opt_str("page_origin"),
-                        form_action_origin: opt_str("form_action_origin"),
-                        target_is_password_input: params_val
-                            .get("target_is_password_input")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        is_oauth_or_consent_flow: params_val
-                            .get("is_oauth_or_consent_flow")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        is_payment_flow: params_val
-                            .get("is_payment_flow")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                    let owner_confirmed = opt_bool("owner_confirmed")?.unwrap_or(false);
+                    let _turn_guard = orch.enter_interactive_turn_guard();
+                    orch.mcp_call_tool(&bot, &server, &tool, &arguments, owner_confirmed)
+                        .map_err(|e| RpcErr::MethodError(e.to_string()))
+                })(),
+                "cua.evaluate" => (|| -> Result<Value, RpcErr> {
+                    let bot = req_str("bot")?;
+                    let action = req_str("action")?;
+                    let url = opt_str("url")?;
+                    let page_origin = opt_str("page_origin")?;
+                    let form_action_origin = opt_str("form_action_origin")?;
+                    let target_is_password_input = opt_bool("target_is_password_input")?;
+                    let is_oauth_or_consent_flow = opt_bool("is_oauth_or_consent_flow")?;
+                    let is_payment_flow = opt_bool("is_payment_flow")?;
+                    let has_browser = url.is_some()
+                        || page_origin.is_some()
+                        || form_action_origin.is_some()
+                        || target_is_password_input.is_some()
+                        || is_oauth_or_consent_flow.is_some()
+                        || is_payment_flow.is_some();
+                    let browser = has_browser.then_some(jeo_bot_policy::BrowserActionContext {
+                        url,
+                        page_origin,
+                        form_action_origin,
+                        target_is_password_input: target_is_password_input.unwrap_or(false),
+                        is_oauth_or_consent_flow: is_oauth_or_consent_flow.unwrap_or(false),
+                        is_payment_flow: is_payment_flow.unwrap_or(false),
                     });
                     let req = jeo_bot_bots::CuaActionRequest {
-                        action: action.to_string(),
-                        chord: opt_str("chord"),
-                        text: opt_str("text"),
-                        target_fingerprint: opt_str("target_fingerprint"),
+                        action,
+                        chord: opt_str("chord")?,
+                        text: opt_str("text")?,
+                        target_fingerprint: opt_str("target_fingerprint")?,
                         ctx: jeo_bot_policy::CuaSecurityContext {
-                            app: opt_str("app"),
-                            bundle_id: opt_str("bundle_id"),
-                            pid: params_val
-                                .get("pid")
-                                .and_then(Value::as_u64)
-                                .map(|n| n as u32),
-                            secure_input_enabled: params_val
-                                .get("secure_input_enabled")
-                                .and_then(Value::as_bool)
+                            app: opt_str("app")?,
+                            bundle_id: opt_str("bundle_id")?,
+                            pid: opt_u32("pid")?,
+                            secure_input_enabled: opt_bool("secure_input_enabled")?
                                 .unwrap_or(false),
-                            probe_failed: params_val
-                                .get("probe_failed")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            probe_failed: opt_bool("probe_failed")?.unwrap_or(false),
                             is_darwin: cfg!(target_os = "macos"),
                             browser,
                         },
-                        owner_confirmed: params_val
-                            .get("owner_confirmed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        session_id: opt_str("session_id").unwrap_or_else(|| "rpc".to_string()),
+                        owner_confirmed: opt_bool("owner_confirmed")?.unwrap_or(false),
+                        session_id: opt_str("session_id")?.unwrap_or_else(|| "rpc".to_string()),
                     };
                     let verdict = orch
-                        .authorize_cua_action(bot, &req)
-                        .map_err(|e| e.to_string())?;
-                    serde_json::to_value(verdict).map_err(|e| e.to_string())
+                        .authorize_cua_action(&bot, &req)
+                        .map_err(|e| RpcErr::MethodError(e.to_string()))?;
+                    serde_json::to_value(verdict).map_err(|e| RpcErr::MethodError(e.to_string()))
                 })(),
-                other => Err(format!("unknown rpc method '{other}'")),
+                other => Err(RpcErr::MethodError(format!("unknown rpc method '{other}'"))),
             };
             match result {
                 Ok(res) => write_http_json(
@@ -1565,7 +1627,14 @@ fn handle_connection(
                     &json!({ "jsonrpc": "2.0", "id": id, "result": res }),
                     None,
                 ),
-                Err(msg) => write_http_json(
+                Err(RpcErr::InvalidParams(msg)) => write_http_json(
+                    &stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": msg } }),
+                    None,
+                ),
+                Err(RpcErr::MethodError(msg)) => write_http_json(
                     &stream,
                     200,
                     "OK",
@@ -4459,6 +4528,87 @@ mod tests {
         assert_eq!(
             *trace_b.lock().unwrap(),
             vec!["discord_type5_flushed", "http_callback:DELETE"]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass3_n2_m2_rpc_strict_param_types_and_tool_gate() {
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-rpc-n2m2-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "RpcSec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.save_jev_config(&jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Advisory,
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("RPCN2M2TOKEN0123456789ABCDEF012345".into()),
+            ..Default::default()
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(
+                h_c,
+                listener,
+                t_c,
+                50,
+                Some(5),
+                RuntimeIngressConfig::default(),
+            );
+        });
+        let auth_hdr = format!("Bearer {token}");
+        for bad_params in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"cua.evaluate","params":{"bot":"sec","action":"click","probe_failed":"true"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"cua.evaluate","params":{"bot":"sec","action":"click","probe_failed":1}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"cua.evaluate","params":{"bot":"sec","action":"type","text":["rm -rf ~"]}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"cua.evaluate","params":{"bot":"sec","action":"click","owner_confirmed":"true"}}"#,
+        ] {
+            let resp =
+                send_post_with_headers(addr, "/rpc", &[("Authorization", &auth_hdr)], bad_params);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 "),
+                "expected 400 for {bad_params}, got {resp}"
+            );
+        }
+        let tg_body = r#"{"jsonrpc":"2.0","id":5,"method":"tool.gate","params":{"bot":"sec","tool":"shell","args_summary":"echo ok"}}"#;
+        let tg_resp =
+            send_post_with_headers(addr, "/rpc", &[("Authorization", &auth_hdr)], tg_body);
+        assert!(tg_resp.starts_with("HTTP/1.1 200 "), "{tg_resp}");
+        srv.join().unwrap();
+
+        let ov = orch.evolve_overview(Some("sec")).unwrap();
+        assert!(
+            ov.jev
+                .receipt_entries
+                .iter()
+                .any(|e| e.get("action").and_then(Value::as_str) == Some("gate-tool")),
+            "expected gate-tool receipt recorded via /rpc tool.gate"
         );
         let _ = fs::remove_dir_all(&base);
     }

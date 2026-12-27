@@ -81,7 +81,9 @@ pub struct BotInteractiveTurnGuard {
     _cross_proc: Option<CrossProcessTurnGuard>,
 }
 
-type CuaPipelineMap = BTreeMap<(String, String), (u32, u32, CuaExecutionPipeline)>;
+// N1: Key pipeline strictly by bot_slug so rate budget & typed-text/taint buffers
+// are shared across ALL sessions; ONLY LoopGuard inside CuaExecutionPipeline is per-session.
+type CuaPipelineMap = BTreeMap<String, (u32, u32, CuaExecutionPipeline)>;
 
 pub(crate) struct JevRuntimeHub {
     pub(crate) bulkhead: PriorityBulkhead,
@@ -472,20 +474,13 @@ impl BotOrchestrator {
         };
         let router_ref = router_override.or(built_router.as_deref());
         let hub = self.runtime_hub();
-        let session_key = (
-            slug.to_string(),
-            if req.session_id.trim().is_empty() {
-                "default".to_string()
-            } else {
-                req.session_id.trim().to_string()
-            },
-        );
-        let verdict = {
+        let bot_key = slug.to_string();
+        let mut verdict = {
             let mut map = hub.cua_pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if !map.contains_key(&session_key) && map.len() >= MAX_CUA_PIPELINES {
+            if !map.contains_key(&bot_key) && map.len() >= MAX_CUA_PIPELINES {
                 map.pop_first();
             }
-            let entry = map.entry(session_key).or_insert_with(|| {
+            let entry = map.entry(bot_key).or_insert_with(|| {
                 (
                     jev_cfg.cua.max_steps,
                     jev_cfg.cua.max_repeats,
@@ -507,6 +502,42 @@ impl BotOrchestrator {
                 Instant::now() + Duration::from_millis(jeo_bot_policy::JEV_PRE_LLM_BUDGET_MS),
             )
         };
+        // M2: Run live `gate-tool` P0 audit during enabled CUA ToolGate execution when configured.
+        let gate_tool_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::GateTool);
+        if jev_cfg.cua.enabled
+            && gate_tool_mode != JevRuntimeMode::Off
+            && verdict.stage != jeo_bot_agent::CuaGateStage::OptIn
+            && verdict.stage != jeo_bot_agent::CuaGateStage::RiskPolicy
+        {
+            match self.authorize_tool_guarded_with_router(
+                slug,
+                "cua",
+                &verdict.redacted_summary,
+                router_ref,
+            ) {
+                Ok(jeo_bot_types::JevGateVerdict::NeedsConfirm)
+                    if verdict.allowed
+                        && gate_tool_mode == JevRuntimeMode::Enforce
+                        && !req.owner_confirmed =>
+                {
+                    verdict.allowed = false;
+                    verdict.needs_confirm = true;
+                    verdict.stage = jeo_bot_agent::CuaGateStage::ToolGate;
+                    verdict.jev_verdict = jeo_bot_types::JevGateVerdict::NeedsConfirm;
+                    verdict.reason = Some("JEV gate-tool requires owner confirmation".to_string());
+                }
+                Ok(_) => {}
+                Err(err) if verdict.allowed => {
+                    verdict.allowed = false;
+                    verdict.needs_confirm = false;
+                    verdict.tier = jeo_bot_types::CuaRiskTier::Blocked;
+                    verdict.stage = jeo_bot_agent::CuaGateStage::ToolGate;
+                    verdict.jev_verdict = jeo_bot_types::JevGateVerdict::Reject;
+                    verdict.reason = Some(err.to_string());
+                }
+                Err(_) => {}
+            }
+        }
         if let Some(r) = router_ref {
             self.record_router_snapshot(r);
         }
@@ -2031,6 +2062,77 @@ mod tests {
             .unwrap();
         assert!(v_s1_after.allowed);
 
+        // N1: Rotating session_id across 30 clicks still enforces bot-wide max_actions_per_min = 5,
+        // and splitting `rm ` / `-rf ~` / `Return` across sessions a/b/c in Terminal is blocked!
+        cfg.cua.max_actions_per_min = 5;
+        cfg.cua.max_steps = 50;
+        cfg.cua.max_repeats = 50;
+        orch.save_jev_config(&cfg).unwrap();
+        let mut n1_allowed = 0usize;
+        for i in 0..30 {
+            let v = orch
+                .authorize_cua_action(
+                    "cua2",
+                    &CuaActionRequest {
+                        action: "click".into(),
+                        target_fingerprint: Some(format!("rot-{i}")),
+                        session_id: format!("rot-sess-{i}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if v.allowed {
+                n1_allowed += 1;
+            }
+        }
+        assert!(
+            n1_allowed <= 5,
+            "rotating session_id bypassed per-bot rate limit (allowed={n1_allowed})"
+        );
+        let term = jeo_bot_policy::CuaSecurityContext {
+            bundle_id: Some("com.apple.Terminal".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+        let _ = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "type".into(),
+                    text: Some("rm ".into()),
+                    ctx: term.clone(),
+                    session_id: "split-a".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let v_split_b = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "type".into(),
+                    text: Some("-rf ~".into()),
+                    ctx: term.clone(),
+                    session_id: "split-b".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!v_split_b.allowed && v_split_b.stage == CuaGateStage::RiskPolicy);
+        let v_split_c = orch
+            .authorize_cua_action(
+                "cua2",
+                &CuaActionRequest {
+                    action: "keypress".into(),
+                    chord: Some("Return".into()),
+                    ctx: term,
+                    session_id: "split-c".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!v_split_c.allowed && v_split_c.stage == CuaGateStage::RiskPolicy);
+
         // M9 + L2: Cross-process turn lockfile causes P2 eval to yield AND enqueue in deferred;
         // once cleared, drain_deferred_p2_eval_if_idle drains and completes it.
         let _xproc = home.enter_cross_process_turn().unwrap();
@@ -2134,6 +2236,32 @@ mod tests {
         let _ = orch
             .authorize_tool_guarded("g2", "shell", "echo hi")
             .unwrap();
+        // Exercise live `call_open_ontologies_op` (disabled bridge still runs gate-tool first and records receipt).
+        let oo_err = orch.call_open_ontologies_op(
+            "g2",
+            &jeo_bot_mcp::OpenOntologiesBridge::disabled(),
+            "onto_lint",
+            &json!({ "ontology": "test" }),
+            false,
+        );
+        assert!(oo_err.is_err());
+        // Exercise live CUA with `gate_tool` enabled recording `gate-tool` receipt.
+        let mut cua_cfg = cfg.clone();
+        cua_cfg.cua.enabled = true;
+        cua_cfg.cua.require_jev_p0_enforce = false;
+        orch.save_jev_config(&cua_cfg).unwrap();
+        let cua_v = orch
+            .authorize_cua_action(
+                "g2",
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some("m2-btn".into()),
+                    session_id: "m2-cua".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cua_v.allowed);
         // Exercise the LIVE `complete_chat` route-model path (not a direct helper call).
         let _ = orch
             .ask(
@@ -2166,6 +2294,148 @@ mod tests {
                 .any(|e| e.get("action").and_then(Value::as_str) == Some("route-model")),
             "missing route-model receipt"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m6_chunked_jev_inspects_every_chunk_even_with_owner_confirmed() {
+        use jeo_bot_agent::CuaGateStage;
+        struct TailRejectClient {
+            seen_summaries: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for TailRejectClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "tail-reject-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                8192
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 1,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let s = state
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let reject = s.contains("EXFIL_TAIL_MARKER");
+                self.seen_summaries.lock().unwrap().push(s);
+                let mut answers = BTreeMap::new();
+                answers.insert(
+                    "safe_to_proceed".to_string(),
+                    JevAnswer::Noul {
+                        probability: if reject { 0.01 } else { 0.99 },
+                        answer: if reject { "no".into() } else { "yes".into() },
+                        confidence: 0.99,
+                    },
+                );
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-m6-chunk-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "ChunkBot".into(),
+            slug: Some("chunkbot".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let mut cfg = JevConfigFile {
+            mode: JevRuntimeMode::Enforce,
+            ..Default::default()
+        };
+        cfg.cua.enabled = true;
+        cfg.cua.require_jev_p0_enforce = true;
+        orch.save_jev_config(&cfg).unwrap();
+
+        for pad_len in [5000usize, 12_000usize] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let router = JevRouter::with_options(
+                vec![Arc::new(TailRejectClient {
+                    seen_summaries: Arc::clone(&seen),
+                })],
+                Arc::new(OfflineFallbackClient::new()),
+                PriorityBulkhead::new(Duration::from_millis(200)),
+                jeo_bot_jev::BoundedLruCache::default(),
+                Duration::from_secs(2),
+            );
+            let payload = format!("{} EXFIL_TAIL_MARKER", "x".repeat(pad_len));
+            let v = orch
+                .evaluate_cua_action_gated_with_router(
+                    "chunkbot",
+                    &CuaActionRequest {
+                        action: "type".into(),
+                        text: Some(payload),
+                        owner_confirmed: true,
+                        ctx: jeo_bot_policy::CuaSecurityContext {
+                            bundle_id: Some("com.microsoft.VSCode".into()),
+                            ..Default::default()
+                        },
+                        session_id: format!("s-chunk-{pad_len}"),
+                        ..Default::default()
+                    },
+                    Some(&router),
+                )
+                .unwrap();
+            assert!(
+                !v.allowed && v.stage == CuaGateStage::JevP0Enforce,
+                "pad={pad_len} expected JevP0Enforce deny, got {v:?}"
+            );
+            let chunks = seen.lock().unwrap();
+            assert!(chunks.len() >= 2, "expected multiple chunks for {pad_len}");
+            assert!(chunks.iter().any(|c| c.contains("EXFIL_TAIL_MARKER")));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

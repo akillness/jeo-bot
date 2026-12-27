@@ -1530,6 +1530,43 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "call" => {
+            validate_flags(rest, &["--json", "--confirm-owner"], &["--args-json"])?;
+            let pos = positionals(rest);
+            if pos.len() != 3 {
+                return Err(
+                    "usage: jeo-bot mcp call <bot> <server> <tool> [--args-json <json>] [--confirm-owner] [--json]"
+                        .to_string(),
+                );
+            }
+            let args_val: serde_json::Value = match flag_value(rest, "--args-json") {
+                Some(raw) => {
+                    let v: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid --args-json: {e}"))?;
+                    if !v.is_object() {
+                        return Err("--args-json must be a JSON object".to_string());
+                    }
+                    v
+                }
+                None => json!({}),
+            };
+            let _turn_guard = orch.enter_interactive_turn_guard();
+            let result = orch
+                .mcp_call_tool(
+                    &pos[0],
+                    &pos[1],
+                    &pos[2],
+                    &args_val,
+                    has_flag(rest, "--confirm-owner"),
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            } else {
+                println!("{}", result);
+            }
+            Ok(())
+        }
         other => Err(format!("unknown mcp subcommand '{other}'")),
     }
 }
@@ -2931,7 +2968,7 @@ COMMANDS:
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
-  mcp list|check <bot>                       Per-bot MCP config & tool allowlist check
+  mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
   evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync

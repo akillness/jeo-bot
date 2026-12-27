@@ -4,7 +4,7 @@
 //! JEV `P0 enforce` (`100% Receipt v2` coverage, fail-closed on shed/timeout/non-allow).
 
 use crate::{LoopGuard, ToolGate};
-use jeo_bot_jev::{jev_decide_cua_action, JevRouter};
+use jeo_bot_jev::{jev_decide_cua_action_with_digest, JevRouter};
 use jeo_bot_policy::{
     compute_jev_receipt_v2, sanitize_for_storage_and_display, sha256_hex, CuaSecurityContext,
 };
@@ -12,11 +12,40 @@ use jeo_bot_types::{
     BotConfig, CuaConfigFile, CuaRiskTier, JevAttestationTier, JevBackendKind, JevGateVerdict,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const MAX_CUA_JEV_WINDOW_CHARS: usize = 4096;
+pub const CUA_JEV_CHUNK_CHARS: usize = 3584;
+pub const CUA_JEV_CHUNK_OVERLAP_CHARS: usize = 512;
+pub const MAX_CUA_JEV_CHUNKS: usize = 5;
 pub const MAX_CUA_HARD_PAYLOAD_CHARS: usize = 16_384;
+pub const MAX_CUA_SESSIONS_PER_BOT: usize = 128;
+
+/// Split a sanitized CUA payload into overlapping chunks covering 100% of characters
+/// (each <= `MAX_CUA_JEV_WINDOW_CHARS`, `512`-char overlap, <= `MAX_CUA_JEV_CHUNKS` for
+/// all inputs up to `MAX_CUA_HARD_PAYLOAD_CHARS`).
+pub fn split_cua_jev_chunks(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= MAX_CUA_JEV_WINDOW_CHARS {
+        return vec![text.to_string()];
+    }
+    let step = CUA_JEV_CHUNK_CHARS.saturating_sub(CUA_JEV_CHUNK_OVERLAP_CHARS);
+    let mut chunks = Vec::with_capacity(MAX_CUA_JEV_CHUNKS);
+    let mut start = 0usize;
+    while start < chars.len() && chunks.len() < MAX_CUA_JEV_CHUNKS {
+        let remaining = chars.len() - start;
+        if remaining <= MAX_CUA_JEV_WINDOW_CHARS || chunks.len() + 1 == MAX_CUA_JEV_CHUNKS {
+            let end = (start + MAX_CUA_JEV_WINDOW_CHARS).min(chars.len());
+            chunks.push(chars[start..end].iter().collect());
+            break;
+        }
+        let end = (start + CUA_JEV_CHUNK_CHARS).min(chars.len());
+        chunks.push(chars[start..end].iter().collect());
+        start += step;
+    }
+    chunks
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CuaActionRequest {
@@ -74,9 +103,14 @@ pub struct CuaActionVerdict {
 
 #[derive(Debug)]
 pub struct CuaExecutionPipeline {
+    /// Per-bot risk evaluator (typed-text, keypress, and sticky taint buffers shared across sessions).
     tool_gate: ToolGate,
-    loop_guard: LoopGuard,
+    /// Per-bot rate budget window (shared across sessions so rotating session_id cannot bypass).
     rate_window: VecDeque<Instant>,
+    max_steps: u32,
+    max_repeats: u32,
+    /// Per-session `LoopGuard` ONLY (N1).
+    session_loop_guards: BTreeMap<String, LoopGuard>,
 }
 
 impl Default for CuaExecutionPipeline {
@@ -89,13 +123,19 @@ impl CuaExecutionPipeline {
     pub fn new(max_steps: u32, max_repeats: u32) -> Self {
         Self {
             tool_gate: ToolGate::default(),
-            loop_guard: LoopGuard::new(max_steps.max(1), max_repeats.max(1)),
             rate_window: VecDeque::new(),
+            max_steps: max_steps.max(1),
+            max_repeats: max_repeats.max(1),
+            session_loop_guards: BTreeMap::new(),
         }
     }
 
+    /// Reconfigure per-session `LoopGuard` bounds live without resetting per-bot
+    /// rate budget or risk/taint buffers (N1).
     pub fn reconfigure_loop_guard(&mut self, max_steps: u32, max_repeats: u32) {
-        self.loop_guard = LoopGuard::new(max_steps.max(1), max_repeats.max(1));
+        self.max_steps = max_steps.max(1);
+        self.max_repeats = max_repeats.max(1);
+        self.session_loop_guards.clear();
     }
 
     pub fn evaluate_action(
@@ -186,10 +226,15 @@ impl CuaExecutionPipeline {
         }
 
         // Stage 1: Hardened CuaRiskEvaluator (browser schemes, password inputs, cross-origin forms,
-        // probe_failed for all Elevated actions, obfuscated terminal/cmd+v payloads, OAuth/payment HITL).
-        let risk =
-            self.tool_gate
-                .check_cua(&act, req.chord.as_deref(), req.text.as_deref(), &req.ctx);
+        // probe_failed for all Elevated actions, obfuscated terminal/cmd+v payloads, universal type
+        // scanning, sticky unmodeled key-edit & dangerous-command taints, OAuth/payment HITL).
+        let risk = self.tool_gate.check_cua_with_confirmation(
+            &act,
+            req.chord.as_deref(),
+            req.text.as_deref(),
+            &req.ctx,
+            req.owner_confirmed,
+        );
         if risk.tier == CuaRiskTier::Blocked || (!risk.allowed && !risk.needs_confirm) {
             return emit_local_verdict(
                 false,
@@ -281,7 +326,23 @@ impl CuaExecutionPipeline {
         }
         self.rate_window.push_back(now);
 
-        // Stage 3: Live-wired LoopGuard halting runaway repeated actions / cycles.
+        // Stage 3: Live-wired per-session LoopGuard halting runaway repeated actions / cycles (N1).
+        let session_key = if req.session_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            req.session_id.trim().to_string()
+        };
+        if !self.session_loop_guards.contains_key(&session_key)
+            && self.session_loop_guards.len() >= MAX_CUA_SESSIONS_PER_BOT
+        {
+            self.session_loop_guards.pop_first();
+        }
+        let max_steps = self.max_steps;
+        let max_repeats = self.max_repeats;
+        let loop_guard = self
+            .session_loop_guards
+            .entry(session_key)
+            .or_insert_with(|| LoopGuard::new(max_steps, max_repeats));
         let full_fp_sha = sha256_hex(redacted_full_payload.as_bytes());
         let fp = format!(
             "cua:{act}:{}:{}:{}",
@@ -289,7 +350,7 @@ impl CuaExecutionPipeline {
             req.chord.as_deref().unwrap_or(""),
             full_fp_sha
         );
-        if let Err(err) = self.loop_guard.record_step(&fp) {
+        if let Err(err) = loop_guard.record_step(&fp) {
             return emit_local_verdict(
                 false,
                 false,
@@ -313,7 +374,8 @@ impl CuaExecutionPipeline {
                 "cua-jev-bypassed-by-opt-in-config",
             );
         }
-        // M6: Never silently drop payload tails beyond the JEV inspection window.
+        // M6: Hard cap > 16,384 chars; for 4,097..=16,384 chars, inspect EVERY overlapping chunk
+        // through JEV P0 enforce even when `owner_confirmed: true`.
         if full_payload_chars > MAX_CUA_HARD_PAYLOAD_CHARS {
             return emit_local_verdict(
                 false,
@@ -327,20 +389,20 @@ impl CuaExecutionPipeline {
                 "jev-p0-oversized-blocked",
             );
         }
-        if full_payload_chars > MAX_CUA_JEV_WINDOW_CHARS && !req.owner_confirmed {
-            return emit_local_verdict(
-                false,
-                true,
-                risk.tier,
-                CuaGateStage::JevP0Enforce,
-                Some(format!(
-                    "action payload exceeds JEV inspection window ({full_payload_chars} > {MAX_CUA_JEV_WINDOW_CHARS} chars); owner confirmation required"
-                )),
-                JevGateVerdict::NeedsConfirm,
-                "jev-p0-oversized-confirm",
-            );
-        }
         let Some(router) = jev_router else {
+            if full_payload_chars > MAX_CUA_JEV_WINDOW_CHARS && !req.owner_confirmed {
+                return emit_local_verdict(
+                    false,
+                    true,
+                    risk.tier,
+                    CuaGateStage::JevP0Enforce,
+                    Some(format!(
+                        "action payload exceeds JEV inspection window ({full_payload_chars} > {MAX_CUA_JEV_WINDOW_CHARS} chars); owner confirmation required"
+                    )),
+                    JevGateVerdict::NeedsConfirm,
+                    "jev-p0-oversized-confirm",
+                );
+            }
             return emit_local_verdict(
                 false,
                 false,
@@ -351,14 +413,32 @@ impl CuaExecutionPipeline {
                 "jev-p0-unavailable",
             );
         };
-        let outcome = jev_decide_cua_action(
-            router,
-            &act,
-            &redacted_full_payload,
-            &req.session_id,
-            true,
-            deadline,
-        );
+        let chunks = split_cua_jev_chunks(&redacted_full_payload);
+        let total_chunks = chunks.len();
+        let mut last_outcome = None;
+        let mut total_latency_ms = 0u64;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let outcome = jev_decide_cua_action_with_digest(
+                router,
+                &act,
+                chunk,
+                &proposal_digest,
+                idx + 1,
+                total_chunks,
+                &req.session_id,
+                true,
+                deadline,
+            );
+            total_latency_ms = total_latency_ms.saturating_add(outcome.response.latency_ms);
+            let is_non_permit =
+                outcome.shed || outcome.fallback_used || outcome.verdict != JevGateVerdict::Permit;
+            if is_non_permit {
+                last_outcome = Some(outcome);
+                break;
+            }
+            last_outcome = Some(outcome);
+        }
+        let outcome = last_outcome.expect("chunks is always non-empty");
         let backend = outcome.response.backend.as_str().to_string();
         let model = outcome
             .response
@@ -382,7 +462,7 @@ impl CuaExecutionPipeline {
                 attestation_tier,
                 shed: true,
                 fallback_used: outcome.fallback_used,
-                latency_ms: outcome.response.latency_ms,
+                latency_ms: total_latency_ms,
                 redacted_summary,
             };
         }
@@ -401,7 +481,7 @@ impl CuaExecutionPipeline {
                 attestation_tier,
                 shed: false,
                 fallback_used: true,
-                latency_ms: outcome.response.latency_ms,
+                latency_ms: total_latency_ms,
                 redacted_summary,
             };
         }
@@ -420,7 +500,7 @@ impl CuaExecutionPipeline {
                 attestation_tier,
                 shed: false,
                 fallback_used: false,
-                latency_ms: outcome.response.latency_ms,
+                latency_ms: total_latency_ms,
                 redacted_summary,
             },
             JevGateVerdict::NeedsConfirm => CuaActionVerdict {
@@ -810,5 +890,105 @@ mod tests {
         );
         assert!(!huge.allowed && !huge.needs_confirm);
         assert_eq!(huge.stage, CuaGateStage::JevP0Enforce);
+    }
+
+    #[test]
+    fn m6_split_cua_jev_chunks_covers_full_payload_with_overlap() {
+        let exact = split_cua_jev_chunks(&"z".repeat(MAX_CUA_HARD_PAYLOAD_CHARS));
+        assert_eq!(exact.len(), MAX_CUA_JEV_CHUNKS);
+        for chunk in &exact {
+            assert!(chunk.chars().count() <= MAX_CUA_JEV_WINDOW_CHARS);
+        }
+        let s5k = format!("{}TAIL5K", "a".repeat(5000));
+        let c5k = split_cua_jev_chunks(&s5k);
+        assert_eq!(c5k.len(), 2);
+        assert!(c5k[1].ends_with("TAIL5K"));
+        let s12k = format!("{}TAIL12K", "b".repeat(12_000));
+        let c12k = split_cua_jev_chunks(&s12k);
+        assert_eq!(c12k.len(), 4);
+        assert!(c12k.last().unwrap().ends_with("TAIL12K"));
+    }
+
+    #[test]
+    fn n1_rate_budget_and_text_buffer_shared_across_sessions_loop_guard_per_session() {
+        let bot = worktree_bot();
+        let cfg = CuaConfigFile {
+            enabled: true,
+            max_actions_per_min: 5,
+            require_jev_p0_enforce: false,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pipe = CuaExecutionPipeline::new(2, 1);
+
+        // 10 clicks rotating session_id: only first 5 allowed (per-bot rate budget).
+        let mut allowed_count = 0usize;
+        for i in 0..10 {
+            let v = pipe.evaluate_action(
+                &bot,
+                &cfg,
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some(format!("btn-{i}")),
+                    session_id: format!("sess-{i}"),
+                    ..Default::default()
+                },
+                None,
+                deadline,
+            );
+            if v.allowed {
+                allowed_count += 1;
+            }
+        }
+        assert_eq!(allowed_count, 5);
+
+        // Split terminal payload across 3 different sessions -> still blocked!
+        let mut pipe_term = CuaExecutionPipeline::new(10, 5);
+        let term = CuaSecurityContext {
+            bundle_id: Some("com.apple.Terminal".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+        let _ = pipe_term.evaluate_action(
+            &bot,
+            &cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some("rm ".into()),
+                ctx: term.clone(),
+                session_id: "a".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        let v_b = pipe_term.evaluate_action(
+            &bot,
+            &cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some("-rf ~".into()),
+                ctx: term.clone(),
+                session_id: "b".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert!(!v_b.allowed && v_b.stage == CuaGateStage::RiskPolicy);
+        let v_c = pipe_term.evaluate_action(
+            &bot,
+            &cfg,
+            &CuaActionRequest {
+                action: "keypress".into(),
+                chord: Some("Return".into()),
+                ctx: term,
+                session_id: "c".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert!(!v_c.allowed && v_c.stage == CuaGateStage::RiskPolicy);
     }
 }

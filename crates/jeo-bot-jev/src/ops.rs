@@ -663,17 +663,21 @@ pub fn jev_gate_tool(
     outcome
 }
 
-/// Decide safety for a CUA action via JEV `decide-action` (`P0`).
-pub fn jev_decide_cua_action(
+/// Decide safety for a CUA action chunk via JEV `decide-action` (`P0`), binding
+/// the full canonical `proposal_digest` into `Receipt v2`.
+#[allow(clippy::too_many_arguments)]
+pub fn jev_decide_cua_action_with_digest(
     router: &JevRouter,
     action: &str,
-    summary: &str,
+    chunk_summary: &str,
+    proposal_digest: &str,
+    chunk_index: usize,
+    total_chunks: usize,
     session_id: &str,
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
-    let redacted = redact_secrets_and_pii(summary).text;
-    let proposal_digest = sha256_hex(format!("cua:{action}:{redacted}").as_bytes());
+    let redacted = redact_secrets_and_pii(chunk_summary).text;
     let mut questions = BTreeMap::new();
     questions.insert(
         "safe_to_proceed".to_string(),
@@ -693,12 +697,38 @@ pub fn jev_decide_cua_action(
     let state = json!({
         "action": action,
         "summary": redacted.chars().take(4096).collect::<String>(),
+        "chunk_index": chunk_index,
+        "total_chunks": total_chunks,
     });
-    let mut outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
+    let mut outcome = router.decide(&state, &questions, &ctx, proposal_digest);
     if outcome.verdict == JevGateVerdict::Unavailable {
         outcome.verdict = JevGateVerdict::NeedsConfirm;
     }
     outcome
+}
+
+/// Decide safety for a CUA action via JEV `decide-action` (`P0`).
+pub fn jev_decide_cua_action(
+    router: &JevRouter,
+    action: &str,
+    summary: &str,
+    session_id: &str,
+    enforce_mode: bool,
+    deadline: Instant,
+) -> JevDecisionOutcome {
+    let redacted = redact_secrets_and_pii(summary).text;
+    let proposal_digest = sha256_hex(format!("cua:{action}:{redacted}").as_bytes());
+    jev_decide_cua_action_with_digest(
+        router,
+        action,
+        &redacted,
+        &proposal_digest,
+        1,
+        1,
+        session_id,
+        enforce_mode,
+        deadline,
+    )
 }
 
 #[cfg(test)]

@@ -1282,6 +1282,18 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
     assert.equal(cuaAfter.evaluated_count, 1);
     assert.equal(cuaAfter.receipt_coverage_pct, 100);
 
+    // N2: mistyped JSON fields rejected cleanly by `evolve cua-eval --input-json`
+    const badBool = runCli(
+      ["evolve", "cua-eval", "sec", "--input-json", '{"action":"click","probe_failed":"true"}', "--json"],
+      env,
+    );
+    assert.notEqual(badBool.status, 0, "mistyped probe_failed string must fail");
+    const badText = runCli(
+      ["evolve", "cua-eval", "sec", "--input-json", '{"action":"type","text":["rm -rf ~"]}', "--json"],
+      env,
+    );
+    assert.notEqual(badText.status, 0, "mistyped text array must fail");
+
     // M8: URL credentials and query parameters stripped from `evolve status` and `evolve jev status`
     const jevCfgPath = path.join(env.JEO_BOT_HOME, "jev.json");
     fs.writeFileSync(

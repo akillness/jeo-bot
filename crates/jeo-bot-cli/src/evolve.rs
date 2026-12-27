@@ -368,62 +368,95 @@ fn handle_cua_eval(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         }
         None => None,
     };
-    let get_str = |flag: &str, json_key: &str| -> Option<String> {
-        p.get(flag).map(str::to_string).or_else(|| {
-            input_val
-                .as_ref()
-                .and_then(|v| v.get(json_key))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+    let json_opt_str = |json_key: &str| -> Result<Option<String>, String> {
+        let Some(ref v) = input_val else {
+            return Ok(None);
+        };
+        match v.get(json_key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("--input-json field '{json_key}' must be a string")),
+        }
     };
-    let get_bool = |flag: &str, json_key: &str| -> bool {
-        p.has(flag)
-            || input_val
-                .as_ref()
-                .and_then(|v| v.get(json_key))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+    let json_opt_bool = |json_key: &str| -> Result<Option<bool>, String> {
+        let Some(ref v) = input_val else {
+            return Ok(None);
+        };
+        match v.get(json_key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("--input-json field '{json_key}' must be a boolean")),
+        }
     };
-    let action = get_str("--action", "action")
+    let json_opt_u32 = |json_key: &str| -> Result<Option<u32>, String> {
+        let Some(ref v) = input_val else {
+            return Ok(None);
+        };
+        match v.get(json_key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .map(Some)
+                .ok_or_else(|| format!("--input-json field '{json_key}' must be a u32 integer")),
+            Some(_) => Err(format!(
+                "--input-json field '{json_key}' must be a u32 integer"
+            )),
+        }
+    };
+    let get_str = |flag: &str, json_key: &str| -> Result<Option<String>, String> {
+        // Always type-check JSON field even if CLI flag overrides it (N2).
+        let jv = json_opt_str(json_key)?;
+        Ok(p.get(flag).map(str::to_string).or(jv))
+    };
+    let get_bool_opt = |flag: &str, json_key: &str| -> Result<Option<bool>, String> {
+        let jv = json_opt_bool(json_key)?;
+        if p.has(flag) {
+            Ok(Some(true))
+        } else {
+            Ok(jv)
+        }
+    };
+    let action = get_str("--action", "action")?
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "missing required --action (or action in --input-json)".to_string())?;
-    let url = get_str("--url", "url");
-    let page_origin = get_str("--page-origin", "page_origin");
-    let form_action_origin = get_str("--form-action-origin", "form_action_origin");
-    let target_is_password_input = get_bool("--password-input", "target_is_password_input");
-    let is_oauth_or_consent_flow = get_bool("--oauth-flow", "is_oauth_or_consent_flow");
-    let is_payment_flow = get_bool("--payment-flow", "is_payment_flow");
+    let url = get_str("--url", "url")?;
+    let page_origin = get_str("--page-origin", "page_origin")?;
+    let form_action_origin = get_str("--form-action-origin", "form_action_origin")?;
+    let target_is_password_input = get_bool_opt("--password-input", "target_is_password_input")?;
+    let is_oauth_or_consent_flow = get_bool_opt("--oauth-flow", "is_oauth_or_consent_flow")?;
+    let is_payment_flow = get_bool_opt("--payment-flow", "is_payment_flow")?;
     let has_browser = url.is_some()
         || page_origin.is_some()
         || form_action_origin.is_some()
-        || target_is_password_input
-        || is_oauth_or_consent_flow
-        || is_payment_flow;
+        || target_is_password_input.is_some()
+        || is_oauth_or_consent_flow.is_some()
+        || is_payment_flow.is_some();
     let browser = has_browser.then_some(BrowserActionContext {
         url,
         page_origin,
         form_action_origin,
-        target_is_password_input,
-        is_oauth_or_consent_flow,
-        is_payment_flow,
+        target_is_password_input: target_is_password_input.unwrap_or(false),
+        is_oauth_or_consent_flow: is_oauth_or_consent_flow.unwrap_or(false),
+        is_payment_flow: is_payment_flow.unwrap_or(false),
     });
     let req = CuaActionRequest {
         action,
-        chord: get_str("--chord", "chord"),
-        text: get_str("--text", "text"),
-        target_fingerprint: get_str("--target-fingerprint", "target_fingerprint"),
+        chord: get_str("--chord", "chord")?,
+        text: get_str("--text", "text")?,
+        target_fingerprint: get_str("--target-fingerprint", "target_fingerprint")?,
         ctx: CuaSecurityContext {
-            app: get_str("--app", "app"),
-            bundle_id: get_str("--bundle-id", "bundle_id"),
-            pid: None,
-            secure_input_enabled: get_bool("--secure-input", "secure_input_enabled"),
-            probe_failed: get_bool("--probe-failed", "probe_failed"),
+            app: get_str("--app", "app")?,
+            bundle_id: get_str("--bundle-id", "bundle_id")?,
+            pid: json_opt_u32("pid")?,
+            secure_input_enabled: get_bool_opt("--secure-input", "secure_input_enabled")?
+                .unwrap_or(false),
+            probe_failed: get_bool_opt("--probe-failed", "probe_failed")?.unwrap_or(false),
             is_darwin: cfg!(target_os = "macos"),
             browser,
         },
-        owner_confirmed: get_bool("--confirm-owner", "owner_confirmed"),
-        session_id: get_str("--session", "session_id").unwrap_or_else(|| "cli".to_string()),
+        owner_confirmed: get_bool_opt("--confirm-owner", "owner_confirmed")?.unwrap_or(false),
+        session_id: get_str("--session", "session_id")?.unwrap_or_else(|| "cli".to_string()),
     };
     let verdict = orch
         .authorize_cua_action(bot, &req)
@@ -988,6 +1021,20 @@ mod tests {
         assert_eq!(st_after.evaluated_count, 1);
         assert_eq!(st_after.receipt_coverage_pct, Some(100));
         assert_eq!(st_after.denied_count, 1);
+
+        // N2: Mistyped --input-json fields rejected cleanly.
+        for bad_json in [
+            r#"{"action":"click","probe_failed":"true"}"#,
+            r#"{"action":"click","probe_failed":1}"#,
+            r#"{"action":"type","text":["rm -rf ~"]}"#,
+            r#"{"action":"click","owner_confirmed":"true"}"#,
+            r#"{"action":"click","pid":"12"}"#,
+        ] {
+            assert!(
+                handle_evolve(&orch, &s(&["cua-eval", "sec", "--input-json", bad_json])).is_err(),
+                "expected error for mistyped input-json {bad_json}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
