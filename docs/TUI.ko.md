@@ -2,12 +2,18 @@
 
 `jeo-bot`(또는 `jeo-bot tui`)는 대화형 TTY에서 `ratatui` + `crossterm` 기반 전체 터미널 UI를 실행하며, 비-TTY 환경이나 `--plain` / `--no-tui` 옵션 지정 시 자동으로 향상된 plain REPL로 폴백합니다.
 
-## 화면 구성
+## 화면 구성 (웹 대시보드 6-뷰 패리티)
 
-- **상단 상태 헤더**: 활성 `@bot`(오프라인 시 `[dry-run]`, `AgentRole::Coding` 활성 시 `[code]`), 실행 모드(`router:<profile>`, `agent:<kind>/<model>` 또는 `pinned:<provider>/<model>`), `think:<level>`(테두리에 출처 `session` / `bot` / `global` 표시), 실시간 작업 카운터(넓은 터미널 `RUN · CONFIRM · DONE`, 80열 터미널은 잘림 없는 압축 `R/C/D` 및 폭 제한 모드 표시), 메모리·토큰 절감 요약.
-- **좌측 사이드바 (`Tasks & Inbox`)**: 스크롤 가능한 `#id` 작업 목록 — 스피너(`RUN`), 상태 배지(`QUEUE`, `RUN`, `CONFIRM`, `DONE`, `FAIL`, `CANC`), 폴백 배지(`↺<n>`), 잘린 제목 표시.
-- **우측 메인 패널**: 연결된 응답 카드(`#id`, 제목, provider/model, 실효 `thinking_level`, `thinking_note`, 지연시간, 폴백 수), `NeedsConfirm` 작업용 번호형 확인 카드, 스크롤 가능한 프롬프트/응답 본문, 최근 실시간 단계·폴백 이벤트 로그.
-- **하단 입력창**: UTF-8 / 한글 안전 비침범(non-clobbering) 입력 버퍼(백그라운드 이벤트가 입력 중인 텍스트를 덮어쓰지 않음) 및 `/` 슬래시 명령 힌트 팔레트.
+`jeo-bot tui`는 6-뷰 웹 대시보드와 1:1 기능 패리티(`Alt+1..6`, `F1..F6` 또는 `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) 및 실시간 한/영 전환(`/lang en|ko`)을 제공합니다.
+
+- **상단 상태 헤더 및 6-뷰 탭 바**: 활성 `@bot`(`dry-run` / `code`), 실행 모드, `think:<level>`, 실시간 작업 카운터, 메모리·절감 요약, 압축 탭 바(`[1] 대화  [2] 작업·확인함  [3] 스킬 승인  [4] 지식·온톨로지  [5] 에이전트·계정·JEV  [6] 브라우저·CUA`).
+- **뷰 1 — 대화 · 코딩 에이전트 (`Chat`)**: 이중 패널(`Tasks & Inbox` + 응답/확인 카드), 마스킹된 워크스페이스(`redact_workspace_display`), 인라인 `[1]/[2]/[3]` 승인 배너, UTF-8/한글 안전 입력창.
+- **뷰 2 — 작업 · 확인함 (`Tasks`)**: 필터 바(`f`: `전체 | 확인 필요 | 실행 중 | 완료`), 작업 목록, 상세 인스펙터, `1`/`2`/`3` 승인 및 `x` 취소.
+- **뷰 3 — 스킬 승인 (`Skills HITL`)**: 대기 승인 큐(`skill_name`, SHA-256 검증 배지, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) 및 격리 목록 — `[a]` 승인, `[d]` 거절, `[u]` 격리 복구(서버 `skill_lifecycle_fsm` / SHA-256 게이트 적용).
+- **뷰 4 — 지식 · 온톨로지 (`Ontology`)**: KG 지표, 드리프트/임계치, 저장 용량, 위반 내역, 스냅샷 `v1..vN`, **2단계 확정 롤백**(`r` 대기 → `y` 확정 / `n`·`Esc` 취소).
+- **뷰 5 — 에이전트 · 계정 · JEV (`Agents·JEV`)**: 7개 CLI 에이전트의 로그인 상태, 마스킹된 활성 관리 계정, `Discovered`/`Catalog` 모델 수, 인라인 계정 전환(`Left`/`Right` + `Enter`), `[r]` 새로고침, `[s]` 라우터 동기화, `jeo-bot account add` 힌트, JEV 모드·서킷 브레이커·유휴 P2·RTK 절감·Receipt v2 해시.
+- **뷰 6 — 브라우저 · CUA (`CUA`)**: 옵트인 상태(`DISABLED (Opt-in Required)` / `ENABLED`), 비율·스텝·반복 한도, Receipt v2 커버리지 %, 허용/거부 건수 및 최근 감사 로그.
+- **개인정보 마스킹 패리티**: 모든 작업 결과, 오류, 워크스페이스, 계정 라벨, 감사 행은 ANSI/BiDi 제거, 비밀 마스킹, 이메일 마스킹(`a***@example.test`), 호스트 경로 축약(`~/...` / `.../<basename>`)을 거쳐 렌더링됩니다.
 
 ## 단축키
 
@@ -16,7 +22,9 @@
 | `Ctrl+M` | 모델/프로필 선택 팝업 열기·닫기(`router:<profile>` vs `pinned:<provider>/<model>`). `Ctrl+M`이 Enter로 전달되는 레거시 터미널에서는 `/model`을 사용하세요. |
 | `Ctrl+T` | `ThinkingLevel` 선택 팝업 열기·닫기(`auto`, `off`, `low`, `medium`, `high`, `max`). |
 | `Tab` / `Shift+Tab` | `/` 명령 자동완성 또는 포커스 순환(`Input -> Sidebar -> Main`). |
-| `Alt+1..9` | 사이드바 작업 #1..9 즉시 선택. |
+| `Alt+1..6` / `F1..F6` | 6개 대시보드 뷰(`대화`, `작업·확인함`, `스킬 승인`, `지식·온톨로지`, `에이전트·계정·JEV`, `브라우저·CUA`) 즉시 전환. |
+| `Ctrl+B` | 등록된 봇 순환 전환. |
+| `Alt+7..9` | 사이드바 작업 #7..9 즉시 선택. |
 | `Up` / `Down` | 작업 이동(`Sidebar`), 확인 선택지 이동(`NeedsConfirm` 상태), 본문 스크롤(`Main`). |
 | `Enter` | 프롬프트/슬래시 명령 전송(`Input`), 팝업 항목 선택, 또는 선택된 `NeedsConfirm` 작업 확인. |
 | `x` | 선택된 비종료 작업 취소(`Sidebar`). |
@@ -25,7 +33,7 @@
 
 ## 슬래시 명령
 
-`/model`, `/mode`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`·직접 API 프리셋과 함께 로그인된 CLI 에이전트 모델(`agent:<kind>/<model>`, `[discovered]`/`[catalog]` 표시, 로그아웃 에이전트 제외)을 동적으로 포함합니다.
 - `/agents [refresh]`는 설치·로그인된 CLI 에이전트와 사용 가능 모델 수를 요약하고 선택기를 즉시 동기화합니다. `/role [chat|coding]`은 일반 입력을 대화와 워크스페이스 코딩 실행 간에 전환하며, `/code <prompt>`는 코딩 작업을 즉시 제출합니다(1-based HITL 승인 적용).

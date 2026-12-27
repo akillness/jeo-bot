@@ -1,8 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
-    parse_execution_mode, AgentRole, ExecutionMode, LoginRouterSnapshot, RouterConfig,
-    RouterProfile, TaskActivityEvent, TaskCounts, TaskEventRecord, TaskRecord, TaskState,
-    ThinkingLevel,
+    parse_execution_mode, AgentRole, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
+    RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts, TaskEventRecord, TaskRecord,
+    TaskState, ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -89,6 +90,51 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Switch active bot or show current bot",
     },
     SlashCommandSpec {
+        name: "/view",
+        args: "<1..6|chat|tasks|skills|ontology|agents|cua>",
+        summary: "Switch dashboard view (Alt+1..6 or F1..F6)",
+    },
+    SlashCommandSpec {
+        name: "/lang",
+        args: "<en|ko>",
+        summary: "Switch TUI display language (English / Korean)",
+    },
+    SlashCommandSpec {
+        name: "/workspace",
+        args: "<dir>",
+        summary: "Set coding workspace directory (scrubbed in UI)",
+    },
+    SlashCommandSpec {
+        name: "/dry-run",
+        args: "[on|off]",
+        summary: "Toggle dry-run mode for this session",
+    },
+    SlashCommandSpec {
+        name: "/account",
+        args: "[list|select <agent> <id|label|system>]",
+        summary: "List or switch jeo-bot managed CLI accounts",
+    },
+    SlashCommandSpec {
+        name: "/skill",
+        args: "<approve|reject|restore> <name>",
+        summary: "Approve, reject, or restore a skill in Skills HITL",
+    },
+    SlashCommandSpec {
+        name: "/ontology",
+        args: "<rollback <ver>|confirm|cancel>",
+        summary: "Two-step confirmed ontology rollback",
+    },
+    SlashCommandSpec {
+        name: "/sync",
+        args: "",
+        summary: "Sync logged-in CLI agents into router.json",
+    },
+    SlashCommandSpec {
+        name: "/cua",
+        args: "",
+        summary: "Open Browser & CUA Gate view and refresh stats",
+    },
+    SlashCommandSpec {
         name: "/help",
         args: "",
         summary: "Show keybindings and slash commands",
@@ -164,20 +210,186 @@ pub enum ActiveModal {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiView {
+    #[default]
+    Chat,
+    Tasks,
+    Skills,
+    Ontology,
+    AgentsJev,
+    Cua,
+}
+
+impl TuiView {
+    pub const ALL: [Self; 6] = [
+        Self::Chat,
+        Self::Tasks,
+        Self::Skills,
+        Self::Ontology,
+        Self::AgentsJev,
+        Self::Cua,
+    ];
+
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Chat => 1,
+            Self::Tasks => 2,
+            Self::Skills => 3,
+            Self::Ontology => 4,
+            Self::AgentsJev => 5,
+            Self::Cua => 6,
+        }
+    }
+
+    pub const fn title(self, lang: TuiLang) -> &'static str {
+        match (self, lang) {
+            (Self::Chat, TuiLang::En) => "Chat",
+            (Self::Tasks, TuiLang::En) => "Tasks",
+            (Self::Skills, TuiLang::En) => "Skills",
+            (Self::Ontology, TuiLang::En) => "Ontology",
+            (Self::AgentsJev, TuiLang::En) => "Agents·JEV",
+            (Self::Cua, TuiLang::En) => "CUA",
+            (Self::Chat, TuiLang::Ko) => "대화",
+            (Self::Tasks, TuiLang::Ko) => "작업·확인함",
+            (Self::Skills, TuiLang::Ko) => "스킬 승인",
+            (Self::Ontology, TuiLang::Ko) => "지식·온톨로지",
+            (Self::AgentsJev, TuiLang::Ko) => "에이전트·계정·JEV",
+            (Self::Cua, TuiLang::Ko) => "브라우저·CUA",
+        }
+    }
+}
+
+impl FromStr for TuiView {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "chat" | "code" | "coding" => Ok(Self::Chat),
+            "2" | "tasks" | "task" | "inbox" | "queue" => Ok(Self::Tasks),
+            "3" | "skills" | "skill" | "hitl" => Ok(Self::Skills),
+            "4" | "ontology" | "kg" | "knowledge" => Ok(Self::Ontology),
+            "5" | "agents" | "agent" | "accounts" | "account" | "jev" | "router" => {
+                Ok(Self::AgentsJev)
+            }
+            "6" | "cua" | "browser" => Ok(Self::Cua),
+            _ => Err(
+                "invalid view (expected: 1..6, chat, tasks, skills, ontology, agents, cua)"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiLang {
+    #[default]
+    En,
+    Ko,
+}
+
+impl FromStr for TuiLang {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" => Ok(Self::En),
+            "ko" | "kr" | "korean" | "한국어" => Ok(Self::Ko),
+            _ => Err("invalid language (expected: en, ko)".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    NeedsConfirm,
+    Running,
+    Done,
+}
+
+impl TaskFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::NeedsConfirm,
+            Self::NeedsConfirm => Self::Running,
+            Self::Running => Self::Done,
+            Self::Done => Self::All,
+        }
+    }
+
+    pub const fn label(self, lang: TuiLang) -> &'static str {
+        match (self, lang) {
+            (Self::All, TuiLang::En) => "All",
+            (Self::NeedsConfirm, TuiLang::En) => "Needs Confirm",
+            (Self::Running, TuiLang::En) => "Running",
+            (Self::Done, TuiLang::En) => "Done",
+            (Self::All, TuiLang::Ko) => "전체",
+            (Self::NeedsConfirm, TuiLang::Ko) => "확인 필요",
+            (Self::Running, TuiLang::Ko) => "실행 중",
+            (Self::Done, TuiLang::Ko) => "완료",
+        }
+    }
+
+    pub fn matches(self, state: TaskState) -> bool {
+        match self {
+            Self::All => true,
+            Self::NeedsConfirm => state == TaskState::NeedsConfirm,
+            Self::Running => matches!(state, TaskState::Queued | TaskState::Running),
+            Self::Done => state.is_terminal(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
-    SubmitPrompt { prompt: String },
-    SubmitCodingPrompt { prompt: String },
-    FollowUp { task_id: u64, prompt: String },
-    ConfirmTask { task_id: u64, choice_index: usize },
-    CancelTask { task_id: u64 },
+    SubmitPrompt {
+        prompt: String,
+    },
+    SubmitCodingPrompt {
+        prompt: String,
+    },
+    FollowUp {
+        task_id: u64,
+        prompt: String,
+    },
+    ConfirmTask {
+        task_id: u64,
+        choice_index: usize,
+    },
+    CancelTask {
+        task_id: u64,
+    },
     SetMode(ExecutionMode),
     SetRole(AgentRole),
     SetThinking(ThinkingLevel),
-    ShowAgents { refresh: bool },
+    ShowAgents {
+        refresh: bool,
+    },
     SwitchBot(Option<String>),
     NewConversation,
     RefreshTasks,
+    RefreshEvolve,
+    ToggleDryRun,
+    SetWorkspace(String),
+    SelectManagedAccount {
+        agent: CliAgentKind,
+        account: String,
+    },
+    SyncRouter,
+    SkillDecision {
+        skill_name: String,
+        action: SkillHitlAction,
+        expected_sha256: String,
+    },
+    SkillRestore {
+        batch_id: String,
+        expected_sha256: String,
+    },
+    RollbackOntology {
+        target_version: i64,
+    },
     SyncExternal,
     ShowStatus,
     ShowHelp,
@@ -190,7 +402,18 @@ pub struct TuiApp {
     pub mode: ExecutionMode,
     pub role: AgentRole,
     pub coding_workspace: Option<String>,
+    pub managed_account: Option<String>,
     pub agents_snapshot: Option<LoginRouterSnapshot>,
+    pub evolve_overview: Option<EvolveOverview>,
+    pub active_view: TuiView,
+    pub lang: TuiLang,
+    pub task_filter: TaskFilter,
+    pub skill_cursor: usize,
+    pub ontology_cursor: usize,
+    pub agent_cursor: usize,
+    pub account_cursor: usize,
+    pub cua_scroll: u16,
+    pub pending_rollback_version: Option<i64>,
     pub thinking: ThinkingLevel,
     pub thinking_source: String,
     pub memory_core_lines: usize,
@@ -227,7 +450,18 @@ impl TuiApp {
             mode,
             role: AgentRole::Chat,
             coding_workspace: None,
+            managed_account: None,
             agents_snapshot: None,
+            evolve_overview: None,
+            active_view: TuiView::Chat,
+            lang: TuiLang::En,
+            task_filter: TaskFilter::All,
+            skill_cursor: 0,
+            ontology_cursor: 0,
+            agent_cursor: 0,
+            account_cursor: 0,
+            cua_scroll: 0,
+            pending_rollback_version: None,
             thinking,
             thinking_source: thinking_source.into(),
             memory_core_lines: 0,
@@ -281,6 +515,35 @@ impl TuiApp {
         }
         self.clamp_confirm_cursor();
         self.recompute_counts();
+    }
+
+    pub fn filtered_tasks(&self) -> Vec<&TaskRecord> {
+        self.tasks
+            .iter()
+            .filter(|t| self.task_filter.matches(t.state))
+            .collect()
+    }
+
+    pub fn switch_view(&mut self, view: TuiView) -> Vec<TuiAction> {
+        self.active_view = view;
+        self.pending_rollback_version = None;
+        self.focus = if view == TuiView::Chat {
+            FocusPane::Input
+        } else {
+            FocusPane::Main
+        };
+        self.set_notice(format!("View [{}] {}", view.index(), view.title(self.lang)));
+        match view {
+            TuiView::Skills | TuiView::Ontology | TuiView::Cua => {
+                vec![TuiAction::RefreshEvolve]
+            }
+            TuiView::AgentsJev => vec![
+                TuiAction::ShowAgents { refresh: false },
+                TuiAction::RefreshEvolve,
+            ],
+            TuiView::Tasks => vec![TuiAction::RefreshTasks],
+            TuiView::Chat => Vec::new(),
+        }
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
@@ -462,6 +725,20 @@ impl TuiApp {
             return Vec::new();
         }
 
+        if ctrl && matches!(key.code, KeyCode::Char('b' | 'B')) && !self.available_bots.is_empty() {
+            let cur = self
+                .available_bots
+                .iter()
+                .position(|b| b == &self.active_bot)
+                .unwrap_or(0);
+            let next = self.available_bots[(cur + 1) % self.available_bots.len()].clone();
+            return vec![TuiAction::SwitchBot(Some(next))];
+        }
+
+        if let KeyCode::F(n @ 1..=6) = key.code {
+            return self.switch_view(TuiView::ALL[(n - 1) as usize]);
+        }
+
         match &mut self.modal {
             ActiveModal::ModelPicker { items, selected } => {
                 match key.code {
@@ -517,7 +794,11 @@ impl TuiApp {
         }
 
         if alt {
-            if let KeyCode::Char(ch @ '1'..='9') = key.code {
+            if let KeyCode::Char(ch @ '1'..='6') = key.code {
+                let idx = usize::from((ch as u8) - b'1');
+                return self.switch_view(TuiView::ALL[idx]);
+            }
+            if let KeyCode::Char(ch @ '7'..='9') = key.code {
                 let idx = usize::from((ch as u8) - b'1');
                 if idx < self.tasks.len() {
                     self.selected_task_idx = idx;
@@ -529,6 +810,11 @@ impl TuiApp {
         }
 
         if key.code == KeyCode::Esc {
+            if self.pending_rollback_version.is_some() {
+                self.pending_rollback_version = None;
+                self.set_notice("Ontology rollback cancelled");
+                return Vec::new();
+            }
             self.focus = FocusPane::Input;
             return Vec::new();
         }
@@ -599,6 +885,14 @@ impl TuiApp {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match self.active_view {
+            TuiView::Tasks => return self.handle_tasks_view_key(key),
+            TuiView::Skills => return self.handle_skills_view_key(key),
+            TuiView::Ontology => return self.handle_ontology_view_key(key),
+            TuiView::AgentsJev => return self.handle_agents_view_key(key),
+            TuiView::Cua => return self.handle_cua_view_key(key),
+            TuiView::Chat => {}
+        }
         let confirm_target = self.selected_confirm_target();
         if let Some((task_id, options_len)) = confirm_target {
             match key.code {
@@ -633,6 +927,226 @@ impl TuiApp {
             KeyCode::PageDown => {
                 self.body_scroll = self.body_scroll.saturating_add(8);
             }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_tasks_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Char('f' | 'F') => {
+                self.task_filter = self.task_filter.next();
+                self.set_notice(format!("Filter: {}", self.task_filter.label(self.lang)));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected_task_idx = self.selected_task_idx.saturating_sub(1);
+                self.confirm_cursor = 0;
+                self.body_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.selected_task_idx + 1 < self.tasks.len() {
+                    self.selected_task_idx += 1;
+                    self.confirm_cursor = 0;
+                    self.body_scroll = 0;
+                }
+            }
+            KeyCode::Char(ch @ '1'..='3') => {
+                let choice_index = usize::from((ch as u8) - b'1');
+                if let Some((task_id, len)) = self.selected_confirm_target() {
+                    if choice_index < len {
+                        return vec![TuiAction::ConfirmTask {
+                            task_id,
+                            choice_index,
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char('x' | 'X') => {
+                if let Some(task) = self.selected_task() {
+                    if !task.state.is_terminal() {
+                        return vec![TuiAction::CancelTask { task_id: task.id }];
+                    }
+                }
+            }
+            KeyCode::Char('r' | 'R') => {
+                return vec![TuiAction::RefreshTasks];
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_skills_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let (pending_len, quar_len) = self
+            .evolve_overview
+            .as_ref()
+            .map(|o| (o.skills.pending_confirm.len(), o.skills.quarantined.len()))
+            .unwrap_or((0, 0));
+        let total = pending_len + quar_len;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.skill_cursor = self.skill_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if total > 0 {
+                    self.skill_cursor = (self.skill_cursor + 1).min(total - 1);
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                if let Some(card) = self
+                    .evolve_overview
+                    .as_ref()
+                    .and_then(|o| o.skills.pending_confirm.get(self.skill_cursor))
+                {
+                    let sha = card
+                        .inspection
+                        .on_disk_sha256
+                        .clone()
+                        .unwrap_or_else(|| card.record.content_sha256.clone());
+                    return vec![TuiAction::SkillDecision {
+                        skill_name: card.record.name.clone(),
+                        action: SkillHitlAction::Approve,
+                        expected_sha256: sha,
+                    }];
+                }
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(card) = self
+                    .evolve_overview
+                    .as_ref()
+                    .and_then(|o| o.skills.pending_confirm.get(self.skill_cursor))
+                {
+                    let sha = card
+                        .inspection
+                        .on_disk_sha256
+                        .clone()
+                        .unwrap_or_else(|| card.record.content_sha256.clone());
+                    return vec![TuiAction::SkillDecision {
+                        skill_name: card.record.name.clone(),
+                        action: SkillHitlAction::Reject,
+                        expected_sha256: sha,
+                    }];
+                }
+            }
+            KeyCode::Char('u' | 'U') => {
+                if let Some(ov) = self.evolve_overview.as_ref() {
+                    let q_idx = self
+                        .skill_cursor
+                        .checked_sub(ov.skills.pending_confirm.len());
+                    if let Some(card) = q_idx.and_then(|i| ov.skills.quarantined.get(i)) {
+                        if let Some(ref batch_id) = card.record.quarantine_batch_id {
+                            return vec![TuiAction::SkillRestore {
+                                batch_id: batch_id.clone(),
+                                expected_sha256: card.record.content_sha256.clone(),
+                            }];
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('r' | 'R') => return vec![TuiAction::RefreshEvolve],
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_ontology_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let snaps = self
+            .evolve_overview
+            .as_ref()
+            .map(|o| o.ontology.drift.snapshots.as_slice())
+            .unwrap_or(&[]);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.ontology_cursor = self.ontology_cursor.saturating_sub(1);
+                self.pending_rollback_version = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !snaps.is_empty() {
+                    self.ontology_cursor = (self.ontology_cursor + 1).min(snaps.len() - 1);
+                    self.pending_rollback_version = None;
+                }
+            }
+            // Two-step rollback: pressing 'r' ONLY arms `pending_rollback_version`; 'y' executes.
+            KeyCode::Char('r' | 'R') => {
+                if let Some(snap) = snaps.get(self.ontology_cursor) {
+                    self.pending_rollback_version = Some(snap.version);
+                    self.set_notice(format!(
+                        "Confirm rollback to v{}? Press [y] to confirm or [n]/Esc to cancel.",
+                        snap.version
+                    ));
+                } else {
+                    return vec![TuiAction::RefreshEvolve];
+                }
+            }
+            KeyCode::Char('y' | 'Y') => {
+                if let Some(target_version) = self.pending_rollback_version.take() {
+                    return vec![TuiAction::RollbackOntology { target_version }];
+                }
+            }
+            KeyCode::Char('n' | 'N') => {
+                if self.pending_rollback_version.take().is_some() {
+                    self.set_notice("Ontology rollback cancelled");
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_agents_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let agents = self
+            .agents_snapshot
+            .as_ref()
+            .map(|s| s.agents.as_slice())
+            .unwrap_or(&[]);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.agent_cursor = self.agent_cursor.saturating_sub(1);
+                self.account_cursor = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !agents.is_empty() {
+                    self.agent_cursor = (self.agent_cursor + 1).min(agents.len() - 1);
+                    self.account_cursor = 0;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.account_cursor = self.account_cursor.saturating_sub(1);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(ag) = agents.get(self.agent_cursor) {
+                    if !ag.managed_accounts.is_empty() {
+                        self.account_cursor =
+                            (self.account_cursor + 1).min(ag.managed_accounts.len() - 1);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(ag) = agents.get(self.agent_cursor) {
+                    if let Some(acct) = ag.managed_accounts.get(self.account_cursor) {
+                        return vec![TuiAction::SelectManagedAccount {
+                            agent: ag.agent,
+                            account: acct.id.clone(),
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char('r' | 'R') => return vec![TuiAction::ShowAgents { refresh: true }],
+            KeyCode::Char('s' | 'S') => return vec![TuiAction::SyncRouter],
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_cua_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cua_scroll = self.cua_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cua_scroll = self.cua_scroll.saturating_add(1);
+            }
+            KeyCode::Char('r' | 'R') => return vec![TuiAction::RefreshEvolve],
             _ => {}
         }
         Vec::new()
@@ -903,6 +1417,199 @@ impl TuiApp {
                     vec![TuiAction::SwitchBot(Some(rest_raw.to_string()))]
                 }
             }
+            "/view" => {
+                if rest_raw.is_empty() {
+                    self.set_notice("Usage: /view <1..6|chat|tasks|skills|ontology|agents|cua>");
+                    return Vec::new();
+                }
+                match TuiView::from_str(rest_raw) {
+                    Ok(v) => self.switch_view(v),
+                    Err(err) => {
+                        self.set_notice(err);
+                        Vec::new()
+                    }
+                }
+            }
+            "/lang" => {
+                if rest_raw.is_empty() {
+                    self.lang = if self.lang == TuiLang::En {
+                        TuiLang::Ko
+                    } else {
+                        TuiLang::En
+                    };
+                    self.set_notice(if self.lang == TuiLang::Ko {
+                        "언어: 한국어 (ko)"
+                    } else {
+                        "Language: English (en)"
+                    });
+                    return Vec::new();
+                }
+                match TuiLang::from_str(rest_raw) {
+                    Ok(l) => {
+                        self.lang = l;
+                        self.set_notice(if l == TuiLang::Ko {
+                            "언어: 한국어 (ko)"
+                        } else {
+                            "Language: English (en)"
+                        });
+                    }
+                    Err(err) => self.set_notice(err),
+                }
+                Vec::new()
+            }
+            "/workspace" => {
+                if rest_raw.is_empty() {
+                    self.set_notice("Usage: /workspace <dir>");
+                    Vec::new()
+                } else {
+                    vec![TuiAction::SetWorkspace(rest_raw.to_string())]
+                }
+            }
+            "/dry-run" => {
+                if rest_raw.eq_ignore_ascii_case("on") && !self.dry_run
+                    || rest_raw.eq_ignore_ascii_case("off") && self.dry_run
+                    || rest_raw.is_empty()
+                {
+                    vec![TuiAction::ToggleDryRun]
+                } else {
+                    self.set_notice(format!(
+                        "dry-run is {}",
+                        if self.dry_run { "on" } else { "off" }
+                    ));
+                    Vec::new()
+                }
+            }
+            "/account" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() || parts[0].eq_ignore_ascii_case("list") {
+                    self.switch_view(TuiView::AgentsJev)
+                } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 3 {
+                    match CliAgentKind::from_str(parts[1]) {
+                        Ok(agent) => vec![TuiAction::SelectManagedAccount {
+                            agent,
+                            account: parts[2..].join(" "),
+                        }],
+                        Err(e) => {
+                            self.set_notice(e);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    self.set_notice("Usage: /account [list|select <agent> <id|label|system>]");
+                    Vec::new()
+                }
+            }
+            "/skill" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    return self.switch_view(TuiView::Skills);
+                }
+                if parts.len() < 2 {
+                    self.set_notice("Usage: /skill <approve|reject|restore> <name>");
+                    return Vec::new();
+                }
+                let verb = parts[0].to_ascii_lowercase();
+                let name = parts[1];
+                let Some(ov) = self.evolve_overview.as_ref() else {
+                    self.set_notice("Skills overview not loaded yet; refreshing");
+                    return vec![TuiAction::RefreshEvolve];
+                };
+                match verb.as_str() {
+                    "approve" | "reject" => {
+                        let action = if verb == "approve" {
+                            SkillHitlAction::Approve
+                        } else {
+                            SkillHitlAction::Reject
+                        };
+                        if let Some(card) = ov
+                            .skills
+                            .pending_confirm
+                            .iter()
+                            .find(|c| c.record.name == name)
+                        {
+                            let sha = card
+                                .inspection
+                                .on_disk_sha256
+                                .clone()
+                                .unwrap_or_else(|| card.record.content_sha256.clone());
+                            vec![TuiAction::SkillDecision {
+                                skill_name: card.record.name.clone(),
+                                action,
+                                expected_sha256: sha,
+                            }]
+                        } else {
+                            self.set_notice(format!("Pending skill '{name}' not found"));
+                            Vec::new()
+                        }
+                    }
+                    "restore" => {
+                        if let Some(card) =
+                            ov.skills.quarantined.iter().find(|c| c.record.name == name)
+                        {
+                            if let Some(ref batch_id) = card.record.quarantine_batch_id {
+                                vec![TuiAction::SkillRestore {
+                                    batch_id: batch_id.clone(),
+                                    expected_sha256: card.record.content_sha256.clone(),
+                                }]
+                            } else {
+                                self.set_notice("Quarantined skill missing batch id");
+                                Vec::new()
+                            }
+                        } else {
+                            self.set_notice(format!("Quarantined skill '{name}' not found"));
+                            Vec::new()
+                        }
+                    }
+                    _ => {
+                        self.set_notice("Usage: /skill <approve|reject|restore> <name>");
+                        Vec::new()
+                    }
+                }
+            }
+            "/ontology" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    return self.switch_view(TuiView::Ontology);
+                }
+                match parts[0].to_ascii_lowercase().as_str() {
+                    "rollback" if parts.len() == 2 => {
+                        if let Ok(ver) = parts[1]
+                            .strip_prefix('v')
+                            .unwrap_or(parts[1])
+                            .parse::<i64>()
+                        {
+                            self.pending_rollback_version = Some(ver);
+                            self.set_notice(format!(
+                                "Rollback to v{ver} armed — type /ontology confirm (or press y) to execute"
+                            ));
+                        } else {
+                            self.set_notice("Invalid ontology version number");
+                        }
+                        Vec::new()
+                    }
+                    "confirm" => {
+                        if let Some(target_version) = self.pending_rollback_version.take() {
+                            vec![TuiAction::RollbackOntology { target_version }]
+                        } else {
+                            self.set_notice(
+                                "No rollback armed; run /ontology rollback <ver> first",
+                            );
+                            Vec::new()
+                        }
+                    }
+                    "cancel" => {
+                        self.pending_rollback_version = None;
+                        self.set_notice("Ontology rollback cancelled");
+                        Vec::new()
+                    }
+                    _ => {
+                        self.set_notice("Usage: /ontology <rollback <ver>|confirm|cancel>");
+                        Vec::new()
+                    }
+                }
+            }
+            "/sync" => vec![TuiAction::SyncRouter],
+            "/cua" => self.switch_view(TuiView::Cua),
             "/help" => vec![TuiAction::ShowHelp],
             "/quit" | "/exit" => {
                 self.should_quit = true;

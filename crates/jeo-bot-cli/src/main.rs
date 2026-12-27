@@ -90,6 +90,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--provider",
                     "--agent",
                     "--role",
+                    "--account",
                     "--workspace",
                     "--profile",
                     "--model",
@@ -144,6 +145,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--provider",
                     "--agent",
                     "--role",
+                    "--account",
                     "--workspace",
                     "--profile",
                     "--model",
@@ -189,6 +191,8 @@ fn run(args: &[String]) -> Result<(), String> {
                         "auth_source": st.auth_source.as_str(),
                         "available_model_count": avail_models,
                         "default_model": st.default_model,
+                        "active_managed_account": st.active_managed_account,
+                        "managed_account_count": st.managed_accounts.len().saturating_sub(1),
                         "orca_account_count": st.orca_accounts.len(),
                         "remediation": rem,
                     })
@@ -255,10 +259,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     let avail = st.models.iter().filter(|m| m.available).count();
                     println!(
-                        "    - {:<10} installed={} logged_in={} models={} orca_accts={}",
+                        "    - {:<10} installed={} logged_in={} account={} models={} orca_accts={}",
                         st.agent.as_str(),
                         st.installed,
                         st.logged_in,
+                        st.active_managed_account.as_deref().unwrap_or("system"),
                         avail,
                         st.orca_accounts.len()
                     );
@@ -347,6 +352,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "auth" | "agents" => auth::handle_auth(&orch, rest),
+        "account" | "accounts" => auth::handle_account(&orch, rest),
         "code" => auth::handle_code(&orch, rest),
         "ask" => {
             validate_flags(
@@ -356,6 +362,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--provider",
                     "--agent",
                     "--role",
+                    "--account",
                     "--workspace",
                     "--profile",
                     "--model",
@@ -1741,6 +1748,13 @@ fn run_tui_session(
     if let Ok(existing) = exec.list_tasks(None, None, 50) {
         app.replace_tasks(existing);
     }
+    if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+        app.evolve_overview = Some(ov);
+    }
+    let init_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+    app.apply_agents_snapshot(init_snap);
+    app.managed_account = default_opts.managed_account.clone();
+    let mut last_evolve_wm = orch.evolve_poll_watermark();
 
     let mut history_parent: Option<u64> = None;
     let res = tui::run_tui_loop(&mut app, ev_rx, |action, app| match action {
@@ -1753,6 +1767,9 @@ fn run_tui_session(
                 return Ok(());
             }
             let mut ask = default_opts.clone();
+            if app.managed_account.is_some() {
+                ask.managed_account = app.managed_account.clone();
+            }
             ask.thinking = if app.thinking_source == "session" {
                 Some(app.thinking)
             } else {
@@ -1914,6 +1931,163 @@ fn run_tui_session(
         }
         tui::TuiAction::SyncExternal => {
             let _ = tui::sync_external_db_events(&orch.home, app, &mut last_seen_event_id);
+            let wm = orch.evolve_poll_watermark();
+            if wm != last_evolve_wm {
+                last_evolve_wm = wm;
+                if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+                    app.evolve_overview = Some(ov);
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::RefreshEvolve => {
+            last_evolve_wm = orch.evolve_poll_watermark();
+            match orch.evolve_overview(Some(&app.active_bot)) {
+                Ok(ov) => {
+                    app.evolve_overview = Some(ov);
+                    app.notice = Some("Overview refreshed".to_string());
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Overview error: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::ToggleDryRun => {
+            default_opts.dry_run = !default_opts.dry_run;
+            app.dry_run = default_opts.dry_run;
+            app.notice = Some(format!(
+                "dry-run {}",
+                if app.dry_run { "enabled" } else { "disabled" }
+            ));
+            Ok(())
+        }
+        tui::TuiAction::SetWorkspace(raw_ws) => {
+            let forbidden = orch.home.forbidden_roots();
+            let refs: Vec<&std::path::Path> = forbidden.iter().map(PathBuf::as_path).collect();
+            match jeo_bot_policy::validate_coding_workspace_path(
+                std::path::Path::new(raw_ws.trim()),
+                &refs,
+            ) {
+                Ok(canon) => {
+                    let s = canon.to_string_lossy().to_string();
+                    app.coding_workspace = Some(s.clone());
+                    app.notice = Some(format!(
+                        "Workspace set to {}",
+                        jeo_bot_types::redact_workspace_display(&s)
+                    ));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Workspace rejected: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::SelectManagedAccount { agent, account } => {
+            match orch.account_select(jeo_bot_bots::AccountSelectParams {
+                agent,
+                account: account.clone(),
+                model: None,
+                role: None,
+                claude_config_dir: default_opts.claude_config_dir.clone(),
+            }) {
+                Ok(sel) => {
+                    let snap = orch.auth_status(true, default_opts.claude_config_dir.as_deref());
+                    app.apply_agents_snapshot(snap);
+                    app.managed_account = Some(sel.selected_account.clone());
+                    default_opts.managed_account = Some(sel.selected_account.clone());
+                    app.notice = Some(format!(
+                        "Switched {} account -> {} ({})",
+                        agent.as_str(),
+                        sel.selected_account,
+                        sel.label
+                    ));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Account switch failed: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::SyncRouter => {
+            match orch.auth_sync_router(default_opts.claude_config_dir.as_deref()) {
+                Ok(res) => {
+                    let snap = orch.auth_status(true, default_opts.claude_config_dir.as_deref());
+                    app.apply_agents_snapshot(snap);
+                    app.notice = Some(format!(
+                        "Synced router.json ({} routes, +{} added)",
+                        res.total_routes,
+                        res.added_routes.len()
+                    ));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Router sync failed: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::SkillDecision {
+            skill_name,
+            action,
+            expected_sha256,
+        } => {
+            match orch.evolve_skill_hitl_decision(
+                &app.active_bot,
+                &skill_name,
+                action,
+                true,
+                &expected_sha256,
+                None,
+            ) {
+                Ok(rec) => {
+                    app.notice = Some(format!("Skill '{}' -> {}", rec.name, rec.state));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Skill decision rejected: {e}"));
+                }
+            }
+            if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+                app.evolve_overview = Some(ov);
+            }
+            last_evolve_wm = orch.evolve_poll_watermark();
+            Ok(())
+        }
+        tui::TuiAction::SkillRestore {
+            batch_id,
+            expected_sha256,
+        } => {
+            match orch.evolve_restore_quarantined_skill(
+                &app.active_bot,
+                &batch_id,
+                true,
+                &expected_sha256,
+            ) {
+                Ok(_) => {
+                    app.notice = Some("Restored quarantined skill".to_string());
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Skill restore failed: {e}"));
+                }
+            }
+            if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+                app.evolve_overview = Some(ov);
+            }
+            last_evolve_wm = orch.evolve_poll_watermark();
+            Ok(())
+        }
+        tui::TuiAction::RollbackOntology { target_version } => {
+            match orch.evolve_rollback_ontology(&app.active_bot, target_version) {
+                Ok(sum) => {
+                    app.notice = Some(format!("Ontology rolled back to v{}", sum.version));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Ontology rollback failed: {e}"));
+                }
+            }
+            if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+                app.evolve_overview = Some(ov);
+            }
+            last_evolve_wm = orch.evolve_poll_watermark();
             Ok(())
         }
         tui::TuiAction::ShowStatus => {
@@ -1941,6 +2115,9 @@ fn run_tui_session(
                 return Ok(());
             }
             let mut ask = default_opts.clone();
+            if app.managed_account.is_some() {
+                ask.managed_account = app.managed_account.clone();
+            }
             ask.role = Some(AgentRole::Coding);
             ask.workspace_override = app.coding_workspace.as_deref().map(PathBuf::from);
             ask.thinking = if app.thinking_source == "session" {
@@ -2001,7 +2178,7 @@ fn run_tui_session(
         }
         tui::TuiAction::ShowHelp => {
             app.notice = Some(
-                "Ctrl+M /mode | Ctrl+T /thinking | /agents | /role | /code <p> | /confirm <id> <n> | /quit"
+                "Alt+1..6/F1..F6 Views | Ctrl+B Bot | Ctrl+M Mode | Ctrl+T Think | /lang ko | /account | /quit"
                     .to_string(),
             );
             Ok(())
@@ -2705,6 +2882,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         .map(|s| AgentRole::from_str(&s))
         .transpose()?;
     let workspace_override = flag_value(args, "--workspace").map(PathBuf::from);
+    let managed_account = flag_value(args, "--account");
     let confirm_owner = has_flag(args, "--confirm-owner");
     let require_agent_login_even_in_dry_run = agent.is_some();
     Ok(AskOptions {
@@ -2713,6 +2891,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         model,
         agent,
         role,
+        managed_account,
         workspace_override,
         confirm_owner,
         require_agent_login_even_in_dry_run,
@@ -2745,6 +2924,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             "--provider",
             "--agent",
             "--role",
+            "--account",
             "--orca-account",
             "--thinking",
             "--tools",
@@ -2778,6 +2958,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         .map(|s| AgentRole::from_str(&s))
         .transpose()?;
     let orca_account = flag_value(rest, "--orca-account");
+    let managed_account = flag_value(rest, "--account");
     let coding_workspace = flag_value(rest, "--coding-workspace");
     let thinking = flag_value(rest, "--thinking")
         .map(|s| ThinkingLevel::from_str(&s))
@@ -2807,6 +2988,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             agent,
             role,
             orca_account,
+            managed_account,
             coding_workspace,
             thinking,
             template_id,
@@ -2880,6 +3062,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             "--provider",
             "--agent",
             "--role",
+            "--account",
             "--orca-account",
             "--thinking",
             "--tools",
@@ -2929,6 +3112,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                 agent,
                 role,
                 orca_account: flag_value(rest, "--orca-account"),
+                managed_account: flag_value(rest, "--account"),
                 coding_workspace: flag_value(rest, "--coding-workspace"),
                 thinking,
                 paused,
@@ -3182,7 +3366,8 @@ COMMANDS:
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
   auth status|login|logout|models|select|sync-router Manage CLI agent logins (agy|claude|codex|jeo), Orca accounts & models (alias: agents)
-  code \"<prompt>\" [--agent <k>] [--model <m>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
+  account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
+  code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
   create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
@@ -3509,6 +3694,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         agent: None,
                         role: None,
                         orca_account: None,
+                        managed_account: None,
                         coding_workspace: None,
                         thinking: None,
                         template_id: Some("secretary".to_string()),
@@ -3934,6 +4120,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -4049,6 +4236,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,
@@ -4072,6 +4260,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -4226,6 +4415,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -4291,6 +4481,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -4346,6 +4537,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,

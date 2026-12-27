@@ -1,7 +1,12 @@
 use super::state::{
-    matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, TuiApp,
+    matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, TaskFilter, TuiApp,
+    TuiLang, TuiView,
 };
-use jeo_bot_types::{AgentRole, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel};
+use jeo_bot_policy::{redact_secrets, strip_ansi_bidi_and_controls};
+use jeo_bot_types::{
+    redact_workspace_display, sanitize_agent_text, AgentRole, TaskEventRecord, TaskRecord,
+    TaskState, ThinkingLevel,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,6 +18,13 @@ use ratatui::Frame;
 const MAX_VISIBLE_EVENTS: usize = 5;
 const MAX_PALETTE_ROWS: usize = 6;
 
+pub fn sanitize_tui_text(s: &str) -> String {
+    let stripped = strip_ansi_bidi_and_controls(s);
+    let redacted = redact_secrets(&stripped).text;
+    let masked = sanitize_agent_text(&redacted);
+    sanitize_terminal_text(&masked)
+}
+
 pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = frame.area();
     let show_palette = app.input.starts_with('/') && app.modal == ActiveModal::None;
@@ -22,7 +34,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         Vec::new()
     };
 
-    let mut vertical_constraints = vec![Constraint::Length(3), Constraint::Min(6)];
+    let mut vertical_constraints = vec![
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Min(5),
+    ];
     if !slash_matches.is_empty() {
         let rows = slash_matches.len().min(MAX_PALETTE_ROWS) as u16;
         vertical_constraints.push(Constraint::Length(rows.saturating_add(2)));
@@ -35,22 +51,31 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         .split(area);
 
     draw_header(frame, chunks[0], app);
+    draw_tab_bar(frame, chunks[1], app);
 
-    let middle = chunks[1];
-    let left_width = compute_sidebar_width(middle.width);
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(left_width), Constraint::Min(10)])
-        .split(middle);
-
-    draw_sidebar(frame, panes[0], app);
-    draw_main(frame, panes[1], app);
+    let middle = chunks[2];
+    match app.active_view {
+        TuiView::Chat => {
+            let left_width = compute_sidebar_width(middle.width);
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(left_width), Constraint::Min(10)])
+                .split(middle);
+            draw_sidebar(frame, panes[0], app);
+            draw_main(frame, panes[1], app);
+        }
+        TuiView::Tasks => draw_tasks_view(frame, middle, app),
+        TuiView::Skills => draw_skills_view(frame, middle, app),
+        TuiView::Ontology => draw_ontology_view(frame, middle, app),
+        TuiView::AgentsJev => draw_agents_jev_view(frame, middle, app),
+        TuiView::Cua => draw_cua_view(frame, middle, app),
+    }
 
     let input_area = if !slash_matches.is_empty() {
-        draw_slash_palette(frame, chunks[2], &slash_matches);
-        chunks[3]
+        draw_slash_palette(frame, chunks[3], &slash_matches);
+        chunks[4]
     } else {
-        chunks[2]
+        chunks[3]
     };
 
     draw_input(frame, input_area, app);
@@ -64,6 +89,43 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
             draw_thinking_picker(frame, area, app, *selected);
         }
     }
+}
+
+fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let mut spans = Vec::new();
+    let compact = area.width < 104;
+    for (i, view) in TuiView::ALL.iter().copied().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" ", Style::default()));
+        }
+        let active = view == app.active_view;
+        let needs_badge = if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
+            format!("({})", app.counts.needs_confirm)
+        } else {
+            String::new()
+        };
+        let label = if compact {
+            let short = truncate_width(view.title(app.lang), 10);
+            format!("[{}] {short}{needs_badge}", view.index())
+        } else {
+            format!("[{}] {}{needs_badge}", view.index(), view.title(app.lang))
+        };
+        let style = if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+    }
+    let bar = Paragraph::new(Line::from(spans));
+    frame.render_widget(bar, area);
 }
 
 fn compute_sidebar_width(total_width: u16) -> u16 {
@@ -236,7 +298,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
     if let Some(notice) = &app.notice {
         let max_notice = area.width.saturating_sub(4) as usize;
-        let clipped = truncate_width(&sanitize_terminal_text(notice), max_notice);
+        let clipped = truncate_width(&sanitize_tui_text(notice), max_notice);
         block = block.title_bottom(Line::from(Span::styled(
             format!(" {clipped} "),
             Style::default().fg(Color::Yellow),
@@ -296,7 +358,7 @@ fn render_task_row(task: &TaskRecord, spinner: char, inner_width: usize) -> List
         + Span::raw(pill_text).width()
         + 1;
     let title_budget = inner_width.saturating_sub(prefix_width);
-    let title = truncate_width(&sanitize_terminal_text(&task.title), title_budget);
+    let title = truncate_width(&sanitize_tui_text(&task.title), title_budget);
 
     let line1 = Line::from(vec![
         Span::styled(id_text, Style::default().add_modifier(Modifier::BOLD)),
@@ -328,7 +390,7 @@ fn render_task_row(task: &TaskRecord, spinner: char, inner_width: usize) -> List
 
     let tail_width = Span::raw(&fallback_text).width() + Span::raw(&latency_text).width() + 2;
     let route_budget = inner_width.saturating_sub(tail_width);
-    let clipped_route = truncate_width(&sanitize_terminal_text(&route_label), route_budget);
+    let clipped_route = truncate_width(&sanitize_tui_text(&route_label), route_budget);
 
     let mut meta_spans = vec![Span::styled(
         format!("  {clipped_route}"),
@@ -509,7 +571,7 @@ fn draw_confirm_card(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, confi
         .unwrap_or("Confirm next action:");
 
     let mut lines = vec![Line::from(Span::styled(
-        sanitize_terminal_text(question),
+        sanitize_tui_text(question),
         Style::default().add_modifier(Modifier::BOLD),
     ))];
 
@@ -524,7 +586,7 @@ fn draw_confirm_card(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, confi
             Style::default()
         };
         lines.push(Line::from(Span::styled(
-            format!("{prefix}{}. {}", idx + 1, sanitize_terminal_text(option)),
+            format!("{prefix}{}. {}", idx + 1, sanitize_tui_text(option)),
             style,
         )));
     }
@@ -553,7 +615,7 @@ fn draw_task_body(
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     ))];
-    for line in sanitize_terminal_text(&task.prompt).lines() {
+    for line in sanitize_tui_text(&task.prompt).lines() {
         lines.push(Line::from(line.to_string()));
     }
     if task.prompt.is_empty() {
@@ -565,6 +627,13 @@ fn draw_task_body(
 
     lines.push(Line::from(""));
 
+    if let Some(ref ws) = task.execution_options.workspace_override {
+        lines.push(Line::from(Span::styled(
+            format!("Workspace: {}", redact_workspace_display(ws)),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
     if let Some(resp) = &task.result_text {
         lines.push(Line::from(Span::styled(
             "Response:",
@@ -572,7 +641,7 @@ fn draw_task_body(
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         )));
-        for line in sanitize_terminal_text(resp).lines() {
+        for line in sanitize_tui_text(resp).lines() {
             lines.push(Line::from(line.to_string()));
         }
     } else if let Some(err) = &task.error_text {
@@ -580,7 +649,7 @@ fn draw_task_body(
             "Error:",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
-        for line in sanitize_terminal_text(err).lines() {
+        for line in sanitize_tui_text(err).lines() {
             lines.push(Line::from(line.to_string()));
         }
     } else if task.state == TaskState::Running {
@@ -647,6 +716,568 @@ fn draw_event_log(frame: &mut Frame<'_>, area: Rect, events: &[TaskEventRecord])
     frame.render_widget(log, area);
 }
 
+fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
+        .split(area);
+    let mut filter_spans = Vec::new();
+    for flt in [
+        TaskFilter::All,
+        TaskFilter::NeedsConfirm,
+        TaskFilter::Running,
+        TaskFilter::Done,
+    ] {
+        let active = flt == app.task_filter;
+        let style = if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        filter_spans.push(Span::styled(format!(" {} ", flt.label(app.lang)), style));
+        filter_spans.push(Span::raw(" "));
+    }
+    let hint = if app.lang == TuiLang::Ko {
+        "[f] 필터  [1/2/3] 승인  [x] 취소  [r] 새로고침"
+    } else {
+        "[f] Filter  [1/2/3] Confirm  [x] Cancel  [r] Refresh"
+    };
+    filter_spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    let filter_bar = Paragraph::new(Line::from(filter_spans)).block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(filter_bar, chunks[0]);
+
+    let left_w = compute_sidebar_width(chunks[1].width);
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(left_w), Constraint::Min(10)])
+        .split(chunks[1]);
+
+    let filtered = app.filtered_tasks();
+    let title = if app.lang == TuiLang::Ko {
+        format!(" 작업·확인함 ({}) ", filtered.len())
+    } else {
+        format!(" Tasks & Queue ({}) ", filtered.len())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    if filtered.is_empty() {
+        let msg = if app.lang == TuiLang::Ko {
+            "표시할 작업이 없습니다."
+        } else {
+            "No tasks match this filter."
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(Style::default().fg(Color::DarkGray))
+                .block(block),
+            panes[0],
+        );
+    } else {
+        let inner_w = panes[0].width.saturating_sub(4) as usize;
+        let items: Vec<ListItem<'_>> = filtered
+            .iter()
+            .map(|t| render_task_row(t, app.spinner_char(), inner_w))
+            .collect();
+        let list = List::new(items)
+            .block(block)
+            .highlight_symbol("▸ ")
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
+        let mut st = ListState::default();
+        let sel_id = app.selected_task().map(|t| t.id);
+        let idx = sel_id
+            .and_then(|id| filtered.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        st.select(Some(idx));
+        frame.render_stateful_widget(list, panes[0], &mut st);
+    }
+    draw_main(frame, panes[1], app);
+}
+
+fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = if app.lang == TuiLang::Ko {
+        " 스킬 승인 (HITL) — [a] 승인 · [d] 거절 · [u] 격리 복구 · [r] 새로고침 "
+    } else {
+        " Skills HITL — [a] Approve · [d] Reject · [u] Restore · [r] Refresh "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(truncate_width(title, area.width.saturating_sub(2) as usize));
+
+    let Some(ov) = app.evolve_overview.as_ref() else {
+        let msg = if app.lang == TuiLang::Ko {
+            "스킬 승인 데이터를 불러오는 중..."
+        } else {
+            "Loading skills overview..."
+        };
+        frame.render_widget(Paragraph::new(msg).block(block), area);
+        return;
+    };
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let hdr_pending = if app.lang == TuiLang::Ko {
+        format!("대기 중인 승인 ({})", ov.skills.pending_confirm.len())
+    } else {
+        format!("Pending Confirm ({})", ov.skills.pending_confirm.len())
+    };
+    lines.push(Line::from(Span::styled(
+        hdr_pending,
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if ov.skills.pending_confirm.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                "  (대기 항목 없음)"
+            } else {
+                "  (none pending)"
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (idx, card) in ov.skills.pending_confirm.iter().enumerate() {
+        let sel = idx == app.skill_cursor;
+        let sha_ok = card
+            .inspection
+            .on_disk_sha256
+            .as_deref()
+            .is_some_and(|d| d == card.record.content_sha256);
+        let (d3, rub, verdict) = match card.eval.as_ref() {
+            Some(ev) => (
+                format!("{}bps", ev.d3_stage2_preserved_bps),
+                format!("{}bps", ev.rubric_score_bps),
+                if ev.passed { "PASS" } else { "FAIL" },
+            ),
+            None => ("-".into(), "-".into(), "NO-EVAL"),
+        };
+        let row = format!(
+            "{} {} | sha256:{} | D3:{} | rubric:{} | {}",
+            if sel { "▸" } else { " " },
+            sanitize_tui_text(&card.record.name),
+            if sha_ok { "OK" } else { "MISMATCH" },
+            d3,
+            rub,
+            verdict
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_width(&row, area.width.saturating_sub(4) as usize),
+            if sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let hdr_q = if app.lang == TuiLang::Ko {
+        format!("격리된 스킬 ({})", ov.skills.quarantined.len())
+    } else {
+        format!("Quarantined ({})", ov.skills.quarantined.len())
+    };
+    lines.push(Line::from(Span::styled(
+        hdr_q,
+        Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let base_idx = ov.skills.pending_confirm.len();
+    if ov.skills.quarantined.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                "  (격리 항목 없음)"
+            } else {
+                "  (none quarantined)"
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (qi, card) in ov.skills.quarantined.iter().enumerate() {
+        let sel = base_idx + qi == app.skill_cursor;
+        let row = format!(
+            "{} {} | state:{} | grace:{}/{}d",
+            if sel { "▸" } else { " " },
+            sanitize_tui_text(&card.record.name),
+            sanitize_tui_text(&card.record.state),
+            card.quarantine_grace_days_elapsed,
+            card.quarantine_grace_min_days
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_width(&row, area.width.saturating_sub(4) as usize),
+            if sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
+fn draw_ontology_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = if app.lang == TuiLang::Ko {
+        " 지식·온톨로지 — [r] 롤백 요청 · [y] 확정 · [n/Esc] 취소 "
+    } else {
+        " Knowledge & Ontology — [r] Arm Rollback · [y] Confirm · [n/Esc] Cancel "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(truncate_width(title, area.width.saturating_sub(2) as usize));
+
+    let Some(ov) = app.evolve_overview.as_ref() else {
+        frame.render_widget(
+            Paragraph::new("Loading ontology overview...").block(block),
+            area,
+        );
+        return;
+    };
+    let d = &ov.ontology.drift;
+    let st = &ov.ontology.kg_storage;
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "types:{}  candidates:{}  predicates:{}  entities:{}  edges:{}",
+                d.active_types, d.candidate_types, d.active_predicates, d.entities, d.relations
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "drift:{:.3}/{:.3} ({})  storage:{:.1}% ({}/{})B  violations:{}",
+            d.drift_score,
+            d.drift_threshold,
+            if d.drift_halted { "HALTED" } else { "OK" },
+            st.usage_percent,
+            st.total_bytes,
+            st.max_bytes,
+            d.violations.len()
+        )),
+    ];
+    if let Some(ver) = app.pending_rollback_version {
+        let banner = if app.lang == TuiLang::Ko {
+            format!("⚠ 롤백 대기: v{ver} — [y] 확정 또는 [n]/Esc 취소 (2단계 보호)")
+        } else {
+            format!("⚠ Rollback armed: v{ver} — press [y] to confirm or [n]/Esc to cancel (2-step)")
+        };
+        lines.push(Line::from(Span::styled(
+            banner,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        if app.lang == TuiLang::Ko {
+            format!("스냅샷 ({})", d.snapshots.len())
+        } else {
+            format!("Snapshots ({})", d.snapshots.len())
+        },
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    if d.snapshots.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                "  (스냅샷 없음)"
+            } else {
+                "  (no ontology snapshots)"
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (idx, snap) in d.snapshots.iter().enumerate() {
+        let sel = idx == app.ontology_cursor;
+        let row = format!(
+            "{} v{} | {} | drift:{:.3}",
+            if sel { "▸" } else { " " },
+            snap.version,
+            sanitize_tui_text(&snap.label),
+            snap.drift_score
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_width(&row, area.width.saturating_sub(4) as usize),
+            if sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
+fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(area);
+
+    let top_title = if app.lang == TuiLang::Ko {
+        " 에이전트·관리 계정 (직접 CLI) — [↑↓] 에이전트 · [←→] 계정 · [Enter] 전환 · [r] 새로고침 · [s] 라우터 동기화 "
+    } else {
+        " Agents & Managed Accounts (Direct CLI) — [↑↓] Agent · [←→] Acct · [Enter] Switch · [r] Refresh · [s] Sync "
+    };
+    let top_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(truncate_width(
+            top_title,
+            chunks[0].width.saturating_sub(2) as usize,
+        ));
+
+    let mut top_lines: Vec<Line<'_>> = Vec::new();
+    if let Some(snap) = app.agents_snapshot.as_ref() {
+        let max_w = chunks[0].width.saturating_sub(4) as usize;
+        for (idx, ag) in snap.agents.iter().enumerate() {
+            let sel = idx == app.agent_cursor;
+            let avail = ag.models.iter().filter(|m| m.available).count();
+            let disc = ag
+                .models
+                .iter()
+                .filter(|m| m.available && m.source == jeo_bot_types::ModelSource::Discovered)
+                .count();
+            let cat = avail.saturating_sub(disc);
+            let active_acct = ag
+                .managed_accounts
+                .iter()
+                .find(|m| m.active)
+                .map(|m| m.label.as_str())
+                .or(ag.active_managed_account.as_deref())
+                .unwrap_or("System default");
+            let cursor_acct = if sel {
+                ag.managed_accounts
+                    .get(app.account_cursor)
+                    .map(|m| format!("[< {} >]", sanitize_tui_text(&m.label)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let badge = if ag.logged_in {
+                "ON"
+            } else if ag.installed {
+                "OUT"
+            } else {
+                "NO"
+            };
+            let line = format!(
+                "{} {:<8} {:<3} acct:{:<14} models:{} (D:{}/C:{}) {}",
+                if sel { "▸" } else { " " },
+                ag.agent.as_str(),
+                badge,
+                truncate_width(&sanitize_tui_text(active_acct), 14),
+                avail,
+                disc,
+                cat,
+                cursor_acct
+            );
+            top_lines.push(Line::from(Span::styled(
+                truncate_width(&line, max_w),
+                if sel {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else if ag.logged_in {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            )));
+        }
+        if let Some(sel_ag) = snap.agents.get(app.agent_cursor) {
+            let add_hint = if sel_ag.agent == jeo_bot_types::CliAgentKind::Jeo {
+                "Add: jeo-bot account add --agent jeo --provider anthropic --label work".to_string()
+            } else {
+                format!(
+                    "Add: jeo-bot account add --agent {} --label work",
+                    sel_ag.agent.as_str()
+                )
+            };
+            top_lines.push(Line::from(Span::styled(
+                truncate_width(&add_hint, max_w),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+    } else {
+        top_lines.push(Line::from(
+            "Loading agents snapshot... (press r to refresh)",
+        ));
+    }
+    frame.render_widget(Paragraph::new(top_lines).block(top_block), chunks[0]);
+
+    let bot_title = if app.lang == TuiLang::Ko {
+        " JEV 라우팅 · RTK 압축 · 영수증 v2 "
+    } else {
+        " JEV Routing · RTK Compression · Receipt v2 "
+    };
+    let bot_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(bot_title);
+
+    let mut bot_lines: Vec<Line<'_>> = Vec::new();
+    if let Some(ov) = app.evolve_overview.as_ref() {
+        let j = &ov.jev;
+        let max_w = chunks[1].width.saturating_sub(4) as usize;
+        bot_lines.push(Line::from(format!(
+            "mode:{}  breakers:{}  p2_done:{}  p2_yielded:{}  receipts:{}",
+            sanitize_tui_text(&j.mode),
+            j.breakers.len(),
+            j.p2_eval.completed,
+            j.p2_eval.yielded_busy,
+            j.receipt_entries.len()
+        )));
+        bot_lines.push(Line::from(format!(
+            "RTK runs:{}  saved:{}B ({}%)  est_tokens_saved:{}",
+            j.rtk.total_runs,
+            j.rtk.total_omitted_bytes,
+            j.rtk.savings_percent,
+            j.rtk.estimated_tokens_saved
+        )));
+        for dec in j.recent_decisions.iter().rev().take(3) {
+            let txt = format!(
+                "  decision: {} -> {} ({}ms)",
+                sanitize_tui_text(&dec.op),
+                sanitize_tui_text(&dec.verdict),
+                dec.latency_ms
+            );
+            bot_lines.push(Line::from(Span::styled(
+                truncate_width(&txt, max_w),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        for rc in j.receipt_entries.iter().take(2) {
+            let hash = rc
+                .get("receipt_sha256")
+                .or_else(|| rc.get("hash"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            bot_lines.push(Line::from(Span::styled(
+                truncate_width(&format!("  receipt_v2: {}", sanitize_tui_text(hash)), max_w),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        bot_lines.push(Line::from("Loading JEV & RTK overview..."));
+    }
+    frame.render_widget(Paragraph::new(bot_lines).block(bot_block), chunks[1]);
+}
+
+fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = if app.lang == TuiLang::Ko {
+        " 브라우저·CUA 게이트 — [r] 새로고침 · [↑↓] 스크롤 "
+    } else {
+        " Browser & CUA Gate — [r] Refresh · [↑↓] Scroll "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(truncate_width(title, area.width.saturating_sub(2) as usize));
+
+    let Some(ov) = app.evolve_overview.as_ref() else {
+        frame.render_widget(
+            Paragraph::new("Loading CUA gate status...").block(block),
+            area,
+        );
+        return;
+    };
+    let c = &ov.cua;
+    let state_txt = if c.enabled {
+        "ENABLED"
+    } else {
+        "DISABLED (Opt-in Required)"
+    };
+    let cov = c
+        .receipt_coverage_pct
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("State: {state_txt}"),
+            Style::default()
+                .fg(if c.enabled {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                })
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "Limits: {}/min  max_steps:{}  max_repeats:{}  receipt_coverage:{}",
+            c.max_actions_per_min, c.max_steps, c.max_repeats, cov
+        )),
+        Line::from(format!(
+            "Counts: allowed:{}  denied:{}  needs_confirm:{}  evaluated:{}",
+            c.allowed_count, c.denied_count, c.needs_confirm_count, c.evaluated_count
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                "최근 허용/거부 감사 기록"
+            } else {
+                "Recent Allow/Deny Audit Entries"
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+    let max_w = area.width.saturating_sub(4) as usize;
+    for entry in c.recent_denials.iter().take(6) {
+        let s = serde_json::to_string(entry).unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!("  DENY {}", sanitize_tui_text(&s)), max_w),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    for entry in c.recent_receipts.iter().take(6) {
+        let s = serde_json::to_string(entry).unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!("  OK   {}", sanitize_tui_text(&s)), max_w),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    if c.recent_denials.is_empty() && c.recent_receipts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no CUA audit entries yet)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.cua_scroll, 0))
+            .block(block),
+        area,
+    );
+}
+
 fn draw_slash_palette(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -689,7 +1320,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .border_type(BorderType::Rounded)
         .border_style(pane_border_style(focused))
         .title_bottom(Line::from(Span::styled(
-            " Ctrl+M Mode · Ctrl+T Think · Tab Focus · / Cmds · Esc Back ",
+            " Alt+1..6/F1..F6 Views · Ctrl+B Bot · Ctrl+M Mode · Tab Focus · / Cmds ",
             Style::default().fg(Color::DarkGray),
         )));
 

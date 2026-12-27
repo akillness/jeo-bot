@@ -279,6 +279,15 @@
       agentsOrcaOffline: "Orca Offline",
       agentsOrcaAccountLabel: "Orca account",
       agentsOrcaNote: "Orca selection applies to Orca launches; direct CLI requires CLI sign-in.",
+      agentsManagedAccountLabel: "jeo-bot managed account",
+      agentsManagedNote: "Applies immediately to direct CLI chat and coding runs.",
+      agentsSwitchAccountBtn: "Switch Account",
+      agentsSwitchingAccount: "Switching…",
+      agentsAddAccountHintLabel: "Add another isolated account (CLI)",
+      agentsSystemDefault: "System default",
+      agentsDirectCliBadge: "Direct CLI",
+      agentsOrcaHostBadge: "Orca host",
+      agentsAccountSwitched: "Managed account switched; models refreshed.",
       agentsDefaultModelLabel: "Default model",
       agentsSetDefault: "Set default",
       agentsUseNow: "Use now",
@@ -573,6 +582,15 @@
       agentsOrcaOffline: "Orca 오프라인",
       agentsOrcaAccountLabel: "Orca 계정",
       agentsOrcaNote: "Orca 계정 선택은 Orca 실행에만 적용됩니다. 직접 CLI 실행은 CLI 로그인이 필요합니다.",
+      agentsManagedAccountLabel: "jeo-bot 관리 계정",
+      agentsManagedNote: "직접 CLI 대화 및 코딩 실행에 즉시 적용됩니다.",
+      agentsSwitchAccountBtn: "계정 전환",
+      agentsSwitchingAccount: "전환 중…",
+      agentsAddAccountHintLabel: "격리된 계정 추가 (CLI)",
+      agentsSystemDefault: "시스템 기본값",
+      agentsDirectCliBadge: "직접 CLI",
+      agentsOrcaHostBadge: "Orca 호스트",
+      agentsAccountSwitched: "관리 계정을 전환하고 모델 목록을 새로고침했습니다.",
       agentsDefaultModelLabel: "기본 모델",
       agentsSetDefault: "기본 지정",
       agentsUseNow: "바로 사용",
@@ -3533,11 +3551,52 @@
         card.appendChild(el("div", "agent-orca-note", t("agentsNoModelsReady")));
       }
 
+      const managedAccounts = Array.isArray(ag.managed_accounts) ? ag.managed_accounts : [];
+      if (managedAccounts.length > 0) {
+        const mgWrap = el("div", "agent-managed-box");
+        const mgHead = el("div", "agent-box-head");
+        mgHead.appendChild(el("span", "compact-label", t("agentsManagedAccountLabel")));
+        mgHead.appendChild(el("span", "badge badge-live", t("agentsDirectCliBadge")));
+        mgWrap.appendChild(mgHead);
+
+        const mgRow = el("div", "agent-select-row");
+        const mgSel = el("select", "select-input agent-select");
+        mgSel.setAttribute("aria-label", ag.agent + " " + t("agentsManagedAccountLabel"));
+        for (let mIdx = 0; mIdx < managedAccounts.length; mIdx += 1) {
+          const ma = managedAccounts[mIdx];
+          const baseLbl = ma.is_system ? t("agentsSystemDefault") : safeStr(ma.label || ma.id);
+          const provTag = ma.jeo_provider ? " [" + safeStr(ma.jeo_provider) + "]" : "";
+          const countTag = ma.logged_in ? " (" + Number(ma.model_count || 0) + ")" : "";
+          const opt = el("option", "", baseLbl + provTag + countTag);
+          opt.value = safeStr(ma.id);
+          if (ma.active || ma.id === ag.active_managed_account) {
+            opt.selected = true;
+          }
+          mgSel.appendChild(opt);
+        }
+        mgRow.appendChild(mgSel);
+        const switchBtn = el("button", "btn btn-primary btn-xs", state.agentsBusy ? t("agentsSwitchingAccount") : t("agentsSwitchAccountBtn"));
+        switchBtn.type = "button";
+        switchBtn.disabled = state.agentsBusy;
+        switchBtn.addEventListener("click", (function (agentId, selEl) {
+          return function () {
+            switchManagedAccount(agentId, selEl.value);
+          };
+        })(ag.agent, mgSel));
+        mgRow.appendChild(switchBtn);
+        mgWrap.appendChild(mgRow);
+        mgWrap.appendChild(el("div", "agent-orca-note", t("agentsManagedNote")));
+        card.appendChild(mgWrap);
+      }
+
       const orcaAccounts = Array.isArray(ag.orca_accounts) ? ag.orca_accounts : [];
       if (snap.orca_available && orcaAccounts.length > 0) {
         const orcaWrap = el("div", "agent-orca-box");
+        const orcaHead = el("div", "agent-box-head");
+        orcaHead.appendChild(el("span", "compact-label", t("agentsOrcaAccountLabel")));
+        orcaHead.appendChild(el("span", "badge badge-neutral", t("agentsOrcaHostBadge")));
+        orcaWrap.appendChild(orcaHead);
         const orcaRow = el("div", "agent-select-row");
-        orcaRow.appendChild(el("span", "compact-label", t("agentsOrcaAccountLabel")));
         const acctSel = el("select", "select-input agent-select");
         acctSel.setAttribute("aria-label", ag.agent + " " + t("agentsOrcaAccountLabel"));
         for (let a = 0; a < orcaAccounts.length; a += 1) {
@@ -3564,19 +3623,33 @@
         card.appendChild(orcaWrap);
       }
 
-      if (!ag.logged_in && ag.login_hint) {
+      const addHint = safeStr(ag.account_add_hint || "");
+      if (addHint || (!ag.logged_in && ag.login_hint)) {
         const cmdBox = el("div", "agent-cmd-box");
-        cmdBox.appendChild(el("span", "compact-label", t("agentsLoginCmdLabel")));
-        const cmdRow = el("div", "agent-cmd-row");
-        cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
-        const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
-        copyBtn.type = "button";
-        copyBtn.addEventListener("click", (function (cmd) {
-          return function () { copyCliCommand(cmd); };
-        })(safeStr(ag.login_hint)));
-        cmdRow.appendChild(copyBtn);
-        cmdBox.appendChild(cmdRow);
-
+        if (addHint) {
+          cmdBox.appendChild(el("span", "compact-label", t("agentsAddAccountHintLabel")));
+          const addRow = el("div", "agent-cmd-row");
+          addRow.appendChild(el("code", "agent-cmd-code", addHint));
+          const addCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
+          addCopy.type = "button";
+          addCopy.addEventListener("click", (function (cmd) {
+            return function () { copyCliCommand(cmd); };
+          })(addHint));
+          addRow.appendChild(addCopy);
+          cmdBox.appendChild(addRow);
+        }
+        if (!ag.logged_in && ag.login_hint) {
+          cmdBox.appendChild(el("span", "compact-label", t("agentsLoginCmdLabel")));
+          const cmdRow = el("div", "agent-cmd-row");
+          cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
+          const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", (function (cmd) {
+            return function () { copyCliCommand(cmd); };
+          })(safeStr(ag.login_hint)));
+          cmdRow.appendChild(copyBtn);
+          cmdBox.appendChild(cmdRow);
+        }
         if (ag.orca_add_hint) {
           cmdBox.appendChild(el("span", "compact-label", t("agentsOrcaAddLabel")));
           const oRow = el("div", "agent-cmd-row");
@@ -3739,6 +3812,43 @@
     renderAgentsSection();
     renderSidebar();
     showToast(t("agentsToastSelected"), "success");
+  }
+
+  async function switchManagedAccount(agentId, accountId) {
+    if (state.agentsBusy) return;
+    state.agentsBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/accounts/select", {
+        method: "POST",
+        body: { agent: agentId, account: accountId },
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.agentsBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.agents) {
+      state.agents = res.data.agents;
+      if (res.data.agents.router) {
+        state.router = res.data.agents.router;
+      }
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+    renderSidebar();
+    showToast(t("agentsAccountSwitched"), "success");
   }
 
   async function loadEvolveOverview() {

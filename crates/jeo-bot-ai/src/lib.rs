@@ -205,6 +205,8 @@ pub struct ChatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -671,8 +673,11 @@ impl AiRouter {
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         if req.require_agent_login_even_in_dry_run || req.dry_run {
             if let Some(kind) = req.provider.and_then(ProviderKind::cli_agent) {
-                let st = AgentLoginManager::new(self.agent_bins.clone())
-                    .probe_single(kind, req.claude_config_dir.as_deref());
+                let st = AgentLoginManager::new(self.agent_bins.clone()).probe_single_with_profile(
+                    kind,
+                    req.claude_config_dir.as_deref(),
+                    req.profile_dir.as_deref(),
+                );
                 if !st.logged_in {
                     return Err(AiError::Cli {
                         provider: kind.provider_name(),
@@ -920,8 +925,13 @@ impl AiRouter {
                 });
             }
         }
+        let effective_claude_cfg = req
+            .profile_dir
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| req.claude_config_dir.clone());
         let clean_env =
-            build_claude_cli_env(req.claude_config_dir.as_deref()).map_err(|msg| AiError::Cli {
+            build_claude_cli_env(effective_claude_cfg.as_deref()).map_err(|msg| AiError::Cli {
                 provider: "claude-cli",
                 message: msg,
                 retryable: false,

@@ -8,16 +8,18 @@ use jeo_bot_policy::{
     is_terminal_state, is_valid_confirm_choice, lint_skill_content_with_warnings,
     redact_and_collapse_single_line, redact_secrets, redact_secrets_and_pii, scan_risk_findings,
     sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
-    validate_channel_id, validate_channel_name, validate_env_var_name, validate_router_config,
-    validate_workspace_path, ChannelPolicyError, HandoffDecision, PolicyGateError,
-    RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS,
-    MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
+    validate_channel_id, validate_channel_name, validate_env_var_name, validate_managed_account_id,
+    validate_managed_account_label, validate_managed_profile_dir_containment,
+    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
+    PolicyGateError, RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS,
+    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
-    redact_workspace_display, AuditEvent, BotConfig, ChannelConfig, ChannelKind, DeliveryMode,
-    HandoffStatus, MemoryEntry, RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig,
-    RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord,
-    TaskExecutionOptions, TaskRecord, TaskState, ThinkingLevel,
+    redact_workspace_display, AuditEvent, BotConfig, ChannelConfig, ChannelKind, CliAgentKind,
+    DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry, RoomHandoff, RoomMessage,
+    RoomState, RouterAuditRow, RouterConfig, RouterHealthRow, ScheduleKind, ScheduleRule,
+    ScheduleRun, TaskCounts, TaskEventRecord, TaskExecutionOptions, TaskRecord, TaskState,
+    ThinkingLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -227,6 +229,105 @@ impl BotHome {
 
     pub fn router_config_path(&self) -> PathBuf {
         self.root.join("router.json")
+    }
+
+    pub fn accounts_config_path(&self) -> PathBuf {
+        self.root.join("accounts.json")
+    }
+
+    pub fn accounts_dir(&self) -> PathBuf {
+        self.root.join("accounts")
+    }
+
+    pub fn account_profile_dir(
+        &self,
+        agent: CliAgentKind,
+        account_id: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let clean_id = validate_managed_account_id(account_id)
+            .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+        Ok(self.accounts_dir().join(agent.as_str()).join(clean_id))
+    }
+
+    pub fn load_accounts_file(&self) -> Result<ManagedAccountsFile, StoreError> {
+        let path = self.accounts_config_path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ManagedAccountsFile::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(
+                "accounts.json must be a regular file".to_string(),
+            ));
+        }
+        let raw = fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_no_raw_bot_secrets(&value)?;
+        let parsed: ManagedAccountsFile = serde_json::from_value(value)?;
+        Ok(parsed.sanitized())
+    }
+
+    pub fn save_accounts_file(
+        &self,
+        file: &ManagedAccountsFile,
+    ) -> Result<ManagedAccountsFile, StoreError> {
+        let mut normalized = file.sanitized();
+        for acct in &mut normalized.accounts {
+            acct.id = validate_managed_account_id(&acct.id)
+                .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+            acct.label = validate_managed_account_label(&acct.label)
+                .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+            if let Some(ref prov) = acct.jeo_provider {
+                acct.jeo_provider = Some(
+                    jeo_bot_policy::validate_jeo_upstream_provider(prov)
+                        .map_err(|e| StoreError::InvalidArg(e.to_string()))?,
+                );
+            }
+        }
+        normalized.updated_at = now_iso();
+        let value = serde_json::to_value(&normalized)?;
+        assert_no_raw_bot_secrets(&value)?;
+        let serialized = serde_json::to_vec_pretty(&normalized)?;
+        write_private_file(&self.accounts_config_path(), &serialized)?;
+        Ok(normalized)
+    }
+
+    pub fn ensure_account_profile_dir(
+        &self,
+        agent: CliAgentKind,
+        account_id: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let root = self.accounts_dir();
+        ensure_private_dir(&root)?;
+        let agent_dir = root.join(agent.as_str());
+        ensure_private_dir(&agent_dir)?;
+        let prof = self.account_profile_dir(agent, account_id)?;
+        ensure_private_dir(&prof)?;
+        let canon = validate_managed_profile_dir_containment(&root, &prof)
+            .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+        for sub in ["config", "data", "state"] {
+            ensure_private_dir(&canon.join(sub))?;
+        }
+        Ok(canon)
+    }
+
+    pub fn remove_account_profile_dir(
+        &self,
+        agent: CliAgentKind,
+        account_id: &str,
+    ) -> Result<bool, StoreError> {
+        let root = self.accounts_dir();
+        let prof = self.account_profile_dir(agent, account_id)?;
+        if fs::symlink_metadata(&prof).is_err() {
+            return Ok(false);
+        }
+        let canon = validate_managed_profile_dir_containment(&root, &prof)
+            .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+        fs::remove_dir_all(&canon)?;
+        Ok(true)
     }
 
     pub fn active_turns_dir(&self) -> PathBuf {
@@ -6413,6 +6514,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -6534,6 +6636,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -6772,6 +6875,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             }],
             updated_at: String::new(),
@@ -7401,6 +7505,7 @@ mod tests {
             mock_replies: mocks,
             agent: None,
             role: None,
+            managed_account: None,
             workspace_override: None,
             confirm_owner: false,
         };
@@ -7449,6 +7554,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -8033,6 +8139,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -8280,6 +8387,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -8411,6 +8519,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -8467,6 +8576,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,

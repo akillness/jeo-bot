@@ -139,16 +139,26 @@ jeo-bot doctor --json
 
 지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), 로컬 CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli` [코딩 전용], `pi-cli`), 직접 API `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
 
-### 에이전트 로그인 · 모델 라우터 (`jeo-bot auth` / `agents` 및 `jeo-bot code`)
+### 에이전트 로그인 · 모델 라우터 (`jeo-bot account`, `jeo-bot auth` / `agents` 및 `jeo-bot code`)
 
-`jeo-bot`은 각 도구의 공식 CLI 명령만 사용해 로그인 상태를 감지하며(토큰/키체인/비공개 파일 스크래핑 없음) 선택적으로 Orca의 공식 `orca account` CLI를 연동합니다. 참고: **`orca account select`는 Orca 실행에만 적용되며 직접 CLI 호출은 해당 CLI 로그인이 필요합니다**(`orca_selection_applies_to_direct_cli: false`).
+`jeo-bot`은 각 도구의 공식 CLI 명령만 사용해 로그인 상태를 감지하며(토큰/키체인/비공개 파일 스크래핑 없음), `$JEO_BOT_HOME/accounts/<agent>/<id>/`(`0700` 디렉터리, `0600` 비비밀 `accounts.json`) 아래 **멀티 프로바이더·멀티 계정 격리 프로필**(`jeo` 업스트림 `anthropic|openai|gemini|antigravity|ollama` 포함)을 네이티브로 지원합니다. 또한 선택적으로 Orca의 공식 `orca account` CLI를 연동합니다. 참고: **`jeo-bot` 관리 계정은 직접 CLI 대화·코딩 실행에 즉시 적용되며(`applies_to_direct_cli: true`), `orca account select`는 Orca 실행에만 적용됩니다(`orca_selection_applies_to_direct_cli: false`).**
 
 ```bash
-# 로그인 상태, Orca 계정, 탐색됨(Discovered) vs 카탈로그(Catalog) 모델 확인 (별칭: `jeo-bot agents`)
+# CLI 프로바이더별 격리 관리 계정 추가/조회/전환/삭제 (jeo 멀티 프로바이더 로그인 포함)
+jeo-bot account add --agent claude --label work --select
+jeo-bot account add --agent jeo --provider anthropic --label work-claude --select
+jeo-bot account list
+jeo-bot account select --agent claude --account work
+jeo-bot account rm --agent claude --account work --confirm-owner
+
+# 봇 또는 단일 명령에 관리 계정 고정
+jeo-bot create coder --agent codex --role coding --account work --coding-workspace "$PWD"
+jeo-bot ask secretary "우선순위 요약" --agent claude --account work
+jeo-bot code "parser 단위 테스트 추가" --agent jeo --account work-claude --workspace "$PWD" --dry-run
+
+# 로그인 상태, Orca 호스트 계정, 탐색됨(Discovered) vs 카탈로그(Catalog) 모델 확인 (별칭: `jeo-bot agents`)
 jeo-bot auth status
 jeo-bot auth models --all
-
-# 공식 대화형 로그인/로그아웃 실행 (HTTP 미실행) 및 로그인된 라우트 동기화
 jeo-bot auth login claude
 jeo-bot auth select --agent agy --model gemini-4-neon-high --role both
 jeo-bot auth sync-router
@@ -370,6 +380,7 @@ jeo-bot evolve jev shadow-report
 | 명령어 | 역할 |
 |---|---|
 | `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | 공식 CLI 전용 에이전트 로그인 라우터(`agy`/`claude`/`codex`/`jeo`) 및 Orca 계정 브릿지 |
+| `jeo-bot account add\|list\|select\|rm` | 격리 `0700` 멀티 프로바이더·멀티 계정 CLI 프로필 관리(`jeo --provider` 포함) |
 | `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | 보호 경로 검사, `ToolGate`, `Receipt v2` 적용 워크스페이스 코딩 에이전트 실행 |
 | `jeo-bot setup` | 스마트 라우터, API 키 없는 CLI 에이전트 자동 감지, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, CLI 에이전트 로그인(`agy`/`claude`/`codex`/`jeo` + Orca), 오케스트레이션, 정책 미러 점검 |

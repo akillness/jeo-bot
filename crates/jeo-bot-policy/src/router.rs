@@ -376,6 +376,13 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), RouterPolicyErro
             crate::agent_login::validate_orca_account_selector(acct)
                 .map_err(|e| RouterPolicyError::InvalidConfig(e.to_string()))?;
         }
+        if let Some(ref ma) = route.managed_account {
+            let trimmed = ma.trim();
+            if !trimmed.eq_ignore_ascii_case("system") {
+                crate::agent_login::validate_managed_account_id(trimmed)
+                    .map_err(|e| RouterPolicyError::InvalidConfig(e.to_string()))?;
+            }
+        }
         if let Some(ref ws) = route.coding_workspace {
             let trimmed = ws.trim();
             if trimmed.is_empty()
@@ -515,6 +522,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             }],
             updated_at: String::new(),

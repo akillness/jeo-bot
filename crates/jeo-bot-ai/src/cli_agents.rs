@@ -111,6 +111,7 @@ pub struct CliCodingRequest {
     pub thinking: ThinkingLevel,
     pub timeout_secs: u64,
     pub claude_config_dir: Option<String>,
+    pub profile_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,8 +142,24 @@ pub trait CliAgentAdapter: Send + Sync {
     fn kind(&self) -> CliAgentKind;
     fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)];
     fn default_model_hint(&self) -> &'static str;
-    fn probe(&self, bin: &str, claude_config_dir: Option<&str>) -> AgentProbeResult;
+    fn probe(&self, bin: &str, claude_config_dir: Option<&str>) -> AgentProbeResult {
+        self.probe_with_profile(bin, claude_config_dir, None)
+    }
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult;
     fn login_argv(&self, device_auth: bool) -> Vec<String>;
+    fn login_argv_for_profile(
+        &self,
+        device_auth: bool,
+        _isolated: bool,
+        _jeo_provider: Option<&str>,
+    ) -> Vec<String> {
+        self.login_argv(device_auth)
+    }
     fn logout_argv(&self) -> Vec<String>;
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError>;
     fn build_coding_argv(
@@ -182,6 +199,69 @@ pub fn build_cli_agent_env(
     agent: CliAgentKind,
     claude_config_dir: Option<&str>,
 ) -> Result<BTreeMap<String, String>, String> {
+    build_cli_agent_env_with_profile(agent, claude_config_dir, None)
+}
+
+pub fn build_cli_agent_env_with_profile(
+    agent: CliAgentKind,
+    claude_config_dir: Option<&str>,
+    profile_dir: Option<&Path>,
+) -> Result<BTreeMap<String, String>, String> {
+    if let Some(dir) = profile_dir {
+        let dir_s = dir.to_string_lossy();
+        if dir_s.trim().is_empty() || dir_s.contains('\0') {
+            return Err("managed profile_dir is empty or contains NUL byte".to_string());
+        }
+        if agent == CliAgentKind::Claude {
+            return build_claude_cli_env(Some(dir_s.trim()));
+        }
+        let base: BTreeMap<String, String> = std::env::vars().collect();
+        let mut filtered = build_cli_agent_env_from_base(agent, &base)?;
+        let clean = dir_s.trim().to_string();
+        let cfg_home = dir.join("config").to_string_lossy().to_string();
+        let data_home = dir.join("data").to_string_lossy().to_string();
+        let state_home = dir.join("state").to_string_lossy().to_string();
+        match agent {
+            CliAgentKind::Codex => {
+                filtered.insert("CODEX_HOME".to_string(), clean);
+            }
+            CliAgentKind::OpenCode => {
+                filtered.insert("HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Jeo => {
+                filtered.insert("JEO_CONFIG_DIR".to_string(), clean.clone());
+                filtered.insert("HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Agy => {
+                filtered.insert("HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Gemini => {
+                filtered.insert("HOME".to_string(), clean.clone());
+                filtered.insert("GEMINI_CLI_HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Pi => {
+                filtered.insert("HOME".to_string(), clean.clone());
+                filtered.insert("PI_CODING_AGENT_DIR".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Claude => {}
+        }
+        return Ok(filtered);
+    }
     if agent == CliAgentKind::Claude {
         return build_claude_cli_env(claude_config_dir);
     }
@@ -199,6 +279,8 @@ pub fn build_cli_agent_env_from_base(
             && !k.starts_with("JEO_PROVIDER_")
             && (agent == CliAgentKind::Jeo || k != "JEO_CONFIG_DIR")
             && (agent == CliAgentKind::Codex || k != "CODEX_HOME")
+            && (agent == CliAgentKind::Gemini || k != "GEMINI_CLI_HOME")
+            && (agent == CliAgentKind::Pi || k != "PI_CODING_AGENT_DIR")
             && k != "CLAUDE_CONFIG_DIR"
     });
     if agent == CliAgentKind::Codex {
@@ -975,8 +1057,13 @@ impl CliAgentAdapter for AgyAdapter {
         "gemini-4-neon-high"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::Agy, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Agy, None, profile_dir) else {
             return unavailable_probe(true, true, true);
         };
         let Ok(version) = probe_version("agy-cli", bin, &env) else {
@@ -1100,11 +1187,13 @@ impl CliAgentAdapter for AgyAdapter {
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let model = validate_optional_model("agy-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Agy, None).map_err(|msg| AiError::Cli {
-            provider: "agy-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Agy, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                provider: "agy-cli",
+                message: msg,
+                retryable: false,
+            })?;
         let timeout_secs = req
             .timeout_secs
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
@@ -1173,11 +1262,13 @@ impl CliAgentAdapter for AgyAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("agy-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Agy, None).map_err(|msg| AiError::Cli {
-            provider: "agy-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Agy, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                provider: "agy-cli",
+                message: msg,
+                retryable: false,
+            })?;
         let full_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
@@ -1239,8 +1330,16 @@ impl CliAgentAdapter for ClaudeAdapter {
         "sonnet"
     }
 
-    fn probe(&self, bin: &str, claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let st = probe_claude_cli_with_bin(bin, claude_config_dir);
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let effective_cfg = profile_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| claude_config_dir.map(str::to_string));
+        let st = probe_claude_cli_with_bin(bin, effective_cfg.as_deref());
         let models = build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None);
         let default_model = models.first().map(|m| m.id.clone());
         AgentProbeResult {
@@ -1336,12 +1435,16 @@ impl CliAgentAdapter for ClaudeAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("claude-cli", req.model.as_deref())?;
-        let env =
-            build_claude_cli_env(req.claude_config_dir.as_deref()).map_err(|msg| AiError::Cli {
-                provider: "claude-cli",
-                message: msg,
-                retryable: false,
-            })?;
+        let effective_cfg = req
+            .profile_dir
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| req.claude_config_dir.clone());
+        let env = build_claude_cli_env(effective_cfg.as_deref()).map_err(|msg| AiError::Cli {
+            provider: "claude-cli",
+            message: msg,
+            retryable: false,
+        })?;
         let prompt_guard = if !req.system_prompt.trim().is_empty() {
             Some(PrivatePromptFile::create(&req.system_prompt)?)
         } else {
@@ -1493,8 +1596,14 @@ impl CliAgentAdapter for CodexAdapter {
         "gpt-5.3-codex"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::Codex, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Codex, None, profile_dir)
+        else {
             return unavailable_probe(true, true, false);
         };
         let Ok(version) = probe_version("codex-cli", bin, &env) else {
@@ -1602,11 +1711,13 @@ impl CliAgentAdapter for CodexAdapter {
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let model = validate_optional_model("codex-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Codex, None).map_err(|msg| AiError::Cli {
-            provider: "codex-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Codex, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                    provider: "codex-cli",
+                    message: msg,
+                    retryable: false,
+                })?;
         let out_file = PrivateOutputFile::create("codex-last")?;
         let args = self
             .build_chat_argv(req, model.as_deref(), Some(out_file.path()))
@@ -1726,11 +1837,13 @@ impl CliAgentAdapter for CodexAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("codex-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Codex, None).map_err(|msg| AiError::Cli {
-            provider: "codex-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Codex, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                    provider: "codex-cli",
+                    message: msg,
+                    retryable: false,
+                })?;
         let out_file = PrivateOutputFile::create("codex-code-last")?;
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
@@ -1810,8 +1923,13 @@ impl CliAgentAdapter for JeoAdapter {
         "antigravity/gemini-helium-tiered-xhigh"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::Jeo, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Jeo, None, profile_dir) else {
             return unavailable_probe(true, true, true);
         };
         let Ok(mut version) = probe_version("jeo-cli", bin, &env) else {
@@ -1984,7 +2102,20 @@ impl CliAgentAdapter for JeoAdapter {
     }
 
     fn login_argv(&self, _device_auth: bool) -> Vec<String> {
-        vec!["auth".to_string(), "login".to_string()]
+        self.login_argv_for_profile(false, false, None)
+    }
+
+    fn login_argv_for_profile(
+        &self,
+        _device_auth: bool,
+        _isolated: bool,
+        jeo_provider: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec!["auth".to_string(), "login".to_string()];
+        if let Some(prov) = jeo_provider.map(str::trim).filter(|p| !p.is_empty()) {
+            args.push(prov.to_ascii_lowercase());
+        }
+        args
     }
 
     fn logout_argv(&self) -> Vec<String> {
@@ -2014,11 +2145,13 @@ impl CliAgentAdapter for JeoAdapter {
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let model = validate_optional_model("jeo-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Jeo, None).map_err(|msg| AiError::Cli {
-            provider: "jeo-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Jeo, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                provider: "jeo-cli",
+                message: msg,
+                retryable: false,
+            })?;
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
         let args = self
             .build_chat_argv(req, model.as_deref(), None)
@@ -2092,11 +2225,13 @@ impl CliAgentAdapter for JeoAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("jeo-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Jeo, None).map_err(|msg| AiError::Cli {
-            provider: "jeo-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Jeo, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                provider: "jeo-cli",
+                message: msg,
+                retryable: false,
+            })?;
         let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
@@ -2154,22 +2289,62 @@ impl CliAgentAdapter for GeminiAdapter {
         "gemini-2.5-pro"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::Gemini, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Gemini, None, profile_dir)
+        else {
             return unavailable_probe(true, true, false);
         };
         let Ok(version) = probe_version("gemini-cli", bin, &env) else {
             return unavailable_probe(true, true, false);
         };
+        let mut logged_in = false;
+        let mut auth_method = None;
+        let mut account_label = None;
+        if profile_dir.is_some() {
+            let status_args = vec!["auth".to_string(), "status".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "gemini-cli",
+                bin,
+                &status_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if out.status.success() {
+                    let text = sanitize_output(&format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                    let lower = text.to_ascii_lowercase();
+                    if !lower.contains("not signed in") && !lower.contains("not logged in") {
+                        logged_in = true;
+                        auth_method = extract_auth_method_paren(&text)
+                            .or_else(|| Some("cli_session".to_string()));
+                        account_label = extract_signed_in_account(&text);
+                    }
+                }
+            }
+        }
         AgentProbeResult {
             installed: true,
             version,
-            cli_session_logged_in: false,
-            auth_source: AuthSource::None,
-            auth_method: None,
-            account_label: None,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method,
+            account_label,
             default_model: Some("gemini-2.5-pro".to_string()),
-            models: build_catalog_models(CliAgentKind::Gemini, GEMINI_CATALOG, false, None),
+            models: build_catalog_models(CliAgentKind::Gemini, GEMINI_CATALOG, logged_in, None),
             supports_chat: true,
             supports_coding: true,
             supports_model_discovery: false,
@@ -2209,7 +2384,12 @@ impl CliAgentAdapter for GeminiAdapter {
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
+        let env = build_cli_agent_env_with_profile(
+            CliAgentKind::Gemini,
+            None,
+            req.profile_dir.as_deref(),
+        )
+        .map_err(|msg| AiError::Cli {
             provider: "gemini-cli",
             message: msg,
             retryable: false,
@@ -2270,7 +2450,12 @@ impl CliAgentAdapter for GeminiAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("gemini-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Gemini, None).map_err(|msg| AiError::Cli {
+        let env = build_cli_agent_env_with_profile(
+            CliAgentKind::Gemini,
+            None,
+            req.profile_dir.as_deref(),
+        )
+        .map_err(|msg| AiError::Cli {
             provider: "gemini-cli",
             message: msg,
             retryable: false,
@@ -2327,38 +2512,73 @@ impl CliAgentAdapter for OpenCodeAdapter {
         "default"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::OpenCode, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::OpenCode, None, profile_dir)
+        else {
             return unavailable_probe(false, true, true);
         };
         let Ok(version) = probe_version("opencode-cli", bin, &env) else {
             return unavailable_probe(false, true, true);
         };
+        let auth_args_standalone = vec![
+            "auth".to_string(),
+            "list".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+            "--standalone".to_string(),
+        ];
         let auth_args = vec![
             "auth".to_string(),
             "list".to_string(),
             "--format".to_string(),
             "json".to_string(),
         ];
-        let logged_in = run_cli_bounded(
-            "opencode-cli",
-            bin,
-            &auth_args,
-            &env,
-            None,
-            None,
-            AGENT_PROBE_TIMEOUT_SECS,
-        )
-        .is_ok_and(|out| {
+        let parse_auth_out = |out: &crate::CliOutput| -> bool {
             if !out.status.success() || out.stdout_truncated {
                 return false;
             }
             let raw = String::from_utf8_lossy(&out.stdout);
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw.trim()) {
-                return !arr.is_empty();
+            matches!(serde_json::from_str::<Value>(raw.trim()), Ok(Value::Array(arr)) if !arr.is_empty())
+        };
+        let logged_in = if profile_dir.is_some() {
+            match run_cli_bounded(
+                "opencode-cli",
+                bin,
+                &auth_args_standalone,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                Ok(out) if out.status.success() => parse_auth_out(&out),
+                _ => run_cli_bounded(
+                    "opencode-cli",
+                    bin,
+                    &auth_args,
+                    &env,
+                    None,
+                    None,
+                    AGENT_PROBE_TIMEOUT_SECS,
+                )
+                .is_ok_and(|out| parse_auth_out(&out)),
             }
-            false
-        });
+        } else {
+            run_cli_bounded(
+                "opencode-cli",
+                bin,
+                &auth_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            )
+            .is_ok_and(|out| parse_auth_out(&out))
+        };
         let mut models = Vec::new();
         if logged_in {
             let m_args = vec!["models".to_string()];
@@ -2423,6 +2643,19 @@ impl CliAgentAdapter for OpenCodeAdapter {
         vec!["auth".to_string(), "login".to_string()]
     }
 
+    fn login_argv_for_profile(
+        &self,
+        _device_auth: bool,
+        isolated: bool,
+        _jeo_provider: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec!["auth".to_string(), "login".to_string()];
+        if isolated {
+            args.push("--standalone".to_string());
+        }
+        args
+    }
+
     fn logout_argv(&self) -> Vec<String> {
         vec!["auth".to_string(), "logout".to_string()]
     }
@@ -2461,12 +2694,16 @@ impl CliAgentAdapter for OpenCodeAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("opencode-cli", req.model.as_deref())?;
-        let env =
-            build_cli_agent_env(CliAgentKind::OpenCode, None).map_err(|msg| AiError::Cli {
-                provider: "opencode-cli",
-                message: msg,
-                retryable: false,
-            })?;
+        let env = build_cli_agent_env_with_profile(
+            CliAgentKind::OpenCode,
+            None,
+            req.profile_dir.as_deref(),
+        )
+        .map_err(|msg| AiError::Cli {
+            provider: "opencode-cli",
+            message: msg,
+            retryable: false,
+        })?;
         let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
@@ -2521,20 +2758,59 @@ impl CliAgentAdapter for PiAdapter {
         "default"
     }
 
-    fn probe(&self, bin: &str, _claude_config_dir: Option<&str>) -> AgentProbeResult {
-        let Ok(env) = build_cli_agent_env(CliAgentKind::Pi, None) else {
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Pi, None, profile_dir) else {
             return unavailable_probe(true, true, false);
         };
         let Ok(version) = probe_version("pi-cli", bin, &env) else {
             return unavailable_probe(true, true, false);
         };
+        let mut logged_in = false;
+        let mut auth_method = None;
+        let mut account_label = None;
+        if profile_dir.is_some() {
+            let status_args = vec!["auth".to_string(), "status".to_string()];
+            if let Ok(out) = run_cli_bounded(
+                "pi-cli",
+                bin,
+                &status_args,
+                &env,
+                None,
+                None,
+                AGENT_PROBE_TIMEOUT_SECS,
+            ) {
+                if out.status.success() {
+                    let text = sanitize_output(&format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                    let lower = text.to_ascii_lowercase();
+                    if !lower.contains("not signed in") && !lower.contains("not logged in") {
+                        logged_in = true;
+                        auth_method = extract_auth_method_paren(&text)
+                            .or_else(|| Some("cli_session".to_string()));
+                        account_label = extract_signed_in_account(&text);
+                    }
+                }
+            }
+        }
         AgentProbeResult {
             installed: true,
             version,
-            cli_session_logged_in: false,
-            auth_source: AuthSource::None,
-            auth_method: None,
-            account_label: None,
+            cli_session_logged_in: logged_in,
+            auth_source: if logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method,
+            account_label,
             default_model: None,
             models: Vec::new(),
             supports_chat: true,
@@ -2577,11 +2853,13 @@ impl CliAgentAdapter for PiAdapter {
 
     fn chat(&self, bin: &str, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let model = validate_optional_model("pi-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Pi, None).map_err(|msg| AiError::Cli {
-            provider: "pi-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Pi, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                    provider: "pi-cli",
+                    message: msg,
+                    retryable: false,
+                })?;
         let args = self
             .build_chat_argv(req, model.as_deref(), None)
             .ok_or_else(|| AiError::Cli {
@@ -2640,11 +2918,13 @@ impl CliAgentAdapter for PiAdapter {
 
     fn coding(&self, bin: &str, req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
         let model = validate_optional_model("pi-cli", req.model.as_deref())?;
-        let env = build_cli_agent_env(CliAgentKind::Pi, None).map_err(|msg| AiError::Cli {
-            provider: "pi-cli",
-            message: msg,
-            retryable: false,
-        })?;
+        let env =
+            build_cli_agent_env_with_profile(CliAgentKind::Pi, None, req.profile_dir.as_deref())
+                .map_err(|msg| AiError::Cli {
+                    provider: "pi-cli",
+                    message: msg,
+                    retryable: false,
+                })?;
         let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
@@ -2884,10 +3164,20 @@ impl AgentLoginManager {
     }
 
     pub fn discover(&self, refresh: bool, claude_config_dir: Option<&str>) -> LoginRouterSnapshot {
+        self.discover_with_profiles(refresh, claude_config_dir, &BTreeMap::new())
+    }
+
+    pub fn discover_with_profiles(
+        &self,
+        refresh: bool,
+        claude_config_dir: Option<&str>,
+        active_profiles: &BTreeMap<CliAgentKind, PathBuf>,
+    ) -> LoginRouterSnapshot {
         let use_cache = !refresh
             && self.overrides.bins.is_empty()
             && self.overrides.orca_bin == DEFAULT_ORCA_BIN
-            && claude_config_dir.is_none();
+            && claude_config_dir.is_none()
+            && active_profiles.is_empty();
         if use_cache {
             if let Some((ts, snap)) = global_login_cache()
                 .lock()
@@ -2899,7 +3189,7 @@ impl AgentLoginManager {
                 }
             }
         }
-        let snap = self.discover_uncached(claude_config_dir);
+        let snap = self.discover_uncached(claude_config_dir, active_profiles);
         if use_cache {
             *global_login_cache()
                 .lock()
@@ -2914,7 +3204,11 @@ impl AgentLoginManager {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn discover_uncached(&self, claude_config_dir: Option<&str>) -> LoginRouterSnapshot {
+    fn discover_uncached(
+        &self,
+        claude_config_dir: Option<&str>,
+        active_profiles: &BTreeMap<CliAgentKind, PathBuf>,
+    ) -> LoginRouterSnapshot {
         let orca_bridge = self.overrides.orca_bridge();
         let (orca_snap, probes): (OrcaBridgeSnapshot, Vec<(CliAgentKind, AgentProbeResult)>) =
             std::thread::scope(|s| {
@@ -2924,9 +3218,17 @@ impl AgentLoginManager {
                     .copied()
                     .map(|kind| {
                         let bin = self.overrides.bin_for(kind).to_string();
+                        let profile_dir = active_profiles.get(&kind).cloned();
                         s.spawn(move || {
                             let adapter = adapter_for(kind);
-                            (kind, adapter.probe(&bin, claude_config_dir))
+                            (
+                                kind,
+                                adapter.probe_with_profile(
+                                    &bin,
+                                    claude_config_dir,
+                                    profile_dir.as_deref(),
+                                ),
+                            )
                         })
                     })
                     .collect();
@@ -3013,10 +3315,74 @@ impl AgentLoginManager {
         kind: CliAgentKind,
         claude_config_dir: Option<&str>,
     ) -> AgentAuthStatus {
+        self.probe_single_with_profile(kind, claude_config_dir, None)
+    }
+
+    pub fn probe_single_with_profile(
+        &self,
+        kind: CliAgentKind,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentAuthStatus {
         let orca_snap = self.overrides.orca_bridge().list_accounts();
         let adapter = adapter_for(kind);
-        let probe = adapter.probe(self.overrides.bin_for(kind), claude_config_dir);
+        let probe = adapter.probe_with_profile(
+            self.overrides.bin_for(kind),
+            claude_config_dir,
+            profile_dir,
+        );
         merge_probe_and_orca(kind, probe, orca_snap.by_agent.get(&kind))
+    }
+
+    pub fn run_login_in_profile(
+        &self,
+        agent: CliAgentKind,
+        profile_dir: Option<&Path>,
+        jeo_provider: Option<&str>,
+        device_auth: bool,
+        stdout_to_stderr: bool,
+    ) -> Result<i32, AiError> {
+        let adapter = adapter_for(agent);
+        let isolated = profile_dir.is_some();
+        let argv = adapter.login_argv_for_profile(device_auth, isolated, jeo_provider);
+        if argv.is_empty() && !isolated {
+            return Err(AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!(
+                    "agent '{}' has no automated login subcommand; run `{}` directly",
+                    agent.as_str(),
+                    agent.login_hint()
+                ),
+                retryable: false,
+            });
+        }
+        let env = build_cli_agent_env_with_profile(agent, None, profile_dir).map_err(|msg| {
+            AiError::Cli {
+                provider: agent.provider_name(),
+                message: msg,
+                retryable: false,
+            }
+        })?;
+        let stdout_cfg = if stdout_to_stderr {
+            Stdio::from(std::io::stderr())
+        } else {
+            Stdio::inherit()
+        };
+        let status = Command::new(self.overrides.bin_for(agent))
+            .args(&argv)
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::inherit())
+            .stdout(stdout_cfg)
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                retryable: false,
+            })?;
+        Self::invalidate_cache();
+        Ok(status.code().unwrap_or(1))
     }
 
     pub fn run_login(
@@ -3254,6 +3620,8 @@ fn merge_probe_and_orca(
         orca_accounts,
         orca_active_account,
         orca_selection_applies_to_direct_cli: false,
+        managed_accounts: Vec::new(),
+        active_managed_account: None,
         auth_note,
         remediation,
         supports_chat: probe.supports_chat,
@@ -3579,6 +3947,7 @@ exit 1"#,
                     thinking: ThinkingLevel::High,
                     timeout_secs: 5,
                     claude_config_dir: None,
+                    profile_dir: None,
                 },
             )
             .unwrap();
@@ -3596,6 +3965,7 @@ exit 1"#,
                     thinking: ThinkingLevel::High,
                     timeout_secs: 5,
                     claude_config_dir: None,
+                    profile_dir: None,
                 },
             )
             .unwrap();
@@ -3613,6 +3983,7 @@ exit 1"#,
                     thinking: ThinkingLevel::Medium,
                     timeout_secs: 5,
                     claude_config_dir: None,
+                    profile_dir: None,
                 },
             )
             .unwrap();
@@ -3650,6 +4021,7 @@ exit 1"#,
                     thinking: ThinkingLevel::Auto,
                     timeout_secs: 1,
                     claude_config_dir: None,
+                    profile_dir: None,
                 },
             )
             .unwrap_err();
@@ -3845,6 +4217,7 @@ esac"#,
                     thinking: ThinkingLevel::High,
                     timeout_secs: 5,
                     claude_config_dir: None,
+                    profile_dir: None,
                 },
             )
             .unwrap_err();

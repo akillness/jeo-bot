@@ -382,6 +382,125 @@ impl OrcaAccountSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedAccountEntry {
+    pub id: String,
+    pub agent: CliAgentKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jeo_provider: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_logged_in: bool,
+    #[serde(default)]
+    pub last_model_count: usize,
+}
+
+impl ManagedAccountEntry {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            id: if self.id.contains('@') {
+                mask_email_in_text(&self.id)
+            } else {
+                sanitize_agent_text(&self.id)
+            },
+            agent: self.agent,
+            label: sanitize_agent_text(&self.label),
+            jeo_provider: self
+                .jeo_provider
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty()),
+            active: self.active,
+            created_at_ms: self.created_at_ms,
+            last_verified_at_ms: self.last_verified_at_ms,
+            last_logged_in: self.last_logged_in,
+            last_model_count: self.last_model_count,
+        }
+    }
+}
+
+const fn default_managed_accounts_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedAccountsFile {
+    #[serde(default = "default_managed_accounts_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub accounts: Vec<ManagedAccountEntry>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Default for ManagedAccountsFile {
+    fn default() -> Self {
+        Self {
+            version: default_managed_accounts_version(),
+            accounts: Vec::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+impl ManagedAccountsFile {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            version: self.version,
+            accounts: self.accounts.iter().map(|a| a.sanitized()).collect(),
+            updated_at: self.updated_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedAccountSummary {
+    pub id: String,
+    pub agent: CliAgentKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jeo_provider: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub logged_in: bool,
+    #[serde(default)]
+    pub model_count: usize,
+    #[serde(default)]
+    pub applies_to_direct_cli: bool,
+    #[serde(default)]
+    pub is_system: bool,
+}
+
+impl ManagedAccountSummary {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            id: if self.id.contains('@') {
+                mask_email_in_text(&self.id)
+            } else {
+                sanitize_agent_text(&self.id)
+            },
+            agent: self.agent,
+            label: sanitize_agent_text(&self.label),
+            jeo_provider: self
+                .jeo_provider
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty()),
+            active: self.active,
+            logged_in: self.logged_in,
+            model_count: self.model_count,
+            applies_to_direct_cli: self.applies_to_direct_cli,
+            is_system: self.is_system,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAuthStatus {
     pub agent: CliAgentKind,
     pub display_name: String,
@@ -406,6 +525,10 @@ pub struct AgentAuthStatus {
     pub orca_active_account: Option<String>,
     #[serde(default)]
     pub orca_selection_applies_to_direct_cli: bool,
+    #[serde(default)]
+    pub managed_accounts: Vec<ManagedAccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_managed_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +572,15 @@ impl AgentAuthStatus {
             orca_accounts: self.orca_accounts.iter().map(|a| a.sanitized()).collect(),
             orca_active_account: self.orca_active_account.as_deref().map(sanitize_agent_text),
             orca_selection_applies_to_direct_cli: self.orca_selection_applies_to_direct_cli,
+            managed_accounts: self
+                .managed_accounts
+                .iter()
+                .map(|a| a.sanitized())
+                .collect(),
+            active_managed_account: self
+                .active_managed_account
+                .as_deref()
+                .map(sanitize_agent_text),
             auth_note: self.auth_note.as_deref().map(sanitize_agent_text),
             remediation: self.remediation.as_deref().map(sanitize_agent_text),
             supports_chat: self.supports_chat,
@@ -614,6 +746,8 @@ mod tests {
                 }],
                 orca_active_account: Some("alice@example.test".into()),
                 orca_selection_applies_to_direct_cli: false,
+                managed_accounts: vec![],
+                active_managed_account: None,
                 auth_note: Some("see /Users/someone/note".into()),
                 remediation: None,
                 supports_chat: true,

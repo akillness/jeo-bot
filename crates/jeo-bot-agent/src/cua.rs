@@ -603,6 +603,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: Some(vec!["cua".into()]),

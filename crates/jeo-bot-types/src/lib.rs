@@ -128,6 +128,8 @@ pub struct BotConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orca_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_workspace: Option<String>,
     #[serde(
         default,
@@ -915,6 +917,8 @@ pub struct ProviderRouteEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orca_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_workspace: Option<String>,
 }
 
@@ -1336,6 +1340,8 @@ pub struct TaskExecutionOptions {
     pub agent: Option<CliAgentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_override: Option<String>,
     #[serde(default)]

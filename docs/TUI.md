@@ -2,12 +2,18 @@
 
 `jeo-bot` (and `jeo-bot tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
 
-## Layout
+## Layout (6-View Dashboard Parity)
 
-- **Top status header**: active `@bot` (with `[dry-run]` when offline and `[code]` when `AgentRole::Coding` is active), execution mode (`router:<profile>`, `agent:<kind>/<model>`, or `pinned:<provider>/<model>`), `think:<level>` (plus provenance `session` / `bot` / `global` in the border), live task counters (`RUN · CONFIRM · DONE` on wide terminals; compact `R/C/D` and width-clamped mode on 80-column terminals), and memory/savings summary.
-- **Left sidebar (`Tasks & Inbox`)**: scrollable `#id` task queue showing animated spinner (`RUN`), colored status pill (`QUEUE`, `RUN`, `CONFIRM`, `DONE`, `FAIL`, `CANC`), fallback badge (`↺<n>`), and truncated title.
-- **Right main pane**: correlated answer card (`#id`, title, provider/model, effective `thinking_level`, `thinking_note`, latency, fallbacks), interactive numbered confirmation card for `NeedsConfirm` tasks, scrollable prompt/response body, and recent live stage/fallback event log.
-- **Bottom input bar**: UTF-8 / CJK-safe non-clobbering input buffer (background task events never disturb in-progress typing) with dynamic `/` slash-command hints.
+`jeo-bot tui` provides full 1:1 parity with the 6-view Web Dashboard (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) plus live EN/KO switching (`/lang en|ko`):
+
+- **Top status header & 6-view tab strip**: active `@bot` (`[dry-run]` / `[code]`), mode, `think:<level>`, live task counters, memory/savings summary, and a compact tab bar (`[1] Chat  [2] Tasks  [3] Skills  [4] Ontology  [5] Agents·JEV  [6] CUA`).
+- **View 1 — Chat & Coding Agent (`대화`)**: dual-pane `Tasks & Inbox` sidebar + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), inline `[1]/[2]/[3]` confirm banner, and non-clobbering UTF-8/CJK input bar.
+- **View 2 — Tasks & Queue (`작업·확인함`)**: filter bar (`f` cycles `All | Needs Confirm | Running | Done`), task list, detail inspector, `1`/`2`/`3` confirm, and `x` cancel.
+- **View 3 — Skills HITL (`스킬 승인`)**: pending approval queue (`skill_name`, SHA-256 verification badge, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) + quarantined list with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
+- **View 4 — Knowledge & Ontology (`지식·온톨로지`)**: KG counts, drift vs threshold, storage budget, violations, snapshots `v1..vN`, and **two-step confirmed rollback** (`r` arms rollback; `y` executes; `n`/`Esc` cancels).
+- **View 5 — Agents, Accounts & JEV (`에이전트·계정·JEV`)**: all 7 CLI agents with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` + `Enter`), `[r]` refresh, `[s]` sync router, copyable `jeo-bot account add` hint, plus JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
+- **View 6 — Browser & CUA Gate (`브라우저·CUA`)**: opt-in status (`DISABLED (Opt-in Required)` / `ENABLED`), rate/step/repeat limits, Receipt v2 coverage %, counts, and recent allow/deny audit entries.
+- **Privacy parity**: every rendered task result, error, workspace, account label, and audit row passes through ANSI/BiDi stripping, secret redaction, email masking (`a***@example.test`), and host-path scrubbing (`~/...` / `.../<basename>`).
 
 ## Keybindings
 
@@ -16,7 +22,9 @@
 | `Ctrl+M` | Open/close Model & Profile picker popup (`router:<profile>` vs `pinned:<provider>/<model>`). On legacy non-kitty terminals where `Ctrl+M` maps to Enter, use `/model`. |
 | `Ctrl+T` | Open/close `ThinkingLevel` picker popup (`auto`, `off`, `low`, `medium`, `high`, `max`). |
 | `Tab` / `Shift+Tab` | Autocomplete `/` slash commands, or cycle focus (`Input -> Sidebar -> Main`). |
-| `Alt+1..9` | Jump directly to task #1..9 in the sidebar. |
+| `Alt+1..6` / `F1..F6` | Switch directly between the 6 dashboard views (`Chat`, `Tasks`, `Skills`, `Ontology`, `Agents·JEV`, `CUA`). |
+| `Ctrl+B` | Cycle through registered bots. |
+| `Alt+7..9` | Jump directly to task #7..9 in the sidebar. |
 | `Up` / `Down` | Move task selection (`Sidebar`), confirmation choice (`NeedsConfirm` in `Main` or empty `Input`), or scroll answer body (`Main`). |
 | `Enter` | Submit prompt/slash command (`Input`), select picker item, or confirm exact selected `NeedsConfirm` task (`Main` or empty `Input`). |
 | `x` | Cancel selected non-terminal task (`Sidebar`). |
@@ -25,7 +33,7 @@
 
 ## Slash Commands
 
-`/model`, `/mode`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode` is an alias of `/model`, and the `Ctrl+M` picker dynamically includes logged-in CLI agent models (`agent:<kind>/<model>` tagged `[discovered]` or `[catalog]`, excluding signed-out agents) alongside `router:<profile>` and direct API presets.
 - `/agents [refresh]` displays installed/logged-in CLI agents and available model counts, syncing the model picker in place; `/role [chat|coding]` toggles plain prompt submission between chat and workspace-scoped coding runs, and `/code <prompt>` submits a coding-agent task directly (with 1-based HITL confirmation).

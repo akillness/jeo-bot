@@ -160,6 +160,7 @@ fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
         mock_replies: ask.mock_replies.clone(),
         agent: ask.agent,
         role: ask.role,
+        managed_account: ask.managed_account.clone(),
         workspace_override: ask
             .workspace_override
             .as_ref()
@@ -864,6 +865,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
         mock_replies: task.execution_options.mock_replies.clone(),
         agent: task.execution_options.agent,
         role: task.execution_options.role,
+        managed_account: task.execution_options.managed_account.clone(),
         workspace_override: task
             .execution_options
             .workspace_override
@@ -1479,6 +1481,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: Some(ThinkingLevel::Medium),
             template_id: Some("secretary".into()),
@@ -1733,6 +1736,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -1870,6 +1874,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -2169,6 +2174,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,

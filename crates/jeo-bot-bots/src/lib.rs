@@ -107,6 +107,8 @@ pub struct CreateBotParams {
     #[serde(default)]
     pub orca_account: Option<String>,
     #[serde(default)]
+    pub managed_account: Option<String>,
+    #[serde(default)]
     pub coding_workspace: Option<String>,
     pub thinking: Option<ThinkingLevel>,
     pub template_id: Option<String>,
@@ -128,6 +130,7 @@ pub struct EditBotParams {
     pub agent: Option<CliAgentKind>,
     pub role: Option<AgentRole>,
     pub orca_account: Option<String>,
+    pub managed_account: Option<String>,
     pub coding_workspace: Option<String>,
     /// `None` keeps existing value, `Some(None)` clears to inherit global default,
     /// and `Some(Some(level))` saves a per-bot default.
@@ -146,6 +149,7 @@ pub struct AskOptions {
     pub model: Option<String>,
     pub agent: Option<CliAgentKind>,
     pub role: Option<AgentRole>,
+    pub managed_account: Option<String>,
     pub workspace_override: Option<PathBuf>,
     pub confirm_owner: bool,
     pub http_origin: bool,
@@ -570,6 +574,21 @@ impl BotOrchestrator {
             }
             _ => None,
         };
+        let managed_account = match params.managed_account {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                if raw.trim().eq_ignore_ascii_case("system") {
+                    Some("system".to_string())
+                } else if let Some(kind) = params.agent {
+                    self.resolve_managed_account_id(kind, Some(raw))?
+                } else {
+                    Some(
+                        jeo_bot_policy::validate_managed_account_id(raw)
+                            .map_err(|e| BotsError::InvalidArg(e.to_string()))?,
+                    )
+                }
+            }
+            _ => None,
+        };
         let coding_workspace = match params.coding_workspace {
             Some(ref raw_cw) if !raw_cw.trim().is_empty() => {
                 let forbidden = self.home.forbidden_roots();
@@ -596,6 +615,7 @@ impl BotOrchestrator {
             agent: params.agent,
             role: params.role,
             orca_account,
+            managed_account,
             coding_workspace,
             thinking: params.thinking,
             tools_allow: params.tools_allow,
@@ -679,6 +699,21 @@ impl BotOrchestrator {
                     &acct,
                 )?)
             };
+        }
+        if let Some(ma) = params.managed_account {
+            let trimmed = ma.trim();
+            if trimmed.is_empty() {
+                bot.managed_account = None;
+            } else if trimmed.eq_ignore_ascii_case("system") {
+                bot.managed_account = Some("system".to_string());
+            } else if let Some(kind) = bot.agent {
+                bot.managed_account = self.resolve_managed_account_id(kind, Some(trimmed))?;
+            } else {
+                bot.managed_account = Some(
+                    jeo_bot_policy::validate_managed_account_id(trimmed)
+                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?,
+                );
+            }
         }
         if let Some(raw_cw) = params.coding_workspace {
             let trimmed = raw_cw.trim();
@@ -912,6 +947,10 @@ impl BotOrchestrator {
                 &CodingTaskOptions {
                     agent: explicit_agent,
                     model: opts.model.clone().or_else(|| bot.model.clone()),
+                    managed_account: opts
+                        .managed_account
+                        .clone()
+                        .or_else(|| bot.managed_account.clone()),
                     workspace: ws,
                     bot_slug: Some(bot.slug.clone()),
                     thinking: opts.thinking.or(bot.thinking),
@@ -984,6 +1023,39 @@ impl BotOrchestrator {
             || bot.agent.is_some()
             || provider.and_then(ProviderKind::cli_agent).is_some()
             || provider == Some(ProviderKind::Router);
+        let pinned_managed_account = opts
+            .managed_account
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                bot.managed_account
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let direct_cli_kind = provider.and_then(ProviderKind::cli_agent);
+        let resolved_profile_dir = if let Some(kind) = direct_cli_kind {
+            self.resolve_managed_account_profile(
+                kind,
+                opts.managed_account.as_deref(),
+                bot.managed_account.as_deref(),
+                None,
+            )?
+            .1
+        } else if provider == Some(ProviderKind::Router) && pinned_managed_account.is_some() {
+            if let Some(kind) = explicit_agent {
+                self.resolve_managed_account_profile(
+                    kind,
+                    opts.managed_account.as_deref(),
+                    bot.managed_account.as_deref(),
+                    None,
+                )?
+                .1
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: assembled.system_prompt,
@@ -997,6 +1069,7 @@ impl BotOrchestrator {
             dry_run: opts.dry_run,
             mock_replies: opts.mock_replies.clone(),
             claude_config_dir: opts.claude_config_dir.clone(),
+            profile_dir: resolved_profile_dir.clone(),
             workspace: Some(bot.workspace.clone()),
             timeout_secs: opts.timeout_secs,
             fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
@@ -1009,28 +1082,82 @@ impl BotOrchestrator {
         let turn_start = std::time::Instant::now();
         let mut resp = match self.complete_chat(&req) {
             Ok(r) => r,
-            Err(err) => {
-                if let Some(ref kg) = kg_db_opt {
-                    let err_s = err.to_string();
-                    let pipe = HookPipeline::with_defaults();
-                    pipe.run(
-                        kg,
-                        &TurnHookEvent {
-                            phase: TurnHookPhase::PostTurn,
-                            bot_slug: &bot.slug,
-                            session_id: "ask",
-                            role: "user",
-                            text: prompt,
-                            selected_skills: &assembled.selected_skill_names,
-                            succeeded: false,
-                            error_text: Some(&err_s),
-                            latency_ms: turn_start.elapsed().as_millis() as u64,
-                            tokens_injected: assembled.stats.estimated_injected_tokens as u32,
-                            tokens_saved: assembled.stats.estimated_tokens_saved as u32,
-                        },
+            Err(first_err) => {
+                // Multi-account Chat failover: when an unpinned CLI agent chat turn hits a
+                // retryable quota/429/rate-limit error, try remaining logged-in managed accounts
+                // for the same agent before giving up.
+                let mut recovered: Option<ChatResponse> = None;
+                let can_failover = !opts.dry_run
+                    && pinned_managed_account.is_none()
+                    && matches!(
+                        first_err,
+                        BotsError::Ai(AiError::Cli {
+                            retryable: true,
+                            ..
+                        })
                     );
+                if can_failover {
+                    if let Some(kind) = direct_cli_kind {
+                        if let Ok(accounts) = self.home.load_accounts_file() {
+                            let active_id = accounts
+                                .accounts
+                                .iter()
+                                .find(|a| a.agent == kind && a.active)
+                                .map(|a| a.id.clone());
+                            for alt in accounts
+                                .accounts
+                                .iter()
+                                .filter(|a| a.agent == kind && a.last_logged_in)
+                            {
+                                if active_id.as_deref() == Some(alt.id.as_str()) {
+                                    continue;
+                                }
+                                if let Ok(alt_prof) = self.home.account_profile_dir(kind, &alt.id) {
+                                    let mut alt_req = req.clone();
+                                    alt_req.profile_dir = Some(alt_prof);
+                                    if let Ok(r) = self.complete_chat(&alt_req) {
+                                        recovered = Some(r);
+                                        break;
+                                    }
+                                }
+                            }
+                            if recovered.is_none() && active_id.is_some() {
+                                let mut sys_req = req.clone();
+                                sys_req.profile_dir = None;
+                                if let Ok(r) = self.complete_chat(&sys_req) {
+                                    recovered = Some(r);
+                                }
+                            }
+                        }
+                    }
                 }
-                return Err(err);
+                match recovered {
+                    Some(r) => r,
+                    None => {
+                        if let Some(ref kg) = kg_db_opt {
+                            let err_s = first_err.to_string();
+                            let pipe = HookPipeline::with_defaults();
+                            pipe.run(
+                                kg,
+                                &TurnHookEvent {
+                                    phase: TurnHookPhase::PostTurn,
+                                    bot_slug: &bot.slug,
+                                    session_id: "ask",
+                                    role: "user",
+                                    text: prompt,
+                                    selected_skills: &assembled.selected_skill_names,
+                                    succeeded: false,
+                                    error_text: Some(&err_s),
+                                    latency_ms: turn_start.elapsed().as_millis() as u64,
+                                    tokens_injected: assembled.stats.estimated_injected_tokens
+                                        as u32,
+                                    tokens_saved: assembled.stats.estimated_tokens_saved as u32,
+                                },
+                            );
+                        }
+                        return Err(first_err);
+                    }
+                }
             }
         };
         if let Some(ref kg) = kg_db_opt {
@@ -1312,6 +1439,7 @@ impl BotOrchestrator {
                                             dry_run: opts.dry_run,
                                             mock_replies: opts.mock_replies.clone(),
                                             claude_config_dir: opts.claude_config_dir.clone(),
+                                            profile_dir: None,
                                             workspace: Some(bot.workspace.clone()),
                                             timeout_secs: opts.timeout_secs,
                                             fail_on_unconfigured_provider: opts
@@ -2268,6 +2396,7 @@ impl BotOrchestrator {
                     agent: None,
                     role: None,
                     orca_account: None,
+                    managed_account: None,
                     coding_workspace: None,
                     thinking: None,
                     tools_allow: None,
@@ -2446,6 +2575,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,
@@ -2537,6 +2667,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -2630,6 +2761,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -2719,6 +2851,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -2749,6 +2882,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -2838,6 +2972,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,
@@ -2932,6 +3067,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -3057,6 +3193,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -3078,6 +3215,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -3151,6 +3289,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,
@@ -3257,6 +3396,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
@@ -3425,6 +3565,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
@@ -3613,6 +3754,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: Some("secretary".into()),
@@ -3884,6 +4026,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: Some(ThinkingLevel::Low),
             template_id: Some("secretary".into()),
@@ -3943,6 +4086,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             }],
             updated_at: now_iso(),
@@ -4065,6 +4209,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
@@ -4362,6 +4507,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),
@@ -4473,6 +4619,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: Some("secretary".into()),

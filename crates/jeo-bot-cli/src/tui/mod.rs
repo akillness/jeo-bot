@@ -743,6 +743,8 @@ mod tests {
                     orca_accounts: Vec::new(),
                     orca_active_account: None,
                     orca_selection_applies_to_direct_cli: false,
+                    managed_accounts: Vec::new(),
+                    active_managed_account: None,
                     auth_note: None,
                     remediation: None,
                     supports_chat: true,
@@ -750,7 +752,7 @@ mod tests {
                     supports_model_discovery: true,
                 },
                 AgentAuthStatus {
-                    agent: CliAgentKind::Claude,
+                    agent: jeo_bot_types::CliAgentKind::Claude,
                     display_name: "Claude Code CLI".to_string(),
                     installed: true,
                     version: Some("2.1.0".to_string()),
@@ -761,7 +763,7 @@ mod tests {
                     account_label: None,
                     default_model: None,
                     models: vec![AgentModelInfo {
-                        agent: CliAgentKind::Claude,
+                        agent: jeo_bot_types::CliAgentKind::Claude,
                         id: "sonnet".to_string(),
                         display_name: "Claude Sonnet".to_string(),
                         source: ModelSource::Catalog,
@@ -774,6 +776,8 @@ mod tests {
                     orca_accounts: Vec::new(),
                     orca_active_account: None,
                     orca_selection_applies_to_direct_cli: false,
+                    managed_accounts: Vec::new(),
+                    active_managed_account: None,
                     auth_note: None,
                     remediation: Some("run jeo-bot auth login claude".to_string()),
                     supports_chat: true,
@@ -865,5 +869,195 @@ mod tests {
                 "80-col picker overflow: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn phase3_six_view_parity_korean_masking_and_two_step_ontology_rollback() {
+        let mut app = TuiApp::new(
+            "secretary",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let mut t = sample_task(1, "Inspect patch", TaskState::Done);
+        t.result_text = Some("Leak test alice@example.test /Users/alice/secret/repo".into());
+        app.replace_tasks(vec![t]);
+
+        let ov = jeo_bot_bots::EvolveOverview {
+            bot: Some("secretary".into()),
+            jev: jeo_bot_bots::JevOverviewView {
+                mode: "advisory".into(),
+                op_modes: std::collections::BTreeMap::new(),
+                qev_gateway_url: "http://127.0.0.1:8017".into(),
+                bge_embed_url: "http://127.0.0.1:18018".into(),
+                bge_reranker_url: "http://127.0.0.1:18019".into(),
+                config_error: None,
+                bulkhead_in_flight: false,
+                bulkhead_high_waiters: 0,
+                bulkhead_wait_cap_ms: 500,
+                cache_entries: 1,
+                breakers: Vec::new(),
+                recent_decisions: Vec::new(),
+                receipt_entries: Vec::new(),
+                shadow_report: jeo_bot_kg::JevShadowReport {
+                    total_rows: 0,
+                    agreements: 0,
+                    agreement_rate: 0.0,
+                    avg_baseline_latency_ms: 0.0,
+                    avg_jev_latency_ms: 0.0,
+                    avg_confidence: 0.0,
+                    by_op: std::collections::BTreeMap::new(),
+                },
+                recent_shadow: Vec::new(),
+                rtk: jeo_bot_bots::RtkCompressionSummary {
+                    total_runs: 3,
+                    total_original_bytes: 1000,
+                    total_compressed_bytes: 400,
+                    total_omitted_bytes: 600,
+                    estimated_tokens_saved: 150,
+                    savings_percent: 60,
+                    recent_recalls: Vec::new(),
+                },
+                p2_eval: jeo_bot_jev::IdleP2EvalSnapshot {
+                    active_interactive_turns: 0,
+                    bulkhead_in_flight: false,
+                    bulkhead_high_waiters: 0,
+                    completed: 2,
+                    yielded_busy: 1,
+                    deferred: 0,
+                },
+            },
+            ontology: jeo_bot_bots::OntologyOverviewView {
+                kg_storage: jeo_bot_bots::KgStorageSummary {
+                    exists: true,
+                    schema_version: 1,
+                    db_bytes: 4096,
+                    wal_bytes: 0,
+                    total_bytes: 4096,
+                    max_bytes: 256 * 1024 * 1024,
+                    page_size: 4096,
+                    page_count: 1,
+                    max_page_count: 65536,
+                    usage_percent: 0.1,
+                    pending_wal_scrub: false,
+                },
+                bot_slug: Some("secretary".into()),
+                drift: jeo_bot_kg::OntologyDriftOverview {
+                    bot_slug: "secretary".into(),
+                    active_types: 5,
+                    candidate_types: 1,
+                    active_predicates: 4,
+                    entities: 10,
+                    relations: 12,
+                    latest_version: Some(2),
+                    latest_schema_hash: Some("abc".into()),
+                    drift_score: 0.1,
+                    reclassified_ratio: 0.0,
+                    drift_threshold: 0.35,
+                    drift_halted: false,
+                    violations: Vec::new(),
+                    snapshots: vec![
+                        jeo_bot_kg::OntologySnapshotSummary {
+                            version: 2,
+                            label: "v2-head".into(),
+                            parent_version: Some(1),
+                            schema_hash: "h2".into(),
+                            type_count: 5,
+                            predicate_count: 4,
+                            drift_score: 0.1,
+                            conservative_verdict: "ok".into(),
+                            created_by: "bot".into(),
+                            created_at: "2026-01-01T00:00:00Z".into(),
+                        },
+                        jeo_bot_kg::OntologySnapshotSummary {
+                            version: 1,
+                            label: "v1-base".into(),
+                            parent_version: None,
+                            schema_hash: "h1".into(),
+                            type_count: 4,
+                            predicate_count: 3,
+                            drift_score: 0.0,
+                            conservative_verdict: "ok".into(),
+                            created_by: "bot".into(),
+                            created_at: "2026-01-01T00:00:00Z".into(),
+                        },
+                    ],
+                },
+            },
+            skills: jeo_bot_bots::SkillsOverviewView {
+                pending_confirm: Vec::new(),
+                quarantined: Vec::new(),
+                all_skills: Vec::new(),
+            },
+            cua: jeo_bot_bots::CuaStatusView {
+                enabled: false,
+                allowed_actions: Vec::new(),
+                max_actions_per_min: 10,
+                max_steps: 20,
+                max_repeats: 3,
+                require_jev_p0_enforce: true,
+                require_hitl_for_sensitive: true,
+                config_error: None,
+                evaluated_count: 0,
+                receipt_count: 0,
+                receipt_coverage_pct: None,
+                allowed_count: 0,
+                denied_count: 0,
+                needs_confirm_count: 0,
+                recent_receipts: Vec::new(),
+                recent_denials: Vec::new(),
+            },
+            rattle_compiler_executed: false,
+        };
+        app.evolve_overview = Some(ov);
+
+        // Privacy masking in View 1
+        let s1 = render_to_string(&app, 120, 36);
+        assert!(!s1.contains("alice@example.test"), "{s1}");
+        assert!(s1.contains("a***@example.test"), "{s1}");
+        assert!(!s1.contains("/Users/alice/"), "{s1}");
+
+        // Switch through all 6 views in Korean at 80x24 and 120x36 without panics/overflow
+        app.input = "/lang ko".into();
+        app.cursor_chars = app.input.chars().count();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.lang, state::TuiLang::Ko);
+
+        for view in state::TuiView::ALL {
+            app.switch_view(view);
+            let s80 = render_to_string(&app, 80, 24);
+            let s120 = render_to_string(&app, 120, 36);
+            assert!(!s80.is_empty() && !s120.is_empty());
+        }
+
+        // Two-step rollback in Ontology view: first 'r' arms only; 'y' emits RollbackOntology!
+        app.switch_view(state::TuiView::Ontology);
+        let first = app.handle_key(key(KeyCode::Char('r')));
+        assert!(
+            first.is_empty(),
+            "1st 'r' must not roll back immediately: {first:?}"
+        );
+        assert_eq!(app.pending_rollback_version, Some(2));
+        let confirm = app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            confirm,
+            vec![TuiAction::RollbackOntology { target_version: 2 }]
+        );
+        assert_eq!(app.pending_rollback_version, None);
+
+        // /account select slash command (return focus to Input first)
+        app.focus = state::FocusPane::Input;
+        app.input = "/account select claude work".into();
+        app.cursor_chars = app.input.chars().count();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::SelectManagedAccount {
+                agent: jeo_bot_types::CliAgentKind::Claude,
+                account: "work".into(),
+            }]
+        );
     }
 }

@@ -17,11 +17,12 @@ use jeo_bot_policy::{
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    CliAgentKind, CostTier, ProviderRouteEntry, RouteCandidateInfo, RouteDecision,
-    RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile,
-    RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
+    CliAgentKind, CostTier, ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo,
+    RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow,
+    RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,6 +102,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Agy),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "claude-cli" => ProviderRouteEntry {
@@ -121,6 +123,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Claude),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "codex-cli" => ProviderRouteEntry {
@@ -141,6 +144,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Codex),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "jeo-cli" => ProviderRouteEntry {
@@ -161,6 +165,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Jeo),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "gemini-cli" => ProviderRouteEntry {
@@ -181,6 +186,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Gemini),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "opencode-cli" => ProviderRouteEntry {
@@ -197,6 +203,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::OpenCode),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "pi-cli" => ProviderRouteEntry {
@@ -213,6 +220,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: Some(CliAgentKind::Pi),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "anthropic" => ProviderRouteEntry {
@@ -233,6 +241,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "openai" => ProviderRouteEntry {
@@ -254,6 +263,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "gemini" => ProviderRouteEntry {
@@ -275,6 +285,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "openrouter" => ProviderRouteEntry {
@@ -295,6 +306,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "ollama" => ProviderRouteEntry {
@@ -318,6 +330,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         "mock" => ProviderRouteEntry {
@@ -334,6 +347,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         },
         _ => return None,
@@ -530,6 +544,36 @@ impl SmartRouterProvider {
         Ok(cfg)
     }
 
+    pub fn resolve_profile_dir_for_route(
+        &self,
+        kind: CliAgentKind,
+        route_account: Option<&str>,
+        base_profile_dir: Option<&Path>,
+        accounts: &ManagedAccountsFile,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = base_profile_dir {
+            return Some(dir.to_path_buf());
+        }
+        if let Some(sel) = route_account.map(str::trim).filter(|s| !s.is_empty()) {
+            if sel.eq_ignore_ascii_case("system") {
+                return None;
+            }
+            if let Some(entry) = accounts
+                .accounts
+                .iter()
+                .find(|a| a.agent == kind && (a.id == sel || a.label.eq_ignore_ascii_case(sel)))
+            {
+                return self.home.account_profile_dir(kind, &entry.id).ok();
+            }
+            return self.home.account_profile_dir(kind, sel).ok();
+        }
+        accounts
+            .accounts
+            .iter()
+            .find(|a| a.agent == kind && a.active)
+            .and_then(|entry| self.home.account_profile_dir(kind, &entry.id).ok())
+    }
+
     pub fn is_route_available(
         &self,
         route: &ProviderRouteEntry,
@@ -537,6 +581,29 @@ impl SmartRouterProvider {
         ollama_cache: &mut BTreeMap<String, bool>,
         probe_ollama: bool,
         claude_config_dir: Option<&str>,
+    ) -> (bool, String) {
+        let accounts = self.home.load_accounts_file().unwrap_or_default();
+        self.is_route_available_with_profile(
+            route,
+            claude_cache,
+            ollama_cache,
+            probe_ollama,
+            claude_config_dir,
+            None,
+            &accounts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_route_available_with_profile(
+        &self,
+        route: &ProviderRouteEntry,
+        claude_cache: &mut Option<bool>,
+        ollama_cache: &mut BTreeMap<String, bool>,
+        probe_ollama: bool,
+        claude_config_dir: Option<&str>,
+        base_profile_dir: Option<&Path>,
+        accounts: &ManagedAccountsFile,
     ) -> (bool, String) {
         if !route.enabled {
             return (false, "disabled".to_string());
@@ -556,10 +623,22 @@ impl SmartRouterProvider {
                         .to_string(),
                     );
                 }
-                let ok = *claude_cache.get_or_insert_with(|| {
-                    let st = probe_claude_cli_with_bin(&self.claude_bin, claude_config_dir);
+                let profile_dir = self.resolve_profile_dir_for_route(
+                    CliAgentKind::Claude,
+                    route.managed_account.as_deref(),
+                    base_profile_dir,
+                    accounts,
+                );
+                let ok = if let Some(ref pd) = profile_dir {
+                    let s = pd.to_string_lossy();
+                    let st = probe_claude_cli_with_bin(&self.claude_bin, Some(s.as_ref()));
                     st.available && st.logged_in
-                });
+                } else {
+                    *claude_cache.get_or_insert_with(|| {
+                        let st = probe_claude_cli_with_bin(&self.claude_bin, claude_config_dir);
+                        st.available && st.logged_in
+                    })
+                };
                 (
                     ok,
                     if ok {
@@ -586,8 +665,17 @@ impl SmartRouterProvider {
                         );
                     }
                 }
-                let st = AgentLoginManager::new(self.agent_bins.clone())
-                    .probe_single(kind, claude_config_dir);
+                let profile_dir = self.resolve_profile_dir_for_route(
+                    kind,
+                    route.managed_account.as_deref(),
+                    base_profile_dir,
+                    accounts,
+                );
+                let st = AgentLoginManager::new(self.agent_bins.clone()).probe_single_with_profile(
+                    kind,
+                    claude_config_dir,
+                    profile_dir.as_deref(),
+                );
                 if st.logged_in {
                     (true, format!("{} logged in", route.provider))
                 } else {
@@ -670,8 +758,28 @@ impl SmartRouterProvider {
         dry_run: bool,
         claude_config_dir: Option<&str>,
     ) -> Result<(RouteDecision, Vec<ProviderRouteEntry>), AiError> {
+        self.plan_routes_with_profile(
+            cfg,
+            prompt,
+            profile_override,
+            dry_run,
+            claude_config_dir,
+            None,
+        )
+    }
+
+    pub fn plan_routes_with_profile(
+        &self,
+        cfg: &RouterConfig,
+        prompt: &str,
+        profile_override: Option<RouterProfile>,
+        dry_run: bool,
+        claude_config_dir: Option<&str>,
+        base_profile_dir: Option<&Path>,
+    ) -> Result<(RouteDecision, Vec<ProviderRouteEntry>), AiError> {
         let profile = profile_override.unwrap_or(cfg.default_profile);
         let task_kind = classify_prompt_task(prompt, Some(profile));
+        let accounts = self.home.load_accounts_file().unwrap_or_default();
         let health_rows = if self.home.db_path().exists() {
             self.home
                 .open_db()
@@ -712,12 +820,14 @@ impl SmartRouterProvider {
             {
                 continue;
             }
-            let (mut available, mut reason) = self.is_route_available(
+            let (mut available, mut reason) = self.is_route_available_with_profile(
                 route,
                 &mut claude_cache,
                 &mut ollama_cache,
                 !dry_run,
                 claude_config_dir,
+                base_profile_dir,
+                &accounts,
             );
             if dry_run && route.enabled && !available {
                 // Dry-run still shows routes in decision chain while recording actual availability.
@@ -740,7 +850,6 @@ impl SmartRouterProvider {
                     cooldown_until.as_deref().unwrap_or("later")
                 );
             }
-            // In dry-run when no live env vars are configured, treat enabled routes as eligible for planning preview
             if available && !route.enabled {
                 available = false;
             }
@@ -748,10 +857,99 @@ impl SmartRouterProvider {
                 entry: route.clone(),
                 available,
                 in_cooldown,
-                cooldown_until,
+                cooldown_until: cooldown_until.clone(),
                 cooldown_dt,
                 reason,
             });
+            // Multi-account Chat failover: when neither caller nor route pinned a specific
+            // managed account, expose remaining logged-in managed accounts for this CLI agent
+            // right after the primary entry so 429/quota errors fail over cleanly across accounts.
+            if profile != RouterProfile::Coding
+                && base_profile_dir.is_none()
+                && route.managed_account.is_none()
+                && route.enabled
+            {
+                if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                    let active_id = accounts
+                        .accounts
+                        .iter()
+                        .find(|a| a.agent == kind && a.active)
+                        .map(|a| a.id.as_str());
+                    for extra in accounts
+                        .accounts
+                        .iter()
+                        .filter(|a| a.agent == kind && a.last_logged_in)
+                    {
+                        if active_id == Some(extra.id.as_str()) {
+                            continue;
+                        }
+                        if evaluated.iter().any(|e| {
+                            e.entry.provider == route.provider
+                                && e.entry.model == route.model
+                                && e.entry.managed_account.as_deref() == Some(extra.id.as_str())
+                        }) {
+                            continue;
+                        }
+                        let mut alt = route.clone();
+                        alt.managed_account = Some(extra.id.clone());
+                        let (alt_avail, alt_reason) = if dry_run {
+                            (true, format!("managed account '{}' (failover)", extra.id))
+                        } else {
+                            self.is_route_available_with_profile(
+                                &alt,
+                                &mut claude_cache,
+                                &mut ollama_cache,
+                                false,
+                                claude_config_dir,
+                                None,
+                                &accounts,
+                            )
+                        };
+                        if alt_avail {
+                            evaluated.push(EvaluatedRoute {
+                                entry: alt,
+                                available: true,
+                                in_cooldown: false,
+                                cooldown_until: None,
+                                cooldown_dt: None,
+                                reason: alt_reason,
+                            });
+                        }
+                    }
+                    // Also include implicit `system` fallback if an isolated account is active.
+                    if active_id.is_some()
+                        && !evaluated.iter().any(|e| {
+                            e.entry.provider == route.provider
+                                && e.entry.model == route.model
+                                && e.entry.managed_account.as_deref() == Some("system")
+                        })
+                    {
+                        let mut sys_alt = route.clone();
+                        sys_alt.managed_account = Some("system".to_string());
+                        if !dry_run {
+                            let (sys_ok, sys_reason) = self.is_route_available_with_profile(
+                                &sys_alt,
+                                &mut claude_cache,
+                                &mut ollama_cache,
+                                false,
+                                claude_config_dir,
+                                None,
+                                &accounts,
+                            );
+                            if sys_ok {
+                                evaluated.push(EvaluatedRoute {
+                                    entry: sys_alt,
+                                    available: true,
+                                    in_cooldown: false,
+                                    cooldown_until: None,
+                                    cooldown_dt: None,
+                                    reason: sys_reason,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Rank routes by effective strategy + profile + task kind.
@@ -807,11 +1005,16 @@ impl SmartRouterProvider {
         let mut candidates = Vec::with_capacity(evaluated.len());
         let mut emitted = std::collections::BTreeSet::new();
         for exec in &executable {
-            if let Some(ev) = evaluated
-                .iter()
-                .find(|e| e.entry.provider == exec.provider && e.entry.model == exec.model)
-            {
-                emitted.insert((exec.provider.clone(), exec.model.clone()));
+            if let Some(ev) = evaluated.iter().find(|e| {
+                e.entry.provider == exec.provider
+                    && e.entry.model == exec.model
+                    && e.entry.managed_account == exec.managed_account
+            }) {
+                emitted.insert((
+                    exec.provider.clone(),
+                    exec.model.clone(),
+                    exec.managed_account.clone(),
+                ));
                 candidates.push(RouteCandidateInfo {
                     provider: ev.entry.provider.clone(),
                     model: ev.entry.model.clone(),
@@ -826,7 +1029,11 @@ impl SmartRouterProvider {
             }
         }
         for ev in &evaluated {
-            if emitted.insert((ev.entry.provider.clone(), ev.entry.model.clone())) {
+            if emitted.insert((
+                ev.entry.provider.clone(),
+                ev.entry.model.clone(),
+                ev.entry.managed_account.clone(),
+            )) {
                 candidates.push(RouteCandidateInfo {
                     provider: ev.entry.provider.clone(),
                     model: ev.entry.model.clone(),
@@ -931,12 +1138,13 @@ impl SmartRouterProvider {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
-        let (decision, candidates) = self.plan_routes(
+        let (decision, candidates) = self.plan_routes_with_profile(
             cfg,
             &req.user_prompt,
             req.router_profile.or(jev_profile),
             req.dry_run,
             req.claude_config_dir.as_deref(),
+            req.profile_dir.as_deref(),
         )?;
 
         let requested_is_auto = match req.thinking {
@@ -1392,12 +1600,26 @@ impl SmartRouterProvider {
                 ai.complete(&req)
             }
             "claude-cli" => {
+                let accounts = self.home.load_accounts_file().unwrap_or_default();
+                req.profile_dir = self.resolve_profile_dir_for_route(
+                    CliAgentKind::Claude,
+                    route.managed_account.as_deref(),
+                    base_req.profile_dir.as_deref(),
+                    &accounts,
+                );
                 req.provider = Some(ProviderKind::ClaudeCli);
                 ai.complete(&req)
             }
             "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
                     .expect("known cli agent provider");
+                let accounts = self.home.load_accounts_file().unwrap_or_default();
+                req.profile_dir = self.resolve_profile_dir_for_route(
+                    kind,
+                    route.managed_account.as_deref(),
+                    base_req.profile_dir.as_deref(),
+                    &accounts,
+                );
                 req.provider = Some(ProviderKind::from_cli_agent(kind));
                 req.orca_account = route.orca_account.clone();
                 req.agent_role = route.role;
@@ -1800,6 +2022,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         }
     }

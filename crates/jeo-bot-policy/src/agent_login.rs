@@ -10,6 +10,10 @@ use thiserror::Error;
 pub const MAX_AGENT_NAME_LEN: usize = 32;
 pub const MAX_AGENT_MODEL_LEN: usize = 128;
 pub const MAX_ORCA_ACCOUNT_SELECTOR_LEN: usize = 160;
+pub const MAX_MANAGED_ACCOUNT_ID_LEN: usize = 48;
+pub const MAX_MANAGED_ACCOUNT_LABEL_LEN: usize = 64;
+pub const JEO_UPSTREAM_PROVIDERS: [&str; 5] =
+    ["anthropic", "openai", "gemini", "antigravity", "ollama"];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AgentLoginPolicyError {
@@ -19,6 +23,16 @@ pub enum AgentLoginPolicyError {
     InvalidModel,
     #[error("invalid Orca account selector: must be 1..=160 safe characters without leading '-', control chars, or shell metacharacters")]
     InvalidAccountSelector,
+    #[error("invalid managed account ID: must be 1..=48 lowercase alphanumeric/underscore/hyphen characters starting with [a-z0-9] and not 'system'")]
+    InvalidManagedAccountId,
+    #[error("invalid managed account label: must be 1..=64 safe characters without leading '-', path separators, or control characters")]
+    InvalidManagedAccountLabel,
+    #[error(
+        "invalid jeo upstream provider (expected: anthropic, openai, gemini, antigravity, ollama)"
+    )]
+    InvalidJeoProvider,
+    #[error("managed profile directory containment failed: {0}")]
+    ProfileDirContainment(String),
     #[error("invalid coding workspace: {0}")]
     InvalidCodingWorkspace(String),
     #[error("coding agent denied: {0}")]
@@ -80,6 +94,126 @@ pub fn validate_orca_account_selector(selector: &str) -> Result<String, AgentLog
         return Err(AgentLoginPolicyError::InvalidAccountSelector);
     }
     Ok(trimmed.to_string())
+}
+
+pub fn validate_managed_account_id(raw: &str) -> Result<String, AgentLoginPolicyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MANAGED_ACCOUNT_ID_LEN
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.contains("..")
+        || trimmed.contains(['/', '\\', '@', '\0'])
+        || trimmed.starts_with('-')
+    {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountId);
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountId);
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountId);
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_managed_account_label(raw: &str) -> Result<String, AgentLoginPolicyError> {
+    if raw.contains('\0') || raw.contains(['/', '\\']) {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountLabel);
+    }
+    let stripped = crate::strip_ansi_bidi_and_controls(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.chars().count() > MAX_MANAGED_ACCOUNT_LABEL_LEN
+    {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountLabel);
+    }
+    let masked = jeo_bot_types::mask_email_in_text(trimmed);
+    let final_len = masked.chars().count();
+    if final_len == 0 || final_len > MAX_MANAGED_ACCOUNT_LABEL_LEN {
+        return Err(AgentLoginPolicyError::InvalidManagedAccountLabel);
+    }
+    Ok(masked)
+}
+
+pub fn validate_jeo_upstream_provider(raw: &str) -> Result<String, AgentLoginPolicyError> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.starts_with('-')
+        || norm.chars().any(|c| c.is_ascii_control())
+        || !JEO_UPSTREAM_PROVIDERS.contains(&norm.as_str())
+    {
+        return Err(AgentLoginPolicyError::InvalidJeoProvider);
+    }
+    Ok(norm)
+}
+
+pub fn validate_managed_profile_dir_containment(
+    accounts_root: &Path,
+    profile_dir: &Path,
+) -> Result<PathBuf, AgentLoginPolicyError> {
+    let root_meta = fs::symlink_metadata(accounts_root).map_err(|e| {
+        AgentLoginPolicyError::ProfileDirContainment(format!("cannot inspect accounts root: {e}"))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(AgentLoginPolicyError::ProfileDirContainment(
+            "accounts root must be a real directory (not a symlink)".to_string(),
+        ));
+    }
+    let canon_root = fs::canonicalize(accounts_root).map_err(|e| {
+        AgentLoginPolicyError::ProfileDirContainment(format!(
+            "cannot canonicalize accounts root: {e}"
+        ))
+    })?;
+    // Walk relative components if profile_dir starts with accounts_root so intermediate symlinks
+    // (such as $accounts_root/<agent>) are caught too.
+    if let Ok(rel) = profile_dir.strip_prefix(accounts_root) {
+        let mut cursor = accounts_root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cursor.push(seg);
+                    if let Ok(m) = fs::symlink_metadata(&cursor) {
+                        if m.file_type().is_symlink() {
+                            return Err(AgentLoginPolicyError::ProfileDirContainment(
+                                "managed profile path contains a symlink".to_string(),
+                            ));
+                        }
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(AgentLoginPolicyError::ProfileDirContainment(
+                        "managed profile path contains unsafe component".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    let prof_meta = fs::symlink_metadata(profile_dir).map_err(|e| {
+        AgentLoginPolicyError::ProfileDirContainment(format!("cannot inspect profile dir: {e}"))
+    })?;
+    if prof_meta.file_type().is_symlink() || !prof_meta.file_type().is_dir() {
+        return Err(AgentLoginPolicyError::ProfileDirContainment(
+            "managed profile dir must be a real directory (not a symlink)".to_string(),
+        ));
+    }
+    let canon_profile = fs::canonicalize(profile_dir).map_err(|e| {
+        AgentLoginPolicyError::ProfileDirContainment(format!(
+            "cannot canonicalize profile dir: {e}"
+        ))
+    })?;
+    if !canon_profile.starts_with(&canon_root) || canon_profile == canon_root {
+        return Err(AgentLoginPolicyError::ProfileDirContainment(
+            "managed profile directory escapes accounts root".to_string(),
+        ));
+    }
+    Ok(canon_profile)
 }
 
 pub fn validate_coding_workspace_path(
@@ -421,6 +555,7 @@ mod tests {
             agent: Some(CliAgentKind::Codex),
             role: Some(AgentRole::Coding),
             orca_account: None,
+            managed_account: None,
             coding_workspace: Some(ws_allowed.to_string_lossy().to_string()),
             thinking: None,
             tools_allow: None,
@@ -536,5 +671,47 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws_allowed);
         let _ = fs::remove_dir_all(&ws_other);
+    }
+
+    #[test]
+    fn managed_account_validators_and_containment_enforce_safety() {
+        assert_eq!(validate_managed_account_id("work-1").unwrap(), "work-1");
+        assert!(validate_managed_account_id("system").is_err());
+        assert!(validate_managed_account_id("SYSTEM").is_err());
+        assert!(validate_managed_account_id("../escape").is_err());
+        assert!(validate_managed_account_id("-bad").is_err());
+        assert!(validate_managed_account_id("alice@example.test").is_err());
+        assert!(validate_managed_account_id("Upper").is_err());
+
+        let masked = validate_managed_account_label("Work alice@example.test\x1b[31m").unwrap();
+        assert!(!masked.contains("alice@example.test"), "{masked}");
+        assert!(masked.contains("a***@example.test"), "{masked}");
+        assert!(!masked.contains('\x1b'), "{masked}");
+        assert!(validate_managed_account_label("../evil").is_err());
+        assert!(validate_managed_account_label("-flag").is_err());
+
+        for prov in ["anthropic", "openai", "gemini", "antigravity", "ollama"] {
+            assert_eq!(validate_jeo_upstream_provider(prov).unwrap(), prov);
+        }
+        assert!(validate_jeo_upstream_provider("bogus").is_err());
+        assert!(validate_jeo_upstream_provider("-x").is_err());
+
+        let base = make_tmp_dir("acct-contain");
+        let root = base.join("accounts");
+        let good = root.join("claude").join("work");
+        let outside = base.join("outside");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        assert!(validate_managed_profile_dir_containment(&root, &good).is_ok());
+        assert!(validate_managed_profile_dir_containment(&root, &root).is_err());
+        assert!(validate_managed_profile_dir_containment(&root, &outside).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("claude").join("evil-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(validate_managed_profile_dir_containment(&root, &link).is_err());
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -8,17 +8,21 @@ use jeo_bot_ai::{
 use jeo_bot_policy::{
     clamp_fallback_hops, compute_jev_receipt_v2, evaluate_coding_agent_policy, redact_secrets,
     sha256_hex, strip_ansi_bidi_and_controls, validate_agent_model_id,
-    validate_coding_workspace_path, validate_orca_account_selector, validate_router_config,
+    validate_coding_workspace_path, validate_jeo_upstream_provider, validate_managed_account_id,
+    validate_managed_account_label, validate_managed_profile_dir_containment,
+    validate_orca_account_selector, validate_router_config,
 };
+use jeo_bot_store::{now_ms, random_hex};
 use jeo_bot_types::{
     mask_email_in_text, redact_workspace_display, sanitize_agent_text, AgentAuthStatus,
     AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult, ExecutionMode,
-    JevAttestationTier, JevBackendKind, LoginRouterSnapshot, RouterConfig, RouterProfile,
-    RoutingStrategy, ThinkingLevel,
+    JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
+    ManagedAccountSummary, OrcaAccountSummary, RouterConfig, RouterProfile, RoutingStrategy,
+    ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
@@ -113,6 +117,7 @@ pub struct SyncRouterResult {
 pub struct CodingTaskOptions {
     pub agent: Option<CliAgentKind>,
     pub model: Option<String>,
+    pub managed_account: Option<String>,
     pub workspace: PathBuf,
     pub bot_slug: Option<String>,
     pub thinking: Option<ThinkingLevel>,
@@ -123,6 +128,181 @@ pub struct CodingTaskOptions {
     pub confirm_owner: bool,
     pub http_origin: bool,
     pub claude_config_dir: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountAddParams {
+    pub agent: CliAgentKind,
+    pub label: Option<String>,
+    pub jeo_provider: Option<String>,
+    pub device_auth: bool,
+    pub select: bool,
+    pub sync_router: bool,
+    pub stdout_to_stderr: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountAddResult {
+    pub account: ManagedAccountSummary,
+    pub exit_code: i32,
+    pub status: AgentAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_router: Option<SyncRouterResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrcaHostAccountRow {
+    pub agent: CliAgentKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masked_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    pub active: bool,
+    pub selected: bool,
+    pub applies_to_direct_cli: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountListResult {
+    pub managed_accounts: Vec<ManagedAccountSummary>,
+    pub orca_available: bool,
+    pub orca_host_accounts: Vec<OrcaHostAccountRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountSelectParams {
+    pub agent: CliAgentKind,
+    pub account: String,
+    pub model: Option<String>,
+    pub role: Option<AuthSelectRole>,
+    pub claude_config_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSelectResult {
+    pub agent: CliAgentKind,
+    pub selected_account: String,
+    pub label: String,
+    pub applies_to_direct_cli: bool,
+    pub status: AgentAuthStatus,
+    pub updated_routes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRemoveResult {
+    pub agent: CliAgentKind,
+    pub removed_id: String,
+    pub removed_label: String,
+    pub profile_dir_deleted: bool,
+}
+
+fn slugify_account_id(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in label.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']).to_string();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        let suffix = random_hex(3).unwrap_or_else(|_| "acct".to_string());
+        format!("acct-{suffix}")
+    } else {
+        trimmed
+    }
+}
+
+fn build_managed_summaries_for_agent(
+    agent: CliAgentKind,
+    entries: &[ManagedAccountEntry],
+    active_status: &AgentAuthStatus,
+) -> (Vec<ManagedAccountSummary>, String) {
+    let active_entry_id = entries
+        .iter()
+        .find(|e| e.agent == agent && e.active)
+        .map(|e| e.id.clone());
+    let mut list = Vec::new();
+    let sys_active = active_entry_id.is_none();
+    let avail_count = active_status.models.iter().filter(|m| m.available).count();
+    list.push(ManagedAccountSummary {
+        id: "system".to_string(),
+        agent,
+        label: "System default".to_string(),
+        jeo_provider: None,
+        active: sys_active,
+        logged_in: sys_active && active_status.logged_in,
+        model_count: if sys_active { avail_count } else { 0 },
+        applies_to_direct_cli: true,
+        is_system: true,
+    });
+    for e in entries.iter().filter(|e| e.agent == agent) {
+        let is_active = active_entry_id.as_deref() == Some(e.id.as_str());
+        list.push(
+            ManagedAccountSummary {
+                id: e.id.clone(),
+                agent,
+                label: e.label.clone(),
+                jeo_provider: e.jeo_provider.clone(),
+                active: is_active,
+                logged_in: if is_active {
+                    active_status.logged_in
+                } else {
+                    e.last_logged_in
+                },
+                model_count: if is_active {
+                    avail_count
+                } else {
+                    e.last_model_count
+                },
+                applies_to_direct_cli: true,
+                is_system: false,
+            }
+            .sanitized(),
+        );
+    }
+    let active_id = active_entry_id.unwrap_or_else(|| "system".to_string());
+    (list, active_id)
+}
+
+fn mask_orca_row(agent: CliAgentKind, acct: &OrcaAccountSummary) -> OrcaHostAccountRow {
+    let safe_id = if acct.id.contains('@') {
+        mask_email_in_text(&acct.id)
+    } else {
+        sanitize_agent_text(&acct.id)
+    };
+    let masked_label = match (acct.label.as_deref(), acct.email.as_deref()) {
+        (Some(lbl), Some(em)) if !lbl.trim().is_empty() => {
+            let ml = sanitize_agent_text(lbl.trim());
+            let me = mask_email_in_text(em.trim());
+            if ml.contains(&me) {
+                Some(ml)
+            } else {
+                Some(format!("{ml} ({me})"))
+            }
+        }
+        (Some(lbl), _) if !lbl.trim().is_empty() => Some(sanitize_agent_text(lbl.trim())),
+        (_, Some(em)) if !em.trim().is_empty() => Some(mask_email_in_text(em.trim())),
+        _ => Some(safe_id.clone()),
+    };
+    OrcaHostAccountRow {
+        agent,
+        id: safe_id,
+        masked_label,
+        auth_method: acct.auth_method.as_deref().map(sanitize_agent_text),
+        active: acct.active,
+        selected: acct.selected,
+        applies_to_direct_cli: false,
+    }
 }
 
 fn sanitize_line(s: &str) -> String {
@@ -203,6 +383,468 @@ pub(crate) fn resolve_opaque_orca_account(
 }
 
 impl BotOrchestrator {
+    pub fn resolve_managed_account_id(
+        &self,
+        agent: CliAgentKind,
+        selector: Option<&str>,
+    ) -> Result<Option<String>, BotsError> {
+        let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if raw.eq_ignore_ascii_case("system") {
+            return Ok(Some("system".to_string()));
+        }
+        let accounts = self.home.load_accounts_file()?;
+        if let Some(found) = accounts
+            .accounts
+            .iter()
+            .find(|a| a.agent == agent && (a.id == raw || a.label.eq_ignore_ascii_case(raw)))
+        {
+            return Ok(Some(found.id.clone()));
+        }
+        Err(BotsError::InvalidArg(format!(
+            "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+            agent.as_str(),
+            agent.as_str()
+        )))
+    }
+
+    pub fn resolve_managed_account_profile(
+        &self,
+        agent: CliAgentKind,
+        explicit: Option<&str>,
+        bot_pin: Option<&str>,
+        route_pin: Option<&str>,
+    ) -> Result<(Option<String>, Option<PathBuf>), BotsError> {
+        let accounts = self.home.load_accounts_file()?;
+        let chosen = explicit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| bot_pin.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| route_pin.map(str::trim).filter(|s| !s.is_empty()));
+        let resolved_id = if let Some(sel) = chosen {
+            if sel.eq_ignore_ascii_case("system") {
+                None
+            } else if let Some(found) = accounts
+                .accounts
+                .iter()
+                .find(|a| a.agent == agent && (a.id == sel || a.label.eq_ignore_ascii_case(sel)))
+            {
+                Some(found.id.clone())
+            } else {
+                return Err(BotsError::InvalidArg(format!(
+                    "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+                    agent.as_str(),
+                    agent.as_str()
+                )));
+            }
+        } else {
+            accounts
+                .accounts
+                .iter()
+                .find(|a| a.agent == agent && a.active)
+                .map(|a| a.id.clone())
+        };
+        let Some(id) = resolved_id else {
+            return Ok((Some("system".to_string()), None));
+        };
+        let prof = self.home.account_profile_dir(agent, &id)?;
+        let root = self.home.accounts_dir();
+        let canon = validate_managed_profile_dir_containment(&root, &prof)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        Ok((Some(id), Some(canon)))
+    }
+
+    pub fn account_add(&self, params: AccountAddParams) -> Result<AccountAddResult, BotsError> {
+        self.account_add_with_bins(&self.binary_overrides, params)
+    }
+
+    pub fn account_add_with_bins(
+        &self,
+        bins: &AgentBinaryOverrides,
+        params: AccountAddParams,
+    ) -> Result<AccountAddResult, BotsError> {
+        let jeo_provider = match params.jeo_provider {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                if params.agent != CliAgentKind::Jeo {
+                    return Err(BotsError::InvalidArg(
+                        "--provider is only supported with `--agent jeo`".to_string(),
+                    ));
+                }
+                Some(
+                    validate_jeo_upstream_provider(raw)
+                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+        let mut accounts = self.home.load_accounts_file()?;
+        let existing_for_agent = accounts
+            .accounts
+            .iter()
+            .filter(|a| a.agent == params.agent)
+            .count();
+        let raw_label = params
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}-{}", params.agent.as_str(), existing_for_agent + 1));
+        let label = validate_managed_account_label(&raw_label)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+
+        let mut base_id = slugify_account_id(&label);
+        if validate_managed_account_id(&base_id).is_err() {
+            base_id = format!("acct-{}", random_hex(3).unwrap_or_else(|_| "01".into()));
+        }
+        let mut id = base_id.clone();
+        let mut suffix = 2usize;
+        while accounts
+            .accounts
+            .iter()
+            .any(|a| a.agent == params.agent && a.id == id)
+        {
+            let cand = format!("{base_id}-{suffix}");
+            id = if cand.len() <= jeo_bot_policy::MAX_MANAGED_ACCOUNT_ID_LEN {
+                cand
+            } else {
+                format!("acct-{}", random_hex(4).unwrap_or_else(|_| "02".into()))
+            };
+            suffix += 1;
+        }
+        let id =
+            validate_managed_account_id(&id).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let profile_dir = self.home.ensure_account_profile_dir(params.agent, &id)?;
+        let mgr = AgentLoginManager::new(bins.clone());
+        let exit_code = mgr.run_login_in_profile(
+            params.agent,
+            Some(&profile_dir),
+            jeo_provider.as_deref(),
+            params.device_auth,
+            params.stdout_to_stderr,
+        )?;
+        let mut status = mgr.probe_single_with_profile(params.agent, None, Some(&profile_dir));
+        let model_count = status.models.iter().filter(|m| m.available).count();
+        let has_active = accounts
+            .accounts
+            .iter()
+            .any(|a| a.agent == params.agent && a.active);
+        let activate = params.select || !has_active;
+        if activate {
+            for a in accounts
+                .accounts
+                .iter_mut()
+                .filter(|a| a.agent == params.agent)
+            {
+                a.active = false;
+            }
+        }
+        let entry = ManagedAccountEntry {
+            id: id.clone(),
+            agent: params.agent,
+            label: label.clone(),
+            jeo_provider: jeo_provider.clone(),
+            active: activate,
+            created_at_ms: now_ms(),
+            last_verified_at_ms: Some(now_ms()),
+            last_logged_in: status.logged_in,
+            last_model_count: model_count,
+        };
+        accounts.accounts.push(entry);
+        let saved = self.home.save_accounts_file(&accounts)?;
+        let (summaries, active_id) =
+            build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
+        status.managed_accounts = summaries.clone();
+        status.active_managed_account = Some(active_id);
+        AgentLoginManager::invalidate_cache();
+
+        let synced_router = if params.sync_router && exit_code == 0 && status.logged_in {
+            Some(self.auth_sync_router_with_bins(bins, None)?)
+        } else {
+            None
+        };
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "account",
+                "add",
+                None,
+                None,
+                json!({
+                    "agent": params.agent.as_str(),
+                    "account_id": id,
+                    "label": label,
+                    "jeo_provider": jeo_provider,
+                    "active": activate,
+                    "logged_in": status.logged_in,
+                    "exit_code": exit_code,
+                }),
+            );
+        }
+        let account = summaries
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap_or(ManagedAccountSummary {
+                id,
+                agent: params.agent,
+                label,
+                jeo_provider,
+                active: activate,
+                logged_in: status.logged_in,
+                model_count,
+                applies_to_direct_cli: true,
+                is_system: false,
+            });
+        Ok(AccountAddResult {
+            account,
+            exit_code,
+            status: status.sanitized(),
+            synced_router,
+        })
+    }
+
+    pub fn account_list(
+        &self,
+        agent_filter: Option<CliAgentKind>,
+        refresh: bool,
+    ) -> Result<AccountListResult, BotsError> {
+        self.account_list_with_bins(&self.binary_overrides, agent_filter, refresh)
+    }
+
+    pub fn account_list_with_bins(
+        &self,
+        bins: &AgentBinaryOverrides,
+        agent_filter: Option<CliAgentKind>,
+        refresh: bool,
+    ) -> Result<AccountListResult, BotsError> {
+        let snap = self.auth_status_with_bins(bins, refresh, None);
+        let mut managed_accounts = Vec::new();
+        let mut orca_host_accounts = Vec::new();
+        for st in &snap.agents {
+            if let Some(f) = agent_filter {
+                if st.agent != f {
+                    continue;
+                }
+            }
+            for ma in &st.managed_accounts {
+                managed_accounts.push(ma.sanitized());
+            }
+            for oa in &st.orca_accounts {
+                orca_host_accounts.push(mask_orca_row(st.agent, oa));
+            }
+        }
+        Ok(AccountListResult {
+            managed_accounts,
+            orca_available: snap.orca_available,
+            orca_host_accounts,
+        })
+    }
+
+    pub fn account_select(
+        &self,
+        params: AccountSelectParams,
+    ) -> Result<AccountSelectResult, BotsError> {
+        self.account_select_with_bins(&self.binary_overrides, params)
+    }
+
+    pub fn account_select_with_bins(
+        &self,
+        bins: &AgentBinaryOverrides,
+        params: AccountSelectParams,
+    ) -> Result<AccountSelectResult, BotsError> {
+        let target_raw = params.account.trim();
+        if target_raw.is_empty() {
+            return Err(BotsError::InvalidArg(
+                "account selector cannot be empty".to_string(),
+            ));
+        }
+        let mut accounts = self.home.load_accounts_file()?;
+        let is_system = target_raw.eq_ignore_ascii_case("system");
+        let matched_idx = if is_system {
+            None
+        } else {
+            let idx = accounts.accounts.iter().position(|a| {
+                a.agent == params.agent
+                    && (a.id == target_raw || a.label.eq_ignore_ascii_case(target_raw))
+            });
+            if idx.is_none() {
+                return Err(BotsError::InvalidArg(format!(
+                    "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+                    params.agent.as_str(),
+                    params.agent.as_str()
+                )));
+            }
+            idx
+        };
+
+        for a in accounts
+            .accounts
+            .iter_mut()
+            .filter(|a| a.agent == params.agent)
+        {
+            a.active = false;
+        }
+        let (selected_account, label, profile_dir) = if let Some(idx) = matched_idx {
+            let entry = &mut accounts.accounts[idx];
+            entry.active = true;
+            let prof = self.home.account_profile_dir(params.agent, &entry.id)?;
+            let canon = validate_managed_profile_dir_containment(&self.home.accounts_dir(), &prof)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            (entry.id.clone(), entry.label.clone(), Some(canon))
+        } else {
+            ("system".to_string(), "System default".to_string(), None)
+        };
+
+        let mgr = AgentLoginManager::new(bins.clone());
+        let mut status = mgr.probe_single_with_profile(
+            params.agent,
+            params.claude_config_dir.as_deref(),
+            profile_dir.as_deref(),
+        );
+        let model_count = status.models.iter().filter(|m| m.available).count();
+        if let Some(idx) = matched_idx {
+            let entry = &mut accounts.accounts[idx];
+            entry.last_verified_at_ms = Some(now_ms());
+            entry.last_logged_in = status.logged_in;
+            entry.last_model_count = model_count;
+        }
+        let saved = self.home.save_accounts_file(&accounts)?;
+        let (summaries, active_id) =
+            build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
+        status.managed_accounts = summaries;
+        status.active_managed_account = Some(active_id);
+        AgentLoginManager::invalidate_cache();
+
+        let mut updated_routes = 0usize;
+        let prov_name = params.agent.provider_name();
+        if let Ok(Some(mut cfg)) = self.home.load_router_config() {
+            let clean_model = params
+                .model
+                .as_deref()
+                .map(validate_agent_model_id)
+                .transpose()
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
+                existing.managed_account = Some(selected_account.clone());
+                if let Some(ref m) = clean_model {
+                    existing.model = m.clone();
+                }
+                if let Some(role) = params.role {
+                    let eff_role = if role == AuthSelectRole::Both && !status.supports_chat {
+                        AuthSelectRole::Coding
+                    } else {
+                        role
+                    };
+                    existing.role = match eff_role {
+                        AuthSelectRole::Chat => Some(AgentRole::Chat),
+                        AuthSelectRole::Coding => Some(AgentRole::Coding),
+                        AuthSelectRole::Both => None,
+                    };
+                }
+                updated_routes = 1;
+            } else if params.model.is_some() || params.role.is_some() {
+                if let Some(mut entry) = default_route_for_provider(prov_name) {
+                    entry.managed_account = Some(selected_account.clone());
+                    if let Some(ref m) = clean_model {
+                        entry.model = m.clone();
+                    }
+                    updated_routes = 1;
+                    cfg.routes.push(entry);
+                }
+            }
+            if updated_routes > 0 {
+                validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                self.home.save_router_config(&cfg)?;
+            }
+        }
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "account",
+                "select",
+                None,
+                None,
+                json!({
+                    "agent": params.agent.as_str(),
+                    "selected_account": selected_account,
+                    "label": label,
+                    "logged_in": status.logged_in,
+                }),
+            );
+        }
+        Ok(AccountSelectResult {
+            agent: params.agent,
+            selected_account,
+            label,
+            applies_to_direct_cli: true,
+            status: status.sanitized(),
+            updated_routes,
+        })
+    }
+
+    pub fn account_remove(
+        &self,
+        agent: CliAgentKind,
+        selector: &str,
+        confirm_owner: bool,
+    ) -> Result<AccountRemoveResult, BotsError> {
+        self.account_remove_with_bins(&self.binary_overrides, agent, selector, confirm_owner)
+    }
+
+    pub fn account_remove_with_bins(
+        &self,
+        _bins: &AgentBinaryOverrides,
+        agent: CliAgentKind,
+        selector: &str,
+        confirm_owner: bool,
+    ) -> Result<AccountRemoveResult, BotsError> {
+        if !confirm_owner {
+            return Err(BotsError::InvalidArg(
+                "account removal is destructive; pass --confirm-owner to confirm".to_string(),
+            ));
+        }
+        let target = selector.trim();
+        if target.is_empty() || target.eq_ignore_ascii_case("system") {
+            return Err(BotsError::InvalidArg(
+                "cannot remove implicit 'system' account".to_string(),
+            ));
+        }
+        let mut accounts = self.home.load_accounts_file()?;
+        let pos = accounts
+            .accounts
+            .iter()
+            .position(|a| {
+                a.agent == agent && (a.id == target || a.label.eq_ignore_ascii_case(target))
+            })
+            .ok_or_else(|| {
+                BotsError::InvalidArg(format!(
+                    "managed account not found for agent '{}'",
+                    agent.as_str()
+                ))
+            })?;
+        let removed = accounts.accounts.remove(pos);
+        let profile_dir_deleted = self.home.remove_account_profile_dir(agent, &removed.id)?;
+        self.home.save_accounts_file(&accounts)?;
+        AgentLoginManager::invalidate_cache();
+
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "account",
+                "remove",
+                None,
+                None,
+                json!({
+                    "agent": agent.as_str(),
+                    "removed_id": removed.id,
+                    "profile_dir_deleted": profile_dir_deleted,
+                }),
+            );
+        }
+        Ok(AccountRemoveResult {
+            agent,
+            removed_id: removed.id,
+            removed_label: removed.label,
+            profile_dir_deleted,
+        })
+    }
+
     pub fn auth_status(
         &self,
         refresh: bool,
@@ -217,7 +859,51 @@ impl BotOrchestrator {
         refresh: bool,
         claude_config_dir: Option<&str>,
     ) -> LoginRouterSnapshot {
-        AgentLoginManager::new(bins.clone()).discover(refresh, claude_config_dir)
+        let mut accounts = self.home.load_accounts_file().unwrap_or_default();
+        let mut active_profiles = BTreeMap::new();
+        for a in &accounts.accounts {
+            if a.active {
+                if let Ok(prof) = self.home.account_profile_dir(a.agent, &a.id) {
+                    if validate_managed_profile_dir_containment(&self.home.accounts_dir(), &prof)
+                        .is_ok()
+                    {
+                        active_profiles.insert(a.agent, prof);
+                    }
+                }
+            }
+        }
+        let mut snap = AgentLoginManager::new(bins.clone()).discover_with_profiles(
+            refresh,
+            claude_config_dir,
+            &active_profiles,
+        );
+        let mut dirty = false;
+        for st in &mut snap.agents {
+            let (summaries, active_id) =
+                build_managed_summaries_for_agent(st.agent, &accounts.accounts, st);
+            if refresh && active_id != "system" {
+                let avail_count = st.models.iter().filter(|m| m.available).count();
+                if let Some(entry) = accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|e| e.agent == st.agent && e.id == active_id)
+                {
+                    if entry.last_logged_in != st.logged_in || entry.last_model_count != avail_count
+                    {
+                        entry.last_logged_in = st.logged_in;
+                        entry.last_model_count = avail_count;
+                        entry.last_verified_at_ms = Some(now_ms());
+                        dirty = true;
+                    }
+                }
+            }
+            st.managed_accounts = summaries;
+            st.active_managed_account = Some(active_id);
+        }
+        if dirty {
+            let _ = self.home.save_accounts_file(&accounts);
+        }
+        snap
     }
 
     pub fn auth_models(
@@ -371,6 +1057,45 @@ impl BotOrchestrator {
         bins: &AgentBinaryOverrides,
         params: AuthSelectParams,
     ) -> Result<AuthSelectResult, BotsError> {
+        // Unified UX: if `params.account` matches a jeo-bot managed account ID/label
+        // (and isn't an `orca-idx:` host selector), route through managed account selection.
+        if let Some(ref acct) = params.account {
+            let trimmed = acct.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("orca-idx:") {
+                let accounts = self.home.load_accounts_file().unwrap_or_default();
+                let matches_managed = accounts.accounts.iter().any(|a| {
+                    a.agent == params.agent
+                        && (a.id == trimmed || a.label.eq_ignore_ascii_case(trimmed))
+                });
+                if matches_managed {
+                    let sel = self.account_select_with_bins(
+                        bins,
+                        AccountSelectParams {
+                            agent: params.agent,
+                            account: trimmed.to_string(),
+                            model: params.model.clone(),
+                            role: Some(params.role),
+                            claude_config_dir: params.claude_config_dir.clone(),
+                        },
+                    )?;
+                    let model_to_save = params.model.clone().or(sel.status.default_model.clone());
+                    return Ok(AuthSelectResult {
+                        agent: params.agent,
+                        role: params.role,
+                        selected_model: model_to_save,
+                        orca_account_selected: Some(sel.selected_account),
+                        orca_applies_to_direct_cli: true,
+                        orca_note: Some(
+                            "Activated jeo-bot managed account (applies to direct CLI chat and coding runs)."
+                                .to_string(),
+                        ),
+                        updated_routes: sel.updated_routes,
+                        router_path: self.home.router_config_path().to_string_lossy().to_string(),
+                        warnings: Vec::new(),
+                    });
+                }
+            }
+        }
         let clean_model = params
             .model
             .as_deref()
@@ -378,7 +1103,15 @@ impl BotOrchestrator {
             .transpose()
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let mgr = AgentLoginManager::new(bins.clone());
-        let status = mgr.probe_single(params.agent, params.claude_config_dir.as_deref());
+        let active_prof = self
+            .resolve_managed_account_profile(params.agent, None, None, None)
+            .ok()
+            .and_then(|(_, p)| p);
+        let status = mgr.probe_single_with_profile(
+            params.agent,
+            params.claude_config_dir.as_deref(),
+            active_prof.as_deref(),
+        );
         let mut warnings = Vec::new();
         let mut effective_role = params.role;
 
@@ -731,11 +1464,14 @@ impl BotOrchestrator {
         }
 
         let explicit_agent = opts.agent.or_else(|| bot.as_ref().and_then(|b| b.agent));
+        let bot_managed_pin = bot.as_ref().and_then(|b| b.managed_account.as_deref());
         let mgr = AgentLoginManager::new(bins.clone());
         let candidates = self.resolve_coding_agent_candidates(
             &mgr,
             explicit_agent,
             clean_model.as_deref(),
+            opts.managed_account.as_deref(),
+            bot_managed_pin,
             opts.profile.unwrap_or(RouterProfile::Coding),
             trimmed_prompt,
             opts.claude_config_dir.as_deref(),
@@ -818,6 +1554,7 @@ impl BotOrchestrator {
                     agent: Some(primary_agent),
                     role: Some(AgentRole::Coding),
                     model: primary_model.clone(),
+                    managed_account: opts.managed_account.clone(),
                     thinking: Some(thinking),
                     workspace_override: Some(canonical_ws.clone()),
                     timeout_secs: opts.timeout_secs,
@@ -873,6 +1610,13 @@ impl BotOrchestrator {
         let mut last_err: Option<AiError> = None;
 
         for (idx, (cand_agent, cand_model)) in candidates.iter().enumerate() {
+            let bot_pin = bot.as_ref().and_then(|b| b.managed_account.as_deref());
+            let (_, profile_dir) = self.resolve_managed_account_profile(
+                *cand_agent,
+                opts.managed_account.as_deref(),
+                bot_pin,
+                None,
+            )?;
             let req = CliCodingRequest {
                 model: cand_model.clone(),
                 workspace: canonical_ws.clone(),
@@ -881,6 +1625,7 @@ impl BotOrchestrator {
                 thinking,
                 timeout_secs,
                 claude_config_dir: opts.claude_config_dir.clone(),
+                profile_dir,
             };
             let cand_plan = mgr.build_coding_plan(
                 *cand_agent,
@@ -982,17 +1727,26 @@ impl BotOrchestrator {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_coding_agent_candidates(
         &self,
         mgr: &AgentLoginManager,
         explicit_agent: Option<CliAgentKind>,
         explicit_model: Option<&str>,
+        explicit_account: Option<&str>,
+        bot_account_pin: Option<&str>,
         profile: RouterProfile,
         prompt: &str,
         claude_config_dir: Option<&str>,
     ) -> Result<Vec<(CliAgentKind, Option<String>)>, BotsError> {
         if let Some(agent) = explicit_agent {
-            let st = mgr.probe_single(agent, claude_config_dir);
+            let (_, prof_dir) = self.resolve_managed_account_profile(
+                agent,
+                explicit_account,
+                bot_account_pin,
+                None,
+            )?;
+            let st = mgr.probe_single_with_profile(agent, claude_config_dir, prof_dir.as_deref());
             if !st.logged_in {
                 return Err(BotsError::InvalidArg(st.remediation.unwrap_or_else(|| {
                     format!(
@@ -1007,6 +1761,20 @@ impl BotOrchestrator {
                 .or(st.default_model)
                 .or_else(|| default_route_for_provider(agent.provider_name()).map(|r| r.model));
             return Ok(vec![(agent, model)]);
+        }
+
+        let accounts = self.home.load_accounts_file().unwrap_or_default();
+        let mut active_profiles = BTreeMap::new();
+        for a in &accounts.accounts {
+            if a.active {
+                if let Ok(p) = self.home.account_profile_dir(a.agent, &a.id) {
+                    if validate_managed_profile_dir_containment(&self.home.accounts_dir(), &p)
+                        .is_ok()
+                    {
+                        active_profiles.insert(a.agent, p);
+                    }
+                }
+            }
         }
 
         let mut ordered = Vec::new();
@@ -1030,7 +1798,7 @@ impl BotOrchestrator {
         // L3: When --model is supplied without --agent, match it to the owning agent(s) first
         // instead of blindly forwarding e.g. `claude-opus-4-6` to `agy-cli`.
         if let Some(model) = explicit_model {
-            let snap = mgr.discover(false, claude_config_dir);
+            let snap = mgr.discover_with_profiles(false, claude_config_dir, &active_profiles);
             let matched = mgr.find_agents_for_model(model, &snap);
             if !matched.is_empty() {
                 for kind in &matched {
@@ -1072,7 +1840,17 @@ impl BotOrchestrator {
                         if excluded_from_coding.contains(&kind) {
                             continue;
                         }
-                        let st = mgr.probe_single(kind, claude_config_dir);
+                        let prof = self
+                            .resolve_managed_account_profile(
+                                kind,
+                                explicit_account,
+                                bot_account_pin,
+                                route.managed_account.as_deref(),
+                            )
+                            .ok()
+                            .and_then(|(_, p)| p);
+                        let st =
+                            mgr.probe_single_with_profile(kind, claude_config_dir, prof.as_deref());
                         if st.logged_in && st.supports_coding && seen.insert(kind) {
                             let m = explicit_model
                                 .map(str::to_string)
@@ -1086,7 +1864,7 @@ impl BotOrchestrator {
 
         // Next discover any other logged-in coding-capable CLI agents not excluded by router.json.
         if ordered.is_empty() {
-            let snap = mgr.discover(false, claude_config_dir);
+            let snap = mgr.discover_with_profiles(false, claude_config_dir, &active_profiles);
             for st in snap.agents {
                 if st.logged_in
                     && st.supports_coding
@@ -1284,6 +2062,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: Some(CliAgentKind::Codex),
                     model: None,
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: None,
                     thinking: None,
@@ -1310,6 +2089,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: Some(CliAgentKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: None,
                     thinking: Some(ThinkingLevel::High),
@@ -1339,6 +2119,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: Some(CliAgentKind::Agy),
                     model: None,
+                    managed_account: None,
                     workspace: orch.home.root.clone(),
                     bot_slug: None,
                     thinking: None,
@@ -1365,6 +2146,7 @@ fi"#,
             agent: Some(CliAgentKind::Agy),
             role: Some(AgentRole::Coding),
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: Some(ThinkingLevel::High),
             template_id: None,
@@ -1383,6 +2165,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: Some("coder".into()),
                     thinking: None,
@@ -1407,6 +2190,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: Some("coder".into()),
                     thinking: None,
@@ -1458,6 +2242,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
+                    managed_account: None,
                     workspace: base.join("ws"),
                     bot_slug: None,
                     thinking: None,
@@ -1533,6 +2318,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: None,
                     thinking: None,
@@ -1572,6 +2358,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: Some("claude-opus-4-6".into()),
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: None,
                     thinking: None,
@@ -1625,6 +2412,7 @@ fi"#,
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: Some(ThinkingLevel::Auto),
             template_id: None,
@@ -1725,6 +2513,7 @@ fi"#,
                 &CodingTaskOptions {
                     agent: None,
                     model: None,
+                    managed_account: None,
                     workspace: ws.clone(),
                     bot_slug: None,
                     thinking: Some(ThinkingLevel::High),
@@ -1763,6 +2552,7 @@ fi"#,
                 agent: Some(CliAgentKind::Claude),
                 role: None,
                 orca_account: Some("alice@example.test".into()),
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,
@@ -1792,6 +2582,496 @@ fi"#,
             .is_some_and(|a| a.starts_with("orca-ref:")));
         let raw_json = fs::read_to_string(orch.home.bot_dir("mailbot").join("bot.json")).unwrap();
         assert!(!raw_json.contains("alice@example.test") && !raw_json.contains("bob@example.test"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase3_managed_accounts_isolate_env_across_probe_chat_coding_and_failover() {
+        let (base, ws, orch) = temp_setup("phase3-managed");
+        let bin_dir = base.join("bins");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Mock Claude: reads $CLAUDE_CONFIG_DIR/acct.txt (fallback: SYSTEM)
+        let mock_claude = write_exec(
+            &bin_dir,
+            "claude",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  mkdir -p "$CLAUDE_CONFIG_DIR"
+  echo "${CLAUDE_CONFIG_DIR##*/}" > "$CLAUDE_CONFIG_DIR/acct.txt"
+  echo "logged in"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  ID="SYSTEM"
+  [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ] && ID=$(cat "$CLAUDE_CONFIG_DIR/acct.txt")
+  echo "{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"${ID}@example.test\"}"
+  exit 0
+fi
+ID="SYSTEM"
+[ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ] && ID=$(cat "$CLAUDE_CONFIG_DIR/acct.txt")
+if [ "$ID" = "acct-a" ] && [ -f "$CLAUDE_CONFIG_DIR/limit.flag" ]; then
+  echo "429 rate limit exceeded for acct-a" >&2
+  exit 1
+fi
+echo "{\"result\":\"CLAUDE_ID=${ID}\",\"modelUsage\":{\"claude-${ID}\":{}}}"
+exit 0"#,
+        );
+
+        // Mock Codex: reads $CODEX_HOME/acct.txt
+        let mock_codex = write_exec(
+            &bin_dir,
+            "codex",
+            r#"if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  echo "Logged in using ChatGPT"
+  exit 0
+fi
+if [ "$1" = "login" ]; then
+  mkdir -p "$CODEX_HOME"
+  echo "${CODEX_HOME##*/}" > "$CODEX_HOME/acct.txt"
+  echo "ok"
+  exit 0
+fi
+ID="SYSTEM"
+[ -n "$CODEX_HOME" ] && [ -f "$CODEX_HOME/acct.txt" ] && ID=$(cat "$CODEX_HOME/acct.txt")
+OUT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; OUT="$1"; fi
+  shift
+done
+[ -n "$OUT" ] && echo "CODEX_ID=${ID}" > "$OUT"
+echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"CODEX_ID=${ID}\"}}"
+exit 0"#,
+        );
+
+        // Mock Jeo: reads $JEO_CONFIG_DIR/acct.txt AND checks HOME==JEO_CONFIG_DIR
+        let mock_jeo = write_exec(
+            &bin_dir,
+            "jeo",
+            r#"if [ "$1" = "--version" ]; then echo "0.9.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  mkdir -p "$JEO_CONFIG_DIR"
+  PROV="${3:-default}"
+  echo "${JEO_CONFIG_DIR##*/}:${PROV}:$( [ "$HOME" = "$JEO_CONFIG_DIR" ] && echo ISOLATED || echo LEAK )" > "$JEO_CONFIG_DIR/acct.txt"
+  echo "ok"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  TAG="SYSTEM"
+  [ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/acct.txt" ] && TAG=$(cat "$JEO_CONFIG_DIR/acct.txt")
+  echo "{\"version\":\"0.9.0\",\"defaultModel\":\"anthropic/jeo-${TAG}\",\"providers\":[{\"name\":\"anthropic\",\"ready\":true,\"authKind\":\"oauth\",\"loggedIn\":true}]}"
+  exit 0
+fi
+if [ "$1" = "provider" ]; then exit 0; fi
+TAG="SYSTEM"
+[ -n "$JEO_CONFIG_DIR" ] && [ -f "$JEO_CONFIG_DIR/acct.txt" ] && TAG=$(cat "$JEO_CONFIG_DIR/acct.txt")
+echo "{\"result\":\"JEO_ID=${TAG}\"}"
+exit 0"#,
+        );
+
+        // Mock OpenCode: requires --standalone when isolated, uses XDG_DATA_HOME
+        let mock_opencode = write_exec(
+            &bin_dir,
+            "opencode",
+            r#"if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  if [ "$3" != "--standalone" ]; then echo "MISSING_STANDALONE" >&2; exit 2; fi
+  mkdir -p "$XDG_DATA_HOME"
+  echo "OC_ISO" > "$XDG_DATA_HOME/acct.txt"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  echo '[{"provider":"openai"}]'
+  exit 0
+fi
+if [ "$1" = "models" ]; then echo "oc-model-1"; exit 0; fi
+TAG="SYS"
+[ -n "$XDG_DATA_HOME" ] && [ -f "$XDG_DATA_HOME/acct.txt" ] && TAG=$(cat "$XDG_DATA_HOME/acct.txt")
+echo "{\"type\":\"text\",\"part\":{\"text\":\"OPENCODE_ID=${TAG}\"}}"
+exit 0"#,
+        );
+
+        // Mock Agy, Gemini, Pi
+        let mock_agy = write_exec(
+            &bin_dir,
+            "agy",
+            r#"if [ "$1" = "--version" ]; then echo "1.6.4"; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  echo "Signed in as agy-user@example.test (OAuth)"
+  exit 0
+fi
+if [ "$1" = "login" ]; then
+  mkdir -p "$XDG_CONFIG_HOME"
+  echo "AGY_OK" > "$XDG_CONFIG_HOME/acct.txt"
+  exit 0
+fi
+if [ "$1" = "models" ]; then echo "gemini-4-neon-high  Gemini Neon"; exit 0; fi
+echo "{\"result\":\"AGY_OK\"}"
+exit 0"#,
+        );
+        let mock_gemini = write_exec(
+            &bin_dir,
+            "gemini",
+            r#"if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo "Signed in as g@example.test (OAuth)"; exit 0; fi
+mkdir -p "$GEMINI_CLI_HOME"; echo "GEM_OK" > "$GEMINI_CLI_HOME/acct.txt"; exit 0"#,
+        );
+        let mock_pi = write_exec(
+            &bin_dir,
+            "pi",
+            r#"if [ "$1" = "--version" ]; then echo "0.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo "Signed in as p@example.test (OAuth)"; exit 0; fi
+mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt"; exit 0"#,
+        );
+
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Claude, mock_claude)
+            .with_bin(CliAgentKind::Codex, mock_codex)
+            .with_bin(CliAgentKind::Jeo, mock_jeo)
+            .with_bin(CliAgentKind::OpenCode, mock_opencode)
+            .with_bin(CliAgentKind::Agy, mock_agy)
+            .with_bin(CliAgentKind::Gemini, mock_gemini)
+            .with_bin(CliAgentKind::Pi, mock_pi)
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins.clone());
+
+        // Add 2 Claude accounts (one with an email label that must be masked!), plus all other 6 CLI agents.
+        let c_a = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Claude,
+                label: Some("acct-a".into()),
+                jeo_provider: None,
+                device_auth: false,
+                select: true,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert_eq!(c_a.account.id, "acct-a");
+        assert!(c_a.account.active && c_a.account.logged_in && c_a.account.applies_to_direct_cli);
+
+        let c_b = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Claude,
+                label: Some("bob@example.test".into()),
+                jeo_provider: None,
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert!(!c_b.account.label.contains("bob@example.test"));
+        assert!(c_b.account.label.contains("b***@example.test"));
+
+        let j_a = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("jeo-ant".into()),
+                jeo_provider: Some("anthropic".into()),
+                device_auth: false,
+                select: true,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert_eq!(j_a.account.jeo_provider.as_deref(), Some("anthropic"));
+        assert!(
+            j_a.status
+                .default_model
+                .as_deref()
+                .is_some_and(|m| m.contains("jeo-ant:anthropic:ISOLATED")),
+            "{:?}",
+            j_a.status.default_model
+        );
+
+        for kind in [
+            CliAgentKind::Codex,
+            CliAgentKind::OpenCode,
+            CliAgentKind::Agy,
+            CliAgentKind::Gemini,
+            CliAgentKind::Pi,
+        ] {
+            let added = orch
+                .account_add(AccountAddParams {
+                    agent: kind,
+                    label: Some(format!("{}-work", kind.as_str())),
+                    jeo_provider: None,
+                    device_auth: false,
+                    select: true,
+                    sync_router: false,
+                    stdout_to_stderr: false,
+                })
+                .unwrap();
+            assert_eq!(added.exit_code, 0, "agent {}", kind.as_str());
+            assert!(added.account.logged_in, "agent {}", kind.as_str());
+        }
+
+        // Verify 0600 accounts.json and 0700 profile dir permissions & zero raw email on disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_mode = fs::metadata(orch.home.accounts_config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(cfg_mode, 0o600);
+            let prof_mode = fs::metadata(
+                orch.home
+                    .account_profile_dir(CliAgentKind::Claude, "acct-a")
+                    .unwrap(),
+            )
+            .unwrap()
+            .permissions()
+            .mode()
+                & 0o777;
+            assert_eq!(prof_mode, 0o700);
+        }
+        let raw_accounts = fs::read_to_string(orch.home.accounts_config_path()).unwrap();
+        assert!(!raw_accounts.contains("bob@example.test"));
+
+        // Verify chat & coding respect active managed account vs explicit --account vs system!
+        orch.create_bot(CreateBotParams {
+            name: "ChatBot".into(),
+            slug: Some("chatbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("claude-cli".into()),
+            agent: Some(CliAgentKind::Claude),
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let r_a = orch
+            .ask("chatbot", "hi", &crate::AskOptions::default())
+            .unwrap();
+        assert!(r_a.text.contains("CLAUDE_ID=acct-a"), "{}", r_a.text);
+
+        let r_b = orch
+            .ask(
+                "chatbot",
+                "hi",
+                &crate::AskOptions {
+                    managed_account: Some(c_b.account.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            r_b.text.contains(&format!("CLAUDE_ID={}", c_b.account.id)),
+            "{}",
+            r_b.text
+        );
+
+        let r_sys = orch
+            .ask(
+                "chatbot",
+                "hi",
+                &crate::AskOptions {
+                    managed_account: Some("system".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(r_sys.text.contains("CLAUDE_ID=SYSTEM"), "{}", r_sys.text);
+
+        // Multi-account Chat failover: mark acct-a rate-limited, unpinned ask recovers via acct-b!
+        let prof_a = orch
+            .home
+            .account_profile_dir(CliAgentKind::Claude, "acct-a")
+            .unwrap();
+        fs::write(prof_a.join("limit.flag"), "1").unwrap();
+        let r_fo = orch
+            .ask("chatbot", "hi", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            r_fo.text.contains(&format!("CLAUDE_ID={}", c_b.account.id)),
+            "expected failover to acct-b, got {}",
+            r_fo.text
+        );
+
+        // Coding execution honors isolated CODEX_HOME and OpenCode XDG_DATA_HOME.
+        let code_codex = orch
+            .run_coding_agent_task(
+                "edit",
+                &CodingTaskOptions {
+                    agent: Some(CliAgentKind::Codex),
+                    model: None,
+                    managed_account: Some("codex-work".into()),
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: None,
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            code_codex.output.contains("CODEX_ID=codex-work"),
+            "{}",
+            code_codex.output
+        );
+
+        let code_oc = orch
+            .run_coding_agent_task(
+                "edit",
+                &CodingTaskOptions {
+                    agent: Some(CliAgentKind::OpenCode),
+                    model: None,
+                    managed_account: Some("opencode-work".into()),
+                    workspace: ws.clone(),
+                    bot_slug: None,
+                    thinking: None,
+                    profile: None,
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            code_oc.output.contains("OPENCODE_ID=OC_ISO"),
+            "{}",
+            code_oc.output
+        );
+
+        // Removal requires confirm_owner = true.
+        assert!(orch
+            .account_remove(CliAgentKind::Claude, "acct-a", false)
+            .is_err());
+        let rm = orch
+            .account_remove(CliAgentKind::Claude, "acct-a", true)
+            .unwrap();
+        assert!(rm.profile_dir_deleted);
+        assert!(!prof_a.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase3_direct_cli_chat_probes_managed_profile_when_system_signed_out() {
+        let (base, ws, orch) = temp_setup("phase3-probe-managed");
+        let bin_dir = base.join("bins");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_claude = write_exec(
+            &bin_dir,
+            "claude",
+            r#"if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  mkdir -p "$CLAUDE_CONFIG_DIR"
+  echo "${CLAUDE_CONFIG_DIR##*/}" > "$CLAUDE_CONFIG_DIR/acct.txt"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ]; then
+    echo "{\"loggedIn\":true,\"authMethod\":\"oauth\"}"
+    exit 0
+  fi
+  echo "{\"loggedIn\":false}"
+  exit 1
+fi
+ID="SYSTEM"
+[ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/acct.txt" ] && ID=$(cat "$CLAUDE_CONFIG_DIR/acct.txt")
+echo "{\"result\":\"CLAUDE_ID=${ID}\",\"modelUsage\":{\"claude-${ID}\":{}}}"
+exit 0"#,
+        );
+
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Claude, mock_claude)
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
+
+        let added = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Claude,
+                label: Some("work".into()),
+                jeo_provider: None,
+                device_auth: false,
+                select: true,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert_eq!(added.account.id, "work");
+        assert!(added.account.logged_in);
+
+        orch.create_bot(CreateBotParams {
+            name: "IsoBot".into(),
+            slug: Some("isobot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("claude-cli".into()),
+            agent: Some(CliAgentKind::Claude),
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let ok_res = orch
+            .ask(
+                "isobot",
+                "hi",
+                &crate::AskOptions {
+                    provider: Some(crate::ProviderKind::ClaudeCli),
+                    managed_account: Some("work".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(ok_res.text.contains("CLAUDE_ID=work"), "{}", ok_res.text);
+
+        let sys_err = orch
+            .ask(
+                "isobot",
+                "hi",
+                &crate::AskOptions {
+                    provider: Some(crate::ProviderKind::ClaudeCli),
+                    managed_account: Some("system".into()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("signed-out system profile must fail closed");
+        let msg = sys_err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("not logged in") || msg.contains("auth login claude"),
+            "unexpected error: {sys_err}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

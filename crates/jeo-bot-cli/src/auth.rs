@@ -1,8 +1,13 @@
 //! CLI handlers for `jeo-bot auth` (alias `jeo-bot agents`) and `jeo-bot code`.
 
-use jeo_bot_bots::{AuthSelectParams, AuthSelectRole, BotOrchestrator, CodingTaskOptions};
-use jeo_bot_policy::{validate_agent_model_id, validate_cli_agent_name};
-use jeo_bot_types::{RouterProfile, ThinkingLevel};
+use jeo_bot_bots::{
+    AccountAddParams, AccountSelectParams, AuthSelectParams, AuthSelectRole, BotOrchestrator,
+    CodingTaskOptions,
+};
+use jeo_bot_policy::{
+    validate_agent_model_id, validate_cli_agent_name, validate_jeo_upstream_provider,
+};
+use jeo_bot_types::{redact_workspace_display, RouterProfile, ThinkingLevel};
 use serde_json::json;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -40,11 +45,12 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     }
                 }
                 println!(
-                    "\n{:<10} {:<10} {:<10} {:<13} {:<8} DEFAULT / NOTE",
-                    "AGENT", "INSTALLED", "LOGGED_IN", "AUTH_SOURCE", "MODELS"
+                    "\n{:<10} {:<10} {:<10} {:<13} {:<14} {:<8} DEFAULT / NOTE",
+                    "AGENT", "INSTALLED", "LOGGED_IN", "AUTH_SOURCE", "ACCOUNT", "MODELS"
                 );
                 for st in &snap.agents {
                     let avail_models = st.models.iter().filter(|m| m.available).count();
+                    let acct_disp = st.active_managed_account.as_deref().unwrap_or("system");
                     let detail = if st.logged_in {
                         let dm = st.default_model.as_deref().unwrap_or("-");
                         if let Some(ref acct) = st.account_label {
@@ -60,11 +66,12 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                             .to_string()
                     };
                     println!(
-                        "{:<10} {:<10} {:<10} {:<13} {:<8} {}",
+                        "{:<10} {:<10} {:<10} {:<13} {:<14} {:<8} {}",
                         st.agent.as_str(),
                         if st.installed { "yes" } else { "no" },
                         if st.logged_in { "yes" } else { "no" },
                         st.auth_source.as_str(),
+                        acct_disp,
                         avail_models,
                         detail
                     );
@@ -297,6 +304,205 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     }
 }
 
+pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+
+    match sub {
+        "add" => {
+            validate_flags(
+                rest,
+                &["--device-auth", "--select", "--no-sync", "--json"],
+                &["--agent", "--label", "--provider"],
+            )?;
+            let agent_raw = flag_value(rest, "--agent")
+                .or_else(|| first_positional(rest))
+                .ok_or_else(|| {
+                    "usage: jeo-bot account add --agent <agy|claude|codex|jeo|gemini|opencode|pi> [--label <name>] [--provider <anthropic|openai|gemini|antigravity|ollama>] [--device-auth] [--select] [--no-sync] [--json]"
+                        .to_string()
+                })?;
+            let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
+            let jeo_provider = flag_value(rest, "--provider")
+                .map(|p| validate_jeo_upstream_provider(&p).map_err(|e| e.to_string()))
+                .transpose()?;
+            let json_mode = has_flag(rest, "--json");
+            let res = orch
+                .account_add(AccountAddParams {
+                    agent,
+                    label: flag_value(rest, "--label"),
+                    jeo_provider,
+                    device_auth: has_flag(rest, "--device-auth"),
+                    select: has_flag(rest, "--select"),
+                    sync_router: !has_flag(rest, "--no-sync"),
+                    stdout_to_stderr: json_mode,
+                })
+                .map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Added managed account agent={} id={} label={} active={} logged_in={} models={} exit_code={}",
+                    res.account.agent.as_str(),
+                    res.account.id,
+                    res.account.label,
+                    res.account.active,
+                    res.account.logged_in,
+                    res.account.model_count,
+                    res.exit_code
+                );
+                if let Some(ref synced) = res.synced_router {
+                    println!(
+                        "Synced router.json ({} route(s); added {})",
+                        synced.total_routes,
+                        if synced.added_routes.is_empty() {
+                            "none".to_string()
+                        } else {
+                            synced.added_routes.join(", ")
+                        }
+                    );
+                }
+            }
+            if res.exit_code != 0 {
+                return Err(format!(
+                    "account login command for '{}' exited with code {}",
+                    agent.as_str(),
+                    res.exit_code
+                ));
+            }
+            Ok(())
+        }
+        "list" => {
+            validate_flags(rest, &["--refresh", "--json"], &["--agent"])?;
+            let agent_filter = flag_value(rest, "--agent")
+                .or_else(|| first_positional(rest))
+                .map(|s| validate_cli_agent_name(&s).map_err(|e| e.to_string()))
+                .transpose()?;
+            let refresh = has_flag(rest, "--refresh");
+            let res = orch
+                .account_list(agent_filter, refresh)
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!("MANAGED ACCOUNTS (applies to direct CLI chat & coding runs):");
+                println!(
+                    "{:<10} {:<20} {:<20} {:<12} {:<7} {:<9} MODELS",
+                    "AGENT", "ID", "LABEL", "PROVIDER", "ACTIVE", "LOGGED_IN"
+                );
+                for acct in &res.managed_accounts {
+                    println!(
+                        "{:<10} {:<20} {:<20} {:<12} {:<7} {:<9} {}",
+                        acct.agent.as_str(),
+                        acct.id,
+                        acct.label,
+                        acct.jeo_provider.as_deref().unwrap_or("-"),
+                        if acct.active { "*" } else { "-" },
+                        if acct.logged_in { "yes" } else { "no" },
+                        acct.model_count
+                    );
+                }
+                if !res.orca_host_accounts.is_empty() {
+                    println!("\nORCA HOST ACCOUNTS (applies to Orca launches only):");
+                    for oa in &res.orca_host_accounts {
+                        println!(
+                            "  {:<10} {:<24} active={} selected={}",
+                            oa.agent.as_str(),
+                            oa.masked_label.as_deref().unwrap_or(&oa.id),
+                            oa.active,
+                            oa.selected
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "select" => {
+            validate_flags(
+                rest,
+                &["--json"],
+                &[
+                    "--agent",
+                    "--account",
+                    "--model",
+                    "--role",
+                    "--claude-config-dir",
+                ],
+            )?;
+            let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
+                "usage: jeo-bot account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
+                    .to_string()
+            })?;
+            let account = flag_value(rest, "--account").ok_or_else(|| {
+                "usage: jeo-bot account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
+                    .to_string()
+            })?;
+            let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
+            let model = flag_value(rest, "--model")
+                .map(|m| validate_agent_model_id(&m).map_err(|e| e.to_string()))
+                .transpose()?;
+            let role = flag_value(rest, "--role")
+                .map(|r| AuthSelectRole::from_str(&r))
+                .transpose()?;
+            let res = orch
+                .account_select(AccountSelectParams {
+                    agent,
+                    account,
+                    model,
+                    role,
+                    claude_config_dir: flag_value(rest, "--claude-config-dir"),
+                })
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Active managed account agent={} account={} label={} logged_in={} updated_routes={}",
+                    res.agent.as_str(),
+                    res.selected_account,
+                    res.label,
+                    res.status.logged_in,
+                    res.updated_routes
+                );
+            }
+            Ok(())
+        }
+        "rm" | "remove" => {
+            validate_flags(
+                rest,
+                &["--confirm-owner", "--json"],
+                &["--agent", "--account"],
+            )?;
+            let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
+                "usage: jeo-bot account rm --agent <id> --account <id|label> --confirm-owner [--json]"
+                    .to_string()
+            })?;
+            let account = flag_value(rest, "--account").ok_or_else(|| {
+                "usage: jeo-bot account rm --agent <id> --account <id|label> --confirm-owner [--json]"
+                    .to_string()
+            })?;
+            let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
+            let res = orch
+                .account_remove(agent, &account, has_flag(rest, "--confirm-owner"))
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Removed managed account agent={} id={} label={} profile_deleted={}",
+                    res.agent.as_str(),
+                    res.removed_id,
+                    res.removed_label,
+                    res.profile_dir_deleted
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown account subcommand '{other}' (expected: add, list, select, rm)"
+        )),
+    }
+}
+
 pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     validate_flags(
         args,
@@ -304,6 +510,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         &[
             "--agent",
             "--model",
+            "--account",
             "--workspace",
             "--bot",
             "--thinking",
@@ -316,7 +523,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let pos = positionals(args);
     if pos.is_empty() {
         return Err(
-            "usage: jeo-bot code \"<prompt>\" [--agent <agy|claude|codex|jeo>] [--model <id>] [--workspace <dir>] [--bot <slug>] [--thinking <lvl>] [--dry-run] [--confirm-owner] [--json]"
+            "usage: jeo-bot code \"<prompt>\" [--agent <agy|claude|codex|jeo>] [--model <id>] [--account <id|label|system>] [--workspace <dir>] [--bot <slug>] [--thinking <lvl>] [--dry-run] [--confirm-owner] [--json]"
                 .to_string(),
         );
     }
@@ -355,6 +562,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             &CodingTaskOptions {
                 agent,
                 model,
+                managed_account: flag_value(args, "--account"),
                 workspace,
                 bot_slug: flag_value(args, "--bot"),
                 thinking,
@@ -374,7 +582,9 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     } else if res.needs_confirm {
         println!(
             "Confirmation required for {} ({}) in {}",
-            res.plan.provider, res.plan.model, res.plan.workspace
+            res.plan.provider,
+            res.plan.model,
+            redact_workspace_display(&res.plan.workspace)
         );
         if let Some(tid) = res.task_id {
             println!("Created NeedsConfirm task #{tid} (confirm via `jeo-bot tasks confirm {tid} 1` or re-run with --confirm-owner)");

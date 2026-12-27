@@ -321,6 +321,18 @@ test("jeo-bot npm CLI E2E in isolated standalone temp HOME", () => {
       fs.writeFileSync(
         stubPath,
         `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.1.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ "\${CLAUDE_CONFIG_DIR:-MISSING}" = "/tmp/expected-cfg-dir" ] && [ -z "\${HARNESS_SESSION_ID:-}" ] && [ -z "\${GITHUB_TOKEN:-}" ]; then
+    printf '{"loggedIn":true,"authMethod":"claude.ai"}\\n'
+    exit 0
+  fi
+  printf '{"loggedIn":false}\\n'
+  exit 1
+fi
 cat >/dev/null
 HAS_PFILE=0
 for arg in "$@"; do
@@ -364,6 +376,15 @@ exit 2
       );
       assert.equal(ccDefaultAsk.status, 0, ccDefaultAsk.stderr);
       assert.equal(fs.existsSync(stalePrompt), false, "R3-L1: stale prompt file must be swept with JEO_BOT_HOME unset");
+
+      // Fail-closed check: unauthenticated auth status must still be rejected.
+      const loggedOutEnv = { ...cliEnv, CLAUDE_CONFIG_DIR: "/tmp/logged-out-cfg-dir" };
+      const ccLoggedOutAsk = runCli(
+        ["ask", "ccbot", "ping", "--provider", "claude-cli", "--json"],
+        loggedOutEnv,
+      );
+      assert.notEqual(ccLoggedOutAsk.status, 0, "unauthenticated claude-cli must fail closed");
+      assert.match(ccLoggedOutAsk.stderr, /not logged in|auth login claude/i);
     }
 
     // 15. Discord & Slack channels CLI lifecycle, env-var-only secrets, redaction, chunking, and rm guard

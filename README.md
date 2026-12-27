@@ -139,16 +139,26 @@ jeo-bot doctor --json
 
 Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), local CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli` [coding-only], `pi-cli`), direct API providers `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
 
-### Agent Login & Model Router (`jeo-bot auth` / `agents` & `jeo-bot code`)
+### Agent Login & Model Router (`jeo-bot account`, `jeo-bot auth` / `agents` & `jeo-bot code`)
 
-`jeo-bot` detects login state strictly via each tool's documented official CLI (zero scraped tokens/keychains/private files) and optionally bridges Orca's official `orca account` CLI. Note: **`orca account select` applies to Orca launches; direct CLI invocations require signing into that CLI directly** (`orca_selection_applies_to_direct_cli: false`).
+`jeo-bot` detects login state strictly via each tool's documented official CLI (zero scraped tokens/keychains/private files) and supports **native multi-provider, multi-account managed login profiles** under `$JEO_BOT_HOME/accounts/<agent>/<id>/` (`0700` dirs, `0600` non-secret `accounts.json`, including `jeo` upstream providers `anthropic|openai|gemini|antigravity|ollama`). It also optionally bridges Orca's official `orca account` CLI. Note: **`jeo-bot` managed accounts apply directly to Chat & Coding CLI runs (`applies_to_direct_cli: true`), whereas `orca account select` applies only to Orca launches (`orca_selection_applies_to_direct_cli: false`).**
 
 ```bash
-# Inspect login state, Orca accounts, and Discovered vs Catalog models (alias: `jeo-bot agents`)
+# Manage isolated jeo-bot accounts per CLI provider (incl. jeo multi-provider logins)
+jeo-bot account add --agent claude --label work --select
+jeo-bot account add --agent jeo --provider anthropic --label work-claude --select
+jeo-bot account list
+jeo-bot account select --agent claude --account work
+jeo-bot account rm --agent claude --account work --confirm-owner
+
+# Pin a managed account to a bot or single command
+jeo-bot create coder --agent codex --role coding --account work --coding-workspace "$PWD"
+jeo-bot ask secretary "Summarize priorities" --agent claude --account work
+jeo-bot code "Add unit tests for parser" --agent jeo --account work-claude --workspace "$PWD" --dry-run
+
+# Inspect login state, Orca host accounts, and Discovered vs Catalog models (alias: `jeo-bot agents`)
 jeo-bot auth status
 jeo-bot auth models --all
-
-# Run the official interactive login/logout flow (never executed over HTTP) and sync logged-in routes
 jeo-bot auth login claude
 jeo-bot auth select --agent agy --model gemini-4-neon-high --role both
 jeo-bot auth sync-router
@@ -370,6 +380,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | Command | Purpose |
 |---|---|
 | `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | Sanctioned-only CLI agent login router (`agy`/`claude`/`codex`/`jeo`) & Orca account bridge |
+| `jeo-bot account add\|list\|select\|rm` | Isolated `0700` multi-provider/multi-account managed CLI profiles (incl. `jeo --provider`) |
 | `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | Workspace-scoped coding agent run gated by protected-root checks, `ToolGate`, and `Receipt v2` |
 | `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, zero-API-key CLI agent auto-detection, default `ThinkingLevel`, & default bot |
 | `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, CLI agent logins (`agy`/`claude`/`codex`/`jeo` + Orca), orch backend, policy mirror |

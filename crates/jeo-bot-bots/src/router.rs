@@ -467,6 +467,7 @@ impl BotOrchestrator {
             agent: jeo_bot_types::CliAgentKind::from_provider_name(&norm_provider),
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         };
 
@@ -534,6 +535,7 @@ impl BotOrchestrator {
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: claude_config_dir.map(str::to_string),
+                profile_dir: None,
                 workspace: None,
                 timeout_secs,
                 fail_on_unconfigured_provider: false,
@@ -741,6 +743,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
                 thinking: None,
                 template_id: None,
@@ -765,6 +768,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             template_id: None,

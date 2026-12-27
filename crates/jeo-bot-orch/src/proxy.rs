@@ -470,6 +470,7 @@ fn execute_proxy_target(
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: None,
+                profile_dir: None,
                 workspace: None,
                 timeout_secs: None,
                 fail_on_unconfigured_provider: false,
@@ -586,6 +587,7 @@ fn execute_proxy_target(
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: None,
+                profile_dir: None,
                 workspace: Some(bot.workspace.clone()),
                 timeout_secs: Some(timeout),
                 fail_on_unconfigured_provider: true,
@@ -660,6 +662,7 @@ fn execute_proxy_target(
                             agent: None,
                             role: None,
                             orca_account: None,
+                            managed_account: None,
                             coding_workspace: None,
                         });
                     base.model = model.clone();
@@ -674,6 +677,7 @@ fn execute_proxy_target(
                 dry_run: false,
                 mock_replies: BTreeMap::new(),
                 claude_config_dir: None,
+                profile_dir: None,
                 workspace: None,
                 timeout_secs: None,
                 fail_on_unconfigured_provider: false,
@@ -1581,6 +1585,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -1636,6 +1641,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             },
             ProviderRouteEntry {
@@ -1652,6 +1658,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             },
             ProviderRouteEntry {
@@ -1668,6 +1675,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             },
         ];
@@ -1980,6 +1988,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("m4-l10", routes);
@@ -2164,6 +2173,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             },
             ProviderRouteEntry {
@@ -2180,6 +2190,7 @@ mod tests {
                 agent: None,
                 role: None,
                 orca_account: None,
+                managed_account: None,
                 coding_workspace: None,
             },
         ];
@@ -2328,6 +2339,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("l12", routes);
@@ -2454,6 +2466,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("n1-legacy", routes);
@@ -2470,6 +2483,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,
@@ -2606,6 +2620,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
         }];
         let (base, home) = setup_proxy_env("r3-m3-skills", routes);
@@ -2622,6 +2637,7 @@ mod tests {
             agent: None,
             role: None,
             orca_account: None,
+            managed_account: None,
             coding_workspace: None,
             thinking: None,
             tools_allow: None,

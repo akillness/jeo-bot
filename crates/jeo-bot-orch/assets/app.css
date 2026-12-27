@@ -3362,12 +3362,21 @@ textarea:focus-visible,
   text-overflow: ellipsis;
 }
 
+.agent-managed-box,
 .agent-orca-box {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+
+.agent-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .agent-orca-note {
