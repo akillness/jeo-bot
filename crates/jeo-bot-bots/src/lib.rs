@@ -9,7 +9,8 @@ pub use tasks::*;
 
 use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
-    assemble_secretary_prompt_with_budget, estimate_tokens, AgentError, PromptAssemblyContext,
+    assemble_secretary_prompt_with_budget, estimate_tokens, AgentError, LoopGuard,
+    PromptAssemblyContext, ToolGate, DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
     default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatMessage,
@@ -20,16 +21,17 @@ use jeo_bot_mcp::{list_bot_mcp_summaries, McpError, McpServerSummary};
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
     is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply, plan_tick_batch,
-    redact_secrets, scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
-    validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr, RiskFinding,
-    CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
-    DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
+    redact_secrets, redact_secrets_and_pii, scan_risk_findings, should_deliver, slugify_bot_name,
+    transition_after_failure, validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr,
+    CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT,
+    MIN_INTERVAL_MS,
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
-    AccessMode, BotConfig, ChannelKind, DeliveryMode, HandoffStatus, MemoryCompactResult,
-    MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState, RouterExecutionTrace,
-    RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun, ThinkingLevel,
+    AccessMode, BotConfig, ChannelKind, CuaRiskDecision, DeliveryMode, HandoffStatus,
+    MemoryCompactResult, MemoryEntry, MemoryStats, RoomHandoff, RoomMessage, RoomState,
+    RouterExecutionTrace, RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -374,6 +376,48 @@ impl BotOrchestrator {
         Ok((global, "global"))
     }
 
+    pub fn authorize_tool(&self, slug: &str, tool: &str) -> Result<(), BotsError> {
+        let bot = self.home.load_bot(slug)?;
+        if bot.paused {
+            return Err(BotsError::BotPaused(slug.to_string()));
+        }
+        let tool_gate = ToolGate::default();
+        tool_gate.check_tool(&bot, tool)?;
+        Ok(())
+    }
+
+    pub fn authorize_room_tool(
+        &self,
+        room_id: &str,
+        slug: &str,
+        tool: &str,
+    ) -> Result<(), BotsError> {
+        let db = self.home.open_db()?;
+        let room = db.get_room(room_id)?;
+        if !room.members.iter().any(|m| m == slug) {
+            return Err(BotsError::InvalidArg(format!(
+                "bot '{slug}' is not a member of room '{room_id}'"
+            )));
+        }
+        self.authorize_tool(slug, tool)
+    }
+
+    pub fn authorize_cua(
+        &self,
+        slug: &str,
+        action: &str,
+        chord: Option<&str>,
+        text: Option<&str>,
+        ctx: &CuaSecurityContext,
+    ) -> Result<CuaRiskDecision, BotsError> {
+        let bot = self.home.load_bot(slug)?;
+        if bot.paused {
+            return Err(BotsError::BotPaused(slug.to_string()));
+        }
+        let mut tool_gate = ToolGate::default();
+        Ok(tool_gate.check_cua(action, chord, text, ctx))
+    }
+
     pub fn ask(
         &self,
         slug: &str,
@@ -384,6 +428,8 @@ impl BotOrchestrator {
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
+        let mut loop_guard = LoopGuard::new(1, DEFAULT_MAX_REPEATS);
+        loop_guard.record_step(&format!("ask:{}", bot.slug))?;
         if let Some(ref tx) = opts.progress_tx {
             let _ = tx.send(jeo_bot_types::TaskProgressSignal::Stage {
                 stage: "assembling_prompt".to_string(),
@@ -543,6 +589,8 @@ impl BotOrchestrator {
         let mut router_traces: BTreeMap<u64, RouterExecutionTrace> = BTreeMap::new();
         let mut all_handoffs: Vec<RoomHandoff> =
             initial_reserved.into_iter().map(|r| r.handoff).collect();
+        let mut loop_guard =
+            LoopGuard::new(room.max_turns.max(1).saturating_mul(2), DEFAULT_MAX_REPEATS);
 
         loop {
             let Some(handoff) = db.claim_next_handoff(room_id, root_human_seq)? else {
@@ -550,6 +598,24 @@ impl BotOrchestrator {
             };
             if handoff.status == HandoffStatus::CancelledByStop {
                 update_handoff_list(&mut all_handoffs, handoff);
+                continue;
+            }
+            if let Err(err) =
+                loop_guard.record_step(&format!("{}:{}", handoff.to_bot, handoff.source_seq))
+            {
+                let err_msg = err.to_string();
+                db.fail_handoff(&handoff.id, &err_msg)?;
+                let _ = db.append_audit_event(
+                    "room",
+                    "loop_guard_tripped",
+                    Some(&handoff.to_bot),
+                    Some(room_id),
+                    json!({ "handoff_id": handoff.id, "error": err_msg }),
+                );
+                let mut failed = handoff;
+                failed.status = HandoffStatus::DeadMail;
+                failed.error = Some(err_msg);
+                update_handoff_list(&mut all_handoffs, failed);
                 continue;
             }
             let lease_key = format!("room-bot:{}:{}", room_id, handoff.to_bot);
@@ -565,7 +631,7 @@ impl BotOrchestrator {
                     Ok(false) => {
                         // Only bail immediately on true same-thread re-entrancy; other threads
                         // in the same process (e.g. `jeo-bot serve`) wait with jittered backoff.
-                        if jeo_bot_store::StateDb::is_lease_held_by_current_thread(&lease_key)
+                        if db.is_lease_held_by_current_thread_for_db(&lease_key)
                             || std::time::Instant::now() >= lease_deadline
                         {
                             break;
@@ -905,8 +971,20 @@ impl BotOrchestrator {
         }
 
         let mut runs = Vec::new();
+        let mut loop_guard = LoopGuard::new(plan.run.len().max(1) as u32, DEFAULT_MAX_REPEATS);
         for job in &plan.run {
-            if !by_id.contains_key(&job.id) {
+            let Some(candidate_rule) = by_id.get(&job.id) else {
+                continue;
+            };
+            if let Err(err) = loop_guard.record_step(&format!("sched:{}", job.id)) {
+                let _ = db.append_audit_event(
+                    "schedule",
+                    "loop_guard_tripped",
+                    Some(&candidate_rule.slug),
+                    None,
+                    json!({ "rule_id": job.id, "error": err.to_string() }),
+                );
+                skipped_leased += 1;
                 continue;
             }
             // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
@@ -1048,12 +1126,14 @@ impl BotOrchestrator {
             )));
         }
         let _lease = LeaseGuard::new(&db, mem_lease);
-        let key = jeo_bot_store::normalize_memory_fact(content);
+        let redacted_content = redact_secrets_and_pii(content).text;
+        let key = jeo_bot_store::normalize_memory_fact(&redacted_content);
         if !force && self.home.is_recently_forgotten(slug, &key)? {
             return Err(StoreError::MemoryForgotten(key).into());
         }
-        let entry = db.add_memory(slug, source, content, tags)?;
-        self.home.append_memory_md_line(slug, source, content)?;
+        let entry = db.add_memory(slug, source, &redacted_content, tags)?;
+        self.home
+            .append_memory_md_line(slug, source, &redacted_content)?;
         Ok(entry)
     }
 
@@ -2026,6 +2106,206 @@ mod tests {
         let (_, msgs_after, handoffs_after) = orch.room_history(&room.id, 20).unwrap();
         assert_eq!(msgs_after.len(), msgs_before.len());
         assert_eq!(handoffs_after.len(), persisted.len());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secret_redaction_and_forget_cross_tier_zero_byte_residue() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "sec".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let redacted_entry = orch
+            .memory_add(
+                "sec",
+                "user",
+                "Token sk-ant-api03-TESTREDACTED999999 email alice@example.test phone 010-1234-5678",
+                &[],
+                false,
+            )
+            .unwrap();
+        let pii_entry = orch
+            .memory_add(
+                "sec",
+                "user",
+                "Contact bob@example.test or 010-9876-5432",
+                &[],
+                false,
+            )
+            .unwrap();
+        let db = orch.home.open_db().unwrap();
+        let db_rows = db.list_memories(Some("sec"), 10).unwrap();
+        drop(db);
+        let mem_md = orch.home.read_memory_md("sec").unwrap();
+        for forbidden in [
+            "TESTREDACTED999999",
+            "alice@example.test",
+            "010-1234-5678",
+            "bob@example.test",
+            "010-9876-5432",
+        ] {
+            assert!(
+                !redacted_entry.content.contains(forbidden),
+                "entry leaked {forbidden}: {}",
+                redacted_entry.content
+            );
+            assert!(
+                !pii_entry.content.contains(forbidden),
+                "pii entry leaked {forbidden}: {}",
+                pii_entry.content
+            );
+            assert!(
+                db_rows.iter().all(|r| !r.content.contains(forbidden)),
+                "sqlite leaked {forbidden}"
+            );
+            assert!(!mem_md.contains(forbidden), "MEMORY.md leaked {forbidden}");
+        }
+
+        let sentinel = "FORGOTTEN_MULTI_TIER_9911";
+        let mem1 = orch
+            .memory_add("sec", "user", sentinel, &[], false)
+            .unwrap();
+        let mem2 = orch
+            .memory_add("sec", "user", sentinel, &[], false)
+            .unwrap();
+        assert_ne!(mem1.id, mem2.id);
+        assert_eq!(mem1.normalized_key, mem2.normalized_key);
+
+        let mem_dir = orch.home.bot_dir("sec").join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        let archive_path = mem_dir.join("archive.md");
+        let notes_path = mem_dir.join("notes-2026.md");
+        fs::write(&archive_path, format!("- [archive] {sentinel}\n")).unwrap();
+        fs::write(&notes_path, format!("- [notes] {sentinel}\n")).unwrap();
+        let core_path = orch.home.bot_dir("sec").join("MEMORY.md");
+        assert!(fs::read_to_string(&core_path).unwrap().contains(sentinel));
+        assert!(fs::read_to_string(&archive_path)
+            .unwrap()
+            .contains(sentinel));
+        assert!(fs::read_to_string(&notes_path).unwrap().contains(sentinel));
+
+        assert!(orch.memory_forget(&mem1.id).unwrap());
+
+        let readd = orch.memory_add("sec", "user", sentinel, &[], false);
+        assert!(readd.is_err(), "tombstone must block re-add");
+        assert!(orch
+            .memory_search(sentinel, Some("sec"), 10)
+            .unwrap()
+            .is_empty());
+
+        let db_path = orch.home.db_path();
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let needle = sentinel.as_bytes();
+        for path in [db_path, wal_path, core_path, archive_path, notes_path] {
+            if !path.exists() {
+                continue;
+            }
+            let raw = fs::read(&path).unwrap();
+            let hits = raw.windows(needle.len()).filter(|w| *w == needle).count();
+            assert_eq!(
+                hits,
+                0,
+                "expected 0 byte occurrences of sentinel in {}, found {hits}",
+                path.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_tool_gate_and_cua_authorization_enforced() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "ro".into(),
+            slug: Some("ro".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "limited".into(),
+            slug: Some("limited".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: Some(vec!["read".into()]),
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        assert!(orch.authorize_tool("ro", "read").is_ok());
+        assert!(orch.authorize_tool("ro", "bash").is_err());
+        assert!(orch.authorize_tool("limited", "read").is_ok());
+        assert!(orch.authorize_tool("limited", "grep").is_err());
+        assert!(orch.authorize_tool("limited", "bash").is_err());
+
+        let room = orch.room_create("auth-room", &["ro".into()], 2, 4).unwrap();
+        assert!(orch.authorize_room_tool(&room.id, "ro", "read").is_ok());
+        assert!(orch
+            .authorize_room_tool(&room.id, "limited", "read")
+            .is_err());
+
+        let probe_fail_ctx = CuaSecurityContext {
+            probe_failed: true,
+            ..Default::default()
+        };
+        let decision = orch
+            .authorize_cua("ro", "click", None, None, &probe_fail_ctx)
+            .unwrap();
+        assert!(!decision.allowed);
+
+        orch.edit_bot(
+            "ro",
+            EditBotParams {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            orch.authorize_tool("ro", "read"),
+            Err(BotsError::BotPaused(_))
+        ));
+        assert!(matches!(
+            orch.authorize_cua("ro", "click", None, None, &CuaSecurityContext::default()),
+            Err(BotsError::BotPaused(_))
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }

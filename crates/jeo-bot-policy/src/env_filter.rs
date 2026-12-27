@@ -186,6 +186,377 @@ pub struct RedactionReport {
     pub scrubbed_urls: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiiRedactionReport {
+    pub text: String,
+    pub redacted_lines: usize,
+    pub dropped_key_blocks: usize,
+    pub scrubbed_urls: usize,
+    pub redacted_pii: usize,
+}
+
+/// Redact secrets via `redact_secrets`, then scrub structured PII (Korean RRN,
+/// US SSN, Luhn-checked card PANs, phone numbers, and email addresses) without regex.
+pub fn redact_secrets_and_pii(text: &str) -> PiiRedactionReport {
+    let base = redact_secrets(text);
+    let mut out_lines = Vec::new();
+    let mut redacted_pii = 0usize;
+
+    for line in base.text.split('\n') {
+        if line == REDACTED_LINE_MARKER {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let (step1, c1) = scrub_kr_rrn(line);
+        let (step2, c2) = scrub_us_ssn(&step1);
+        let (step3, c3) = scrub_card_pan(&step2);
+        let (step4, c4) = scrub_phone(&step3);
+        let (step5, c5) = scrub_email(&step4);
+        redacted_pii += c1 + c2 + c3 + c4 + c5;
+        out_lines.push(step5);
+    }
+
+    PiiRedactionReport {
+        text: out_lines.join("\n"),
+        redacted_lines: base.redacted_lines,
+        dropped_key_blocks: base.dropped_key_blocks,
+        scrubbed_urls: base.scrubbed_urls,
+        redacted_pii,
+    }
+}
+
+fn is_valid_kr_rrn_digits(d: &[u8; 13]) -> bool {
+    let month = d[2] * 10 + d[3];
+    let day = d[4] * 10 + d[5];
+    let gender = d[6];
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1..=8).contains(&gender) {
+        return false;
+    }
+    const WEIGHTS: [u32; 12] = [2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5];
+    let sum: u32 = WEIGHTS
+        .iter()
+        .zip(d[..12].iter())
+        .map(|(w, digit)| w * u32::from(*digit))
+        .sum();
+    let expected = if gender <= 4 {
+        (11 - (sum % 11)) % 10
+    } else {
+        (13 - (sum % 11)) % 10
+    };
+    u32::from(d[12]) == expected
+}
+
+fn scrub_kr_rrn(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 14 <= bytes.len() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 14 == bytes.len() || !bytes[i + 14].is_ascii_digit();
+            let sep = bytes[i + 6];
+            if prev_ok
+                && next_ok
+                && (sep == b'-' || sep == b' ')
+                && bytes[i..i + 6].iter().all(u8::is_ascii_digit)
+                && bytes[i + 7..i + 14].iter().all(u8::is_ascii_digit)
+            {
+                let mut d = [0u8; 13];
+                for k in 0..6 {
+                    d[k] = bytes[i + k] - b'0';
+                }
+                for k in 0..7 {
+                    d[6 + k] = bytes[i + 7 + k] - b'0';
+                }
+                if is_valid_kr_rrn_digits(&d) {
+                    out.push_str("[REDACTED_KR_RRN]");
+                    count += 1;
+                    i += 14;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn scrub_us_ssn(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 11 <= bytes.len() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit();
+            if prev_ok
+                && next_ok
+                && bytes[i + 3] == b'-'
+                && bytes[i + 6] == b'-'
+                && bytes[i..i + 3].iter().all(u8::is_ascii_digit)
+                && bytes[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+                && bytes[i + 7..i + 11].iter().all(u8::is_ascii_digit)
+            {
+                let area = &line[i..i + 3];
+                let group = &line[i + 4..i + 6];
+                let serial = &line[i + 7..i + 11];
+                let area_num: u16 = area.parse().unwrap_or(0);
+                if area_num != 0
+                    && area_num != 666
+                    && area_num < 900
+                    && group != "00"
+                    && serial != "0000"
+                {
+                    out.push_str("[REDACTED_SSN]");
+                    count += 1;
+                    i += 11;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn matches_card_prefix(digits: &[u8]) -> bool {
+    if digits.len() < 13 || digits.len() > 19 {
+        return false;
+    }
+    let d0 = digits[0];
+    let p2 = u16::from(d0) * 10 + u16::from(digits[1]);
+    let p4 = p2 * 100 + u16::from(digits[2]) * 10 + u16::from(digits[3]);
+    d0 == 4
+        || (51..=55).contains(&p2)
+        || (2221..=2720).contains(&p4)
+        || p2 == 34
+        || p2 == 37
+        || p4 == 6011
+        || p2 == 65
+        || p2 == 35
+        || p2 == 62
+}
+
+fn passes_luhn(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum > 0 && sum % 10 == 0
+}
+
+fn scrub_card_pan(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && bytes[i].is_ascii_digit() {
+            let mut j = i;
+            let mut digits = Vec::with_capacity(20);
+            let mut boundaries = Vec::with_capacity(8);
+            while j < bytes.len() {
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] - b'0');
+                    j += 1;
+                }
+                if digits.len() > 19 {
+                    break;
+                }
+                let next_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                if (13..=19).contains(&digits.len()) && next_ok {
+                    boundaries.push((digits.len(), j));
+                }
+                if j + 1 < bytes.len()
+                    && (bytes[j] == b'-' || bytes[j] == b' ')
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            const PREFERRED_CARD_LENS: [usize; 7] = [16, 15, 19, 18, 17, 14, 13];
+            let matched_end = PREFERRED_CARD_LENS.iter().find_map(|&want_len| {
+                boundaries.iter().find_map(|&(dlen, end)| {
+                    if dlen == want_len
+                        && matches_card_prefix(&digits[..dlen])
+                        && passes_luhn(&digits[..dlen])
+                    {
+                        Some(end)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(end) = matched_end {
+                out.push_str("[REDACTED_CARD]");
+                count += 1;
+                i = end;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn scrub_phone(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            // Korean mobile: 010-XXXX-XXXX, 010 XXXX XXXX, or 010XXXXXXXX
+            if bytes[i..].starts_with(b"010") {
+                if i + 13 <= bytes.len()
+                    && (bytes[i + 3] == b'-' || bytes[i + 3] == b' ')
+                    && bytes[i + 8] == bytes[i + 3]
+                    && bytes[i + 4..i + 8].iter().all(u8::is_ascii_digit)
+                    && bytes[i + 9..i + 13].iter().all(u8::is_ascii_digit)
+                    && (i + 13 == bytes.len() || !bytes[i + 13].is_ascii_alphanumeric())
+                {
+                    out.push_str("[REDACTED_PHONE]");
+                    count += 1;
+                    i += 13;
+                    continue;
+                }
+                if i + 11 <= bytes.len()
+                    && bytes[i + 3..i + 11].iter().all(u8::is_ascii_digit)
+                    && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_alphanumeric())
+                {
+                    out.push_str("[REDACTED_PHONE]");
+                    count += 1;
+                    i += 11;
+                    continue;
+                }
+            }
+            // E.164: +[1-9] followed by 7..=14 more digits (total 8..=15 digits)
+            if bytes[i] == b'+' && i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+                let mut j = i + 1;
+                let mut digit_count = 0usize;
+                let mut best_end: Option<usize> = None;
+                while j < bytes.len() {
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        digit_count += 1;
+                        j += 1;
+                    }
+                    if digit_count > 15 {
+                        break;
+                    }
+                    let next_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                    if (8..=15).contains(&digit_count) && next_ok {
+                        best_end = Some(j);
+                    }
+                    if j + 1 < bytes.len()
+                        && (bytes[j] == b'-' || bytes[j] == b' ')
+                        && bytes[j + 1].is_ascii_digit()
+                    {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(end) = best_end {
+                    out.push_str("[REDACTED_PHONE]");
+                    count += 1;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'.'
+}
+
+fn scrub_email(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !is_email_local_byte(bytes[i - 1]);
+        if prev_ok && bytes[i].is_ascii_alphanumeric() {
+            let mut local_end = i;
+            while local_end < bytes.len() && is_email_local_byte(bytes[local_end]) {
+                local_end += 1;
+            }
+            if local_end > i
+                && bytes[local_end - 1] != b'.'
+                && local_end < bytes.len()
+                && bytes[local_end] == b'@'
+            {
+                let dom_start = local_end + 1;
+                let mut dom_end = dom_start;
+                while dom_end < bytes.len() && is_email_domain_byte(bytes[dom_end]) {
+                    dom_end += 1;
+                }
+                while dom_end > dom_start && bytes[dom_end - 1] == b'.' {
+                    dom_end -= 1;
+                }
+                let domain = &line[dom_start..dom_end];
+                let next_ok = dom_end == bytes.len()
+                    || !(bytes[dom_end].is_ascii_alphanumeric()
+                        || bytes[dom_end] == b'-'
+                        || bytes[dom_end] == b'_');
+                let domain_valid = if next_ok && domain.contains('.') {
+                    let labels: Vec<&str> = domain.split('.').collect();
+                    let all_labels_ok = labels
+                        .iter()
+                        .all(|lbl| !lbl.is_empty() && !lbl.starts_with('-') && !lbl.ends_with('-'));
+                    let tld_ok = labels.last().is_some_and(|tld| {
+                        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    });
+                    all_labels_ok && tld_ok
+                } else {
+                    false
+                };
+                if domain_valid {
+                    out.push_str("[REDACTED_EMAIL]");
+                    count += 1;
+                    i = dom_end;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
 pub fn redact_secrets(text: &str) -> RedactionReport {
     let mut out_lines = Vec::new();
     let mut in_key_block = false;
@@ -702,7 +1073,7 @@ pub fn scan_risk_findings(text: &str) -> Vec<RiskFinding> {
     if text.chars().any(|c| {
         matches!(
             c as u32,
-            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF | 0xE0000..=0xE007F
         )
     }) {
         findings.push(RiskFinding {
@@ -1074,5 +1445,83 @@ https://example.com/cb#access_token=xyz
             );
             assert_eq!(report.text, safe_url);
         }
+    }
+
+    #[test]
+    fn redact_secrets_and_pii_scrubs_valid_classes_and_preserves_non_pii() {
+        // Valid Korean RRNs (citizen check digit 8, foreign check digit 1) and invalid checksum.
+        let rrn_ok = redact_secrets_and_pii("id 900101-1234568 and 900101 5234561");
+        assert_eq!(rrn_ok.text, "id [REDACTED_KR_RRN] and [REDACTED_KR_RRN]");
+        assert_eq!(rrn_ok.redacted_pii, 2);
+        let rrn_bad = redact_secrets_and_pii("not rrn 900101-1234569 or 901301-1234568");
+        assert_eq!(rrn_bad.text, "not rrn 900101-1234569 or 901301-1234568");
+        assert_eq!(rrn_bad.redacted_pii, 0);
+
+        // US SSN valid vs invalid area/group/serial.
+        let ssn_ok = redact_secrets_and_pii("ssn=123-45-6789");
+        assert_eq!(ssn_ok.text, "ssn=[REDACTED_SSN]");
+        let ssn_bad =
+            redact_secrets_and_pii("000-45-6789 666-45-6789 900-45-6789 123-00-6789 123-45-0000");
+        assert_eq!(ssn_bad.redacted_pii, 0);
+
+        // Card PAN (Luhn-valid Visa/MC/Amex vs Luhn-invalid).
+        let card_ok = redact_secrets_and_pii(
+            "visa 4111-1111-1111-1111 mc 5500 0000 0000 0004 amex 378282246310005",
+        );
+        assert_eq!(
+            card_ok.text,
+            "visa [REDACTED_CARD] mc [REDACTED_CARD] amex [REDACTED_CARD]"
+        );
+        assert_eq!(card_ok.redacted_pii, 3);
+        let card_bad = redact_secrets_and_pii("bad 4111-1111-1111-1112");
+        assert_eq!(card_bad.redacted_pii, 0);
+
+        // Phones (Korean 010 formats and E.164).
+        let phones = redact_secrets_and_pii(
+            "kr 010-1234-5678 / 010 1234 5678 / 01012345678 / +821012345678",
+        );
+        assert_eq!(
+            phones.text,
+            "kr [REDACTED_PHONE] / [REDACTED_PHONE] / [REDACTED_PHONE] / [REDACTED_PHONE]"
+        );
+        assert_eq!(phones.redacted_pii, 4);
+
+        // Email vs bare @slug room mention.
+        let email = redact_secrets_and_pii("ping @ops and @release-ops or mail alice@example.test");
+        assert_eq!(
+            email.text,
+            "ping @ops and @release-ops or mail [REDACTED_EMAIL]"
+        );
+        assert_eq!(email.redacted_pii, 1);
+
+        // Secret lines stay redacted via redact_secrets.
+        let combined = redact_secrets_and_pii("api_key: supersecret12345\ncontact bob@example.com");
+        assert_eq!(combined.redacted_lines, 1);
+        assert_eq!(combined.redacted_pii, 1);
+        assert!(combined.text.contains(REDACTED_LINE_MARKER));
+        assert!(combined.text.contains("contact [REDACTED_EMAIL]"));
+
+        // Unicode Tag characters (U+E0000..=U+E007F) detected as invisible-unicode.
+        let findings = scan_risk_findings("clean\u{E0041}text");
+        assert!(findings.iter().any(|f| f.kind == "invisible-unicode"));
+    }
+
+    #[test]
+    fn redact_pii_handles_trailing_digits_and_sentence_period() {
+        let card_cvv = redact_secrets_and_pii("4111 1111 1111 1111 123");
+        assert_eq!(card_cvv.text, "[REDACTED_CARD] 123");
+        assert_eq!(card_cvv.redacted_pii, 1);
+
+        let card_year = redact_secrets_and_pii("4111-1111-1111-1111 2026");
+        assert_eq!(card_year.text, "[REDACTED_CARD] 2026");
+        assert_eq!(card_year.redacted_pii, 1);
+
+        let phone_ext = redact_secrets_and_pii("+82 10 1234 5678 1234");
+        assert_eq!(phone_ext.text, "[REDACTED_PHONE] 1234");
+        assert_eq!(phone_ext.redacted_pii, 1);
+
+        let email_period = redact_secrets_and_pii("Send to bob@example.com.");
+        assert_eq!(email_period.text, "Send to [REDACTED_EMAIL].");
+        assert_eq!(email_period.redacted_pii, 1);
     }
 }

@@ -699,6 +699,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jeo-bot-jev"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "jeo-bot-policy",
+ "jeo-bot-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "jeo-bot-mcp"
 version = "0.3.0"
 dependencies = [

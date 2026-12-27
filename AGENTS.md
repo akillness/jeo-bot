@@ -2,7 +2,7 @@
 
 Repository instructions for AI agents working on `jeo-bot`:
 
-1. Keep `#![forbid(unsafe_code)]` enabled across all 9 crates under `crates/`.
+1. Keep `#![forbid(unsafe_code)]` enabled across all 10 crates under `crates/` (Phase A; `jeo-bot-kg` planned for Phase B).
 2. Keep Cargo dependencies lean (no `tokio`, `reqwest`, `hyper`/`axum`, or `clap`).
 3. Maintain 1:1 constant and semantic parity between `rattle/crates/*` and `crates/jeo-bot-policy`. Run `node scripts/check-rattle-parity.mjs` after any policy edit.
 4. Never claim Rattle proofs were machine-checked by `rattle`/`antt` unless the compiler was actually executed on x86-64 Linux.

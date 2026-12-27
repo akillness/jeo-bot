@@ -1,0 +1,20 @@
+[package]
+name = "jeo-bot-jev"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "JEV (System-1) HTTP clients, priority bulkhead, circuit breaker, bounded LRU cache, BGE reranker, and lossless-guarded OutputCompressor"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+jeo-bot-policy.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

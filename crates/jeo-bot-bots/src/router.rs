@@ -278,7 +278,7 @@ impl BotOrchestrator {
                     return op();
                 }
                 Ok(false) => {
-                    if jeo_bot_store::StateDb::is_lease_held_by_current_thread(&lease_key)
+                    if db.is_lease_held_by_current_thread_for_db(&lease_key)
                         || Instant::now() >= deadline
                     {
                         return Err(BotsError::InvalidArg(

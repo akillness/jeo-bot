@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
+pub mod jev;
+pub use jev::*;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccessMode {
@@ -436,6 +439,8 @@ pub enum CuaRiskTier {
 pub struct CuaRiskDecision {
     pub allowed: bool,
     pub tier: CuaRiskTier,
+    #[serde(default)]
+    pub needs_confirm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

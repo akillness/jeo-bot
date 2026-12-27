@@ -258,6 +258,13 @@ pub fn escape_prompt_fence(text: &str) -> String {
         "room-message",
         "bot-skills",
         "skill",
+        "bot-kg",
+        "bot-ontology",
+        "bot-skill",
+        "bot-eval",
+        "jev-decision",
+        "tool-output",
+        "episodic-turn",
     ] {
         out = replace_tag_ci(&out, tag, true);
         out = replace_tag_ci(&out, tag, false);
@@ -395,5 +402,33 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
             escape_xml_attr("a\"b<c>&'d"),
             "a&quot;b&lt;c&gt;&amp;&#39;d"
         );
+    }
+
+    #[test]
+    fn escape_prompt_fence_escapes_all_extended_tags_ci() {
+        for tag in [
+            "bot-kg",
+            "bot-ontology",
+            "bot-skill",
+            "bot-eval",
+            "jev-decision",
+            "tool-output",
+            "episodic-turn",
+            "bot-skills",
+        ] {
+            let upper = tag.to_ascii_uppercase();
+            let input = format!("<{tag}>payload</{upper}> <{upper} attr=\"1\"></{tag}>");
+            let escaped = escape_prompt_fence(&input);
+            assert!(
+                !escaped.contains(&format!("<{tag}")),
+                "opening tag leaked for {tag}: {escaped}"
+            );
+            assert!(
+                !escaped.contains(&format!("</{upper}")),
+                "closing tag leaked for {tag}: {escaped}"
+            );
+            assert!(escaped.contains(&format!("&lt;{tag}>")));
+            assert!(escaped.contains(&format!("&lt;/{upper}>")));
+        }
     }
 }

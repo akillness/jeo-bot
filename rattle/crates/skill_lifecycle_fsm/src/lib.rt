@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+// Note: rattleCompilerExecuted: false on arm64 (formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel).
+
+#![targets("x86_64-linux")]
+
+pub const MIN_OBSERVE_EVIDENCE: u32 = 3;
+pub const MAX_CONCURRENT_DRAFTS: u32 = 8;
+pub const MAX_DRAFT_REVISIONS: u32 = 3;
+pub const OVERLAP_WARN_BPS: u32 = 5000;
+pub const OVERLAP_HARD_REJECT_BPS: u32 = 7500;
+pub const MAX_SKILL_MD_BYTES: u32 = 65536;
+pub const SKILL_TOON_CAP_BYTES: u32 = 1536;
+pub const MIN_EVAL_CASES: u32 = 3;
+pub const MAX_EVAL_CASES: u32 = 20;
+pub const MIN_EVAL_RUBRIC_BPS: u32 = 8000;
+pub const MIN_COMPARATIVE_DELTA_BPS: u32 = 500;
+pub const FULL_ROUTING_PRESERVED_BPS: u32 = 10000;
+pub const STALE_IDLE_DAYS: u32 = 30;
+pub const STALE_TO_QUARANTINE_DAYS: u32 = 7;
+pub const DECAY_HALF_LIFE_DAYS: u32 = 14;
+pub const STALE_DECAY_THRESHOLD_MILLI: u32 = 500;
+pub const MIN_FAILURE_SAMPLE: u32 = 5;
+pub const HIGH_FAILURE_RATE_BPS: u32 = 6000;
+pub const MIN_QUARANTINE_GRACE_DAYS: u32 = 14;
+pub const DEFAULT_QUARANTINE_GRACE_DAYS: u32 = 21;
+pub const MAX_QUARANTINE_GRACE_DAYS: u32 = 30;
+pub const REJECTED_COOLDOWN_DAYS: u32 = 14;
+
+#[derive(Drop, Copy)]
+pub enum SkillState {
+    Observed,
+    Drafted,
+    Linted,
+    SandboxedEval,
+    NeedsConfirm,
+    Active,
+    Stale,
+    Quarantined,
+    Retired,
+    Rejected,
+}
+
+#[derive(Drop, Copy)]
+pub enum ConfirmIntent {
+    NoConfirm,
+    PromoteToActive,
+    PermanentRetire,
+}
+
+#[derive(Drop, Copy)]
+pub enum GateDecision {
+    Allow,
+    RetryDraft,
+    Reject,
+    Deny,
+}
+
+#[total]
+pub fn clamp_quarantine_grace_days(requested: u32) -> u32
+    ensures {
+        result ≥ types.MIN_QUARANTINE_GRACE_DAYS
+        × result ≤ types.MAX_QUARANTINE_GRACE_DAYS
+        × result ≡ specs.clamp_quarantine_grace_days_spec requested
+    }
+{
+    if requested < MIN_QUARANTINE_GRACE_DAYS {
+        MIN_QUARANTINE_GRACE_DAYS
+    } else if requested > MAX_QUARANTINE_GRACE_DAYS {
+        MAX_QUARANTINE_GRACE_DAYS
+    } else {
+        requested
+    }
+}
+
+#[total]
+pub fn decide_draft_admission(
+    state: SkillState,
+    evidence: u32,
+    postcondition_validated: bool,
+    overlap_bps: u32,
+    active_drafts: u32,
+    shadows_trusted_name: bool,
+) -> GateDecision
+    ensures {
+        result ≡ specs.decide_draft_admission_spec state evidence postcondition_validated overlap_bps active_drafts shadows_trusted_name
+    }
+{
+    match state {
+        SkillState::Observed => {
+            if shadows_trusted_name || overlap_bps >= OVERLAP_HARD_REJECT_BPS {
+                GateDecision::Reject
+            } else if evidence >= MIN_OBSERVE_EVIDENCE
+                && postcondition_validated
+                && active_drafts < MAX_CONCURRENT_DRAFTS
+            {
+                GateDecision::Allow
+            } else {
+                GateDecision::Deny
+            }
+        }
+        SkillState::Drafted => GateDecision::Deny,
+        SkillState::Linted => GateDecision::Deny,
+        SkillState::SandboxedEval => GateDecision::Deny,
+        SkillState::NeedsConfirm => GateDecision::Deny,
+        SkillState::Active => GateDecision::Deny,
+        SkillState::Stale => GateDecision::Deny,
+        SkillState::Quarantined => GateDecision::Deny,
+        SkillState::Retired => GateDecision::Deny,
+        SkillState::Rejected => GateDecision::Deny,
+    }
+}
+
+#[total]
+pub fn decide_lint_gate(
+    state: SkillState,
+    declarative_only: bool,
+    exec_artifacts: u32,
+    lint_findings: u32,
+    toon_bytes: u32,
+    md_bytes: u32,
+    header_kw_density_ok: bool,
+) -> GateDecision
+    ensures {
+        result ≡ specs.decide_lint_gate_spec state declarative_only exec_artifacts lint_findings toon_bytes md_bytes header_kw_density_ok
+    }
+{
+    match state {
+        SkillState::Observed => GateDecision::Deny,
+        SkillState::Drafted => {
+            if declarative_only
+                && exec_artifacts == 0
+                && lint_findings == 0
+                && toon_bytes > 0
+                && toon_bytes <= SKILL_TOON_CAP_BYTES
+                && md_bytes > 0
+                && md_bytes <= MAX_SKILL_MD_BYTES
+                && header_kw_density_ok
+            {
+                GateDecision::Allow
+            } else {
+                GateDecision::Reject
+            }
+        }
+        SkillState::Linted => GateDecision::Deny,
+        SkillState::SandboxedEval => GateDecision::Deny,
+        SkillState::NeedsConfirm => GateDecision::Deny,
+        SkillState::Active => GateDecision::Deny,
+        SkillState::Stale => GateDecision::Deny,
+        SkillState::Quarantined => GateDecision::Deny,
+        SkillState::Retired => GateDecision::Deny,
+        SkillState::Rejected => GateDecision::Deny,
+    }
+}
+
+#[total]
+pub fn decide_eval_gate(
+    state: SkillState,
+    revision: u32,
+    eval_cases: u32,
+    d3_stage1_lost: u32,
+    d3_stage2_preserved_bps: u32,
+    rubric_bps: u32,
+    comparative_ok: bool,
+) -> GateDecision
+    ensures {
+        result ≡ specs.decide_eval_gate_spec state revision eval_cases d3_stage1_lost d3_stage2_preserved_bps rubric_bps comparative_ok
+    }
+{
+    match state {
+        SkillState::Observed => GateDecision::Deny,
+        SkillState::Drafted => GateDecision::Deny,
+        SkillState::Linted => GateDecision::Deny,
+        SkillState::SandboxedEval => {
+            if eval_cases < MIN_EVAL_CASES || eval_cases > MAX_EVAL_CASES {
+                GateDecision::Deny
+            } else if d3_stage1_lost == 0
+                && d3_stage2_preserved_bps == FULL_ROUTING_PRESERVED_BPS
+                && rubric_bps >= MIN_EVAL_RUBRIC_BPS
+                && comparative_ok
+            {
+                GateDecision::Allow
+            } else if revision < MAX_DRAFT_REVISIONS {
+                GateDecision::RetryDraft
+            } else {
+                GateDecision::Reject
+            }
+        }
+        SkillState::NeedsConfirm => GateDecision::Deny,
+        SkillState::Active => GateDecision::Deny,
+        SkillState::Stale => GateDecision::Deny,
+        SkillState::Quarantined => GateDecision::Deny,
+        SkillState::Retired => GateDecision::Deny,
+        SkillState::Rejected => GateDecision::Deny,
+    }
+}
+
+#[total]
+pub fn can_activate_from_confirm(
+    state: SkillState,
+    intent: ConfirmIntent,
+    owner_confirmed: bool,
+    declarative_only: bool,
+    lint_findings: u32,
+) -> bool
+    ensures {
+        result ≡ specs.can_activate_from_confirm_spec state intent owner_confirmed declarative_only lint_findings
+    }
+{
+    match state {
+        SkillState::Observed => false,
+        SkillState::Drafted => false,
+        SkillState::Linted => false,
+        SkillState::SandboxedEval => false,
+        SkillState::NeedsConfirm => match intent {
+            ConfirmIntent::NoConfirm => false,
+            ConfirmIntent::PromoteToActive => {
+                owner_confirmed && declarative_only && lint_findings == 0
+            }
+            ConfirmIntent::PermanentRetire => false,
+        },
+        SkillState::Active => false,
+        SkillState::Stale => false,
+        SkillState::Quarantined => false,
+        SkillState::Retired => false,
+        SkillState::Rejected => false,
+    }
+}
+
+#[total]
+pub fn can_mark_stale(
+    is_protected: bool,
+    has_live_refs: bool,
+    idle_days: u32,
+    decayed_score_milli: u32,
+    quality_sample_count: u32,
+    quality_failure_rate_bps: u32,
+) -> bool
+    ensures {
+        result ≡ specs.can_mark_stale_spec is_protected has_live_refs idle_days decayed_score_milli quality_sample_count quality_failure_rate_bps
+    }
+{
+    if is_protected || has_live_refs {
+        false
+    } else {
+        (idle_days >= STALE_IDLE_DAYS && decayed_score_milli < STALE_DECAY_THRESHOLD_MILLI)
+            || (quality_sample_count >= MIN_FAILURE_SAMPLE
+                && quality_failure_rate_bps >= HIGH_FAILURE_RATE_BPS)
+    }
+}
+
+#[total]
+pub fn can_propose_retire(
+    state: SkillState,
+    is_protected: bool,
+    has_live_refs: bool,
+    quarantine_days: u32,
+    jev_review_ok: bool,
+) -> bool
+    ensures {
+        result ≡ specs.can_propose_retire_spec state is_protected has_live_refs quarantine_days jev_review_ok
+    }
+{
+    match state {
+        SkillState::Observed => false,
+        SkillState::Drafted => false,
+        SkillState::Linted => false,
+        SkillState::SandboxedEval => false,
+        SkillState::NeedsConfirm => false,
+        SkillState::Active => false,
+        SkillState::Stale => false,
+        SkillState::Quarantined => {
+            !is_protected
+                && !has_live_refs
+                && quarantine_days >= MIN_QUARANTINE_GRACE_DAYS
+                && jev_review_ok
+        }
+        SkillState::Retired => false,
+        SkillState::Rejected => false,
+    }
+}
+
+#[total]
+pub fn can_permanently_retire(
+    state: SkillState,
+    intent: ConfirmIntent,
+    owner_confirmed: bool,
+    is_protected: bool,
+    has_live_refs: bool,
+    quarantine_days: u32,
+) -> bool
+    ensures {
+        result ≡ specs.can_permanently_retire_spec state intent owner_confirmed is_protected has_live_refs quarantine_days
+    }
+{
+    match state {
+        SkillState::Observed => false,
+        SkillState::Drafted => false,
+        SkillState::Linted => false,
+        SkillState::SandboxedEval => false,
+        SkillState::NeedsConfirm => match intent {
+            ConfirmIntent::NoConfirm => false,
+            ConfirmIntent::PromoteToActive => false,
+            ConfirmIntent::PermanentRetire => {
+                owner_confirmed
+                    && !is_protected
+                    && !has_live_refs
+                    && quarantine_days >= MIN_QUARANTINE_GRACE_DAYS
+            }
+        },
+        SkillState::Active => false,
+        SkillState::Stale => false,
+        SkillState::Quarantined => false,
+        SkillState::Retired => false,
+        SkillState::Rejected => false,
+    }
+}

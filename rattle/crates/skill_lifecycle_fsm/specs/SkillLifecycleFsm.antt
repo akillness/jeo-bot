@@ -1,0 +1,202 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot skill_lifecycle_fsm (mirrors crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌
+from Rattle.skill_lifecycle_fsm.types use Active, Allow, ConfirmIntent, Deny, Drafted, GateDecision, Linted, NeedsConfirm, NoConfirm, Observed, PermanentRetire, PromoteToActive, Quarantined, Reject, Rejected, Retired, RetryDraft, SandboxedEval, SkillState, Stale
+
+abbrev pub min_observe_evidence : ℕ
+min_observe_evidence = 3
+
+abbrev pub max_concurrent_drafts : ℕ
+max_concurrent_drafts = 8
+
+abbrev pub max_draft_revisions : ℕ
+max_draft_revisions = 3
+
+abbrev pub overlap_warn_bps : ℕ
+overlap_warn_bps = 5000
+
+abbrev pub overlap_hard_reject_bps : ℕ
+overlap_hard_reject_bps = 7500
+
+abbrev pub max_skill_md_bytes : ℕ
+max_skill_md_bytes = 65536
+
+abbrev pub skill_toon_cap_bytes : ℕ
+skill_toon_cap_bytes = 1536
+
+abbrev pub min_eval_cases : ℕ
+min_eval_cases = 3
+
+abbrev pub max_eval_cases : ℕ
+max_eval_cases = 20
+
+abbrev pub min_eval_rubric_bps : ℕ
+min_eval_rubric_bps = 8000
+
+abbrev pub min_comparative_delta_bps : ℕ
+min_comparative_delta_bps = 500
+
+abbrev pub full_routing_preserved_bps : ℕ
+full_routing_preserved_bps = 10000
+
+abbrev pub stale_idle_days : ℕ
+stale_idle_days = 30
+
+abbrev pub stale_to_quarantine_days : ℕ
+stale_to_quarantine_days = 7
+
+abbrev pub decay_half_life_days : ℕ
+decay_half_life_days = 14
+
+abbrev pub stale_decay_threshold_milli : ℕ
+stale_decay_threshold_milli = 500
+
+abbrev pub min_failure_sample : ℕ
+min_failure_sample = 5
+
+abbrev pub high_failure_rate_bps : ℕ
+high_failure_rate_bps = 6000
+
+abbrev pub min_quarantine_grace_days : ℕ
+min_quarantine_grace_days = 14
+
+abbrev pub default_quarantine_grace_days : ℕ
+default_quarantine_grace_days = 21
+
+abbrev pub max_quarantine_grace_days : ℕ
+max_quarantine_grace_days = 30
+
+abbrev pub rejected_cooldown_days : ℕ
+rejected_cooldown_days = 14
+
+abbrev pub clamp_quarantine_grace_days_spec : ℕ → ℕ
+clamp_quarantine_grace_days_spec requested =
+  cond (ltb requested min_quarantine_grace_days)
+    min_quarantine_grace_days
+    (cond (ltb max_quarantine_grace_days requested)
+      max_quarantine_grace_days
+      requested)
+
+abbrev pub decide_draft_admission_spec : SkillState → ℕ → Bool → ℕ → ℕ → Bool → GateDecision
+decide_draft_admission_spec Observed evidence postcondition_validated overlap_bps active_drafts shadows_trusted_name =
+  cond (cond shadows_trusted_name true (leb overlap_hard_reject_bps overlap_bps))
+    Reject
+    (cond ((leb min_observe_evidence evidence) && postcondition_validated && (ltb active_drafts max_concurrent_drafts))
+      Allow
+      Deny)
+decide_draft_admission_spec Drafted _ _ _ _ _ = Deny
+decide_draft_admission_spec Linted _ _ _ _ _ = Deny
+decide_draft_admission_spec SandboxedEval _ _ _ _ _ = Deny
+decide_draft_admission_spec NeedsConfirm _ _ _ _ _ = Deny
+decide_draft_admission_spec Active _ _ _ _ _ = Deny
+decide_draft_admission_spec Stale _ _ _ _ _ = Deny
+decide_draft_admission_spec Quarantined _ _ _ _ _ = Deny
+decide_draft_admission_spec Retired _ _ _ _ _ = Deny
+decide_draft_admission_spec Rejected _ _ _ _ _ = Deny
+
+abbrev pub decide_lint_gate_spec : SkillState → Bool → ℕ → ℕ → ℕ → ℕ → Bool → GateDecision
+decide_lint_gate_spec Observed _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Drafted declarative_only exec_artifacts lint_findings toon_bytes md_bytes header_kw_density_ok =
+  cond (declarative_only
+    && (eqb exec_artifacts 0)
+    && (eqb lint_findings 0)
+    && (ltb 0 toon_bytes)
+    && (leb toon_bytes skill_toon_cap_bytes)
+    && (ltb 0 md_bytes)
+    && (leb md_bytes max_skill_md_bytes)
+    && header_kw_density_ok)
+    Allow
+    Reject
+decide_lint_gate_spec Linted _ _ _ _ _ _ = Deny
+decide_lint_gate_spec SandboxedEval _ _ _ _ _ _ = Deny
+decide_lint_gate_spec NeedsConfirm _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Active _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Stale _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Quarantined _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Retired _ _ _ _ _ _ = Deny
+decide_lint_gate_spec Rejected _ _ _ _ _ _ = Deny
+
+abbrev pub decide_eval_gate_spec : SkillState → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → GateDecision
+decide_eval_gate_spec Observed _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Drafted _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Linted _ _ _ _ _ _ = Deny
+decide_eval_gate_spec SandboxedEval revision eval_cases d3_stage1_lost d3_stage2_preserved_bps rubric_bps comparative_ok =
+  cond (cond (ltb eval_cases min_eval_cases) true (ltb max_eval_cases eval_cases))
+    Deny
+    (cond ((eqb d3_stage1_lost 0)
+      && (eqb d3_stage2_preserved_bps full_routing_preserved_bps)
+      && (leb min_eval_rubric_bps rubric_bps)
+      && comparative_ok)
+      Allow
+      (cond (ltb revision max_draft_revisions)
+        RetryDraft
+        Reject))
+decide_eval_gate_spec NeedsConfirm _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Active _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Stale _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Quarantined _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Retired _ _ _ _ _ _ = Deny
+decide_eval_gate_spec Rejected _ _ _ _ _ _ = Deny
+
+abbrev pub can_activate_from_confirm_spec : SkillState → ConfirmIntent → Bool → Bool → ℕ → Bool
+can_activate_from_confirm_spec Observed _ _ _ _ = false
+can_activate_from_confirm_spec Drafted _ _ _ _ = false
+can_activate_from_confirm_spec Linted _ _ _ _ = false
+can_activate_from_confirm_spec SandboxedEval _ _ _ _ = false
+can_activate_from_confirm_spec NeedsConfirm NoConfirm _ _ _ = false
+can_activate_from_confirm_spec NeedsConfirm PromoteToActive owner_confirmed declarative_only lint_findings =
+  owner_confirmed && declarative_only && (eqb lint_findings 0)
+can_activate_from_confirm_spec NeedsConfirm PermanentRetire _ _ _ = false
+can_activate_from_confirm_spec Active _ _ _ _ = false
+can_activate_from_confirm_spec Stale _ _ _ _ = false
+can_activate_from_confirm_spec Quarantined _ _ _ _ = false
+can_activate_from_confirm_spec Retired _ _ _ _ = false
+can_activate_from_confirm_spec Rejected _ _ _ _ = false
+
+abbrev pub can_mark_stale_spec : Bool → Bool → ℕ → ℕ → ℕ → ℕ → Bool
+can_mark_stale_spec is_protected has_live_refs idle_days decayed_score_milli quality_sample_count quality_failure_rate_bps =
+  cond (cond is_protected true has_live_refs)
+    false
+    (cond ((leb stale_idle_days idle_days) && (ltb decayed_score_milli stale_decay_threshold_milli))
+      true
+      ((leb min_failure_sample quality_sample_count) && (leb high_failure_rate_bps quality_failure_rate_bps)))
+
+abbrev pub can_propose_retire_spec : SkillState → Bool → Bool → ℕ → Bool → Bool
+can_propose_retire_spec Observed _ _ _ _ = false
+can_propose_retire_spec Drafted _ _ _ _ = false
+can_propose_retire_spec Linted _ _ _ _ = false
+can_propose_retire_spec SandboxedEval _ _ _ _ = false
+can_propose_retire_spec NeedsConfirm _ _ _ _ = false
+can_propose_retire_spec Active _ _ _ _ = false
+can_propose_retire_spec Stale _ _ _ _ = false
+can_propose_retire_spec Quarantined is_protected has_live_refs quarantine_days jev_review_ok =
+  cond is_protected
+    false
+    (cond has_live_refs
+      false
+      ((leb min_quarantine_grace_days quarantine_days) && jev_review_ok))
+can_propose_retire_spec Retired _ _ _ _ = false
+can_propose_retire_spec Rejected _ _ _ _ = false
+
+abbrev pub can_permanently_retire_spec : SkillState → ConfirmIntent → Bool → Bool → Bool → ℕ → Bool
+can_permanently_retire_spec Observed _ _ _ _ _ = false
+can_permanently_retire_spec Drafted _ _ _ _ _ = false
+can_permanently_retire_spec Linted _ _ _ _ _ = false
+can_permanently_retire_spec SandboxedEval _ _ _ _ _ = false
+can_permanently_retire_spec NeedsConfirm NoConfirm _ _ _ _ = false
+can_permanently_retire_spec NeedsConfirm PromoteToActive _ _ _ _ = false
+can_permanently_retire_spec NeedsConfirm PermanentRetire owner_confirmed is_protected has_live_refs quarantine_days =
+  cond owner_confirmed
+    (cond is_protected
+      false
+      (cond has_live_refs
+        false
+        (leb min_quarantine_grace_days quarantine_days)))
+    false
+can_permanently_retire_spec Active _ _ _ _ _ = false
+can_permanently_retire_spec Stale _ _ _ _ _ = false
+can_permanently_retire_spec Quarantined _ _ _ _ _ = false
+can_permanently_retire_spec Retired _ _ _ _ _ = false
+can_permanently_retire_spec Rejected _ _ _ _ _ = false
