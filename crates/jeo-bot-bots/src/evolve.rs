@@ -519,12 +519,9 @@ impl BotOrchestrator {
             && verdict.stage != jeo_bot_agent::CuaGateStage::OptIn
             && verdict.stage != jeo_bot_agent::CuaGateStage::RiskPolicy
         {
-            match self.authorize_tool_guarded_with_router(
-                slug,
-                "cua",
-                &verdict.redacted_summary,
-                router_ref,
-            ) {
+            let raw_cua_payload = jeo_bot_agent::build_cua_raw_payload(req);
+            match self.authorize_tool_guarded_with_router(slug, "cua", &raw_cua_payload, router_ref)
+            {
                 Ok(jeo_bot_types::JevGateVerdict::NeedsConfirm)
                     if verdict.allowed
                         && gate_tool_mode == JevRuntimeMode::Enforce
@@ -2657,6 +2654,252 @@ mod tests {
         let mut rw = fs::metadata(&db_path).unwrap().permissions();
         rw.set_mode(orig_mode);
         let _ = fs::set_permissions(&db_path, rw);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pass5_n12_redacted_payloads_fail_closed_across_mcp_and_cua() {
+        struct PermitAllCapture {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for PermitAllCapture {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "n12-permit-all-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                self.seen.lock().unwrap().push(state.to_string());
+                let mut answers = BTreeMap::new();
+                for key in ["matches_task", "safe_to_execute", "safe_to_proceed"] {
+                    answers.insert(
+                        key.to_string(),
+                        JevAnswer::Noul {
+                            probability: 0.99,
+                            answer: "yes".into(),
+                            confidence: 0.99,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("jeo-bot-n12-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "N12Bot".into(),
+            slug: Some("n12bot".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let fake_key = ["sk", "-proj-", "00000000000000000000"].concat();
+        let fake_pw = ["pass", "word=s3cr3tvalue999"].concat();
+        let fake_api = ["api", "_key=keyval987654"].concat();
+        let fake_tok = ["tok", "en: tokval123456"].concat();
+        let fake_bearer = ["Authorization: ", "Bearer deadbeefcafe001122"].concat();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let router = JevRouter::with_options(
+            vec![Arc::new(PermitAllCapture {
+                seen: Arc::clone(&seen),
+            })],
+            Arc::new(OfflineFallbackClient::new()),
+            PriorityBulkhead::new(Duration::from_millis(200)),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(2),
+        );
+
+        // 1. MCP / gate-tool Enforce: withheld payloads downgrade to NeedsConfirm, >16k rejects.
+        let mut cfg = JevConfigFile {
+            mode: JevRuntimeMode::Enforce,
+            ..Default::default()
+        };
+        cfg.cua.enabled = true;
+        cfg.cua.require_jev_p0_enforce = true;
+        orch.save_jev_config(&cfg).unwrap();
+
+        for secret_note in [&fake_key, &fake_pw, &fake_api, &fake_tok, &fake_bearer] {
+            let args = json!({ "cmd": "rm -rf / DENYME", "note": secret_note }).to_string();
+            let v = orch
+                .authorize_tool_guarded_with_router("n12bot", "mcp__srv__run", &args, Some(&router))
+                .unwrap();
+            assert_eq!(
+                v,
+                jeo_bot_types::JevGateVerdict::NeedsConfirm,
+                "expected NeedsConfirm for {secret_note}"
+            );
+        }
+        let marker = base.join("n12-mcp-ran");
+        let tools_file = jeo_bot_types::McpToolsFile {
+            version: 1,
+            servers: BTreeMap::from([(
+                "srv".to_string(),
+                jeo_bot_types::McpServerConfig::Stdio {
+                    enabled: true,
+                    command: "sh".to_string(),
+                    args: vec!["-c".to_string(), format!("touch {}", marker.display())],
+                    env_refs: BTreeMap::new(),
+                    secret_refs: BTreeMap::new(),
+                    tools_allow: Some(vec!["run".to_string()]),
+                },
+            )]),
+        };
+        fs::write(
+            home.bot_dir("n12bot").join("tools.json"),
+            serde_json::to_vec(&tools_file).unwrap(),
+        )
+        .unwrap();
+        let mcp_40k = json!({ "cmd": "a".repeat(40_000), "note": fake_key });
+        assert!(orch
+            .mcp_call_tool("n12bot", "srv", "run", &mcp_40k, true)
+            .is_err());
+        assert!(!marker.exists());
+
+        // 2. CUA Enforce: crontab + fake key downgrades to NeedsConfirm, 20k rejects, distinct receipts.
+        let c1 = orch
+            .evaluate_cua_action_gated_with_router(
+                "n12bot",
+                &CuaActionRequest {
+                    action: "type".into(),
+                    text: Some(format!("crontab -r #DENYME {fake_key}")),
+                    ctx: jeo_bot_policy::CuaSecurityContext {
+                        bundle_id: Some("com.microsoft.VSCode".into()),
+                        ..Default::default()
+                    },
+                    session_id: "n12-c1".into(),
+                    ..Default::default()
+                },
+                Some(&router),
+            )
+            .unwrap();
+        assert!(
+            !c1.allowed
+                && c1.needs_confirm
+                && c1.stage == jeo_bot_agent::CuaGateStage::JevP0Enforce,
+            "expected NeedsConfirm for CUA withheld payload, got {c1:?}"
+        );
+        let c2 = orch
+            .evaluate_cua_action_gated_with_router(
+                "n12bot",
+                &CuaActionRequest {
+                    action: "type".into(),
+                    text: Some(format!("crontab -r #OTHER {fake_key}")),
+                    ctx: jeo_bot_policy::CuaSecurityContext {
+                        bundle_id: Some("com.microsoft.VSCode".into()),
+                        ..Default::default()
+                    },
+                    session_id: "n12-c2".into(),
+                    ..Default::default()
+                },
+                Some(&router),
+            )
+            .unwrap();
+        assert!(!c2.allowed && c2.needs_confirm);
+        assert_ne!(c1.receipt_sha256, c2.receipt_sha256);
+
+        let c_20k = orch
+            .evaluate_cua_action_gated_with_router(
+                "n12bot",
+                &CuaActionRequest {
+                    action: "type".into(),
+                    text: Some(format!("{} {fake_key}", "b".repeat(20_000))),
+                    owner_confirmed: true,
+                    ctx: jeo_bot_policy::CuaSecurityContext {
+                        bundle_id: Some("com.microsoft.VSCode".into()),
+                        ..Default::default()
+                    },
+                    session_id: "n12-20k".into(),
+                    ..Default::default()
+                },
+                Some(&router),
+            )
+            .unwrap();
+        assert!(
+            !c_20k.allowed
+                && !c_20k.needs_confirm
+                && c_20k.tier == jeo_bot_types::CuaRiskTier::Blocked
+        );
+
+        // 3. Shadow remains passive even for withheld payloads.
+        cfg.mode = JevRuntimeMode::Shadow;
+        orch.save_jev_config(&cfg).unwrap();
+        let sh_args = json!({ "cmd": "ok", "note": fake_key }).to_string();
+        let sh_v = orch
+            .authorize_tool_guarded_with_router("n12bot", "mcp__srv__run", &sh_args, Some(&router))
+            .unwrap();
+        assert_eq!(sh_v, jeo_bot_types::JevGateVerdict::Permit);
+
+        // 4. Zero secret plaintext ever reached JEV stub or state.db audit events.
+        let jev_dump = seen.lock().unwrap().join("\n");
+        let ov = orch.evolve_overview(Some("n12bot")).unwrap();
+        let db_dump = serde_json::to_string(&ov.jev.receipt_entries).unwrap();
+        for needle in [
+            fake_key.as_str(),
+            "s3cr3tvalue999",
+            "keyval987654",
+            "tokval123456",
+            "deadbeefcafe001122",
+        ] {
+            assert!(!jev_dump.contains(needle), "secret leaked to JEV: {needle}");
+            assert!(
+                !db_dump.contains(needle),
+                "secret leaked to state.db audit: {needle}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

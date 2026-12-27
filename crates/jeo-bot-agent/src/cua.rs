@@ -47,6 +47,37 @@ pub fn split_cua_jev_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
+/// Build the canonical raw pre-redaction action payload string for size caps,
+/// raw receipt digesting, and withheld-content detection.
+pub fn build_cua_raw_payload(req: &CuaActionRequest) -> String {
+    let act = req.action.trim().to_ascii_lowercase();
+    let url_part = req
+        .ctx
+        .browser
+        .as_ref()
+        .and_then(|b| b.url.as_deref())
+        .unwrap_or("");
+    let page_origin = req
+        .ctx
+        .browser
+        .as_ref()
+        .and_then(|b| b.page_origin.as_deref())
+        .unwrap_or("");
+    let form_origin = req
+        .ctx
+        .browser
+        .as_ref()
+        .and_then(|b| b.form_action_origin.as_deref())
+        .unwrap_or("");
+    format!(
+        "action={act} app={} bundle_id={} url={url_part} page_origin={page_origin} form_action_origin={form_origin} chord={} text={}",
+        req.ctx.app.as_deref().unwrap_or(""),
+        req.ctx.bundle_id.as_deref().unwrap_or(""),
+        req.chord.as_deref().unwrap_or(""),
+        req.text.as_deref().unwrap_or("")
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CuaActionRequest {
     pub action: String,
@@ -147,36 +178,18 @@ impl CuaExecutionPipeline {
         deadline: Instant,
     ) -> CuaActionVerdict {
         let act = req.action.trim().to_ascii_lowercase();
-        let url_part = req
-            .ctx
-            .browser
-            .as_ref()
-            .and_then(|b| b.url.as_deref())
-            .unwrap_or("");
-        let page_origin = req
-            .ctx
-            .browser
-            .as_ref()
-            .and_then(|b| b.page_origin.as_deref())
-            .unwrap_or("");
-        let form_origin = req
-            .ctx
-            .browser
-            .as_ref()
-            .and_then(|b| b.form_action_origin.as_deref())
-            .unwrap_or("");
-        // M6: Build, sanitize, and hash the FULL canonicalized action payload (never a 512-char prefix).
-        let raw_full_payload = format!(
-            "action={act} app={} bundle_id={} url={url_part} page_origin={page_origin} form_action_origin={form_origin} chord={} text={}",
-            req.ctx.app.as_deref().unwrap_or(""),
-            req.ctx.bundle_id.as_deref().unwrap_or(""),
-            req.chord.as_deref().unwrap_or(""),
-            req.text.as_deref().unwrap_or("")
-        );
+        // M6 + N12: Build the FULL canonicalized raw payload; measure size limit and compute
+        // receipt/loop-guard digests on the RAW pre-redaction payload, while storing/logging/sending
+        // ONLY redacted text.
+        let raw_full_payload = build_cua_raw_payload(req);
         let redacted_full_payload = sanitize_for_storage_and_display(&raw_full_payload);
-        let full_payload_chars = redacted_full_payload.chars().count();
+        let content_withheld = redacted_full_payload != raw_full_payload;
+        let effective_payload_chars = raw_full_payload
+            .chars()
+            .count()
+            .max(redacted_full_payload.chars().count());
         let redacted_summary: String = redacted_full_payload.chars().take(512).collect();
-        let proposal_digest = sha256_hex(format!("cua:{act}:{redacted_full_payload}").as_bytes());
+        let proposal_digest = sha256_hex(format!("cua:{act}:{raw_full_payload}").as_bytes());
 
         let emit_local_verdict = |allowed: bool,
                                   needs_confirm: bool,
@@ -343,7 +356,7 @@ impl CuaExecutionPipeline {
             .session_loop_guards
             .entry(session_key)
             .or_insert_with(|| LoopGuard::new(max_steps, max_repeats));
-        let full_fp_sha = sha256_hex(redacted_full_payload.as_bytes());
+        let full_fp_sha = sha256_hex(raw_full_payload.as_bytes());
         let fp = format!(
             "cua:{act}:{}:{}:{}",
             req.target_fingerprint.as_deref().unwrap_or(""),
@@ -374,30 +387,30 @@ impl CuaExecutionPipeline {
                 "cua-jev-bypassed-by-opt-in-config",
             );
         }
-        // M6: Hard cap > 16,384 chars; for 4,097..=16,384 chars, inspect EVERY overlapping chunk
+        // M6 + N12: Hard cap > 16,384 RAW chars; for 4,097..=16,384 chars, inspect EVERY overlapping chunk
         // through JEV P0 enforce even when `owner_confirmed: true`.
-        if full_payload_chars > MAX_CUA_HARD_PAYLOAD_CHARS {
+        if effective_payload_chars > MAX_CUA_HARD_PAYLOAD_CHARS {
             return emit_local_verdict(
                 false,
                 false,
                 CuaRiskTier::Blocked,
                 CuaGateStage::JevP0Enforce,
                 Some(format!(
-                    "action payload exceeds maximum inspectable CUA limit ({full_payload_chars} > {MAX_CUA_HARD_PAYLOAD_CHARS} chars)"
+                    "action payload exceeds maximum inspectable CUA limit ({effective_payload_chars} > {MAX_CUA_HARD_PAYLOAD_CHARS} chars)"
                 )),
                 JevGateVerdict::Reject,
                 "jev-p0-oversized-blocked",
             );
         }
         let Some(router) = jev_router else {
-            if full_payload_chars > MAX_CUA_JEV_WINDOW_CHARS && !req.owner_confirmed {
+            if effective_payload_chars > MAX_CUA_JEV_WINDOW_CHARS && !req.owner_confirmed {
                 return emit_local_verdict(
                     false,
                     true,
                     risk.tier,
                     CuaGateStage::JevP0Enforce,
                     Some(format!(
-                        "action payload exceeds JEV inspection window ({full_payload_chars} > {MAX_CUA_JEV_WINDOW_CHARS} chars); owner confirmation required"
+                        "action payload exceeds JEV inspection window ({effective_payload_chars} > {MAX_CUA_JEV_WINDOW_CHARS} chars); owner confirmation required"
                     )),
                     JevGateVerdict::NeedsConfirm,
                     "jev-p0-oversized-confirm",
@@ -486,6 +499,36 @@ impl CuaExecutionPipeline {
             };
         }
         match outcome.verdict {
+            JevGateVerdict::Permit if content_withheld && !req.owner_confirmed => {
+                let receipt_sha256 = compute_jev_receipt_v2(
+                    "decide-action",
+                    &proposal_digest,
+                    JevGateVerdict::NeedsConfirm.as_str(),
+                    outcome.response.backend,
+                    &model,
+                    outcome.response.tier,
+                );
+                CuaActionVerdict {
+                    action: act,
+                    allowed: false,
+                    needs_confirm: true,
+                    tier: risk.tier,
+                    stage: CuaGateStage::JevP0Enforce,
+                    reason: Some(
+                        "redacted content withheld from JEV inspection; owner confirmation required"
+                            .to_string(),
+                    ),
+                    jev_verdict: JevGateVerdict::NeedsConfirm,
+                    receipt_sha256,
+                    backend,
+                    model,
+                    attestation_tier,
+                    shed: false,
+                    fallback_used: false,
+                    latency_ms: total_latency_ms,
+                    redacted_summary,
+                }
+            }
             JevGateVerdict::Permit => CuaActionVerdict {
                 action: act,
                 allowed: true,
@@ -517,7 +560,7 @@ impl CuaExecutionPipeline {
                 attestation_tier,
                 shed: false,
                 fallback_used: false,
-                latency_ms: outcome.response.latency_ms,
+                latency_ms: total_latency_ms,
                 redacted_summary,
             },
             other => CuaActionVerdict {
@@ -990,5 +1033,75 @@ mod tests {
             deadline,
         );
         assert!(!v_c.allowed && v_c.stage == CuaGateStage::RiskPolicy);
+    }
+
+    #[test]
+    fn pass5_n12_cua_raw_payload_cap_and_distinct_receipt_digests() {
+        let bot = worktree_bot();
+        let cfg = CuaConfigFile {
+            enabled: true,
+            require_jev_p0_enforce: true,
+            ..Default::default()
+        };
+        let mut pipe = CuaExecutionPipeline::new(16, 4);
+        let fake_key = ["sk", "-proj-", "00000000000000000000"].concat();
+        let huge_req = CuaActionRequest {
+            action: "type".into(),
+            text: Some(format!("{} {fake_key}", "a".repeat(20_000))),
+            owner_confirmed: true,
+            ctx: CuaSecurityContext {
+                bundle_id: Some("com.microsoft.VSCode".into()),
+                ..Default::default()
+            },
+            session_id: "s-over".into(),
+            ..Default::default()
+        };
+        let v_over = pipe.evaluate_action(
+            &bot,
+            &cfg,
+            &huge_req,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(!v_over.allowed && !v_over.needs_confirm && v_over.tier == CuaRiskTier::Blocked);
+        assert_eq!(v_over.stage, CuaGateStage::JevP0Enforce);
+        assert!(!v_over.redacted_summary.contains(&fake_key));
+
+        let r1 = CuaActionRequest {
+            action: "type".into(),
+            text: Some(format!("one {fake_key}")),
+            ctx: CuaSecurityContext {
+                bundle_id: Some("com.microsoft.VSCode".into()),
+                ..Default::default()
+            },
+            session_id: "s-d1".into(),
+            ..Default::default()
+        };
+        let r2 = CuaActionRequest {
+            action: "type".into(),
+            text: Some(format!("two {fake_key}")),
+            ctx: CuaSecurityContext {
+                bundle_id: Some("com.microsoft.VSCode".into()),
+                ..Default::default()
+            },
+            session_id: "s-d2".into(),
+            ..Default::default()
+        };
+        assert_ne!(build_cua_raw_payload(&r1), build_cua_raw_payload(&r2));
+        let v1 = pipe.evaluate_action(
+            &bot,
+            &cfg,
+            &r1,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        let v2 = pipe.evaluate_action(
+            &bot,
+            &cfg,
+            &r2,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_ne!(v1.receipt_sha256, v2.receipt_sha256);
     }
 }

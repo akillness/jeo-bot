@@ -416,10 +416,8 @@ impl BotOrchestrator {
             )));
         };
         let qualified = qualify_mcp_tool(server_name, tool_name);
-        let args_summary = jeo_bot_policy::sanitize_for_storage_and_display(
-            &serde_json::to_string(arguments).unwrap_or_default(),
-        );
-        let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
+        let raw_args = serde_json::to_string(arguments).unwrap_or_default();
+        let verdict = self.authorize_tool_guarded(slug, &qualified, &raw_args)?;
         if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
                 qualified,
@@ -488,10 +486,8 @@ impl BotOrchestrator {
         owner_confirmed: bool,
     ) -> Result<serde_json::Value, BotsError> {
         let qualified = format!("mcp:open-ontologies:{tool_name}");
-        let args_summary = jeo_bot_policy::sanitize_for_storage_and_display(
-            &serde_json::to_string(arguments).unwrap_or_default(),
-        );
-        let verdict = self.authorize_tool_guarded(slug, &qualified, &args_summary)?;
+        let raw_args = serde_json::to_string(arguments).unwrap_or_default();
+        let verdict = self.authorize_tool_guarded(slug, &qualified, &raw_args)?;
         if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
                 qualified,

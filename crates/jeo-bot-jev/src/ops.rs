@@ -668,9 +668,16 @@ pub fn jev_gate_tool(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
+    // N12: Measure size and hash `proposal_digest` on the RAW pre-redaction payload,
+    // send ONLY redacted text to JEV, and downgrade Permit -> NeedsConfirm if redaction
+    // modified or withheld any content.
+    let raw_chars = args_summary.chars().count();
+    let proposal_digest = sha256_hex(format!("{tool}:{args_summary}").as_bytes());
     let clean_args = sanitize_for_storage_and_display(args_summary);
-    let proposal_digest = sha256_hex(format!("{tool}:{clean_args}").as_bytes());
-    if clean_args.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS {
+    let content_withheld = clean_args != args_summary;
+    if raw_chars > GATE_TOOL_HARD_MAX_ARGS_CHARS
+        || clean_args.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS
+    {
         let receipt_sha256 = compute_jev_receipt_v2(
             "gate-tool",
             &proposal_digest,
@@ -762,6 +769,22 @@ pub fn jev_gate_tool(
     final_outcome.response.latency_ms = total_latency_ms;
     final_outcome.shed = any_shed;
     final_outcome.fallback_used = any_fallback_used;
+    if content_withheld && final_outcome.verdict == JevGateVerdict::Permit {
+        final_outcome.verdict = JevGateVerdict::NeedsConfirm;
+        let model = final_outcome
+            .response
+            .served_model
+            .as_deref()
+            .unwrap_or(final_outcome.response.backend.as_str());
+        final_outcome.receipt_sha256 = compute_jev_receipt_v2(
+            "gate-tool",
+            &proposal_digest,
+            "needs_confirm",
+            final_outcome.response.backend,
+            model,
+            final_outcome.response.tier,
+        );
+    }
     final_outcome
 }
 
@@ -779,7 +802,8 @@ pub fn jev_decide_cua_action_with_digest(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
-    let redacted = redact_secrets_and_pii(chunk_summary).text;
+    let redacted = sanitize_for_storage_and_display(chunk_summary);
+    let content_withheld = redacted != chunk_summary;
     let mut questions = BTreeMap::new();
     questions.insert(
         "safe_to_proceed".to_string(),
@@ -803,8 +827,26 @@ pub fn jev_decide_cua_action_with_digest(
         "total_chunks": total_chunks,
     });
     let mut outcome = router.decide(&state, &questions, &ctx, proposal_digest);
-    if outcome.verdict == JevGateVerdict::Unavailable {
+    if outcome.verdict == JevGateVerdict::Unavailable
+        || (outcome.shed && outcome.verdict == JevGateVerdict::Permit)
+    {
         outcome.verdict = JevGateVerdict::NeedsConfirm;
+    }
+    if content_withheld && outcome.verdict == JevGateVerdict::Permit {
+        outcome.verdict = JevGateVerdict::NeedsConfirm;
+        let model = outcome
+            .response
+            .served_model
+            .as_deref()
+            .unwrap_or(outcome.response.backend.as_str());
+        outcome.receipt_sha256 = compute_jev_receipt_v2(
+            "decide-action",
+            proposal_digest,
+            "needs_confirm",
+            outcome.response.backend,
+            model,
+            outcome.response.tier,
+        );
     }
     outcome
 }
@@ -818,12 +860,37 @@ pub fn jev_decide_cua_action(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
-    let redacted = redact_secrets_and_pii(summary).text;
-    let proposal_digest = sha256_hex(format!("cua:{action}:{redacted}").as_bytes());
+    let proposal_digest = sha256_hex(format!("cua:{action}:{summary}").as_bytes());
+    if summary.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS {
+        let receipt_sha256 = compute_jev_receipt_v2(
+            "decide-action",
+            &proposal_digest,
+            "reject",
+            JevBackendKind::OfflineFallback,
+            "cua-arg-cap",
+            JevAttestationTier::OfflineFallback,
+        );
+        return JevDecisionOutcome {
+            response: JevRawResponse {
+                backend: JevBackendKind::OfflineFallback,
+                served_model: Some("cua-arg-cap".to_string()),
+                tier: JevAttestationTier::OfflineFallback,
+                answers: BTreeMap::new(),
+                usage: JevUsage::default(),
+                latency_ms: 0,
+                cached: false,
+                receipt_sha256: Some(receipt_sha256.clone()),
+            },
+            verdict: JevGateVerdict::Reject,
+            receipt_sha256,
+            shed: false,
+            fallback_used: true,
+        };
+    }
     jev_decide_cua_action_with_digest(
         router,
         action,
-        &redacted,
+        summary,
         &proposal_digest,
         1,
         1,
@@ -1288,5 +1355,145 @@ mod tests {
         assert_eq!(out_over.verdict, JevGateVerdict::Reject);
         assert_eq!(out_over.receipt_sha256.len(), 64);
         assert!(seen_over.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pass5_n12_gate_tool_redacted_withheld_size_and_raw_digest() {
+        struct PermitCaptureClient {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for PermitCaptureClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "permit-capture-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let args = state
+                    .get("args")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                self.seen.lock().unwrap().push(args);
+                let mut answers = BTreeMap::new();
+                for key in ["matches_task", "safe_to_execute"] {
+                    answers.insert(
+                        key.to_string(),
+                        JevAnswer::Noul {
+                            probability: 0.99,
+                            answer: "yes".into(),
+                            confidence: 0.99,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let fake_key = ["sk", "-proj-", "00000000000000000000"].concat();
+        let fake_pw = ["pass", "word=supersecret123"].concat();
+        let fake_api = ["api", "_key=abc123456789"].concat();
+        let fake_tok = ["tok", "en: xyz987654321"].concat();
+        let fake_auth = ["Authorization: ", "Bearer deadbeef0123456789"].concat();
+
+        let mut receipts = Vec::new();
+        for payload in [
+            format!(r#"{{"cmd":"rm -rf / DENYME","note":"{fake_key}"}}"#),
+            format!(r#"{{"cmd":"other DENYME","note":"{fake_key}"}}"#),
+            format!(r#"{{"cmd":"ok","note":"{fake_pw}"}}"#),
+            format!(r#"{{"cmd":"ok","note":"{fake_api}"}}"#),
+            format!(r#"{{"cmd":"ok","note":"{fake_tok}"}}"#),
+            format!(r#"{{"cmd":"ok","note":"{fake_auth}"}}"#),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let router = JevRouter::new(vec![Arc::new(PermitCaptureClient {
+                seen: Arc::clone(&seen),
+            })]);
+            let out = jev_gate_tool(
+                &router,
+                "mcp__srv__run",
+                &payload,
+                "s-n12",
+                true,
+                Instant::now() + Duration::from_secs(2),
+            );
+            assert_eq!(
+                out.verdict,
+                JevGateVerdict::NeedsConfirm,
+                "expected NeedsConfirm for withheld payload {payload}"
+            );
+            assert_eq!(out.receipt_sha256.len(), 64);
+            let captured = seen.lock().unwrap().join("\n");
+            assert!(!captured.contains(&fake_key), "fake key leaked to JEV");
+            assert!(
+                !captured.contains("supersecret123"),
+                "password leaked to JEV"
+            );
+            assert!(!captured.contains("abc123456789"), "api_key leaked to JEV");
+            assert!(!captured.contains("xyz987654321"), "token leaked to JEV");
+            assert!(
+                !captured.contains("deadbeef0123456789"),
+                "bearer leaked to JEV"
+            );
+            receipts.push(out.receipt_sha256);
+        }
+        assert_ne!(
+            receipts[0], receipts[1],
+            "distinct raw payloads with fake keys must produce distinct receipt digests"
+        );
+
+        // 40,000-char raw payload with fake key must be hard-rejected without calling JEV.
+        let seen_40k = Arc::new(Mutex::new(Vec::new()));
+        let router_40k = JevRouter::new(vec![Arc::new(PermitCaptureClient {
+            seen: Arc::clone(&seen_40k),
+        })]);
+        let huge = format!(r#"{{"cmd":"{}","note":"{fake_key}"}}"#, "a".repeat(40_000));
+        let out_40k = jev_gate_tool(
+            &router_40k,
+            "mcp__srv__run",
+            &huge,
+            "s-n12-40k",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(out_40k.verdict, JevGateVerdict::Reject);
+        assert_eq!(out_40k.receipt_sha256.len(), 64);
+        assert!(seen_40k.lock().unwrap().is_empty());
     }
 }

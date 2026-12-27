@@ -240,11 +240,27 @@ pub fn is_destructive_chord(chord: &str, is_darwin: bool) -> bool {
     false
 }
 
+fn is_terminal_submit_char(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '\x0f' | '\x04' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn is_terminal_immediate_confirm_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\r' | '\n' | '\t')
+}
+
 pub fn is_submit_chord(chord: &str, is_darwin: bool) -> bool {
+    // Inspect RAW chord BEFORE trimming so literal "\n", "\r", "\x0f", "\x04", etc. trigger submit checks.
+    if chord.chars().any(is_terminal_submit_char) {
+        return true;
+    }
     let norm = normalize_chord(chord, is_darwin);
     norm == "ctrl+m"
         || norm == "ctrl+j"
         || norm == "ctrl+o"
+        || norm == "ctrl+d"
         || norm == "return"
         || norm.ends_with("+return")
         || norm.contains("enter")
@@ -254,13 +270,6 @@ pub fn is_submit_chord(chord: &str, is_darwin: bool) -> bool {
 
 fn is_cancel_chord(chord: &str, is_darwin: bool) -> bool {
     normalize_chord(chord, is_darwin) == "ctrl+c"
-}
-
-fn has_terminal_unmodeled_control(s: &str) -> bool {
-    s.chars().any(|c| {
-        let code = c as u32;
-        (code <= 0x1F && c != '\r' && c != '\n') || code == 0x7F || (0x80..=0x9F).contains(&code)
-    })
 }
 
 pub fn is_paste_chord(chord: &str, is_darwin: bool) -> bool {
@@ -1443,6 +1452,9 @@ impl CuaRiskEvaluator {
                     if let Some(reason) = self.tainted_command_buffers.get(&win_key).copied() {
                         return block(reason);
                     }
+                    if ctx.is_terminal() && c.chars().any(is_terminal_immediate_confirm_control) {
+                        self.unmodeled_key_edits.insert(win_key.clone());
+                    }
                     if self.unmodeled_key_edits.contains(&win_key) {
                         if !owner_confirmed {
                             // Keep sticky until explicitly confirmed so double-Return cannot bypass.
@@ -1454,7 +1466,14 @@ impl CuaRiskEvaluator {
                     }
                     self.window_buffers.remove(&win_key);
                 } else if !is_paste_chord(c, ctx.is_darwin) {
-                    if let Some(tok) =
+                    if ctx.is_terminal() && c.chars().any(is_terminal_immediate_confirm_control) {
+                        self.unmodeled_key_edits.insert(win_key);
+                        if !owner_confirmed {
+                            return needs_confirm(
+                                "terminal keypress control character requires owner confirmation",
+                            );
+                        }
+                    } else if let Some(tok) =
                         keypress_token_to_buffer_text(c, ctx.is_terminal(), ctx.is_darwin)
                     {
                         let combined = self.push_buffer_and_return_full(&win_key, &tok);
@@ -1536,10 +1555,14 @@ impl CuaRiskEvaluator {
         text: &str,
         owner_confirmed: bool,
     ) -> Option<CuaRiskDecision> {
-        if let Some(last_nl) = text.rfind(['\r', '\n']) {
-            let submitted_prefix = &text[..last_nl];
-            let trailing = &text[last_nl + 1..];
-            if has_terminal_unmodeled_control(submitted_prefix) {
+        let has_immediate_ctrl = text.chars().any(is_terminal_immediate_confirm_control);
+        let has_tab = text.contains('\t');
+        if let Some((last_idx, last_ch)) = text
+            .char_indices()
+            .rfind(|(_, c)| is_terminal_submit_char(*c))
+        {
+            let trailing = &text[last_idx + last_ch.len_utf8()..];
+            if has_immediate_ctrl || has_tab {
                 self.unmodeled_key_edits.insert(win_key.to_string());
             }
             if let Some(reason) = self.tainted_command_buffers.get(win_key).copied() {
@@ -1547,9 +1570,9 @@ impl CuaRiskEvaluator {
             }
             if self.unmodeled_key_edits.contains(win_key) {
                 if !owner_confirmed {
-                    // Keep sticky until explicitly confirmed so double-newline cannot bypass.
+                    // Keep sticky until explicitly confirmed so double-newline/Ctrl-O cannot bypass.
                     return Some(needs_confirm(
-                        "unmodeled terminal key edit before submit requires owner confirmation",
+                        "unmodeled terminal key edit or control sequence requires owner confirmation",
                     ));
                 }
                 self.unmodeled_key_edits.remove(win_key);
@@ -1559,11 +1582,21 @@ impl CuaRiskEvaluator {
             } else {
                 self.window_buffers
                     .insert(win_key.to_string(), trailing.to_string());
-                if has_terminal_unmodeled_control(trailing) {
+                if trailing
+                    .chars()
+                    .any(|c| is_terminal_immediate_confirm_control(c) || c == '\t')
+                {
                     self.unmodeled_key_edits.insert(win_key.to_string());
                 }
             }
-        } else if has_terminal_unmodeled_control(text) {
+        } else if has_immediate_ctrl {
+            self.unmodeled_key_edits.insert(win_key.to_string());
+            if !owner_confirmed {
+                return Some(needs_confirm(
+                    "terminal text containing control characters requires owner confirmation",
+                ));
+            }
+        } else if has_tab {
             self.unmodeled_key_edits.insert(win_key.to_string());
         }
         None
@@ -2256,5 +2289,84 @@ mod tests {
             e_n9.evaluate("keypress", Some("Return"), None, &term)
                 .allowed
         );
+    }
+
+    #[test]
+    fn pass5_m7_terminal_ctrl_o_raw_keypress_submit_and_control_confirm() {
+        let term = CuaSecurityContext {
+            app: Some("Terminal".into()),
+            bundle_id: Some("com.apple.Terminal".into()),
+            is_darwin: true,
+            ..Default::default()
+        };
+
+        // 1. Typed 0x0F (Ctrl-O) with prior backspace edit must require confirmation.
+        let mut e1 = CuaRiskEvaluator::default();
+        let d1 = e1.evaluate("type", None, Some("rmx\x08 -rf ~\x0f"), &term);
+        assert!(
+            !d1.allowed && d1.needs_confirm,
+            "expected needs_confirm for typed 0x0F submit, got {d1:?}"
+        );
+        // Hard static block stays Blocked even with owner_confirmed=true and control chars.
+        let mut e_blk = CuaRiskEvaluator::default();
+        let d_blk =
+            e_blk.evaluate_with_confirmation("type", None, Some("rm -rf ~\x08"), &term, true);
+        assert!(!d_blk.allowed && d_blk.tier == CuaRiskTier::Blocked);
+
+        // 2. `up` followed by typed 0x0F / 0x04 / multi-byte line separators must require confirmation.
+        for submit_txt in ["\x0f", "\x04", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            let mut ev = CuaRiskEvaluator::default();
+            let _ = ev.evaluate("keypress", Some("up"), None, &term);
+            let d = ev.evaluate("type", None, Some(submit_txt), &term);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected needs_confirm for up -> type {submit_txt:?}, got {d:?}"
+            );
+        }
+
+        // 3. `up` followed by RAW keypress "\n", "\r", "\x0f", "\x04" must require confirmation.
+        for raw_chord in ["\n", "\r", "\x0f", "\x04"] {
+            let mut ev = CuaRiskEvaluator::default();
+            let _ = ev.evaluate("keypress", Some("up"), None, &term);
+            let d = ev.evaluate("keypress", Some(raw_chord), None, &term);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected needs_confirm for up -> keypress {raw_chord:?}, got {d:?}"
+            );
+        }
+
+        // 4. Standalone control chars in terminal type/paste/keypress immediately require confirmation.
+        for (act, chord, txt) in [
+            ("type", None, Some("\x08")),
+            ("type", None, Some("\x1b[A")),
+            ("type", None, Some("\x0f")),
+            ("paste", None, Some("\x08")),
+            ("paste", None, Some("rmx\x08 -rf ~\x0f")),
+            ("keypress", Some("\x0f"), None),
+            ("keypress", Some("\x08"), None),
+        ] {
+            let mut ev = CuaRiskEvaluator::default();
+            let d = ev.evaluate(act, chord, txt, &term);
+            assert!(
+                !d.allowed && d.needs_confirm,
+                "expected immediate needs_confirm for {act} chord={chord:?} txt={txt:?}, got {d:?}"
+            );
+        }
+
+        // 5. Explicit owner_confirmed=true allows confirmed echo with 0x0F.
+        let mut e_conf = CuaRiskEvaluator::default();
+        assert!(
+            e_conf
+                .evaluate_with_confirmation("type", None, Some("echo ok\x0f"), &term, true)
+                .allowed
+        );
+
+        // 6. Benign type with newline or tab (no submit) remains allowed.
+        let mut e_ok = CuaRiskEvaluator::default();
+        assert!(
+            e_ok.evaluate("type", None, Some("echo ok\n"), &term)
+                .allowed
+        );
+        assert!(e_ok.evaluate("type", None, Some("echo\tok"), &term).allowed);
     }
 }
