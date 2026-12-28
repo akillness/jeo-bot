@@ -151,7 +151,27 @@ jeo-bot doctor --json
 
 ### Step 2 — Daily Chat, Full TUI & Multi-Task Queue (`jeo-bot`, `tui`, `chat`, `ask`)
 
-Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), local CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli` [coding-only], `pi-cli`), direct API providers `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `openrouter` (`OPENROUTER_API_KEY`), and `ollama` (`OLLAMA_HOST`, loopback only).
+Supported providers: `mock` (offline `--dry-run`), `router` (auto-routing + circuit-breaker fallback), OAuth CLI agents **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`** (+ extensible `gemini-cli`, `opencode-cli` [coding-only], `pi-cli`), API providers `openai`, `anthropic`, `gemini`, `openrouter` (via `0600` `~/.jeo-bot/credentials.json` vault or env vars), and local `ollama` (`OLLAMA_HOST`, loopback only). `jeo-bot setup` and `jeo-bot router init` have zero hardcoded `claude-cli` default: when `--providers` is omitted, they auto-discover all ready OAuth and API/local providers, or print neutral guidance for both `jeo-bot auth login <agent>` and `jeo-bot provider set <provider> ...`.
+
+### Unified OAuth + API Providers (`jeo-bot provider`, `0600` `credentials.json`)
+
+API providers store optional keys in an isolated `0600` `$JEO_BOT_HOME/credentials.json` vault (strictly separate from `router.json`, `bot.json`, `state.db`, and `kg.db`; raw keys are rejected on argv and never echoed in CLI/API/SSE/log responses). Runtime API key precedence is: **(1) explicit `route.api_key_env` env var -> (2) `credentials.json` stored key -> (3) standard default env var (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`)**.
+
+```bash
+# Inspect all OAuth + API/local providers and available models
+jeo-bot provider list [--json]
+jeo-bot provider models [provider] [--all] [--json]
+
+# Configure an API provider using stdin (or interactive masked TTY prompt) or an env var name
+printf '%s\n' "$OPENAI_KEY" | jeo-bot provider set openai --model gpt-4.1 --api-key-stdin --sync-router
+jeo-bot provider set anthropic --model claude-sonnet-4-6 --api-key-env ANTHROPIC_API_KEY --sync-router
+jeo-bot provider set ollama --model llama3.2 --base-url http://127.0.0.1:11434 --sync-router
+
+# Select ANY ready OAuth or API/local provider/model as router primary or bot override
+jeo-bot provider select openai --model gpt-4.1
+jeo-bot provider select agy-cli --bot secretary
+jeo-bot provider unset openai --sync-router
+```
 
 ### Agent Login & Model Router (`jeo-bot account`, `jeo-bot auth` / `agents` & `jeo-bot code`)
 

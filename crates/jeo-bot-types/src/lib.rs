@@ -7,6 +7,8 @@ use std::str::FromStr;
 
 pub mod agent_login;
 pub use agent_login::*;
+pub mod credentials;
+pub use credentials::*;
 pub mod jev;
 pub use jev::*;
 

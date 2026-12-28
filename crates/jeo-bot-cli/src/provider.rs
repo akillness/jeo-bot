@@ -1,0 +1,452 @@
+//! CLI handlers for `jeo-bot provider` (alias `jeo-bot providers`).
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use jeo_bot_bots::{BotOrchestrator, ProviderSelectParams, ProviderSetParams};
+use jeo_bot_policy::{validate_api_vault_provider_name, validate_router_provider_name};
+use jeo_bot_types::ApiAuthSource;
+use std::io::{self, BufRead, IsTerminal, Write};
+
+use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
+
+const FORBIDDEN_SECRET_FLAGS: &[&str] = &[
+    "--api-key",
+    "--key",
+    "--token",
+    "--secret",
+    "--apikey",
+    "--password",
+];
+
+fn reject_argv_secrets(args: &[String]) -> Result<(), String> {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        let lower = a.to_ascii_lowercase();
+        for flag in FORBIDDEN_SECRET_FLAGS {
+            let eq_prefix = format!("{flag}=");
+            if lower == *flag || lower.starts_with(&eq_prefix) {
+                return Err(
+                    "passing raw API keys on the command line is forbidden (leaks to shell history and ps); pass --api-key-stdin, use an interactive TTY prompt, or pass --api-key-env <VAR>"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_secret_tty(prompt: &str) -> Result<String, String> {
+    let mut stderr = io::stderr();
+    write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
+    stderr.flush().map_err(|e| e.to_string())?;
+
+    enable_raw_mode().map_err(|e| format!("failed to enable raw mode for secret input: {e}"))?;
+    let mut buf = String::new();
+    let res = loop {
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c' | 'C'))
+                {
+                    break Err("cancelled".to_string());
+                }
+                match key.code {
+                    KeyCode::Enter => break Ok(buf),
+                    KeyCode::Backspace => {
+                        if buf.pop().is_some() {
+                            let _ = write!(stderr, "\x08 \x08");
+                            let _ = stderr.flush();
+                        }
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        buf.push(c);
+                        let _ = write!(stderr, "*");
+                        let _ = stderr.flush();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(e) => break Err(format!("failed reading secret input: {e}")),
+        }
+    };
+    let _ = disable_raw_mode();
+    let _ = writeln!(stderr);
+    let _ = stderr.flush();
+    res
+}
+
+pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+
+    match sub {
+        "list" | "ls" => {
+            validate_flags(
+                rest,
+                &["--json", "--refresh", "--skip-ollama-probe"],
+                &["--claude-config-dir"],
+            )?;
+            let refresh = has_flag(rest, "--refresh");
+            let probe_ollama = !has_flag(rest, "--skip-ollama-probe");
+            let claude_cfg = flag_value(rest, "--claude-config-dir");
+            let res = orch.provider_list(refresh, probe_ollama, claude_cfg.as_deref());
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!("OAUTH CLI PROVIDERS ([OAuth]):");
+                println!(
+                    "  {:<13} {:<10} {:<10} {:<14} {:<7} DEFAULT MODEL",
+                    "PROVIDER", "INSTALLED", "LOGGED_IN", "ACCOUNT", "MODELS"
+                );
+                for st in &res.oauth_providers.agents {
+                    let avail = st.models.iter().filter(|m| m.available).count();
+                    let acct = st.active_managed_account.as_deref().unwrap_or("system");
+                    let dm = if st.logged_in {
+                        st.default_model.as_deref().unwrap_or("-")
+                    } else {
+                        "-"
+                    };
+                    println!(
+                        "  {:<13} {:<10} {:<10} {:<14} {:<7} {}",
+                        st.agent.provider_name(),
+                        if st.installed { "yes" } else { "no" },
+                        if st.logged_in { "yes" } else { "no" },
+                        acct,
+                        avail,
+                        dm
+                    );
+                }
+                println!("\nAPI & LOCAL PROVIDERS ([API]/[Local]):");
+                println!(
+                    "  {:<12} {:<7} {:<11} {:<11} {:<10} {:<24} ENV / BASE",
+                    "PROVIDER", "KIND", "CONFIGURED", "AUTH_SRC", "STORED_KEY", "DEFAULT_MODEL"
+                );
+                for st in &res.api_providers {
+                    let extra = match st.provider.as_str() {
+                        "ollama" => st
+                            .base_url
+                            .as_deref()
+                            .unwrap_or(st.default_base_url.as_str())
+                            .to_string(),
+                        _ => st
+                            .api_key_env
+                            .as_deref()
+                            .map(|e| {
+                                format!("{e}={}", if st.env_key_present { "set" } else { "unset" })
+                            })
+                            .unwrap_or_else(|| "-".to_string()),
+                    };
+                    println!(
+                        "  {:<12} {:<7} {:<11} {:<11} {:<10} {:<24} {}",
+                        st.provider,
+                        if st.kind == "local" {
+                            "[Local]"
+                        } else {
+                            "[API]"
+                        },
+                        if st.configured { "yes" } else { "no" },
+                        st.auth_source,
+                        if st.has_stored_key { "yes" } else { "no" },
+                        st.default_model,
+                        extra
+                    );
+                }
+                if let (Some(pp), Some(pm)) = (&res.primary_provider, &res.primary_model) {
+                    println!("\nActive router primary: {pp}/{pm}");
+                } else {
+                    println!(
+                        "\nSummary: {} OAuth ready, {} API/Local ready (run `jeo-bot auth login <agent>` or `jeo-bot provider set <provider> ...`)",
+                        res.ready_oauth_count, res.ready_api_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        "set" => {
+            let stdin = io::stdin();
+            let is_tty = stdin.is_terminal();
+            let mut reader = stdin.lock();
+            let mut stdout = io::stdout();
+            handle_provider_set_io(orch, rest, is_tty, &mut reader, &mut stdout)
+        }
+        "unset" | "rm" | "remove" => {
+            validate_flags(rest, &["--sync-router", "--json"], &[])?;
+            let provider = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot provider unset <openai|anthropic|gemini|openrouter|ollama> [--sync-router] [--json]"
+                    .to_string()
+            })?;
+            let res = orch
+                .provider_unset(&provider, has_flag(rest, "--sync-router"))
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Removed API provider '{}' (credentials_removed={}, routes_removed={})",
+                    res.provider, res.removed_credentials, res.removed_routes
+                );
+            }
+            Ok(())
+        }
+        "select" => {
+            validate_flags(
+                rest,
+                &["--sync-router", "--json"],
+                &["--model", "--bot", "--claude-config-dir"],
+            )?;
+            let provider = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot provider select <provider> [--model <id>] [--bot <slug>] [--sync-router] [--json]"
+                    .to_string()
+            })?;
+            let _ = validate_router_provider_name(&provider).map_err(|e| e.to_string())?;
+            let res = orch
+                .provider_select(ProviderSelectParams {
+                    provider,
+                    model: flag_value(rest, "--model"),
+                    bot_slug: flag_value(rest, "--bot"),
+                    sync_router: has_flag(rest, "--sync-router"),
+                    claude_config_dir: flag_value(rest, "--claude-config-dir"),
+                })
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if let Some(ref bot) = res.bot_slug {
+                println!(
+                    "Selected {}/{} [{}] for bot '@{}' (router_updated={})",
+                    res.provider, res.model, res.kind, bot, res.updated_router
+                );
+            } else {
+                println!(
+                    "Selected primary route {}/{} [{}] in {}",
+                    res.provider, res.model, res.kind, res.router_path
+                );
+            }
+            Ok(())
+        }
+        "models" => {
+            validate_flags(
+                rest,
+                &["--all", "--refresh", "--skip-ollama-probe", "--json"],
+                &["--claude-config-dir"],
+            )?;
+            let provider_filter = first_positional(rest);
+            let res = orch
+                .provider_models(
+                    provider_filter.as_deref(),
+                    has_flag(rest, "--all"),
+                    has_flag(rest, "--refresh"),
+                    !has_flag(rest, "--skip-ollama-probe"),
+                    flag_value(rest, "--claude-config-dir").as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else if res.models.is_empty() {
+                println!(
+                    "No ready models found. Configure an OAuth agent (`jeo-bot auth login <agent>`) or API provider (`jeo-bot provider set <provider> ...`), or pass `--all`."
+                );
+            } else {
+                println!(
+                    "{:<13} {:<8} {:<36} {:<9} {:<9} DEFAULT",
+                    "PROVIDER", "KIND", "MODEL_ID", "SOURCE", "AVAIL"
+                );
+                for m in &res.models {
+                    println!(
+                        "{:<13} {:<8} {:<36} {:<9} {:<9} {}",
+                        m.provider,
+                        m.kind,
+                        m.id,
+                        m.source,
+                        if m.available { "yes" } else { "no" },
+                        if m.is_default { "*" } else { "-" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown provider subcommand '{other}' (expected: list, set, unset, select, models)"
+        )),
+    }
+}
+
+pub fn handle_provider_set_io<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    rest: &[String],
+    stdin_is_tty: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    // Reject raw secrets on argv BEFORE flag validation so values never echo.
+    reject_argv_secrets(rest)?;
+    validate_flags(
+        rest,
+        &["--api-key-stdin", "--sync-router", "--json"],
+        &["--model", "--api-key-env", "--base-url"],
+    )?;
+    let pos = positionals(rest);
+    if pos.is_empty() {
+        return Err(
+            "usage: jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> [--model <id>] [--api-key-env <VAR>] [--api-key-stdin] [--base-url <url>] [--sync-router] [--json]"
+                .to_string(),
+        );
+    }
+    if pos.len() > 1 {
+        return Err(
+            "provider set accepts exactly one provider positional argument (do not pass raw API keys on argv; use --api-key-stdin or --api-key-env <VAR>)"
+                .to_string(),
+        );
+    }
+    let norm = validate_api_vault_provider_name(&pos[0]).map_err(|e| e.to_string())?;
+    let api_key_env = flag_value(rest, "--api-key-env");
+    let use_stdin = has_flag(rest, "--api-key-stdin");
+    if use_stdin && api_key_env.is_some() {
+        return Err("pass either --api-key-stdin or --api-key-env, not both".to_string());
+    }
+    if norm == "ollama" && (use_stdin || api_key_env.is_some()) {
+        return Err("ollama does not accept --api-key-stdin or --api-key-env".to_string());
+    }
+
+    let existing_cred = orch
+        .home
+        .load_provider_credentials()
+        .ok()
+        .and_then(|f| f.providers.get(&norm).cloned());
+
+    let (auth_source, api_key) = if norm == "ollama" {
+        (Some(ApiAuthSource::Local), None)
+    } else if use_stdin {
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let trimmed = line.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("no API key received on stdin".to_string());
+        }
+        (Some(ApiAuthSource::StoredKey), Some(trimmed))
+    } else if api_key_env.is_some() {
+        (Some(ApiAuthSource::EnvVar), None)
+    } else if existing_cred.is_some() {
+        // Keep existing auth source & stored key when updating model/base_url only.
+        (None, None)
+    } else if stdin_is_tty {
+        let secret = read_secret_tty(&format!("Enter API key for {norm} (input hidden): "))?;
+        if secret.trim().is_empty() {
+            return Err("API key cannot be empty".to_string());
+        }
+        (Some(ApiAuthSource::StoredKey), Some(secret))
+    } else {
+        return Err(format!(
+            "missing credentials for '{norm}': pass --api-key-stdin, --api-key-env <VAR>, or run in an interactive TTY"
+        ));
+    };
+
+    let res = orch
+        .provider_set(ProviderSetParams {
+            provider: norm,
+            model: flag_value(rest, "--model"),
+            auth_source,
+            api_key,
+            api_key_env,
+            base_url: flag_value(rest, "--base-url"),
+            enabled: Some(true),
+            sync_router: has_flag(rest, "--sync-router"),
+        })
+        .map_err(|e| e.to_string())?;
+
+    if has_flag(rest, "--json") {
+        writeln!(writer, "{}", serde_json::to_string_pretty(&res).unwrap())
+            .map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            writer,
+            "Configured provider '{}' (auth_source={}, has_stored_key={}, default_model={}, synced_router={})",
+            res.provider.provider,
+            res.provider.auth_source,
+            res.provider.has_stored_key,
+            res.provider.default_model,
+            res.synced_router
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_store::{random_hex, BotHome};
+    use std::fs;
+
+    #[test]
+    fn provider_set_rejects_raw_secret_on_argv_and_accepts_stdin() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-prov-cli-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let raw_secret = "sk-proj-CLIARGVSECRET999888777";
+
+        for bad_args in [
+            vec![
+                "openai".to_string(),
+                "--api-key".to_string(),
+                raw_secret.to_string(),
+            ],
+            vec!["openai".to_string(), format!("--api-key={raw_secret}")],
+            vec!["openai".to_string(), raw_secret.to_string()],
+            vec!["openai".to_string(), format!("--token={raw_secret}")],
+        ] {
+            let mut out = Vec::new();
+            let err =
+                handle_provider_set_io(&orch, &bad_args, false, &mut io::Cursor::new(""), &mut out)
+                    .unwrap_err();
+            assert!(!err.contains(raw_secret), "secret echoed in error: {err}");
+            assert!(
+                !err.contains("CLIARGVSECRET"),
+                "secret fragment echoed: {err}"
+            );
+        }
+
+        // Accepting via --api-key-stdin succeeds, stores 0600, and outputs ZERO key chars.
+        let ok_args = vec![
+            "openai".to_string(),
+            "--model".to_string(),
+            "gpt-custom-cli".to_string(),
+            "--api-key-stdin".to_string(),
+            "--sync-router".to_string(),
+            "--json".to_string(),
+        ];
+        let mut out = Vec::new();
+        handle_provider_set_io(
+            &orch,
+            &ok_args,
+            false,
+            &mut io::Cursor::new(format!("{raw_secret}\n")),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(raw_secret));
+        assert!(!text.contains("CLIARGVSECRET"));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["provider"]["provider"], "openai");
+        assert_eq!(parsed["provider"]["has_stored_key"], true);
+        assert_eq!(parsed["provider"]["default_model"], "gpt-custom-cli");
+        assert_eq!(parsed["synced_router"], true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(home.credentials_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

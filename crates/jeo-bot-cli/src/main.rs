@@ -2,6 +2,7 @@
 
 mod auth;
 mod evolve;
+mod provider;
 mod tui;
 
 use jeo_bot_bots::{
@@ -180,6 +181,25 @@ fn run(args: &[String]) -> Result<(), String> {
             let router_st = orch.router_status(false, 0, claude_cfg.as_deref()).ok();
             let router_configured = router_st.as_ref().is_some_and(|s| s.configured);
             let router_available_routes = router_st.as_ref().map_or(0, |s| s.available_routes);
+            let api_providers = orch.list_api_providers(false);
+            let configured_api_provider_count =
+                api_providers.iter().filter(|p| p.available).count();
+            let safe_api_providers: Vec<serde_json::Value> = api_providers
+                .iter()
+                .map(|p| {
+                    json!({
+                        "provider": p.provider,
+                        "kind": p.kind,
+                        "configured": p.configured,
+                        "available": p.available,
+                        "auth_source": p.auth_source,
+                        "has_stored_key": p.has_stored_key,
+                        "api_key_env": p.api_key_env,
+                        "env_key_present": p.env_key_present,
+                        "default_model": p.default_model,
+                    })
+                })
+                .collect();
             // Strictly omit account emails / '@' labels from doctor output (privacy + npm-cli invariant).
             let safe_agents: Vec<serde_json::Value> = login_snap
                 .agents
@@ -221,6 +241,8 @@ fn run(args: &[String]) -> Result<(), String> {
                         "logged_in_agent_count": login_snap.logged_in_agents.len(),
                         "available_agent_model_count": login_snap.total_available_models,
                         "agents": safe_agents,
+                        "api_providers": safe_api_providers,
+                        "configured_api_provider_count": configured_api_provider_count,
                         "router_configured": router_configured,
                         "router_available_routes": router_available_routes,
                         "orch_backend": status.resolved.as_str(),
@@ -254,7 +276,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 );
                 println!(
-                    "  CLI agents:     {} logged-in, {} model(s) ready",
+                    "  OAuth agents:   {} logged-in, {} model(s) ready",
                     login_snap.logged_in_agents.len(),
                     login_snap.total_available_models
                 );
@@ -264,7 +286,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     let avail = st.models.iter().filter(|m| m.available).count();
                     println!(
-                        "    - {:<10} installed={} logged_in={} account={} models={} orca_accts={}",
+                        "    - [OAuth] {:<10} installed={} logged_in={} account={} models={} orca_accts={}",
                         st.agent.as_str(),
                         st.installed,
                         st.logged_in,
@@ -274,31 +296,32 @@ fn run(args: &[String]) -> Result<(), String> {
                     );
                 }
                 println!(
+                    "  API/Local:      {} ready / {} supported",
+                    configured_api_provider_count,
+                    api_providers.len()
+                );
+                for p in &api_providers {
+                    let tag = if p.kind == "local" {
+                        "[Local]"
+                    } else {
+                        "[API]"
+                    };
+                    println!(
+                        "    - {:<7} {:<10} available={} auth={} stored_key={} model={}",
+                        tag,
+                        p.provider,
+                        p.available,
+                        p.auth_source,
+                        p.has_stored_key,
+                        p.default_model
+                    );
+                }
+                println!(
                     "  tmux:           {}",
                     if tmux {
                         "available"
                     } else {
                         "not found (headless fallback)"
-                    }
-                );
-                println!(
-                    "  Claude CLI:     {}",
-                    if claude_cli.available {
-                        let ver = claude_cli.version.as_deref().unwrap_or("unknown");
-                        if claude_cli.logged_in {
-                            let method =
-                                claude_cli.auth_method.as_deref().unwrap_or("authenticated");
-                            let effort = if claude_cli.supports_effort {
-                                "supports --effort"
-                            } else {
-                                "no --effort"
-                            };
-                            format!("{ver} (logged in via {method}, {effort})")
-                        } else {
-                            format!("{ver} (not logged in; run `claude auth login`)")
-                        }
-                    } else {
-                        "not found".to_string()
                     }
                 );
                 println!(
@@ -357,6 +380,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "auth" | "agents" => auth::handle_auth(&orch, rest),
+        "provider" | "providers" => provider::handle_provider(&orch, rest),
         "account" | "accounts" => auth::handle_account(&orch, rest),
         "code" => auth::handle_code(&orch, rest),
         "ask" => {
@@ -1655,14 +1679,6 @@ fn launch_interactive(
     }
 }
 
-fn build_model_choices(
-    orch: &BotOrchestrator,
-    snap: Option<&jeo_bot_types::LoginRouterSnapshot>,
-) -> Vec<tui::ModelPickerItem> {
-    let cfg = orch.home.load_router_config().ok().flatten();
-    tui::state::build_picker_items_from_snapshot(cfg.as_ref(), snap)
-}
-
 fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     if let Ok(stats) = orch.memory_stats(&app.active_bot) {
         app.memory_core_lines = stats.core_lines;
@@ -1756,8 +1772,9 @@ fn run_tui_session(
         .map(|b| b.slug)
         .collect();
     let agents_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
-    app.set_model_choices(build_model_choices(orch, Some(&agents_snap)));
-    app.agents_snapshot = Some(agents_snap);
+    let api_providers = orch.list_api_providers(false);
+    let rcfg = orch.home.load_router_config().ok().flatten();
+    app.apply_providers_snapshot(agents_snap, api_providers, rcfg.as_ref());
     if let Ok(bot) = orch.show_bot(&active_bot) {
         if let Some(r) = bot.role {
             app.role = r;
@@ -1791,7 +1808,9 @@ fn run_tui_session(
         app.evolve_overview = Some(ov);
     }
     let init_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
-    app.apply_agents_snapshot(init_snap);
+    let init_api = orch.list_api_providers(false);
+    let init_rcfg = orch.home.load_router_config().ok().flatten();
+    app.apply_providers_snapshot(init_snap, init_api, init_rcfg.as_ref());
     app.managed_account = default_opts.managed_account.clone();
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
@@ -2030,7 +2049,9 @@ fn run_tui_session(
             match orch.auth_sync_router(default_opts.claude_config_dir.as_deref()) {
                 Ok(res) => {
                     let snap = orch.auth_status(true, default_opts.claude_config_dir.as_deref());
-                    app.apply_agents_snapshot(snap);
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
                     app.notice = Some(format!(
                         "Synced router.json ({} routes, +{} added)",
                         res.total_routes,
@@ -2168,6 +2189,8 @@ fn run_tui_session(
         }
         tui::TuiAction::ShowAgents { refresh } => {
             let snap = orch.auth_status(refresh, default_opts.claude_config_dir.as_deref());
+            let api_p = orch.list_api_providers(refresh);
+            let rcfg = orch.home.load_router_config().ok().flatten();
             let parts: Vec<String> = snap
                 .agents
                 .iter()
@@ -2183,14 +2206,67 @@ fn run_tui_session(
                     format!("{}:{mark}", st.agent.as_str())
                 })
                 .collect();
+            let api_ready = api_p.iter().filter(|p| p.available).count();
             let summary = format!(
-                "Agents [{} models | orca:{}] {}",
+                "OAuth [{} models | orca:{}] {} | API ready:{api_ready}",
                 snap.total_available_models,
                 if snap.orca_available { "on" } else { "off" },
                 parts.join(" ")
             );
-            app.apply_agents_snapshot(snap);
+            app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
             app.notice = Some(summary);
+            Ok(())
+        }
+        tui::TuiAction::ShowProviders { refresh } => {
+            let snap = orch.auth_status(refresh, default_opts.claude_config_dir.as_deref());
+            let api_p = orch.list_api_providers(refresh);
+            let rcfg = orch.home.load_router_config().ok().flatten();
+            let oauth_on = snap.logged_in_agents.len();
+            let api_on = api_p.iter().filter(|p| p.available).count();
+            app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+            app.notice = Some(format!(
+                "Providers: {oauth_on} [OAuth] ready, {api_on} [API]/[Local] ready — Ctrl+M or /provider select <p> [m]"
+            ));
+            Ok(())
+        }
+        tui::TuiAction::SelectProvider { provider, model } => {
+            match orch.provider_select(jeo_bot_bots::ProviderSelectParams {
+                provider,
+                model,
+                bot_slug: Some(app.active_bot.clone()),
+                sync_router: false,
+                claude_config_dir: default_opts.claude_config_dir.clone(),
+            }) {
+                Ok(sel) => {
+                    let mode = if let Some(agent) =
+                        jeo_bot_types::CliAgentKind::from_provider_name(&sel.provider)
+                    {
+                        default_opts.agent = Some(agent);
+                        default_opts.provider = Some(ProviderKind::from_cli_agent(agent));
+                        default_opts.model = Some(sel.model.clone());
+                        default_opts.router_profile = None;
+                        ExecutionMode::agent(agent, Some(sel.model.clone()))
+                    } else {
+                        let p = ProviderKind::from_str(&sel.provider)?;
+                        default_opts.provider = Some(p);
+                        default_opts.model = Some(sel.model.clone());
+                        default_opts.router_profile = None;
+                        ExecutionMode::pinned(sel.provider.clone(), Some(sel.model.clone()))
+                    };
+                    let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.mode = mode;
+                    app.notice = Some(format!(
+                        "Selected [{}] {}/{}",
+                        sel.kind, sel.provider, sel.model
+                    ));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Provider select failed: {e}"));
+                }
+            }
             Ok(())
         }
         tui::TuiAction::ShowHelp => {
@@ -2530,9 +2606,70 @@ fn run_repl(
             match cmd {
                 "/help" => {
                     println!(
-                        "Slash commands: /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
+                        "Slash commands: /provider /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
                     );
                     println!("Route message:  @<bot> <message>");
+                }
+                "/provider" | "/providers" => {
+                    let parts: Vec<&str> = arg.split_whitespace().collect();
+                    if parts.is_empty() || parts[0].eq_ignore_ascii_case("list") {
+                        let res = orch.provider_list(
+                            false,
+                            false,
+                            default_opts.claude_config_dir.as_deref(),
+                        );
+                        println!(
+                            "  [OAuth] ready: {}  [API/Local] ready: {}",
+                            res.ready_oauth_count, res.ready_api_count
+                        );
+                        for st in &res.oauth_providers.agents {
+                            if st.logged_in {
+                                println!(
+                                    "    [OAuth] {:<12} {}",
+                                    st.agent.provider_name(),
+                                    st.default_model.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
+                        for p in &res.api_providers {
+                            if p.configured || p.available {
+                                let tag = if p.kind == "local" {
+                                    "[Local]"
+                                } else {
+                                    "[API]"
+                                };
+                                println!(
+                                    "    {:<7} {:<12} auth={} avail={} model={}",
+                                    tag, p.provider, p.auth_source, p.available, p.default_model
+                                );
+                            }
+                        }
+                    } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 2 {
+                        let prov = parts[1].to_string();
+                        let model = parts.get(2).map(|s| (*s).to_string());
+                        match orch.provider_select(jeo_bot_bots::ProviderSelectParams {
+                            provider: prov,
+                            model,
+                            bot_slug: active_bot.clone(),
+                            sync_router: active_bot.is_none(),
+                            claude_config_dir: default_opts.claude_config_dir.clone(),
+                        }) {
+                            Ok(sel) => {
+                                if let Ok(p) = ProviderKind::from_str(&sel.provider) {
+                                    default_opts.provider = Some(p);
+                                    default_opts.model = Some(sel.model.clone());
+                                    default_opts.router_profile = None;
+                                }
+                                println!(
+                                    "  selected [{}] {}/{}",
+                                    sel.kind, sel.provider, sel.model
+                                );
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    } else {
+                        println!("  usage: /provider [list|select <provider> [model]]");
+                    }
                 }
                 "/new" => {
                     history.clear();
@@ -2585,7 +2722,34 @@ fn run_repl(
                                 default_opts.require_agent_login_even_in_dry_run = true;
                                 println!("  mode set to {mode_disp}");
                             }
-                            Err(e) => println!("error: {e}"),
+                            Err(e) => {
+                                if !arg.contains(char::is_whitespace)
+                                    && jeo_bot_policy::validate_router_provider_name(arg).is_ok()
+                                {
+                                    match orch.provider_select(jeo_bot_bots::ProviderSelectParams {
+                                        provider: arg.to_string(),
+                                        model: None,
+                                        bot_slug: active_bot.clone(),
+                                        sync_router: active_bot.is_none(),
+                                        claude_config_dir: default_opts.claude_config_dir.clone(),
+                                    }) {
+                                        Ok(sel) => {
+                                            if let Ok(p) = ProviderKind::from_str(&sel.provider) {
+                                                default_opts.provider = Some(p);
+                                                default_opts.model = Some(sel.model.clone());
+                                                default_opts.router_profile = None;
+                                            }
+                                            println!(
+                                                "  mode set to {}/{}",
+                                                sel.provider, sel.model
+                                            );
+                                        }
+                                        Err(se) => println!("error: {se}"),
+                                    }
+                                } else {
+                                    println!("error: {e}");
+                                }
+                            }
                         }
                     }
                 }
@@ -3382,7 +3546,8 @@ COMMANDS:
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
-  auth status|login|logout|models|select|sync-router Manage CLI agent logins (agy|claude|codex|jeo), Orca accounts & models (alias: agents)
+  auth status|login|logout|models|select|sync-router Manage OAuth CLI agents (agy|claude|codex|jeo|gemini|opencode|pi), Orca accounts & models (alias: agents)
+  provider list|set|unset|select|models      Manage unified OAuth + API/local providers & 0600 credentials vault (alias: providers)
   account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
   code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
@@ -3452,8 +3617,8 @@ VIEWS & KEYBINDINGS:
   Ctrl+C                     Quit cleanly and restore terminal state
 
 SLASH COMMANDS:
-  /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill, /ontology,
-  /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
+  /provider, /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill,
+  /ontology, /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
   /confirm, /cancel, /followup, /new, /bot, /help, /quit"
     )
 }
@@ -3560,25 +3725,17 @@ fn handle_setup_io<R: BufRead, W: Write>(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    if providers.is_empty() {
-        if !detection.suggested_providers.is_empty() {
-            providers = detection.suggested_providers.clone();
-        } else {
-            providers = vec!["claude-cli".to_string(), "openai".to_string()];
-        }
+    if providers.is_empty() && !detection.suggested_providers.is_empty() {
+        providers = detection.suggested_providers.clone();
     }
+
+    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`.";
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
         writeln!(
             writer,
-            "jeo-bot v{VERSION} guided setup (env-var-only secrets; values never printed)"
-        )
-        .map_err(|e| e.to_string())?;
-        writeln!(
-            writer,
-            "  Claude CLI: available={} logged_in={}",
-            detection.claude_cli.available, detection.claude_cli.logged_in
+            "jeo-bot v{VERSION} guided setup (0600 credentials vault / env vars; values never printed)"
         )
         .map_err(|e| e.to_string())?;
         writeln!(
@@ -3595,7 +3752,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
             if st.installed || st.logged_in {
                 writeln!(
                     writer,
-                    "  Agent {:<8}: installed={} logged_in={} models={}",
+                    "  [OAuth] {:<10}: installed={} logged_in={} models={}",
                     st.agent.as_str(),
                     st.installed,
                     st.logged_in,
@@ -3604,16 +3761,19 @@ fn handle_setup_io<R: BufRead, W: Write>(
                 .map_err(|e| e.to_string())?;
             }
         }
-        for (k, v) in &detection.env_keys_present {
-            writeln!(writer, "  Env {k}: {}", if *v { "set" } else { "missing" })
-                .map_err(|e| e.to_string())?;
+        for ap in &detection.api_providers {
+            let tag = if ap.kind == "local" {
+                "[Local]"
+            } else {
+                "[API]"
+            };
+            writeln!(
+                writer,
+                "  {:<7} {:<10}: available={} auth={} stored_key={} model={}",
+                tag, ap.provider, ap.available, ap.auth_source, ap.has_stored_key, ap.default_model
+            )
+            .map_err(|e| e.to_string())?;
         }
-        writeln!(
-            writer,
-            "  Ollama: host_env={} reachable={}",
-            detection.ollama_host_env_set, detection.ollama_reachable
-        )
-        .map_err(|e| e.to_string())?;
         let strat_in = prompt_line_io(
             reader,
             writer,
@@ -3689,6 +3849,34 @@ fn handle_setup_io<R: BufRead, W: Write>(
             };
             channel_to_bind = Some((ch_name, kind, webhook_env, bind_bot));
         }
+    }
+
+    if providers.is_empty() {
+        if dry_run {
+            if json_out {
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "providers_ready": false,
+                        "guidance": neutral_guidance,
+                        "detection": detection,
+                        "router_config": serde_json::Value::Null,
+                        "default_bot": default_bot,
+                        "router_path": orch.home.router_config_path().to_string_lossy(),
+                    }))
+                    .unwrap()
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(writer, "Setup dry-run (no files created):").map_err(|e| e.to_string())?;
+                writeln!(writer, "  {neutral_guidance}").map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        return Err(neutral_guidance.to_string());
     }
 
     let planned_cfg = orch
@@ -3883,8 +4071,13 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         "init" => {
             validate_flags(
                 rest,
-                &["--force", "--json"],
-                &["--strategy", "--providers", "--thinking"],
+                &["--force", "--json", "--skip-ollama-probe"],
+                &[
+                    "--strategy",
+                    "--providers",
+                    "--thinking",
+                    "--claude-config-dir",
+                ],
             )?;
             let strategy = flag_value(rest, "--strategy")
                 .map(|s| RoutingStrategy::from_str(&s))
@@ -3894,14 +4087,27 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 .map(|s| ThinkingLevel::from_str(&s))
                 .transpose()?
                 .unwrap_or(ThinkingLevel::Auto);
-            let providers: Vec<String> = flag_value(rest, "--providers")
+            let mut providers: Vec<String> = flag_value(rest, "--providers")
                 .map(|s| {
                     s.split(',')
                         .map(|p| p.trim().to_string())
                         .filter(|p| !p.is_empty())
                         .collect()
                 })
-                .unwrap_or_else(|| vec!["claude-cli".to_string(), "openai".to_string()]);
+                .unwrap_or_default();
+            if providers.is_empty() {
+                let skip_ollama = has_flag(rest, "--skip-ollama-probe");
+                let claude_cfg = flag_value(rest, "--claude-config-dir");
+                let det = orch.detect_local_environment(!skip_ollama, claude_cfg.as_deref());
+                if !det.suggested_providers.is_empty() {
+                    providers = det.suggested_providers;
+                } else {
+                    return Err(
+                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`."
+                            .to_string(),
+                    );
+                }
+            }
             let cfg = orch
                 .router_init_with_thinking(
                     strategy,
@@ -4803,5 +5009,97 @@ exit 0"#,
                 "tui help is missing allowed flag '{flag}':\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn neutral_setup_and_router_init_without_hardcoded_claude_cli() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-neutral-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        // 1. Zero providers configured + dry-run -> neutral guidance (no claude-cli hardcoded route)
+        let args_dry: Vec<String> = [
+            "--yes",
+            "--dry-run",
+            "--skip-ollama-probe",
+            "--claude-config-dir",
+            "/tmp/nonexistent-claude-cfg-jeo-test",
+            "--json",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let mut out = Vec::new();
+        // Run directly only when host env has no API keys / OAuth agents ready.
+        let det =
+            orch.detect_local_environment(false, Some("/tmp/nonexistent-claude-cfg-jeo-test"));
+        if det.suggested_providers.is_empty() {
+            handle_setup_io(&orch, &args_dry, false, &mut io::Cursor::new(""), &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["providers_ready"], false);
+            assert!(parsed["router_config"].is_null());
+            let g = parsed["guidance"].as_str().unwrap();
+            assert!(g.contains("auth login"), "{g}");
+            assert!(g.contains("provider set"), "{g}");
+
+            let err = handle_setup_io(
+                &orch,
+                &[
+                    "--yes".into(),
+                    "--skip-ollama-probe".into(),
+                    "--claude-config-dir".into(),
+                    "/tmp/nonexistent-claude-cfg-jeo-test".into(),
+                ],
+                false,
+                &mut io::Cursor::new(""),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(err.contains("auth login"), "{err}");
+            assert!(err.contains("provider set"), "{err}");
+        }
+
+        // 2. When OpenAI is configured via 0600 credentials.json, setup picks openai (NOT claude-cli!)
+        let secret = "sk-proj-NEUTRALSETUPSECRET112233";
+        home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
+            provider: "openai".into(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some(secret.into()),
+            api_key_env: None,
+            base_url: None,
+            default_model: "gpt-neutral-test".into(),
+            enabled: true,
+            updated_at: String::new(),
+        })
+        .unwrap();
+        let mut out2 = Vec::new();
+        handle_setup_io(
+            &orch,
+            &[
+                "--yes".into(),
+                "--skip-ollama-probe".into(),
+                "--claude-config-dir".into(),
+                "/tmp/nonexistent-claude-cfg-jeo-test".into(),
+                "--json".into(),
+            ],
+            false,
+            &mut io::Cursor::new(""),
+            &mut out2,
+        )
+        .unwrap();
+        let text2 = String::from_utf8(out2).unwrap();
+        assert!(!text2.contains(secret));
+        let p2: serde_json::Value = serde_json::from_str(&text2).unwrap();
+        let routes = p2["router_config"]["routes"].as_array().unwrap();
+        assert!(routes
+            .iter()
+            .any(|r| r["provider"] == "openai" && r["model"] == "gpt-neutral-test"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

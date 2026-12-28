@@ -1070,9 +1070,9 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .split(area);
 
     let top_title = if app.lang == TuiLang::Ko {
-        " 에이전트·관리 계정 (직접 CLI) — [↑↓] 에이전트 · [←→] 계정 · [Enter] 전환 · [r] 새로고침 · [s] 라우터 동기화 "
+        " OAuth·API 프로바이더 (직접 CLI / 자격증명 볼트) — [↑↓] 이동 · [←→] 계정 · [Enter] 전환 · [r] 새로고침 · [s] 동기화 "
     } else {
-        " Agents & Managed Accounts (Direct CLI) — [↑↓] Agent · [←→] Acct · [Enter] Switch · [r] Refresh · [s] Sync "
+        " OAuth & API Providers — [↑↓] Agent · [←→] Acct · [Enter] Switch · [r] Refresh · [s] Sync "
     };
     let top_block = Block::default()
         .borders(Borders::ALL)
@@ -1122,11 +1122,11 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 "NO"
             };
             let line = format!(
-                "{} {:<8} {:<3} acct:{:<14} models:{} (D:{}/C:{}) {}",
+                "{} [OAuth] {:<8} {:<3} acct:{:<12} models:{} (D:{}/C:{}) {}",
                 if sel { "▸" } else { " " },
                 ag.agent.as_str(),
                 badge,
-                truncate_width(&sanitize_tui_text(active_acct), 14),
+                truncate_width(&sanitize_tui_text(active_acct), 12),
                 avail,
                 disc,
                 cat,
@@ -1142,6 +1142,50 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     Style::default().fg(Color::DarkGray)
                 },
             )));
+        }
+        if !app.api_providers.is_empty() {
+            top_lines.push(Line::from(Span::styled(
+                if app.lang == TuiLang::Ko {
+                    "── API · 로컬 프로바이더 (/provider set|select) ──"
+                } else {
+                    "── API & Local Providers (/provider set|select) ──"
+                },
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for ap in &app.api_providers {
+                let kind_tag = if ap.kind == "local" {
+                    "[Local]"
+                } else {
+                    "[API]"
+                };
+                let state_tag = if ap.available {
+                    "ON"
+                } else if ap.configured {
+                    "CFG"
+                } else {
+                    "OFF"
+                };
+                let line = format!(
+                    "  {:<7} {:<10} {:<3} {:<10} {}",
+                    kind_tag,
+                    ap.provider,
+                    state_tag,
+                    truncate_width(&sanitize_tui_text(&ap.auth_source), 10),
+                    truncate_width(&sanitize_tui_text(&ap.default_model), 28)
+                );
+                top_lines.push(Line::from(Span::styled(
+                    truncate_width(&line, max_w),
+                    if ap.available {
+                        Style::default().fg(Color::Green)
+                    } else if ap.configured {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    },
+                )));
+            }
         }
         if let Some(sel_ag) = snap.agents.get(app.agent_cursor) {
             let add_hint = if sel_ag.agent == jeo_bot_types::CliAgentKind::Jeo {

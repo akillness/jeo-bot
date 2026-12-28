@@ -7,10 +7,16 @@ pub use cli_agents::*;
 pub use orca_bridge::*;
 pub use router::*;
 
-use jeo_bot_policy::{build_bot_child_env, redact_secrets, validate_provider_base_url};
+use jeo_bot_policy::{
+    build_bot_child_env, default_api_key_env_for_provider, redact_secrets,
+    validate_provider_base_url,
+};
+#[cfg(any(test, feature = "test-loopback"))]
+use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
+use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    AgentRole, CliAgentKind, PromptBudgetStats, RouterExecutionTrace, RouterProfile,
-    TaskProgressSignal, ThinkingLevel,
+    api_provider_default_base_url, api_provider_default_model, AgentRole, CliAgentKind,
+    PromptBudgetStats, RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -137,7 +143,7 @@ impl FromStr for ProviderKind {
 pub enum AiError {
     #[error("missing API key env var '{0}' for provider '{1}'")]
     MissingApiKey(&'static str, &'static str),
-    #[error("no LLM provider configured for bot '{0}': set --provider on the bot or export a provider API key env var")]
+    #[error("no LLM provider configured for bot '{0}': run `jeo-bot auth login <agent>` (OAuth) or `jeo-bot provider set <provider> ...` (API), or set --provider on the bot")]
     NoProviderConfigured(String),
     #[error("http error from provider '{provider}': {message}")]
     Http {
@@ -343,6 +349,11 @@ pub struct AiRouter {
     agent: ureq::Agent,
     claude_bin: String,
     agent_bins: AgentBinaryOverrides,
+    home: Option<BotHome>,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_loopback: bool,
+    #[cfg(any(test, feature = "test-loopback"))]
+    test_env: Option<BTreeMap<String, String>>,
 }
 
 impl Default for AiRouter {
@@ -625,7 +636,209 @@ impl AiRouter {
             agent,
             claude_bin: cb,
             agent_bins,
+            home: None,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_loopback: false,
+            #[cfg(any(test, feature = "test-loopback"))]
+            test_env: None,
         }
+    }
+
+    pub fn with_home(mut self, home: BotHome) -> Self {
+        self.home = Some(home);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_loopback(mut self, enabled: bool) -> Self {
+        self.test_loopback = enabled;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn with_test_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.test_env = Some(env);
+        self
+    }
+
+    fn read_env(&self, key: &str) -> Option<String> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if let Some(ref map) = self.test_env {
+            return map
+                .get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn verify_api_url(&self, provider: &str, url: &str) -> Result<(), AiError> {
+        #[cfg(any(test, feature = "test-loopback"))]
+        if self.test_loopback {
+            if validate_provider_base_url(provider, url).is_ok() {
+                return Ok(());
+            }
+            if let Some((scheme, host, has_query)) = parse_http_url_host(url) {
+                if !has_query && scheme == "http" && is_exact_loopback_host(&host) {
+                    return Ok(());
+                }
+            }
+            return Err(AiError::Router(format!(
+                "test loopback rejected URL for provider '{provider}'"
+            )));
+        }
+        validate_provider_base_url(provider, url).map_err(|e| AiError::Router(e.to_string()))
+    }
+
+    /// Resolve API key, base URL, and optional default model for a direct provider call.
+    /// Key precedence:
+    /// 1. Explicit `explicit_api_key_env` env var (if set & non-empty)
+    /// 2. Stored key (or custom `api_key_env`) in `$JEO_BOT_HOME/credentials.json` (if enabled)
+    /// 3. Standard default env var (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`)
+    pub fn resolve_api_provider_runtime(
+        &self,
+        provider: &str,
+        explicit_api_key_env: Option<&str>,
+        explicit_base_url: Option<&str>,
+    ) -> (Option<String>, String, Option<String>) {
+        let cred_entry = self
+            .home
+            .as_ref()
+            .and_then(|h| h.load_provider_credentials().ok())
+            .and_then(|f| f.providers.get(provider).cloned())
+            .filter(|e| e.enabled);
+
+        let key = if provider == "ollama" {
+            None
+        } else {
+            // 1. Explicit route api_key_env
+            explicit_api_key_env
+                .and_then(|env_name| self.read_env(env_name))
+                // 2. Secure local credentials.json stored key (or entry api_key_env)
+                .or_else(|| {
+                    cred_entry.as_ref().and_then(|entry| {
+                        entry
+                            .api_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                entry
+                                    .api_key_env
+                                    .as_deref()
+                                    .and_then(|env_name| self.read_env(env_name))
+                            })
+                    })
+                })
+                // 3. Standard default env var
+                .or_else(|| {
+                    default_api_key_env_for_provider(provider)
+                        .and_then(|env_name| self.read_env(env_name))
+                })
+                .or_else(|| {
+                    if provider == "gemini" {
+                        self.read_env("GOOGLE_API_KEY")
+                    } else {
+                        None
+                    }
+                })
+        };
+
+        let env_base = match provider {
+            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
+            "openai" => self.read_env("OPENAI_BASE_URL"),
+            "ollama" => self.read_env("OLLAMA_HOST"),
+            _ => None,
+        };
+        let base_url = explicit_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| cred_entry.as_ref().and_then(|e| e.base_url.clone()))
+            .or(env_base)
+            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
+
+        let default_model = cred_entry
+            .as_ref()
+            .map(|e| e.default_model.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        (key, base_url, default_model)
+    }
+
+    pub fn has_any_configured_api_provider(&self) -> bool {
+        if let Some(ref home) = self.home {
+            if let Ok(file) = home.load_provider_credentials() {
+                if file.providers.values().any(|e| {
+                    e.enabled
+                        && (e.provider == "ollama"
+                            || e.has_stored_key()
+                            || e.api_key_env
+                                .as_deref()
+                                .is_some_and(|v| self.read_env(v).is_some()))
+                }) {
+                    return true;
+                }
+            }
+        }
+        self.read_env("ANTHROPIC_API_KEY").is_some()
+            || self.read_env("OPENAI_API_KEY").is_some()
+            || self.read_env("GEMINI_API_KEY").is_some()
+            || self.read_env("GOOGLE_API_KEY").is_some()
+            || self.read_env("OPENROUTER_API_KEY").is_some()
+            || self.read_env("OLLAMA_HOST").is_some()
+    }
+
+    pub fn resolve_provider_for_request(&self, req: &ChatRequest) -> Result<ProviderKind, AiError> {
+        if req.dry_run {
+            return Ok(ProviderKind::Mock);
+        }
+        if let Some(p) = req.provider {
+            return Ok(p);
+        }
+        if let Some(ref home) = self.home {
+            if let Ok(file) = home.load_provider_credentials() {
+                for name in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
+                    if let Some(entry) = file.providers.get(name) {
+                        if !entry.enabled {
+                            continue;
+                        }
+                        let ready = name == "ollama"
+                            || entry.has_stored_key()
+                            || entry
+                                .api_key_env
+                                .as_deref()
+                                .is_some_and(|v| self.read_env(v).is_some());
+                        if ready {
+                            return ProviderKind::from_str(name).map_err(AiError::Router);
+                        }
+                    }
+                }
+            }
+        }
+        if self.read_env("ANTHROPIC_API_KEY").is_some() {
+            return Ok(ProviderKind::Anthropic);
+        }
+        if self.read_env("OPENAI_API_KEY").is_some() {
+            return Ok(ProviderKind::OpenAi);
+        }
+        if self.read_env("GEMINI_API_KEY").is_some() || self.read_env("GOOGLE_API_KEY").is_some() {
+            return Ok(ProviderKind::Gemini);
+        }
+        if self.read_env("OPENROUTER_API_KEY").is_some() {
+            return Ok(ProviderKind::OpenRouter);
+        }
+        if self.read_env("OLLAMA_HOST").is_some() {
+            return Ok(ProviderKind::Ollama);
+        }
+        if req.fail_on_unconfigured_provider {
+            return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
+        }
+        Ok(ProviderKind::Mock)
     }
 
     fn effective_claude_bin(&self) -> String {
@@ -721,7 +934,7 @@ impl AiRouter {
                 }
             }
         }
-        let provider = Self::resolve_provider_checked(req)?;
+        let provider = self.resolve_provider_for_request(req)?;
         match provider {
             ProviderKind::Mock => Ok(self.complete_mock(req)),
             ProviderKind::Anthropic => self.complete_anthropic(req),
@@ -782,15 +995,15 @@ impl AiRouter {
     }
 
     fn complete_anthropic(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(AiError::MissingApiKey("ANTHROPIC_API_KEY", "anthropic"))?;
-        let base = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
-        validate_provider_base_url("anthropic", &base)
-            .map_err(|e| AiError::Router(e.to_string()))?;
-        self.complete_anthropic_with_target(&self.agent, req, &base, &key)
+        let (key_opt, base, cred_model) =
+            self.resolve_api_provider_runtime("anthropic", None, None);
+        let key = key_opt.ok_or(AiError::MissingApiKey("ANTHROPIC_API_KEY", "anthropic"))?;
+        self.verify_api_url("anthropic", &base)?;
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model = cred_model;
+        }
+        self.complete_anthropic_with_target(&self.agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_anthropic_with_target(
@@ -1215,14 +1428,14 @@ impl AiRouter {
     }
 
     fn complete_openai(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let key = std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(AiError::MissingApiKey("OPENAI_API_KEY", "openai"))?;
-        let base = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-        validate_provider_base_url("openai", &base).map_err(|e| AiError::Router(e.to_string()))?;
-        self.complete_openai_with_target(&self.agent, req, &base, &key)
+        let (key_opt, base, cred_model) = self.resolve_api_provider_runtime("openai", None, None);
+        let key = key_opt.ok_or(AiError::MissingApiKey("OPENAI_API_KEY", "openai"))?;
+        self.verify_api_url("openai", &base)?;
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model = cred_model;
+        }
+        self.complete_openai_with_target(&self.agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_openai_with_target(
@@ -1331,11 +1544,15 @@ impl AiRouter {
     }
 
     fn complete_openrouter(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let key = std::env::var("OPENROUTER_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(AiError::MissingApiKey("OPENROUTER_API_KEY", "openrouter"))?;
-        self.complete_openrouter_with_target(&self.agent, req, "https://openrouter.ai/api/v1", &key)
+        let (key_opt, base, cred_model) =
+            self.resolve_api_provider_runtime("openrouter", None, None);
+        let key = key_opt.ok_or(AiError::MissingApiKey("OPENROUTER_API_KEY", "openrouter"))?;
+        self.verify_api_url("openrouter", &base)?;
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model = cred_model;
+        }
+        self.complete_openrouter_with_target(&self.agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_openrouter_with_target(
@@ -1419,17 +1636,14 @@ impl AiRouter {
     }
 
     fn complete_gemini(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let key = std::env::var("GEMINI_API_KEY")
-            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
-        self.complete_gemini_with_target(
-            &self.agent,
-            req,
-            "https://generativelanguage.googleapis.com",
-            &key,
-        )
+        let (key_opt, base, cred_model) = self.resolve_api_provider_runtime("gemini", None, None);
+        let key = key_opt.ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
+        self.verify_api_url("gemini", &base)?;
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model = cred_model;
+        }
+        self.complete_gemini_with_target(&self.agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_gemini_with_target(
@@ -1540,10 +1754,14 @@ impl AiRouter {
     }
 
     fn complete_ollama(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let host =
-            std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
-        validate_provider_base_url("ollama", &host).map_err(|e| AiError::Router(e.to_string()))?;
-        self.complete_ollama_with_target(&self.agent, req, &host)
+        let (_, host, cred_model) = self.resolve_api_provider_runtime("ollama", None, None);
+        self.verify_api_url("ollama", &host)?;
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model =
+                cred_model.or_else(|| Some(api_provider_default_model("ollama").to_string()));
+        }
+        self.complete_ollama_with_target(&self.agent, &eff_req, &host)
     }
 
     pub(crate) fn complete_ollama_with_target(

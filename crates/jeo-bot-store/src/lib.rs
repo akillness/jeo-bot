@@ -10,16 +10,17 @@ use jeo_bot_policy::{
     sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
     validate_channel_id, validate_channel_name, validate_env_var_name, validate_managed_account_id,
     validate_managed_account_label, validate_managed_profile_dir_containment,
-    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
-    PolicyGateError, RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS,
-    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
+    validate_provider_credential_entry, validate_router_config, validate_workspace_path,
+    ChannelPolicyError, HandoffDecision, PolicyGateError, RouterPolicyError, SkillOrigin,
+    TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH,
+    SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     redact_workspace_display, AuditEvent, BotConfig, ChannelConfig, ChannelKind, CliAgentKind,
-    DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry, RoomHandoff, RoomMessage,
-    RoomState, RouterAuditRow, RouterConfig, RouterHealthRow, ScheduleKind, ScheduleRule,
-    ScheduleRun, TaskCounts, TaskEventRecord, TaskExecutionOptions, TaskRecord, TaskState,
-    ThinkingLevel,
+    DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry, ProviderCredentialEntry,
+    ProviderCredentialsFile, RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig,
+    RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord,
+    TaskExecutionOptions, TaskRecord, TaskState, ThinkingLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -229,6 +230,157 @@ impl BotHome {
 
     pub fn router_config_path(&self) -> PathBuf {
         self.root.join("router.json")
+    }
+
+    pub fn credentials_path(&self) -> PathBuf {
+        self.root.join("credentials.json")
+    }
+
+    fn validate_home_regular_file(&self, path: &Path, label: &str) -> Result<bool, StoreError> {
+        if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
+            if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+                return Err(StoreError::InvalidArg(format!(
+                    "jeo-bot home root must be a regular directory (refusing {label})"
+                )));
+            }
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::InvalidArg(format!(
+                "{label} must be a regular file (symlinks rejected)"
+            )));
+        }
+        let canon_root = fs::canonicalize(&self.root)?;
+        let canon_file = fs::canonicalize(path)?;
+        if canon_file.parent() != Some(canon_root.as_path()) || !canon_file.starts_with(&canon_root)
+        {
+            return Err(StoreError::InvalidArg(format!(
+                "{label} path escapes jeo-bot home directory"
+            )));
+        }
+        Ok(true)
+    }
+
+    pub fn load_provider_credentials(&self) -> Result<ProviderCredentialsFile, StoreError> {
+        let path = self.credentials_path();
+        if !self.validate_home_regular_file(&path, "credentials.json")? {
+            return Ok(ProviderCredentialsFile::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let parsed: ProviderCredentialsFile = serde_json::from_str(&raw).map_err(|_| {
+            StoreError::InvalidArg("credentials.json contains invalid JSON".to_string())
+        })?;
+        for (key, entry) in &parsed.providers {
+            let norm = jeo_bot_policy::validate_api_vault_provider_name(key)?;
+            if entry.provider != norm {
+                return Err(StoreError::InvalidArg(
+                    "credentials.json provider key mismatch".to_string(),
+                ));
+            }
+            validate_provider_credential_entry(entry)?;
+        }
+        Ok(parsed)
+    }
+
+    pub fn save_provider_credentials(
+        &self,
+        file: &ProviderCredentialsFile,
+    ) -> Result<ProviderCredentialsFile, StoreError> {
+        let path = self.credentials_path();
+        if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
+            if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+                return Err(StoreError::InvalidArg(
+                    "jeo-bot home root must be a regular directory (refusing credentials.json)"
+                        .to_string(),
+                ));
+            }
+        }
+        ensure_private_dir(&self.root)?;
+        let _ = self.validate_home_regular_file(&path, "credentials.json")?;
+        let mut normalized = ProviderCredentialsFile {
+            version: 1,
+            providers: BTreeMap::new(),
+            updated_at: now_iso(),
+        };
+        for (key, entry) in &file.providers {
+            let norm = jeo_bot_policy::validate_api_vault_provider_name(key)?;
+            let mut clean = entry.clone();
+            clean.provider = norm.clone();
+            clean.default_model = clean.default_model.trim().to_string();
+            clean.api_key = clean
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            clean.api_key_env = clean
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            clean.base_url = clean
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if clean.updated_at.trim().is_empty() {
+                clean.updated_at = normalized.updated_at.clone();
+            }
+            validate_provider_credential_entry(&clean)?;
+            normalized.providers.insert(norm, clean);
+        }
+        let serialized = serde_json::to_vec_pretty(&normalized)?;
+        write_private_file(&path, &serialized)?;
+        if let Ok(db) = self.open_db() {
+            let provider_names: Vec<&str> =
+                normalized.providers.keys().map(String::as_str).collect();
+            let _ = db.append_audit_event(
+                "provider",
+                "save_credentials",
+                None,
+                None,
+                json!({
+                    "providers": provider_names,
+                    "provider_count": normalized.providers.len(),
+                }),
+            );
+        }
+        Ok(normalized)
+    }
+
+    pub fn upsert_provider_credential(
+        &self,
+        entry: ProviderCredentialEntry,
+    ) -> Result<ProviderCredentialsFile, StoreError> {
+        let mut file = self.load_provider_credentials()?;
+        let norm = jeo_bot_policy::validate_api_vault_provider_name(&entry.provider)?;
+        let mut clean = entry;
+        clean.provider = norm.clone();
+        clean.updated_at = now_iso();
+        validate_provider_credential_entry(&clean)?;
+        file.providers.insert(norm, clean);
+        self.save_provider_credentials(&file)
+    }
+
+    pub fn remove_provider_credential(
+        &self,
+        provider: &str,
+    ) -> Result<(bool, ProviderCredentialsFile), StoreError> {
+        let norm = jeo_bot_policy::validate_api_vault_provider_name(provider)?;
+        let mut file = self.load_provider_credentials()?;
+        let removed = file.providers.remove(&norm).is_some();
+        if removed {
+            let saved = self.save_provider_credentials(&file)?;
+            Ok((true, saved))
+        } else {
+            Ok((false, file))
+        }
     }
 
     pub fn accounts_config_path(&self) -> PathBuf {
@@ -8809,6 +8961,108 @@ mod tests {
         assert!(!corrupt_path.exists(), "malformed lockfile must be reaped");
         let _ = fs::remove_file(&old_live_path);
         assert_eq!(home.count_active_cross_process_turns(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn provider_credentials_vault_permissions_symlink_atomic_and_zero_audit_leak() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-creds-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let secret = "sk-proj-VAULTSECRETTOKEN9988776655";
+
+        let entry = ProviderCredentialEntry {
+            provider: "openai".into(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some(secret.into()),
+            api_key_env: None,
+            base_url: None,
+            default_model: "gpt-4.1-mini".into(),
+            enabled: true,
+            updated_at: String::new(),
+        };
+        let saved = home.upsert_provider_credential(entry).unwrap();
+        assert_eq!(saved.providers.len(), 1);
+        let creds_path = home.credentials_path();
+        assert!(creds_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.json must have 0600 mode");
+        }
+
+        // No leftover temp files in home dir
+        for ent in fs::read_dir(&home.root).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+        }
+
+        // Reload matches
+        let loaded = home.load_provider_credentials().unwrap();
+        assert_eq!(loaded.providers["openai"].api_key.as_deref(), Some(secret));
+
+        // Audit log in state.db must contain ZERO characters of the secret
+        let db = home.open_db().unwrap();
+        let events = db.list_audit_events(20).unwrap();
+        for ev in &events {
+            let s = serde_json::to_string(ev).unwrap();
+            assert!(!s.contains(secret), "secret leaked in audit event: {s}");
+            assert!(!s.contains("VAULTSECRET"), "secret fragment leaked: {s}");
+        }
+
+        // router.json must still strictly reject raw secrets
+        let bad_router = RouterConfig {
+            routes: vec![jeo_bot_types::ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "gpt-4o-mini".into(),
+                api_key_env: Some(secret.into()),
+                base_url: None,
+                cost_tier: jeo_bot_types::CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 10,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![jeo_bot_types::RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            }],
+            ..Default::default()
+        };
+        assert!(home.save_router_config(&bad_router).is_err());
+
+        // Remove works
+        let (removed, after) = home.remove_provider_credential("openai").unwrap();
+        assert!(removed);
+        assert!(after.providers.is_empty());
+
+        // Symlink rejection on both load and save
+        #[cfg(unix)]
+        {
+            let target = base.join("outside.json");
+            fs::write(&target, "{}").unwrap();
+            let _ = fs::remove_file(&creds_path);
+            std::os::unix::fs::symlink(&target, &creds_path).unwrap();
+            assert!(home.load_provider_credentials().is_err());
+            let save_err = home.upsert_provider_credential(ProviderCredentialEntry {
+                provider: "openai".into(),
+                auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+                api_key: Some("sk-proj-SYMLINKTEST123".into()),
+                api_key_env: None,
+                base_url: None,
+                default_model: "gpt-4o-mini".into(),
+                enabled: true,
+                updated_at: String::new(),
+            });
+            assert!(save_err.is_err());
+            let outside_raw = fs::read_to_string(&target).unwrap();
+            assert!(!outside_raw.contains("SYMLINKTEST"));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

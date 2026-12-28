@@ -622,6 +622,102 @@ impl SmartRouterProvider {
         )
     }
 
+    pub fn resolve_route_api_key(
+        &self,
+        provider: &str,
+        route_api_key_env: Option<&str>,
+    ) -> Option<(String, String)> {
+        // 1. Explicit route.api_key_env env var (if set & non-empty)
+        if let Some(env_name) = route_api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(val) = self.read_env(env_name) {
+                return Some((val, format!("api key env {env_name} set")));
+            }
+        }
+        // 2. Secure local ~/.jeo-bot/credentials.json stored key (or entry api_key_env)
+        if let Ok(file) = self.home.load_provider_credentials() {
+            if let Some(entry) = file.providers.get(provider).filter(|e| e.enabled) {
+                if let Some(k) = entry
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some((k.to_string(), "stored key in credentials.json".to_string()));
+                }
+                if let Some(env_name) = entry
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(val) = self.read_env(env_name) {
+                        return Some((val, format!("api key env {env_name} set")));
+                    }
+                }
+            }
+        }
+        // 3. Standard default env var
+        if let Some(default_env) = default_api_key_env_for_provider(provider) {
+            if let Some(val) = self.read_env(default_env) {
+                return Some((val, format!("api key env {default_env} set")));
+            }
+        }
+        if provider == "gemini" {
+            if let Some(val) = self.read_env("GOOGLE_API_KEY") {
+                return Some((val, "api key env GOOGLE_API_KEY set".to_string()));
+            }
+        }
+        None
+    }
+
+    fn resolve_route_base_url(&self, provider: &str, route_base_url: Option<&str>) -> String {
+        if let Some(u) = route_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            return u.to_string();
+        }
+        if let Ok(file) = self.home.load_provider_credentials() {
+            if let Some(u) = file
+                .providers
+                .get(provider)
+                .filter(|e| e.enabled)
+                .and_then(|e| e.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return u.to_string();
+            }
+        }
+        let env_base = match provider {
+            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
+            "openai" => self.read_env("OPENAI_BASE_URL"),
+            "ollama" => self.read_env("OLLAMA_HOST"),
+            _ => None,
+        };
+        env_base
+            .unwrap_or_else(|| jeo_bot_types::api_provider_default_base_url(provider).to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_route_availability(
+        &self,
+        route: &ProviderRouteEntry,
+        claude_cache: &mut Option<bool>,
+        ollama_cache: &mut BTreeMap<String, bool>,
+        probe_ollama: bool,
+        claude_config_dir: Option<&str>,
+        base_profile_dir: Option<&Path>,
+        accounts: &ManagedAccountsFile,
+    ) -> (bool, String) {
+        self.is_route_available_with_profile(
+            route,
+            claude_cache,
+            ollama_cache,
+            probe_ollama,
+            claude_config_dir,
+            base_profile_dir,
+            accounts,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn is_route_available_with_profile(
         &self,
@@ -728,11 +824,7 @@ impl SmartRouterProvider {
                 }
             }
             "ollama" => {
-                let host = route
-                    .base_url
-                    .clone()
-                    .or_else(|| self.read_env("OLLAMA_HOST"))
-                    .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
+                let host = self.resolve_route_base_url("ollama", route.base_url.as_deref());
                 if self.verify_url("ollama", &host).is_err() {
                     return (false, "ollama base_url rejected by SSRF policy".to_string());
                 }
@@ -765,20 +857,19 @@ impl SmartRouterProvider {
                 )
             }
             "anthropic" | "openai" | "gemini" | "openrouter" => {
-                let primary_env = route
-                    .api_key_env
-                    .as_deref()
-                    .or_else(|| default_api_key_env_for_provider(&route.provider));
-                let has_key = primary_env.is_some_and(|k| self.read_env(k).is_some())
-                    || (route.provider == "gemini"
-                        && route.api_key_env.is_none()
-                        && self.read_env("GOOGLE_API_KEY").is_some());
-                if has_key {
-                    (true, "api key env set".to_string())
+                if let Some((_key, reason)) =
+                    self.resolve_route_api_key(&route.provider, route.api_key_env.as_deref())
+                {
+                    (true, reason)
                 } else {
+                    let expected = route
+                        .api_key_env
+                        .as_deref()
+                        .or_else(|| default_api_key_env_for_provider(&route.provider))
+                        .unwrap_or("API_KEY");
                     (
                         false,
-                        format!("missing env {}", primary_env.unwrap_or("API_KEY")),
+                        format!("missing stored key in credentials.json or env {expected}"),
                     )
                 }
             }
@@ -1735,8 +1826,9 @@ impl SmartRouterProvider {
             .timeout(remaining.max(Duration::from_millis(100)))
             .redirects(0)
             .build();
-        let ai =
-            AiRouter::with_claude_bin(&self.claude_bin).with_agent_bins(self.agent_bins.clone());
+        let ai = AiRouter::with_claude_bin(&self.claude_bin)
+            .with_home(self.home.clone())
+            .with_agent_bins(self.agent_bins.clone());
 
         match route.provider.as_str() {
             "mock" => {
@@ -1777,78 +1869,55 @@ impl SmartRouterProvider {
                 ai.complete(&req)
             }
             "anthropic" => {
-                let env_name = route.api_key_env.as_deref().unwrap_or("ANTHROPIC_API_KEY");
-                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
-                    "missing env var '{env_name}' for provider 'anthropic'"
-                )))?;
-                let base = route
-                    .base_url
-                    .clone()
-                    .or_else(|| self.read_env("ANTHROPIC_BASE_URL"))
-                    .unwrap_or_else(|| "https://api.anthropic.com".to_string());
+                let (key, _) = self
+                    .resolve_route_api_key("anthropic", route.api_key_env.as_deref())
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing stored key or env var for provider 'anthropic'".to_string(),
+                        )
+                    })?;
+                let base = self.resolve_route_base_url("anthropic", route.base_url.as_deref());
                 self.verify_url("anthropic", &base)?;
                 ai.complete_anthropic_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openai" => {
-                let env_name = route.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
-                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
-                    "missing env var '{env_name}' for provider 'openai'"
-                )))?;
-                let base = route
-                    .base_url
-                    .clone()
-                    .or_else(|| self.read_env("OPENAI_BASE_URL"))
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                let (key, _) = self
+                    .resolve_route_api_key("openai", route.api_key_env.as_deref())
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing stored key or env var for provider 'openai'".to_string(),
+                        )
+                    })?;
+                let base = self.resolve_route_base_url("openai", route.base_url.as_deref());
                 self.verify_url("openai", &base)?;
                 ai.complete_openai_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "gemini" => {
-                let key = if let Some(env_name) = route.api_key_env.as_deref() {
-                    self.read_env(env_name)
-                        .or_else(|| {
-                            if env_name == "GEMINI_API_KEY" {
-                                self.read_env("GOOGLE_API_KEY")
-                            } else {
-                                None
-                            }
-                        })
-                        .ok_or(AiError::Router(format!(
-                            "missing env var '{env_name}' for provider 'gemini'"
-                        )))?
-                } else {
-                    self.read_env("GEMINI_API_KEY")
-                        .or_else(|| self.read_env("GOOGLE_API_KEY"))
-                        .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?
-                };
-                let base = route
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+                let (key, _) = self
+                    .resolve_route_api_key("gemini", route.api_key_env.as_deref())
+                    .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
+                let base = self.resolve_route_base_url("gemini", route.base_url.as_deref());
                 self.verify_url("gemini", &base)?;
                 ai.complete_gemini_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openrouter" => {
-                let env_name = route.api_key_env.as_deref().unwrap_or("OPENROUTER_API_KEY");
-                let key = self.read_env(env_name).ok_or(AiError::Router(format!(
-                    "missing env var '{env_name}' for provider 'openrouter'"
-                )))?;
-                let base = route
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+                let (key, _) = self
+                    .resolve_route_api_key("openrouter", route.api_key_env.as_deref())
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing stored key or env var for provider 'openrouter'".to_string(),
+                        )
+                    })?;
+                let base = self.resolve_route_base_url("openrouter", route.base_url.as_deref());
                 self.verify_url("openrouter", &base)?;
                 ai.complete_openrouter_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "ollama" => {
-                let base = route
-                    .base_url
-                    .clone()
-                    .or_else(|| self.read_env("OLLAMA_HOST"))
-                    .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
+                let base = self.resolve_route_base_url("ollama", route.base_url.as_deref());
                 self.verify_url("ollama", &base)?;
                 ai.complete_ollama_with_target(&agent, &req, &base)
             }
@@ -3233,6 +3302,186 @@ mod tests {
         assert!(exec_def.iter().any(|r| r.provider == "agy-cli"));
         assert!(exec_def.iter().all(|r| r.provider != "codex-cli"));
         assert!(exec_def.iter().all(|r| r.provider != "opencode-cli"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_key_precedence_and_loopback_completion_from_stored_credentials_vault() {
+        let (dir, home) = make_temp_home("cred-vault-precedence");
+        let stored_key = "sk-proj-STOREDVAULTKEY111222333";
+        let explicit_env_key = "sk-proj-EXPLICITENVKEY444555666";
+        let default_env_key = "sk-proj-DEFAULTENVKEY777888999";
+
+        home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
+            provider: "openai".to_string(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some(stored_key.to_string()),
+            api_key_env: None,
+            base_url: None,
+            default_model: "custom-vault-model".to_string(),
+            enabled: true,
+            updated_at: String::new(),
+        })
+        .unwrap();
+
+        // Precedence 1: explicit route.api_key_env wins over stored key and default env.
+        let mut env_all = BTreeMap::new();
+        env_all.insert(
+            "CUSTOM_OPENAI_KEY".to_string(),
+            explicit_env_key.to_string(),
+        );
+        env_all.insert("OPENAI_API_KEY".to_string(), default_env_key.to_string());
+        let r_all = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env_all);
+        let (k1, src1) = r_all
+            .resolve_route_api_key("openai", Some("CUSTOM_OPENAI_KEY"))
+            .unwrap();
+        assert_eq!(k1, explicit_env_key);
+        assert!(src1.contains("CUSTOM_OPENAI_KEY"));
+
+        // Precedence 2: stored key in credentials.json wins over default OPENAI_API_KEY when route.api_key_env is None (or unset).
+        let mut env_def_only = BTreeMap::new();
+        env_def_only.insert("OPENAI_API_KEY".to_string(), default_env_key.to_string());
+        let r_def_only = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env_def_only.clone());
+        let (k2, src2) = r_def_only.resolve_route_api_key("openai", None).unwrap();
+        assert_eq!(k2, stored_key);
+        assert!(src2.contains("credentials.json"));
+        let (k2b, _) = r_def_only
+            .resolve_route_api_key("openai", Some("UNSET_CUSTOM_ENV"))
+            .unwrap();
+        assert_eq!(k2b, stored_key);
+
+        // Precedence 3: default env var used when no stored key exists.
+        let (_dir_empty, home_empty) = make_temp_home("cred-vault-empty");
+        let r_empty = SmartRouterProvider::new(home_empty)
+            .with_test_loopback(true)
+            .with_test_env(env_def_only);
+        let (k3, src3) = r_empty.resolve_route_api_key("openai", None).unwrap();
+        assert_eq!(k3, default_env_key);
+        assert!(src3.contains("OPENAI_API_KEY"));
+
+        // Live loopback mock HTTP completion using ONLY stored key in credentials.json (ZERO env vars set!).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        let captured_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_auth);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut clen = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let h = String::from_utf8_lossy(&buf[..pos]);
+                            for line in h.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("authorization") {
+                                        captured_clone.lock().unwrap().push(v.trim().to_string());
+                                    }
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = hdr_end {
+                        if buf.len() >= e + clen {
+                            break;
+                        }
+                    }
+                }
+                let body = openai_ok("vault-reply-ok");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
+            provider: "openai".to_string(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some(stored_key.to_string()),
+            api_key_env: None,
+            base_url: None,
+            default_model: "custom-vault-model".to_string(),
+            enabled: true,
+            updated_at: String::new(),
+        })
+        .unwrap();
+
+        // (a) SmartRouterProvider completion with zero env vars
+        let r_vault = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(BTreeMap::new());
+        let mut route = make_route(
+            "openai",
+            "custom-vault-model",
+            Some(base_url.clone()),
+            1,
+            CostTier::Low,
+            128_000,
+        );
+        route.api_key_env = None;
+        let cfg = RouterConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+        let (resp1, _) = r_vault
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "ping".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp1.text, "vault-reply-ok");
+        assert!(!serde_json::to_string(&resp1).unwrap().contains(stored_key));
+
+        // (b) Direct pinned AiRouter completion with zero API key env vars (base URL override only)
+        let mut base_only_env = BTreeMap::new();
+        base_only_env.insert("OPENAI_BASE_URL".to_string(), base_url);
+        let direct_ai = AiRouter::new()
+            .with_home(home)
+            .with_test_loopback(true)
+            .with_test_env(base_only_env);
+        assert!(direct_ai.has_any_configured_api_provider());
+        let resp2 = direct_ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "ping2".into(),
+                provider: Some(ProviderKind::OpenAi),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resp2.text, "vault-reply-ok");
+        assert_eq!(resp2.model, "custom-vault-model");
+        assert!(!serde_json::to_string(&resp2).unwrap().contains(stored_key));
+
+        let _ = server.join();
+        let auths = captured_auth.lock().unwrap();
+        assert_eq!(auths.len(), 2);
+        assert_eq!(auths[0], format!("Bearer {stored_key}"));
+        assert_eq!(auths[1], format!("Bearer {stored_key}"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

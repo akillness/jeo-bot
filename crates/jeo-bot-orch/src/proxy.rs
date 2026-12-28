@@ -650,6 +650,7 @@ fn execute_proxy_target(
                 })?
             } else {
                 jeo_bot_ai::AiRouter::with_timeout(timeout)
+                    .with_home(home.clone())
                     .complete(&req)
                     .map_err(|e| {
                         (

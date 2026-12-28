@@ -6,6 +6,8 @@ pub mod channels;
 pub use channels::*;
 pub mod evolve;
 pub use evolve::*;
+pub mod providers;
+pub use providers::*;
 pub mod router;
 pub use router::*;
 pub mod tasks;
@@ -251,15 +253,18 @@ pub struct BotOrchestrator {
 
 impl BotOrchestrator {
     pub fn new(home: BotHome) -> Self {
+        let ai = AiRouter::new().with_home(home.clone());
         Self {
             home,
-            ai: AiRouter::new(),
+            ai,
             binary_overrides: jeo_bot_ai::AgentBinaryOverrides::default(),
         }
     }
 
     pub fn with_binary_overrides(mut self, bins: jeo_bot_ai::AgentBinaryOverrides) -> Self {
-        self.ai = jeo_bot_ai::AiRouter::new().with_agent_bins(bins.clone());
+        self.ai = jeo_bot_ai::AiRouter::new()
+            .with_home(self.home.clone())
+            .with_agent_bins(bins.clone());
         self.binary_overrides = bins;
         self
     }

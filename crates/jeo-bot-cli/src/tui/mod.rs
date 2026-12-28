@@ -1,7 +1,7 @@
 pub mod render;
 pub mod state;
 
-pub use state::{should_use_tui, ModelPickerItem, TuiAction, TuiApp};
+pub use state::{should_use_tui, TuiAction, TuiApp};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyEventKind};
@@ -1374,5 +1374,156 @@ mod tests {
         app.agent_cursor = 6;
         let s_agents = render_to_string(&app, 80, 14);
         assert!(s_agents.contains("pi"), "agents scroll failed:\n{s_agents}");
+    }
+
+    #[test]
+    fn tui_provider_slash_command_and_view5_unified_oauth_api_local_tags() {
+        let mut app = TuiApp::new(
+            "secretary",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        let snap = jeo_bot_types::LoginRouterSnapshot {
+            checked_at: "2026-12-28T00:00:00Z".into(),
+            orca_available: false,
+            orca_error: None,
+            agents: vec![jeo_bot_types::AgentAuthStatus {
+                agent: jeo_bot_types::CliAgentKind::Agy,
+                display_name: "Antigravity CLI".into(),
+                installed: true,
+                version: Some("1.0".into()),
+                logged_in: true,
+                cli_session_logged_in: true,
+                auth_source: jeo_bot_types::AuthSource::CliSession,
+                auth_method: Some("oauth".into()),
+                account_label: None,
+                default_model: Some("gemini-4-neon-high".into()),
+                models: vec![jeo_bot_types::AgentModelInfo {
+                    agent: jeo_bot_types::CliAgentKind::Agy,
+                    id: "gemini-4-neon-high".into(),
+                    display_name: "Gemini Neon".into(),
+                    source: jeo_bot_types::ModelSource::Discovered,
+                    available: true,
+                    is_default: true,
+                    roles: vec![jeo_bot_types::AgentRole::Chat],
+                    supports_thinking: true,
+                    locked_reason: None,
+                }],
+                orca_accounts: Vec::new(),
+                orca_active_account: None,
+                orca_selection_applies_to_direct_cli: false,
+                managed_accounts: Vec::new(),
+                active_managed_account: None,
+                auth_note: None,
+                remediation: None,
+                supports_chat: true,
+                supports_coding: true,
+                supports_model_discovery: true,
+            }],
+            logged_in_agents: vec![jeo_bot_types::CliAgentKind::Agy],
+            total_available_models: 1,
+        };
+        let api_providers = vec![
+            jeo_bot_types::ApiProviderStatus {
+                provider: "openai".into(),
+                display_name: "OpenAI API".into(),
+                kind: "api".into(),
+                configured: true,
+                auth_source: "stored_key".into(),
+                has_stored_key: true,
+                api_key_env: None,
+                env_key_present: false,
+                base_url: None,
+                default_base_url: "https://api.openai.com/v1".into(),
+                default_model: "gpt-custom-tui".into(),
+                enabled: true,
+                available: true,
+                availability_reason: Some("stored key".into()),
+                models: vec!["gpt-custom-tui".into()],
+                updated_at: None,
+            },
+            jeo_bot_types::ApiProviderStatus {
+                provider: "ollama".into(),
+                display_name: "Ollama (Local)".into(),
+                kind: "local".into(),
+                configured: true,
+                auth_source: "local".into(),
+                has_stored_key: false,
+                api_key_env: None,
+                env_key_present: false,
+                base_url: Some("http://127.0.0.1:11434".into()),
+                default_base_url: "http://127.0.0.1:11434".into(),
+                default_model: "llama3.2".into(),
+                enabled: true,
+                available: true,
+                availability_reason: Some("reachable".into()),
+                models: vec!["llama3.2".into()],
+                updated_at: None,
+            },
+        ];
+
+        app.apply_providers_snapshot(snap, api_providers, None);
+        assert!(app
+            .model_choices
+            .iter()
+            .any(|c| c.detail.contains("[OAuth]")));
+        assert!(app
+            .model_choices
+            .iter()
+            .any(|c| c.detail.contains("[API]") && c.label.contains("gpt-custom-tui")));
+        assert!(app
+            .model_choices
+            .iter()
+            .any(|c| c.detail.contains("[Local]") && c.label.contains("ollama/llama3.2")));
+
+        // /provider switches to View 5 and emits ShowProviders
+        for ch in "/provider".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_view, state::TuiView::AgentsJev);
+        assert!(actions.contains(&TuiAction::ShowProviders { refresh: false }));
+
+        // /provider select openai gpt-custom-tui (return focus to Input after /provider switched to View 5)
+        app.handle_key(key(KeyCode::Esc));
+        for ch in "/provider select openai gpt-custom-tui".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let sel_actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            sel_actions,
+            vec![TuiAction::SelectProvider {
+                provider: "openai".into(),
+                model: Some("gpt-custom-tui".into()),
+            }]
+        );
+
+        // /model openai falls back to SelectProvider
+        for ch in "/model openai".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let m_actions = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            m_actions,
+            vec![TuiAction::SelectProvider {
+                provider: "openai".into(),
+                model: None,
+            }]
+        );
+
+        // View 5 renders [OAuth], [API], and [Local] cleanly at 80x24
+        let screen = render_to_string(&app, 80, 24);
+        assert!(screen.contains("[OAuth]"), "missing [OAuth]:\n{screen}");
+        assert!(screen.contains("[API]"), "missing [API]:\n{screen}");
+        assert!(screen.contains("[Local]"), "missing [Local]:\n{screen}");
+        assert!(
+            screen.contains("gpt-custom-tui"),
+            "missing model:\n{screen}"
+        );
     }
 }

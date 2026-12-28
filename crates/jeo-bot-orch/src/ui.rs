@@ -1816,6 +1816,9 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
             | "/api/ui/accounts/select"
+            | "/api/ui/providers/configure"
+            | "/api/ui/providers/remove"
+            | "/api/ui/providers/select"
             | "/api/ui/code"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
@@ -1834,6 +1837,9 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
             | "/api/ui/accounts/select"
+            | "/api/ui/providers/configure"
+            | "/api/ui/providers/remove"
+            | "/api/ui/providers/select"
             | "/api/ui/code"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
@@ -1846,6 +1852,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
         path,
         "/api/ui/agents"
             | "/api/ui/accounts"
+            | "/api/ui/providers"
             | "/api/ui/evolve/overview"
             | "/api/ui/evolve/jev"
             | "/api/ui/evolve/ontology"
@@ -2274,6 +2281,18 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", "/api/ui/agents") => {
             handle_ui_agents_list(home, stream, ui_state, &query_params, server_token)
+        }
+        ("GET", "/api/ui/providers") => {
+            handle_ui_providers_list(home, stream, ui_state, &query_params, server_token)
+        }
+        ("POST", "/api/ui/providers/configure") => {
+            handle_ui_providers_configure(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/providers/remove") => {
+            handle_ui_providers_remove(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/providers/select") => {
+            handle_ui_providers_select(home, stream, ui_state, &body, server_token)
         }
         ("GET", "/api/ui/accounts") => {
             handle_ui_accounts_list(home, stream, ui_state, &query_params, server_token)
@@ -2910,6 +2929,405 @@ fn handle_ui_agents_list(
     let snap = orch.auth_status(refresh, None);
     let payload = build_sanitized_agents_payload(home, &snap);
     write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+}
+
+fn build_sanitized_providers_payload(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    refresh: bool,
+    probe_ollama: bool,
+) -> Value {
+    let orch = make_orch(home, ui_state);
+    let snap = orch.auth_status(refresh, None);
+    let agents_payload = build_sanitized_agents_payload(home, &snap);
+    let api_providers = orch.list_api_providers(probe_ollama);
+    let ready_oauth_count = snap.logged_in_agents.len();
+    let ready_api_count = api_providers.iter().filter(|p| p.available).count();
+    let (_, router_summary) = build_router_summary(home);
+    let ready_profiles = agents_payload
+        .get("ready_router_profiles")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let mut profile_set: BTreeSet<String> = ready_profiles
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if ready_api_count > 0 {
+        profile_set.insert("default".to_string());
+    }
+    json!({
+        "oauth_providers": agents_payload,
+        "api_providers": api_providers,
+        "ready_oauth_count": ready_oauth_count,
+        "ready_api_count": ready_api_count,
+        "ready_router_profiles": profile_set.into_iter().collect::<Vec<_>>(),
+        "router": router_summary,
+    })
+}
+
+fn scrub_submitted_secret(msg: &str, secret: Option<&str>) -> String {
+    let mut out = sanitize_agent_text(msg);
+    if let Some(s) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        out = out.replace(s, "[REDACTED]");
+    }
+    redact_secrets(&out).text
+}
+
+fn handle_ui_providers_list(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let refresh = query
+        .get("refresh")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let probe_ollama = query
+        .get("probe_ollama")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        || refresh;
+    let payload = build_sanitized_providers_payload(home, ui_state, refresh, probe_ollama);
+    write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+}
+
+fn handle_ui_providers_configure(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_model = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_auth_source = parsed
+        .get("auth_source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_api_key = match parsed.get("api_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_api_key_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_api_key_env = match parsed.get("api_key_env") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_api_key_env_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_base_url = match parsed.get("base_url") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_base_url_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let sync_router = parsed
+        .get("sync_router")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if [
+        Some(raw_provider),
+        raw_model.as_deref(),
+        raw_auth_source,
+        raw_api_key.as_deref(),
+        raw_api_key_env.as_deref(),
+        raw_base_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| contains_active_token(v, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let auth_source = match raw_auth_source
+        .map(jeo_bot_types::ApiAuthSource::from_str)
+        .transpose()
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let submitted_key_copy = raw_api_key.clone();
+    let orch = make_orch(home, ui_state);
+    match orch.provider_set(jeo_bot_bots::ProviderSetParams {
+        provider: raw_provider.to_string(),
+        model: raw_model,
+        auth_source,
+        api_key: raw_api_key,
+        api_key_env: raw_api_key_env,
+        base_url: raw_base_url,
+        enabled: Some(true),
+        sync_router,
+    }) {
+        Ok(res) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let (_, router_summary) = build_router_summary(home);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "provider": res.provider,
+                    "synced_router": res.synced_router,
+                    "total_routes": res.total_routes,
+                    "providers": providers,
+                    "router": router_summary,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            let safe_msg = scrub_submitted_secret(&msg, submitted_key_copy.as_deref());
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": safe_msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_providers_remove(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let sync_router = parsed
+        .get("sync_router")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let orch = make_orch(home, ui_state);
+    match orch.provider_unset(raw_provider, sync_router) {
+        Ok(res) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let (_, router_summary) = build_router_summary(home);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "removed": res,
+                    "providers": providers,
+                    "router": router_summary,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": sanitize_agent_text(&msg) }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_providers_select(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_model = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_bot = parsed
+        .get("bot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sync_router = parsed
+        .get("sync_router")
+        .and_then(Value::as_bool)
+        .unwrap_or(raw_bot.is_none());
+
+    if [Some(raw_provider), raw_model.as_deref(), raw_bot.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|v| contains_active_token(v, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+
+    let orch = make_orch(home, ui_state);
+    match orch.provider_select(jeo_bot_bots::ProviderSelectParams {
+        provider: raw_provider.to_string(),
+        model: raw_model,
+        bot_slug: raw_bot,
+        sync_router,
+        claude_config_dir: None,
+    }) {
+        Ok(sel) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let state_payload = read_ui_state_payload(home, ui_state, false, None).ok();
+            let (_, router_summary) = build_router_summary(home);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "selection": {
+                        "provider": sel.provider,
+                        "kind": sel.kind,
+                        "model": sel.model,
+                        "bot": sel.bot_slug,
+                        "updated_router": sel.updated_router,
+                    },
+                    "providers": providers,
+                    "router": router_summary,
+                    "bots": state_payload.and_then(|v| v.get("bots").cloned()),
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": sanitize_agent_text(&msg) }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
 }
 
 fn handle_ui_accounts_list(
@@ -10297,5 +10715,253 @@ exit 0
         let _ = handle.join();
         exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_providers_endpoints_auth_csrf_origin_ssrf_and_zero_secret_leak() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ui-providers-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "Secretary".into(),
+            slug: Some("sec".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let token = random_hex(24).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
+                addr,
+                None,
+                true,
+                None,
+                Arc::clone(&s_c),
+                Some(t_c.clone()),
+                jeo_bot_ai::AgentBinaryOverrides::default(),
+            ));
+            let runtime = RuntimeIngressConfig {
+                sse_poll_interval: Duration::from_millis(40),
+                sse_ping_interval: Duration::from_secs(10),
+                ui: Some(ui_state),
+                shutdown: Some(s_c),
+                ..Default::default()
+            };
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 120, Some(15), runtime);
+        });
+
+        let secret = "sk-proj-UIPROVIDERSSECRET88776655";
+
+        // 1. Unauthenticated GET rejected 401
+        let r_unauth = send_http(
+            addr,
+            &format!("GET /api/ui/providers HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_unauth), 401, "{r_unauth}");
+
+        // 2. Method enforcement: POST /api/ui/providers -> 405, GET /api/ui/providers/configure -> 405
+        let r_405a = send_http(
+            addr,
+            &format!("POST /api/ui/providers HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_405a), 405, "{r_405a}");
+        let r_405b = send_http(
+            addr,
+            &format!("GET /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_405b), 405, "{r_405b}");
+
+        // 3. Evil Origin rejected 403
+        let r_origin = send_http(
+            addr,
+            &format!("GET /api/ui/providers HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_origin), 403, "{r_origin}");
+
+        // 4. Fetch CSRF token from /api/ui/state
+        let r_state = send_http(
+            addr,
+            &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_state), 200);
+        let csrf = serde_json::from_str::<Value>(http_body(&r_state)).unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 5. Missing CSRF rejected 403
+        let cfg_body = json!({
+            "provider": "openai",
+            "model": "gpt-ui-custom-2026",
+            "auth_source": "stored_key",
+            "api_key": secret,
+            "sync_router": true,
+        })
+        .to_string();
+        let r_nocsrf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_body}",
+                cfg_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_nocsrf), 403, "{r_nocsrf}");
+
+        // 6. SSRF bad base_url rejected 400 and never echoes secret
+        let ssrf_body = json!({
+            "provider": "openai",
+            "model": "gpt-ui-custom-2026",
+            "auth_source": "stored_key",
+            "api_key": secret,
+            "base_url": "https://evil.example/v1",
+        })
+        .to_string();
+        let r_ssrf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ssrf_body}",
+                ssrf_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_ssrf), 400, "{r_ssrf}");
+        assert!(!r_ssrf.contains(secret));
+        assert!(!r_ssrf.contains("UIPROVIDERSSECRET"));
+
+        // 7. Valid configure succeeds, stores 0600 credentials.json, echoes ZERO secret characters
+        let r_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cfg_body}",
+                cfg_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_cfg), 200, "{r_cfg}");
+        assert!(!r_cfg.contains(secret));
+        assert!(!r_cfg.contains("UIPROVIDERSSECRET"));
+        let cfg_json: Value = serde_json::from_str(http_body(&r_cfg)).unwrap();
+        assert_eq!(cfg_json["provider"]["has_stored_key"], true);
+        assert_eq!(cfg_json["provider"]["default_model"], "gpt-ui-custom-2026");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(home.credentials_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 8. GET /api/ui/providers & /api/ui/state contain ZERO secret characters
+        let r_list = send_http(
+            addr,
+            &format!("GET /api/ui/providers HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert_eq!(http_status(&r_list), 200, "{r_list}");
+        assert!(!r_list.contains(secret));
+        assert!(!r_list.contains("UIPROVIDERSSECRET"));
+        let r_state2 = send_http(
+            addr,
+            &format!("GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
+        assert!(!r_state2.contains(secret));
+
+        // 9. Select configured API provider for bot (preserves custom model)
+        let sel_body =
+            json!({ "provider": "openai", "bot": "sec", "sync_router": true }).to_string();
+        let r_sel = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sel_body}",
+                sel_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_sel), 200, "{r_sel}");
+        let sel_json: Value = serde_json::from_str(http_body(&r_sel)).unwrap();
+        assert_eq!(sel_json["selection"]["provider"], "openai");
+        assert_eq!(sel_json["selection"]["model"], "gpt-ui-custom-2026");
+
+        // 10. Remove API provider
+        let rm_body = json!({ "provider": "openai", "sync_router": true }).to_string();
+        let r_rm = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/remove HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rm_body}",
+                rm_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_rm), 200, "{r_rm}");
+        let rm_json: Value = serde_json::from_str(http_body(&r_rm)).unwrap();
+        assert_eq!(rm_json["removed"]["removed_credentials"], true);
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_i18n_en_and_ko_have_exact_key_parity_and_no_forbidden_urls() {
+        let extract_keys = |block: &str| -> BTreeSet<String> {
+            let mut set = BTreeSet::new();
+            for line in block.lines() {
+                let t = line.trim();
+                if let Some((k, _)) = t.split_once(':') {
+                    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        set.insert(k.to_string());
+                    }
+                }
+            }
+            set
+        };
+        let en_hdr = "    en: {";
+        let ko_hdr = "    ko: {";
+        let en_start = UI_APP_JS.find(en_hdr).unwrap() + en_hdr.len();
+        let ko_pos = UI_APP_JS.find(ko_hdr).unwrap();
+        let ko_start = ko_pos + ko_hdr.len();
+        let end_idx = UI_APP_JS[ko_start..].find("\n    }\n  };").unwrap() + ko_start;
+        let en_keys = extract_keys(&UI_APP_JS[en_start..ko_pos]);
+        let ko_keys = extract_keys(&UI_APP_JS[ko_start..end_idx]);
+        assert!(en_keys.contains("providersApiSubhead"));
+        assert_eq!(
+            en_keys,
+            ko_keys,
+            "I18N mismatch: en_only={:?} ko_only={:?}",
+            en_keys.difference(&ko_keys).collect::<Vec<_>>(),
+            ko_keys.difference(&en_keys).collect::<Vec<_>>()
+        );
+        let checked_js = UI_APP_JS.replace("http://www.w3.org/2000/svg", "");
+        assert!(!checked_js.contains("http://"));
+        assert!(!checked_js.contains("https://"));
+        assert!(!UI_APP_CSS.contains("http://"));
+        assert!(!UI_APP_CSS.contains("https://"));
     }
 }

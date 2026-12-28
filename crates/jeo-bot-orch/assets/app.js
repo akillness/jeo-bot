@@ -57,7 +57,8 @@
       labelMode: "Mode",
       labelThinking: "Thinking",
       groupProfiles: "Router Profiles",
-      groupAgents: "Logged-in Agents",
+      groupAgents: "OAuth Models [OAuth]",
+      groupApiModels: "API & Local Models [API/Local]",
       groupRoutes: "Configured Routes",
       groupPresets: "Common Presets",
       groupCurrent: "Current Mode",
@@ -260,14 +261,46 @@
       evolveToastRestored: "Quarantined skill restored: ",
       evolveToastRollback: "Ontology rolled back to v",
       evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 static parity check only)",
-      agentsSectionTitle: "Agents & Login Router",
-      agentsSectionSubtitle: "Sanctioned CLI session detection, Orca account bridge, and login-gated model routing. Interactive logins run in your local terminal.",
-      agentsRefreshBtn: "Refresh Agents",
+      agentsSectionTitle: "OAuth & API Providers / Models",
+      agentsSectionSubtitle: "Manage OAuth CLI sessions and API/local providers (0600 credentials vault or env vars). Raw API keys are never echoed or stored in browser storage.",
+      agentsRefreshBtn: "Refresh Providers",
       agentsSyncBtn: "Sync to Router",
       agentsRefreshing: "Refreshing…",
       agentsSyncing: "Syncing…",
-      agentsLoading: "Checking local CLI agent sessions…",
+      agentsLoading: "Checking OAuth CLI sessions and API providers…",
       agentsEmpty: "No CLI agent status available yet.",
+      providersOauthSubhead: "OAuth CLI Providers",
+      providersApiSubhead: "API & Local Providers",
+      providersOauthBadge: "OAuth",
+      providersApiBadge: "API",
+      providersLocalBadge: "Local",
+      providersConfigured: "Configured",
+      providersStoredKeyBadge: "Stored Key (0600)",
+      providersEnvReadyBadge: "Env Ready",
+      providersNotConfigured: "Not configured",
+      providersSummaryOauth: "OAuth ready",
+      providersSummaryApi: "API/Local ready",
+      providersAuthSourceLabel: "Auth source",
+      providersAuthStoredKey: "Stored API Key (0600 vault)",
+      providersAuthEnvVar: "Environment Variable",
+      providersAuthLocal: "Local loopback (no key)",
+      providersApiKeyLabel: "API Key (masked; never echoed)",
+      providersApiKeyPlaceholder: "Enter API key to save securely…",
+      providersApiKeyReplacePlaceholder: "Stored key set — enter new key to replace…",
+      providersEnvVarLabel: "Env var name",
+      providersModelLabel: "Model ID (curated or custom)",
+      providersModelCustomPlaceholder: "Custom model ID…",
+      providersBaseUrlLabel: "Base URL (optional, SSRF-validated)",
+      providersSaveBtn: "Save",
+      providersUseBotBtn: "Use for Bot",
+      providersSetPrimaryBtn: "Set Primary",
+      providersRemoveBtn: "Remove",
+      providersSaving: "Saving…",
+      providersRemoving: "Removing…",
+      providersToastSaved: "Saved provider configuration: ",
+      providersToastRemoved: "Removed provider configuration: ",
+      providersToastSelected: "Selected provider/model: ",
+      providersKeyRequired: "Enter an API key or switch to Environment Variable mode.",
       agentsLoggedIn: "Logged in",
       agentsSignedOut: "Signed out",
       agentsNotInstalled: "Not installed",
@@ -360,7 +393,8 @@
       labelMode: "모드",
       labelThinking: "사고",
       groupProfiles: "라우터 프로필",
-      groupAgents: "로그인된 에이전트",
+      groupAgents: "OAuth 모델 [OAuth]",
+      groupApiModels: "API · 로컬 모델 [API/로컬]",
       groupRoutes: "설정된 라우트",
       groupPresets: "기본 프리셋",
       groupCurrent: "현재 모드",
@@ -563,14 +597,46 @@
       evolveToastRestored: "격리 스킬 복원 완료: ",
       evolveToastRollback: "온톨로지 롤백 완료 v",
       evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 정적 패리티 검사만 수행)",
-      agentsSectionTitle: "에이전트 · 로그인 라우터",
-      agentsSectionSubtitle: "공식 CLI 세션 감지, Orca 계정 브릿지, 로그인 기반 모델 라우팅입니다. 대화형 로그인은 로컬 터미널에서 실행합니다.",
-      agentsRefreshBtn: "에이전트 새로고침",
+      agentsSectionTitle: "OAuth 및 API 프로바이더 · 모델",
+      agentsSectionSubtitle: "OAuth CLI 세션과 API/로컬 프로바이더(0600 자격증명 볼트 또는 환경 변수)를 통합 관리합니다. API 키 원문은 응답에 노출되거나 브라우저 저장소에 저장되지 않습니다.",
+      agentsRefreshBtn: "프로바이더 새로고침",
       agentsSyncBtn: "라우터 동기화",
       agentsRefreshing: "확인 중…",
       agentsSyncing: "동기화 중…",
-      agentsLoading: "로컬 CLI 에이전트 세션을 확인하는 중…",
+      agentsLoading: "OAuth CLI 세션과 API 프로바이더를 확인하는 중…",
       agentsEmpty: "표시할 CLI 에이전트 상태가 없습니다.",
+      providersOauthSubhead: "OAuth CLI 프로바이더",
+      providersApiSubhead: "API · 로컬 프로바이더",
+      providersOauthBadge: "OAuth",
+      providersApiBadge: "API",
+      providersLocalBadge: "로컬",
+      providersConfigured: "설정됨",
+      providersStoredKeyBadge: "저장된 키 (0600)",
+      providersEnvReadyBadge: "환경 변수 준비",
+      providersNotConfigured: "미설정",
+      providersSummaryOauth: "OAuth 준비",
+      providersSummaryApi: "API/로컬 준비",
+      providersAuthSourceLabel: "인증 방식",
+      providersAuthStoredKey: "저장된 API 키 (0600 볼트)",
+      providersAuthEnvVar: "환경 변수 이름",
+      providersAuthLocal: "로컬 루프백 (키 없음)",
+      providersApiKeyLabel: "API 키 (마스킹 · 재노출 안 됨)",
+      providersApiKeyPlaceholder: "안전하게 저장할 API 키 입력…",
+      providersApiKeyReplacePlaceholder: "키가 저장됨 — 교체하려면 새 키 입력…",
+      providersEnvVarLabel: "환경 변수 이름",
+      providersModelLabel: "모델 ID (추천 또는 직접 입력)",
+      providersModelCustomPlaceholder: "커스텀 모델 ID…",
+      providersBaseUrlLabel: "기본 URL (선택 · SSRF 검증)",
+      providersSaveBtn: "저장",
+      providersUseBotBtn: "봇에 적용",
+      providersSetPrimaryBtn: "기본 라우트",
+      providersRemoveBtn: "제거",
+      providersSaving: "저장 중…",
+      providersRemoving: "제거 중…",
+      providersToastSaved: "프로바이더 설정 저장 완료: ",
+      providersToastRemoved: "프로바이더 설정 제거 완료: ",
+      providersToastSelected: "프로바이더/모델 선택 완료: ",
+      providersKeyRequired: "API 키를 입력하거나 환경 변수 모드로 전환하세요.",
       agentsLoggedIn: "로그인됨",
       agentsSignedOut: "로그아웃됨",
       agentsNotInstalled: "미설치",
@@ -645,6 +711,8 @@
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
     agents: null,
     agentsBusy: false,
+    apiProviders: [],
+    providersBusy: false,
     composerRole: "chat",
     lastCodingPlan: null,
     executor: { enabled: false, dry_run: false, in_flight: 0 },
@@ -1360,6 +1428,8 @@
     state.router = null;
     state.agents = null;
     state.agentsBusy = false;
+    state.apiProviders = [];
+    state.providersBusy = false;
     state.composerRole = "chat";
     state.lastCodingPlan = null;
     state.evolve = null;
@@ -1545,6 +1615,9 @@
     const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
       ? state.agents.agents.filter(function (a) { return a && a.logged_in === true; })
       : [];
+    const availApiProviders = Array.isArray(state.apiProviders)
+      ? state.apiProviders.filter(function (p) { return p && p.available === true && p.provider; })
+      : [];
     const routes = (state.router && Array.isArray(state.router.routes))
       ? state.router.routes.filter(function (r) { return r && r.enabled !== false && r.provider && r.model; })
       : [];
@@ -1552,7 +1625,11 @@
       const ms = Array.isArray(a.models) ? a.models.filter(function (m) { return m && m.available; }) : [];
       return a.agent + ":" + (a.supports_chat === false ? "nc:" : "c:") + ms.map(function (m) { return m.id + "[" + safeStr(m.source) + "]"; }).join("+");
     }).join(";");
-    const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" +
+    const apiModePart = availApiProviders.map(function (p) {
+      const ms = Array.isArray(p.models) ? p.models : [];
+      return p.provider + ":" + safeStr(p.kind) + ":" + safeStr(p.auth_source) + ":" + ms.join("+");
+    }).join(";");
+    const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" + apiModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
       "|" + currentMode;
 
@@ -1598,6 +1675,32 @@
         }
         if (agentOpts > 0) {
           dom.modeSelect.appendChild(grpAgents);
+        }
+      }
+
+      if (availApiProviders.length > 0) {
+        const grpApi = el("optgroup");
+        grpApi.setAttribute("label", t("groupApiModels"));
+        let apiOpts = 0;
+        for (let i = 0; i < availApiProviders.length; i += 1) {
+          const ap = availApiProviders[i];
+          const models = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
+          const tag = ap.kind === "local" ? t("providersLocalBadge") : t("providersApiBadge");
+          for (let j = 0; j < models.length; j += 1) {
+            const mId = safeStr(models[j]);
+            if (!mId) continue;
+            const val = "pinned:" + ap.provider + "/" + mId;
+            if (!seen.has(val)) {
+              seen.add(val);
+              const opt = el("option", "", ap.provider + " / " + mId + " [" + tag + "]");
+              opt.value = val;
+              grpApi.appendChild(opt);
+              apiOpts += 1;
+            }
+          }
+        }
+        if (apiOpts > 0) {
+          dom.modeSelect.appendChild(grpApi);
         }
       }
 
@@ -1894,8 +1997,8 @@
     if ((next === "skills" || next === "ontology" || next === "jev" || next === "cua") && state.authenticated) {
       loadEvolveOverview();
     }
-    if (next === "jev" && state.authenticated && !state.agents) {
-      loadAgents(false);
+    if (next === "jev" && state.authenticated) {
+      loadProviders(false);
     }
   }
 
@@ -3450,14 +3553,30 @@
 
     const agentsList = Array.isArray(snap.agents) ? snap.agents : [];
     const loggedInCount = Array.isArray(snap.logged_in_agents) ? snap.logged_in_agents.length : 0;
+    const apiList = Array.isArray(state.apiProviders) ? state.apiProviders : [];
+    const readyApiCount = apiList.filter(function (p) { return p && p.available; }).length;
     const summaryRow = el("div", "agents-summary-row");
-    summaryRow.appendChild(el("span", "meta-pill is-bot", loggedInCount + " / " + agentsList.length + " " + t("agentsSummaryLoggedIn")));
+    summaryRow.appendChild(el("span", "meta-pill is-bot", loggedInCount + " / " + agentsList.length + " " + t("providersSummaryOauth")));
+    summaryRow.appendChild(el("span", "meta-pill", readyApiCount + " / " + apiList.length + " " + t("providersSummaryApi")));
     summaryRow.appendChild(el("span", "meta-pill", Number(snap.total_available_models || 0) + " " + t("agentsSummaryAvailable")));
     if (Array.isArray(snap.ready_router_profiles) && snap.ready_router_profiles.length > 0) {
       summaryRow.appendChild(el("span", "meta-pill", t("agentsReadyProfiles") + ": " + snap.ready_router_profiles.join(", ")));
     }
     headerCard.appendChild(summaryRow);
     dom.agentsRouterSection.appendChild(headerCard);
+
+    if (apiList.length > 0) {
+      const apiSub = el("div", "providers-subhead");
+      apiSub.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
+      apiSub.appendChild(el("span", "badge badge-neutral", readyApiCount + " / " + apiList.length));
+      dom.agentsRouterSection.appendChild(apiSub);
+      dom.agentsRouterSection.appendChild(renderApiProvidersGrid(apiList));
+    }
+
+    const oauthSub = el("div", "providers-subhead");
+    oauthSub.appendChild(el("h4", "providers-subhead-title", t("providersOauthSubhead")));
+    oauthSub.appendChild(el("span", "badge badge-neutral", loggedInCount + " / " + agentsList.length));
+    dom.agentsRouterSection.appendChild(oauthSub);
 
     if (agentsList.length === 0) {
       dom.agentsRouterSection.appendChild(el("div", "empty-state", t("agentsEmpty")));
@@ -3471,6 +3590,7 @@
 
       const cHead = el("div", "agent-card-head");
       const nameWrap = el("div", "agent-title-wrap");
+      nameWrap.appendChild(el("span", "badge badge-neutral", t("providersOauthBadge")));
       nameWrap.appendChild(el("strong", "agent-name", safeStr(ag.display_name || ag.agent)));
       nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ag.agent)));
       cHead.appendChild(nameWrap);
@@ -3670,6 +3790,354 @@
     dom.agentsRouterSection.appendChild(grid);
   }
 
+  function renderApiProvidersGrid(apiList) {
+    const grid = el("div", "providers-api-grid");
+    for (let i = 0; i < apiList.length; i += 1) {
+      const ap = apiList[i];
+      const isLocal = ap.kind === "local";
+      const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
+      card.setAttribute("data-provider-card", safeStr(ap.provider));
+
+      const cHead = el("div", "agent-card-head");
+      const nameWrap = el("div", "agent-title-wrap");
+      nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
+      nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
+      nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ap.provider)));
+      cHead.appendChild(nameWrap);
+
+      let statusCls = "badge-neutral";
+      let statusTxt = t("providersNotConfigured");
+      if (ap.has_stored_key) {
+        statusCls = "badge-live";
+        statusTxt = t("providersStoredKeyBadge");
+      } else if (ap.available && !isLocal) {
+        statusCls = "badge-live";
+        statusTxt = t("providersEnvReadyBadge");
+      } else if (ap.available) {
+        statusCls = "badge-live";
+        statusTxt = t("providersConfigured");
+      } else if (ap.configured) {
+        statusCls = "badge-confirm";
+        statusTxt = t("providersConfigured");
+      }
+      cHead.appendChild(el("span", "badge " + statusCls, statusTxt));
+      card.appendChild(cHead);
+
+      const form = el("div", "provider-form-grid");
+
+      // Model select + custom input
+      const modelField = el("div", "provider-field");
+      modelField.appendChild(el("label", "compact-label", t("providersModelLabel")));
+      const modelSel = el("select", "select-input");
+      modelSel.setAttribute("aria-label", ap.provider + " model preset");
+      const curated = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
+      for (let m = 0; m < curated.length; m += 1) {
+        const opt = el("option", "", safeStr(curated[m]));
+        opt.value = safeStr(curated[m]);
+        if (curated[m] === ap.default_model) {
+          opt.selected = true;
+        }
+        modelSel.appendChild(opt);
+      }
+      const modelInput = el("input", "text-input");
+      modelInput.type = "text";
+      modelInput.autocomplete = "off";
+      modelInput.spellcheck = false;
+      modelInput.value = safeStr(ap.default_model);
+      modelInput.placeholder = t("providersModelCustomPlaceholder");
+      modelInput.setAttribute("aria-label", ap.provider + " custom model id");
+      modelSel.addEventListener("change", (function (inp) {
+        return function () { inp.value = this.value; };
+      })(modelInput));
+      modelField.appendChild(modelSel);
+      modelField.appendChild(modelInput);
+      form.appendChild(modelField);
+
+      let authSel = null;
+      let keyInput = null;
+      let envInput = null;
+
+      if (!isLocal) {
+        const authField = el("div", "provider-field");
+        authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
+        authSel = el("select", "select-input");
+        authSel.setAttribute("aria-label", ap.provider + " auth source");
+        const optStored = el("option", "", t("providersAuthStoredKey"));
+        optStored.value = "stored_key";
+        const optEnv = el("option", "", t("providersAuthEnvVar"));
+        optEnv.value = "env_var";
+        if (ap.auth_source === "stored_key" || !ap.env_key_present) {
+          optStored.selected = true;
+        } else {
+          optEnv.selected = true;
+        }
+        authSel.appendChild(optStored);
+        authSel.appendChild(optEnv);
+        authField.appendChild(authSel);
+        form.appendChild(authField);
+
+        const keyField = el("div", "provider-field");
+        keyField.appendChild(el("label", "compact-label", t("providersApiKeyLabel")));
+        keyInput = el("input", "text-input");
+        keyInput.type = "password";
+        keyInput.autocomplete = "new-password";
+        keyInput.spellcheck = false;
+        keyInput.placeholder = ap.has_stored_key ? t("providersApiKeyReplacePlaceholder") : t("providersApiKeyPlaceholder");
+        keyInput.setAttribute("aria-label", ap.provider + " api key");
+        keyField.appendChild(keyInput);
+        form.appendChild(keyField);
+
+        const envField = el("div", "provider-field");
+        envField.appendChild(el("label", "compact-label", t("providersEnvVarLabel")));
+        envInput = el("input", "text-input");
+        envInput.type = "text";
+        envInput.autocomplete = "off";
+        envInput.spellcheck = false;
+        envInput.value = safeStr(ap.api_key_env || "");
+        envInput.setAttribute("aria-label", ap.provider + " env var name");
+        envField.appendChild(envInput);
+        form.appendChild(envField);
+
+        const syncAuthVisibility = function () {
+          const isStored = authSel.value === "stored_key";
+          keyField.hidden = !isStored;
+          envField.hidden = isStored;
+        };
+        authSel.addEventListener("change", syncAuthVisibility);
+        syncAuthVisibility();
+      } else {
+        form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
+      }
+
+      const baseField = el("div", "provider-field");
+      baseField.appendChild(el("label", "compact-label", t("providersBaseUrlLabel")));
+      const baseInput = el("input", "text-input");
+      baseInput.type = "text";
+      baseInput.autocomplete = "off";
+      baseInput.spellcheck = false;
+      baseInput.value = safeStr(ap.base_url || "");
+      baseInput.placeholder = safeStr(ap.default_base_url || "");
+      baseInput.setAttribute("aria-label", ap.provider + " base url");
+      baseField.appendChild(baseInput);
+      form.appendChild(baseField);
+
+      card.appendChild(form);
+
+      const actions = el("div", "provider-actions-row");
+      const saveBtn = el("button", "btn btn-primary btn-xs", state.providersBusy ? t("providersSaving") : t("providersSaveBtn"));
+      saveBtn.type = "button";
+      saveBtn.disabled = state.providersBusy;
+      saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, localFlag) {
+        return function () {
+          const modelVal = mInp.value.trim();
+          const baseVal = bInp.value.trim();
+          const body = {
+            provider: provId,
+            model: modelVal || undefined,
+            base_url: baseVal,
+            sync_router: true,
+          };
+          if (localFlag) {
+            body.auth_source = "local";
+          } else {
+            const src = aSel.value;
+            body.auth_source = src;
+            if (src === "stored_key") {
+              const kv = kInp.value.trim();
+              if (!kv && !hasKey) {
+                showToast(t("providersKeyRequired"), "warn");
+                return;
+              }
+              if (kv) body.api_key = kv;
+            } else {
+              body.api_key_env = eInp.value.trim();
+            }
+          }
+          configureApiProvider(body, kInp);
+        };
+      })(ap.provider, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, isLocal));
+      actions.appendChild(saveBtn);
+
+      const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
+      useBotBtn.type = "button";
+      useBotBtn.disabled = state.providersBusy || !ap.available || !getSelectedBotObj();
+      useBotBtn.addEventListener("click", (function (provId, mInp) {
+        return function () {
+          selectUnifiedProvider({
+            provider: provId,
+            model: mInp.value.trim() || undefined,
+            bot: state.selectedBot,
+            sync_router: false,
+          });
+        };
+      })(ap.provider, modelInput));
+      actions.appendChild(useBotBtn);
+
+      const primaryBtn = el("button", "btn btn-ghost btn-xs", t("providersSetPrimaryBtn"));
+      primaryBtn.type = "button";
+      primaryBtn.disabled = state.providersBusy || !ap.available;
+      primaryBtn.addEventListener("click", (function (provId, mInp) {
+        return function () {
+          selectUnifiedProvider({
+            provider: provId,
+            model: mInp.value.trim() || undefined,
+            sync_router: true,
+          });
+        };
+      })(ap.provider, modelInput));
+      actions.appendChild(primaryBtn);
+
+      if (ap.configured) {
+        const rmBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"));
+        rmBtn.type = "button";
+        rmBtn.disabled = state.providersBusy;
+        rmBtn.addEventListener("click", (function (provId) {
+          return function () {
+            removeApiProvider(provId);
+          };
+        })(ap.provider));
+        actions.appendChild(rmBtn);
+      }
+
+      card.appendChild(actions);
+      grid.appendChild(card);
+    }
+    return grid;
+  }
+
+  function applyProvidersPayload(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.oauth_providers && typeof data.oauth_providers === "object") {
+      state.agents = data.oauth_providers;
+    }
+    if (Array.isArray(data.api_providers)) {
+      state.apiProviders = data.api_providers.slice();
+    }
+    if (data.router && typeof data.router === "object") {
+      state.router = data.router;
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    renderAgentsSection();
+    renderSidebar();
+  }
+
+  async function loadProviders(forceRefresh) {
+    const query = forceRefresh ? "?refresh=1" : "";
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/providers" + query);
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      return;
+    }
+    applyProvidersPayload(res.data);
+  }
+
+  async function configureApiProvider(payload, keyInputEl) {
+    if (state.providersBusy) return;
+    state.providersBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: payload });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.providersBusy = false;
+      if (keyInputEl) {
+        keyInputEl.value = "";
+      }
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.providers) {
+      applyProvidersPayload(res.data.providers);
+    } else {
+      await loadProviders(false);
+    }
+    showToast(t("providersToastSaved") + safeStr(payload.provider), "success");
+  }
+
+  async function removeApiProvider(providerId) {
+    if (state.providersBusy) return;
+    state.providersBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/providers/remove", {
+        method: "POST",
+        body: { provider: providerId, sync_router: true },
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.providersBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.providers) {
+      applyProvidersPayload(res.data.providers);
+    } else {
+      await loadProviders(false);
+    }
+    showToast(t("providersToastRemoved") + safeStr(providerId), "success");
+  }
+
+  async function selectUnifiedProvider(payload) {
+    if (state.providersBusy) return;
+    state.providersBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/providers/select", { method: "POST", body: payload });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.providersBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && Array.isArray(res.data.bots)) {
+      state.bots = res.data.bots.slice();
+    }
+    if (res.data && res.data.providers) {
+      applyProvidersPayload(res.data.providers);
+    } else {
+      await loadProviders(false);
+    }
+    const sel = res.data && res.data.selection ? res.data.selection : payload;
+    showToast(t("providersToastSelected") + safeStr(sel.provider) + "/" + safeStr(sel.model || ""), "success");
+  }
+
   function renderEvolveViews() {
     renderSkillsView(state.evolve);
     renderOntologyView(state.evolve);
@@ -3721,7 +4189,7 @@
     renderAgentsSection();
     let res = null;
     try {
-      res = await apiFetch("/api/ui/agents/refresh", { method: "POST", body: {} });
+      res = await apiFetch("/api/ui/providers?refresh=1");
     } catch (_err) {
       res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
@@ -3736,13 +4204,7 @@
       renderAgentsSection();
       return;
     }
-    state.agents = res.data;
-    if (res.data && res.data.router) {
-      state.router = res.data.router;
-    }
-    state.modeSelectSig = "";
-    syncSelectors();
-    renderAgentsSection();
+    applyProvidersPayload(res.data);
     showToast(t("agentsToastRefreshed"), "success");
   }
 
@@ -4426,6 +4888,7 @@
     }
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
+      loadProviders(false);
       return;
     }
     if (eventName === "evolve_update") {
@@ -4562,7 +5025,7 @@
       if (ok && state.authenticated) {
         connectSse();
         loadEvolveOverview();
-        loadAgents(false);
+        loadProviders(false);
       }
     } catch (_err) {
       updateSseBadge("disconnected");
@@ -4681,7 +5144,7 @@
       }
       await loadTasksInitial();
       await loadEvolveOverview();
-      await loadAgents(false);
+      await loadProviders(false);
     });
 
     dom.modeSelect.addEventListener("change", function () {

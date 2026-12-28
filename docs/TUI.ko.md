@@ -11,7 +11,7 @@
 - **뷰 2 — 작업 · 확인함 (`Tasks`)**: 필터 바(`f`: `전체 | 확인 필요 | 실행 중 | 완료`), 작업 목록, 상세 인스펙터, `1`/`2`/`3` 승인 및 `x` 취소.
 - **뷰 3 — 스킬 승인 (`Skills HITL`)**: 대기 승인 큐(`skill_name`, SHA-256 검증 배지, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) 및 격리 목록 — `[a]` 승인, `[d]` 거절, `[u]` 격리 복구(서버 `skill_lifecycle_fsm` / SHA-256 게이트 적용).
 - **뷰 4 — 지식 · 온톨로지 (`Ontology`)**: KG 지표, 드리프트/임계치, 저장 용량, 위반 내역, 스냅샷 `v1..vN`, **2단계 확정 롤백**(`r` 대기 → `y` 확정 / `n`·`Esc` 취소).
-- **뷰 5 — 에이전트 · 계정 · JEV (`Agents·JEV`)**: 7개 CLI 에이전트의 로그인 상태, 마스킹된 활성 관리 계정, `Discovered`/`Catalog` 모델 수, 인라인 계정 전환(`Left`/`Right` + `Enter`), `[r]` 새로고침, `[s]` 라우터 동기화, `jeo-bot account add` 힌트, JEV 모드·서킷 브레이커·유휴 P2·RTK 절감·Receipt v2 해시.
+- **뷰 5 — OAuth·API 프로바이더 · JEV (`Agents·JEV`)**: `[OAuth]` 태그가 붙은 7개 CLI 에이전트(로그인 상태, 마스킹된 활성 관리 계정, `Discovered`/`Catalog` 모델 수, `Left`/`Right` + `Enter` 계정 전환, `[r]` 새로고침, `[s]` 라우터 동기화)와 `[API]`/`[Local]` 태그가 붙은 5개 API·로컬 프로바이더(`auth_source`, `ON`/`CFG`/`OFF`, 기본/커스텀 모델), 그리고 JEV 모드·서킷 브레이커·유휴 P2·RTK 절감·Receipt v2 해시를 함께 표시합니다.
 - **뷰 6 — 브라우저 · CUA (`CUA`)**: 옵트인 상태(`DISABLED (Opt-in Required)` / `ENABLED`), 비율·스텝·반복 한도, Receipt v2 커버리지 %, 허용/거부 건수 및 최근 감사 로그.
 - **개인정보 마스킹 패리티**: 모든 작업 결과, 오류, 워크스페이스, 계정 라벨, 감사 행은 ANSI/BiDi 제거, 비밀 마스킹, 이메일 마스킹(`a***@example.test`), 호스트 경로 축약(`~/...` / `.../<basename>`)을 거쳐 렌더링됩니다.
 
@@ -33,9 +33,10 @@
 
 ## 슬래시 명령
 
-`/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/provider [list|refresh|select <provider> [model]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
-- `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`·직접 API 프리셋과 함께 로그인된 CLI 에이전트 모델(`agent:<kind>/<model>`, `[discovered]`/`[catalog]` 표시, 로그아웃 에이전트 제외)을 동적으로 포함합니다.
+- `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`과 함께 로그인된 OAuth 모델(`agent:<kind>/<model>`, `[OAuth]` 태그) 및 설정된 API/로컬 프로바이더 모델(`pinned:<provider>/<model>`, `[API]`/`[Local]` 태그, 커스텀 모델 ID 포함)을 동적으로 포함합니다.
+- `/provider [list|refresh|select <provider> [model]]`는 뷰 5를 열어 OAuth·API/로컬 상태를 함께 조회하거나 터미널을 떠나지 않고 준비된 프로바이더·모델로 전환합니다(plain REPL 지원, `/model <provider>` 단일 토큰 전환 포함).
 - `/agents [refresh]`는 설치·로그인된 CLI 에이전트와 사용 가능 모델 수를 요약하고 선택기를 즉시 동기화합니다. `/role [chat|coding]`은 일반 입력을 대화와 워크스페이스 코딩 실행 간에 전환하며, `/code <prompt>`는 코딩 작업을 즉시 제출합니다(1-based HITL 승인 적용).
 - `/confirm <id> <n>`은 확인 카드와 동일한 **1-based** 번호를 사용하며, SQLite `BEGIN IMMEDIATE` 트랜잭션 아래 원자적으로 처리되어 오인 승인이나 중복 승인을 차단합니다.
 

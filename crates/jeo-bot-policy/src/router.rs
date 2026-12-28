@@ -7,7 +7,9 @@ use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_exact_loopback_host, parse_http_url_host, PolicyGateError,
     MAX_ROUTER_FALLBACK_HOPS, ROUTER_CIRCUIT_BREAKER_THRESHOLD,
 };
-use jeo_bot_types::{RouterConfig, RouterProfile, TaskKind};
+use jeo_bot_types::{
+    ApiAuthSource, ProviderCredentialEntry, RouterConfig, RouterProfile, TaskKind,
+};
 use std::net::IpAddr;
 use thiserror::Error;
 
@@ -26,6 +28,11 @@ pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
     "ollama",
     "mock",
 ];
+
+pub const API_VAULT_PROVIDERS: [&str; 5] =
+    ["openai", "anthropic", "gemini", "openrouter", "ollama"];
+
+pub const MAX_API_KEY_LEN: usize = 512;
 
 pub const MAX_ROUTER_MODEL_LEN: usize = 128;
 pub const MAX_ROUTER_COOLDOWN_SECS: u64 = 86_400;
@@ -96,6 +103,94 @@ pub fn default_api_key_env_for_provider(provider: &str) -> Option<&'static str> 
         "gemini" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
         _ => None,
+    }
+}
+
+pub fn validate_api_vault_provider_name(provider: &str) -> Result<String, RouterPolicyError> {
+    let norm = validate_router_provider_name(provider)?;
+    if API_VAULT_PROVIDERS.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(RouterPolicyError::InvalidConfig(
+            "unsupported API credential provider (expected: openai, anthropic, gemini, openrouter, ollama)"
+                .to_string(),
+        ))
+    }
+}
+
+pub fn validate_api_key_secret_format(raw: &str) -> Result<String, RouterPolicyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RouterPolicyError::InvalidConfig(
+            "api key cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_API_KEY_LEN {
+        return Err(RouterPolicyError::InvalidConfig(format!(
+            "api key exceeds maximum length ({MAX_API_KEY_LEN} bytes)"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_ascii_control())
+    {
+        return Err(RouterPolicyError::InvalidConfig(
+            "api key contains forbidden control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_provider_credential_entry(
+    entry: &ProviderCredentialEntry,
+) -> Result<(), RouterPolicyError> {
+    let norm = validate_api_vault_provider_name(&entry.provider)?;
+    validate_router_model_name(&entry.default_model)?;
+    if let Some(ref env_name) = entry.api_key_env {
+        validate_env_var_name("api_key_env", env_name)?;
+    }
+    if let Some(ref base_url) = entry.base_url {
+        validate_provider_base_url(&norm, base_url)?;
+    }
+    if norm == "ollama" {
+        if entry.auth_source != ApiAuthSource::Local {
+            return Err(RouterPolicyError::InvalidConfig(
+                "ollama must use auth_source 'local'".to_string(),
+            ));
+        }
+        if entry.api_key.is_some() || entry.api_key_env.is_some() {
+            return Err(RouterPolicyError::InvalidConfig(
+                "ollama does not accept api_key or api_key_env".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    match entry.auth_source {
+        ApiAuthSource::Local => Err(RouterPolicyError::InvalidConfig(
+            "cloud API providers cannot use auth_source 'local'".to_string(),
+        )),
+        ApiAuthSource::StoredKey => {
+            let Some(ref raw_key) = entry.api_key else {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "stored_key provider entry requires a non-empty api_key".to_string(),
+                ));
+            };
+            validate_api_key_secret_format(raw_key)?;
+            Ok(())
+        }
+        ApiAuthSource::EnvVar => {
+            if entry.api_key.is_some() {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "env_var provider entry must not contain a stored api_key".to_string(),
+                ));
+            }
+            if entry.api_key_env.is_none() && default_api_key_env_for_provider(&norm).is_none() {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "env_var provider entry requires api_key_env".to_string(),
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -569,5 +664,72 @@ mod tests {
             .to_ascii_lowercase();
         assert!(!model_err.contains("sk-proj"), "{model_err}");
         assert!(!model_err.contains("secretvalue"), "{model_err}");
+    }
+
+    #[test]
+    fn provider_credential_validation_enforces_ssrf_ollama_and_no_secret_echo() {
+        let valid_stored = ProviderCredentialEntry {
+            provider: "openai".into(),
+            auth_source: ApiAuthSource::StoredKey,
+            api_key: Some("sk-proj-VALIDKEY123456".into()),
+            api_key_env: None,
+            base_url: Some("https://api.openai.com/v1".into()),
+            default_model: "gpt-4.1".into(),
+            enabled: true,
+            updated_at: String::new(),
+        };
+        assert!(validate_provider_credential_entry(&valid_stored).is_ok());
+
+        let mut bad_ssrf = valid_stored.clone();
+        bad_ssrf.base_url = Some("https://evil.example/v1".into());
+        assert!(validate_provider_credential_entry(&bad_ssrf).is_err());
+
+        let mut bad_key = valid_stored.clone();
+        bad_key.api_key = Some("sk-BADSECRETVALUE\nINJECT".into());
+        let err = validate_provider_credential_entry(&bad_key)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("BADSECRETVALUE"));
+        assert!(!err.contains("INJECT"));
+
+        let mut bad_cli_prov = valid_stored.clone();
+        bad_cli_prov.provider = "claude-cli".into();
+        assert!(validate_provider_credential_entry(&bad_cli_prov).is_err());
+
+        let valid_env = ProviderCredentialEntry {
+            provider: "anthropic".into(),
+            auth_source: ApiAuthSource::EnvVar,
+            api_key: None,
+            api_key_env: Some("MY_ANTHROPIC_KEY".into()),
+            base_url: None,
+            default_model: "claude-sonnet-4-6".into(),
+            enabled: true,
+            updated_at: String::new(),
+        };
+        assert!(validate_provider_credential_entry(&valid_env).is_ok());
+
+        let mut env_with_key = valid_env.clone();
+        env_with_key.api_key = Some("sk-should-reject".into());
+        assert!(validate_provider_credential_entry(&env_with_key).is_err());
+
+        let valid_ollama = ProviderCredentialEntry {
+            provider: "ollama".into(),
+            auth_source: ApiAuthSource::Local,
+            api_key: None,
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:11434".into()),
+            default_model: "llama3.2".into(),
+            enabled: true,
+            updated_at: String::new(),
+        };
+        assert!(validate_provider_credential_entry(&valid_ollama).is_ok());
+
+        let mut bad_ollama_key = valid_ollama.clone();
+        bad_ollama_key.api_key = Some("sk-no-ollama-key".into());
+        assert!(validate_provider_credential_entry(&bad_ollama_key).is_err());
+
+        let mut bad_ollama_url = valid_ollama;
+        bad_ollama_url.base_url = Some("http://169.254.169.254:11434".into());
+        assert!(validate_provider_credential_entry(&bad_ollama_url).is_err());
     }
 }

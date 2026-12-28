@@ -13,8 +13,8 @@ use jeo_bot_policy::{
     validate_router_model_name, validate_router_provider_name, MAX_ROUTER_FALLBACK_HOPS,
 };
 use jeo_bot_types::{
-    AgentAuthStatus, CostTier, ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig,
-    RouterProfile, RoutingStrategy, ThinkingLevel,
+    AgentAuthStatus, ApiAuthSource, ApiProviderStatus, CostTier, ProviderRouteEntry, RouteDecision,
+    RouterAuditRow, RouterConfig, RouterProfile, RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -38,6 +38,10 @@ pub struct SetupDetectionReport {
     pub cli_agents: Vec<AgentAuthStatus>,
     #[serde(default)]
     pub orca_available: bool,
+    #[serde(default)]
+    pub stored_credentials_present: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub api_providers: Vec<ApiProviderStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +193,25 @@ impl BotOrchestrator {
             }
             Ok(resp)
         } else {
+            // Neutral ExecutionMode::Auto fallback: when no router.json and no explicit provider/model
+            // are set, prefer configured API/env providers via AiRouter, otherwise pick the first
+            // logged-in chat-capable OAuth CLI agent neutrally (no hardcoded claude-cli default).
+            if req.provider.is_none()
+                && req.model.is_none()
+                && !req.dry_run
+                && !self.ai.has_any_configured_api_provider()
+            {
+                let snap = self.auth_status(false, req.claude_config_dir.as_deref());
+                if let Some(agent_st) = snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
+                {
+                    let mut eff_req = req.clone();
+                    eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
+                    if eff_req.model.is_none() {
+                        eff_req.model = agent_st.default_model.clone();
+                    }
+                    return Ok(self.ai.complete(&eff_req)?);
+                }
+            }
             Ok(self.ai.complete(req)?)
         }
     }
@@ -237,6 +260,12 @@ impl BotOrchestrator {
         }
 
         let login_snap = self.auth_status(false, claude_config_dir);
+        let api_providers = self.list_api_providers(probe_ollama);
+        let mut stored_credentials_present = BTreeMap::new();
+        for st in &api_providers {
+            stored_credentials_present.insert(st.provider.clone(), st.has_stored_key);
+        }
+
         let mut suggested_providers = Vec::new();
         for st in &login_snap.agents {
             if st.logged_in {
@@ -252,19 +281,12 @@ impl BotOrchestrator {
         {
             suggested_providers.push("claude-cli".to_string());
         }
-        if env_keys_present.get("ANTHROPIC_API_KEY") == Some(&true) {
-            suggested_providers.push("anthropic".to_string());
+        for st in &api_providers {
+            if st.available && !suggested_providers.contains(&st.provider) {
+                suggested_providers.push(st.provider.clone());
+            }
         }
-        if env_keys_present.get("OPENAI_API_KEY") == Some(&true) {
-            suggested_providers.push("openai".to_string());
-        }
-        if env_keys_present.get("GEMINI_API_KEY") == Some(&true) || env_present("GOOGLE_API_KEY") {
-            suggested_providers.push("gemini".to_string());
-        }
-        if env_keys_present.get("OPENROUTER_API_KEY") == Some(&true) {
-            suggested_providers.push("openrouter".to_string());
-        }
-        if ollama_reachable {
+        if ollama_reachable && !suggested_providers.iter().any(|p| p == "ollama") {
             suggested_providers.push("ollama".to_string());
         }
 
@@ -282,6 +304,8 @@ impl BotOrchestrator {
             suggested_providers,
             cli_agents: login_snap.agents,
             orca_available: login_snap.orca_available,
+            stored_credentials_present,
+            api_providers,
         }
     }
 
@@ -303,6 +327,7 @@ impl BotOrchestrator {
         providers: &[String],
         default_thinking: ThinkingLevel,
     ) -> Result<RouterConfig, BotsError> {
+        let creds = self.home.load_provider_credentials().unwrap_or_default();
         let mut routes = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (idx, raw) in providers.iter().enumerate() {
@@ -314,6 +339,19 @@ impl BotOrchestrator {
             let mut entry = default_route_for_provider(&norm).ok_or_else(|| {
                 BotsError::InvalidArg(format!("unsupported router provider '{norm}'"))
             })?;
+            if let Some(cred) = creds.providers.get(&norm).filter(|e| e.enabled) {
+                if !cred.default_model.trim().is_empty() {
+                    entry.model = cred.default_model.clone();
+                }
+                if cred.base_url.is_some() {
+                    entry.base_url = cred.base_url.clone();
+                }
+                entry.api_key_env = if cred.auth_source == ApiAuthSource::StoredKey {
+                    None
+                } else {
+                    cred.api_key_env.clone().or(entry.api_key_env)
+                };
+            }
             entry.priority = ((idx + 1) as u32) * 10;
             routes.push(entry);
         }
@@ -342,7 +380,7 @@ impl BotOrchestrator {
         Ok(format!("router-config:{}", canon.to_string_lossy()))
     }
 
-    fn with_router_config_lease<T, F>(&self, op: F) -> Result<T, BotsError>
+    pub(crate) fn with_router_config_lease<T, F>(&self, op: F) -> Result<T, BotsError>
     where
         F: FnOnce() -> Result<T, BotsError>,
     {

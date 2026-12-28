@@ -151,7 +151,27 @@ jeo-bot doctor --json
 
 ### 2단계 — 일상 대화, 전체 TUI 및 다중 태스크 큐 (`jeo-bot`, `tui`, `chat`, `ask`)
 
-지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), 로컬 CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli` [코딩 전용], `pi-cli`), 직접 API `anthropic`(`ANTHROPIC_API_KEY`), `openai`(`OPENAI_API_KEY`), `gemini`(`GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`), `openrouter`(`OPENROUTER_API_KEY`), `ollama`(`OLLAMA_HOST`, 루프백 전용).
+지원 프로바이더: `mock`(오프라인 `--dry-run`), `router`(자동 라우팅 및 서킷 브레이커 폴백), OAuth CLI 에이전트 **`agy-cli`**, **`claude-cli`**, **`codex-cli`**, **`jeo-cli`**(+ 확장 `gemini-cli`, `opencode-cli` [코딩 전용], `pi-cli`), API 프로바이더 `openai`, `anthropic`, `gemini`, `openrouter`(`0600` `~/.jeo-bot/credentials.json` 볼트 또는 환경 변수), 로컬 `ollama`(`OLLAMA_HOST`, 루프백 전용). `jeo-bot setup`과 `jeo-bot router init`에는 하드코딩된 `claude-cli` 기본값이 없습니다. `--providers` 생략 시 준비된 모든 OAuth·API/로컬 프로바이더를 자동 감지하며, 하나도 없으면 `jeo-bot auth login <agent>`와 `jeo-bot provider set <provider> ...` 양쪽 안내를 출력합니다.
+
+### 통합 OAuth + API 프로바이더 (`jeo-bot provider`, `0600` `credentials.json`)
+
+API 프로바이더 키는 `router.json`, `bot.json`, `state.db`, `kg.db`와 완전히 분리된 `0600` `$JEO_BOT_HOME/credentials.json` 볼트에 원자적으로 저장됩니다(명령행 argv의 평문 키 전달은 즉시 거부되며 CLI/API/SSE/로그 응답에 키 원문이 절대 노출되지 않습니다). 런타임 API 키 우선순위는 **(1) 명시적 `route.api_key_env` 환경 변수 → (2) `credentials.json` 저장 키 → (3) 기본 환경 변수(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`)**입니다.
+
+```bash
+# 모든 OAuth + API/로컬 프로바이더 및 사용 가능 모델 조회
+jeo-bot provider list [--json]
+jeo-bot provider models [provider] [--all] [--json]
+
+# stdin(또는 대화형 마스킹 TTY 프롬프트) 또는 환경 변수 이름으로 API 프로바이더 설정
+printf '%s\n' "$OPENAI_KEY" | jeo-bot provider set openai --model gpt-4.1 --api-key-stdin --sync-router
+jeo-bot provider set anthropic --model claude-sonnet-4-6 --api-key-env ANTHROPIC_API_KEY --sync-router
+jeo-bot provider set ollama --model llama3.2 --base-url http://127.0.0.1:11434 --sync-router
+
+# 준비된 모든 OAuth 또는 API/로컬 프로바이더·모델을 기본 라우트나 봇에 지정
+jeo-bot provider select openai --model gpt-4.1
+jeo-bot provider select agy-cli --bot secretary
+jeo-bot provider unset openai --sync-router
+```
 
 ### 에이전트 로그인 · 모델 라우터 (`jeo-bot account`, `jeo-bot auth` / `agents` 및 `jeo-bot code`)
 

@@ -116,6 +116,10 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 | `POST /api/ui/evolve/skills/decision` | CSRF 보호 스킬 HITL 결정(`approve\|reject\|defer`). `owner_confirmed: true` 및 `expected_content_sha256` 필수, `jeo-bot-policy::skill_lifecycle_fsm` 및 `jeo-bot-kg` 경유. SSE `evolve_update` 발행. |
 | `POST /api/ui/evolve/skills/restore` | CSRF 보호 `.quarantine/` 복원(`owner_confirmed: true` 및 `expected_content_sha256` 필수). SSE `evolve_update` 발행. |
 | `GET /api/ui/agents` | 정제된 `LoginRouterSnapshot`(`?refresh=1` 선택) 조회 — `agy`/`claude`/`codex`/`jeo`(+ 확장 어댑터), `Discovered` vs `Catalog` vs 잠긴 모델, 마스킹된 Orca 계정 요약(원본 이메일 생략), `orca_selection_applies_to_direct_cli: false`, 안전한 CLI `login_hint` 명령 및 준비된 라우터 프로필 반환. |
+| `GET /api/ui/providers` | 통합 OAuth + API/로컬 프로바이더 상태(`?refresh=1` 선택) 조회 — `oauth_providers`, `api_providers`(`has_stored_key`, `auth_source`, `api_key_env`, `default_model`, `base_url`, 키 원문 없음), 준비 개수, `router` 요약 반환. |
+| `POST /api/ui/providers/configure` | CSRF 보호 API/로컬 프로바이더 설정(`provider`, `model`, `auth_source`, `0600` `credentials.json`에 저장되는 `api_key` 또는 `api_key_env`, SSRF 검증된 선택 `base_url`, `sync_router`). `api_key`를 절대 재노출하지 않습니다. |
+| `POST /api/ui/providers/remove` | CSRF 보호 API/로컬 프로바이더 자격증명 제거(`sync_router: true` 시 관련 라우트 함께 제거). |
+| `POST /api/ui/providers/select` | CSRF 보호 준비된 OAuth 또는 API/로컬 프로바이더·모델 선택(`bot` 지정 또는 기본 라우트 승격). 유효한 커스텀 모델 ID를 보존합니다. |
 | `POST /api/ui/agents/refresh` | CSRF 보호 CLI 에이전트·공식 로그인 상태·탐색 모델 재점검. 대화형 TTY 로그인을 절대 실행하지 않습니다. |
 | `POST /api/ui/agents/select` | CSRF 보호 Orca 계정 및/또는 기본 모델·역할(`chat\|coding\|both`) 선택을 엄격한 정책 검증과 함께 `router.json`에 반영. |
 | `POST /api/ui/agents/sync-router` | CSRF 보호 비파괴 동기화로 로그인된 CLI 에이전트와 모델을 `router.json`(`default`, `coding` 프로필)에 추가. |
@@ -138,12 +142,12 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 각 제어 평면 메뉴는 좌측 사이드바(`3`–`6`)의 전용 전체 폭 뷰를 사용하며, `textContent` 전용 한/영 DOM, 네이티브 `<progress>` 미터 및 클릭으로 펼치는 축약 `SHA-256`/영수증 해시 배지를 제공합니다.
 1. **스킬 승인 (`3`)**: 명시적 `owner_confirmed` 체크박스(`decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` 키로 해시 변경 시 체크 자동 해제), `content_sha256` 및 디스크 해시 불일치 경고, 린트 검출, 시각 평가 바(`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), 격리 유예 일수, `can_approve_promote`/`can_approve_retire` 제어, 승인/거절/보류 버튼, `.quarantine/` 복원 카드 및 등록 스킬 테이블.
 2. **지식·온톨로지 (`4`)**: `drift_halted` 경고 배너, KPI 카드(타입/술어/엔티티/엣지/드리프트 점수), `kg.db` `256 MiB`(`max_page_count = 65536`) `<progress>` 용량 바, 불변성 위반 내역 및 **인라인 2단계 롤백 확인**이 적용된 Ring-16 스냅샷 타임라인.
-3. **JEV 라우팅·압축 (`5`)**: 상단에 **에이전트 · 로그인 라우터** 패널(상태 배지 `로그인됨`/`로그아웃됨`/`미설치`, 인증 출처, CSRF 보호 `POST /api/ui/accounts/select`를 호출해 `#mode-select`를 즉시 갱신하는 **`jeo-bot` 관리 계정 전환기**[`applies_to_direct_cli: true`], 별도 표시되는 마스킹된 **Orca 호스트** 계정 배지·선택기[`applies_to_direct_cli: false`, Orca 실행 전용 안내], `에이전트 새로고침`/`라우터 동기화`, 기본 모델 지정/`바로 사용` 버튼, `jeo-bot account add --agent jeo --provider anthropic --label work` 같은 복사 가능한 터미널 명령 — HTTP에서 대화형 로그인 미실행)을 제공하며, 런타임 모드 히어로, RTK 절감 히어로(바이트/토큰/절감률), 벌크헤드·유휴 P2 평가 카드, 줄바꿈 없는 백엔드별 서킷 브레이커 배지(`local_qev_gateway: closed`, `offline_fallback: closed` + 오류 횟수), 최근 라우팅 결정 표(`op`, `lane`, `backend`, `verdict`, `latency_ms`, `receipt_sha256`) 및 `Receipt v2` 감사 기록을 표시합니다.
+3. **JEV 라우팅·압축 (`5`)**: 상단에 **OAuth 및 API 프로바이더 · 모델** 패널을 통합 제공하며, **OAuth CLI 프로바이더**(`[OAuth]` 배지, `jeo-bot` 관리 계정 전환기[`applies_to_direct_cli: true`], 별도 Orca 호스트 선택기[`applies_to_direct_cli: false`], `프로바이더 새로고침`/`라우터 동기화`)와 **API · 로컬 프로바이더**(`openai`, `anthropic`, `gemini`, `openrouter`, `ollama` 카드: 추천/커스텀 모델 ID 입력, 저장된 API 키 `0600` 비밀번호 필드 또는 환경 변수 이름, SSRF 검증 기본 URL, `저장`/`봇에 적용`/`기본 라우트`/`제거`; API 키 원문 재노출 및 브라우저 저장소 저장 금지)를 지원합니다. 하단에 런타임 모드, RTK 절감, 벌크헤드·유휴 P2 평가, 서킷 브레이커, 최근 라우팅 결정 및 `Receipt v2` 감사 기록을 표시합니다.
 4. **브라우저·CUA (`6`)**: 기본 비활성 옵트인 안전 히어로(`jeo-bot evolve cua-eval` 및 `/rpc` `cua.evaluate` 정책 게이트 연결; 외부 OS GUI 드라이버 미포함), 정직한 `Receipt v2` 커버리지(평가 0건 시 `0/0`), 허용/거부/`needs_confirm` KPI 카드, 가드레일 요약 및 최근 거부 기록.
 
-### 동적 로그인 에이전트 선택기 및 코딩 에이전트 입력기
+### 동적 OAuth · API 모델 선택기 및 코딩 에이전트 입력기
 
-- **모드 / 모델 선택기**: `GET /api/ui/agents`에서 동적으로 채워지며 라우터 프로필(`router:*`)·설정된 API 라우트와 함께 로그인된 CLI 모델을 **`로그인된 에이전트`** 그룹(`agy / <model> [탐색됨]`, `codex / <model> [카탈로그]`, `jeo / <model> [탐색됨]` 등)으로 제공합니다. 로그아웃된 에이전트는 에이전트 패널에 잠금 상태로 표시되며 라이브 선택에서 제외됩니다. `opencode`는 검증된 읽기 전용/무셸 대화 플래그가 없어 **코딩 역할 전용**(`supports_chat: false`)입니다.
+- **모드 / 모델 선택기**: `GET /api/ui/providers`에서 동적으로 채워지며 라우터 프로필(`router:*`)과 함께 로그인된 CLI 모델을 **`OAuth 모델 [OAuth]`**(`agent:<kind>/<model>`) 그룹으로, 설정된 API/로컬 모델(기본 + 커스텀 + 추천)을 **`API · 로컬 모델 [API/로컬]`**(`pinned:<provider>/<model>`) 그룹으로 제공합니다. 로그아웃된 에이전트는 잠금 상태로 표시되며 라이브 선택에서 제외됩니다. `opencode`는 검증된 읽기 전용/무셸 대화 플래그가 없어 **코딩 역할 전용**(`supports_chat: false`)입니다.
 - **대화 ↔ 코딩 에이전트 역할 전환**: 입력기에서 **대화**(`POST /api/ui/tasks`)와 **코딩 에이전트**(`POST /api/ui/code`)를 전환하고 워크스페이스 경로와 `드라이런` 토글을 지정합니다. 드라이런은 명령 미리보기와 `Receipt v2` 해시를 인라인으로 표시하며, 쓰기 가능 실행은 정확한 `agent`, `model`, 마스킹된 워크스페이스가 표시된 `[1]`/`[2]`/`[3]` HITL 승인 카드를 SSE로 표시합니다.
 - **CLI 프롬프트 전달 방식 (stdin vs argv)**: `claude`, `codex`, `pi`, `jeo chat`은 **stdin**으로 프롬프트를 전달하며, 비대화형 stdin을 지원하지 않는 CLI는 **argv**(`agy`는 `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`)로 전달하므로 로컬 `ps` 노출 가능성을 고려해 argv 기반 CLI 프롬프트에는 비밀값을 넣지 마세요.
 

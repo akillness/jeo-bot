@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
-    parse_execution_mode, AgentRole, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
-    RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts, TaskEventRecord, TaskRecord,
-    TaskState, ThinkingLevel,
+    parse_execution_mode, AgentRole, ApiProviderStatus, CliAgentKind, ExecutionMode,
+    LoginRouterSnapshot, RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts,
+    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -33,6 +33,11 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/agents",
         args: "[refresh]",
         summary: "Show logged-in CLI agents and sync model picker",
+    },
+    SlashCommandSpec {
+        name: "/provider",
+        args: "[list|refresh|select <provider> [model]]",
+        summary: "Inspect or switch OAuth & API providers/models",
     },
     SlashCommandSpec {
         name: "/role",
@@ -396,6 +401,13 @@ pub enum TuiAction {
     ShowAgents {
         refresh: bool,
     },
+    ShowProviders {
+        refresh: bool,
+    },
+    SelectProvider {
+        provider: String,
+        model: Option<String>,
+    },
     SwitchBot(Option<String>),
     NewConversation,
     RefreshTasks,
@@ -433,6 +445,7 @@ pub struct TuiApp {
     pub coding_workspace: Option<String>,
     pub managed_account: Option<String>,
     pub agents_snapshot: Option<LoginRouterSnapshot>,
+    pub api_providers: Vec<ApiProviderStatus>,
     pub evolve_overview: Option<EvolveOverview>,
     pub active_view: TuiView,
     pub lang: TuiLang,
@@ -482,6 +495,7 @@ impl TuiApp {
             coding_workspace: None,
             managed_account: None,
             agents_snapshot: None,
+            api_providers: Vec::new(),
             evolve_overview: None,
             active_view: TuiView::Chat,
             lang: TuiLang::En,
@@ -516,10 +530,6 @@ impl TuiApp {
         }
     }
 
-    pub fn set_model_choices(&mut self, choices: Vec<ModelPickerItem>) {
-        self.model_choices = choices;
-    }
-
     pub fn apply_agents_snapshot(&mut self, snap: LoginRouterSnapshot) {
         let agent_items = agent_picker_items_from_snapshot(&snap);
         self.model_choices
@@ -528,6 +538,17 @@ impl TuiApp {
         merged.append(&mut self.model_choices);
         self.model_choices = merged;
         self.agents_snapshot = Some(snap);
+    }
+
+    pub fn apply_providers_snapshot(
+        &mut self,
+        snap: LoginRouterSnapshot,
+        api_providers: Vec<ApiProviderStatus>,
+        router_cfg: Option<&RouterConfig>,
+    ) {
+        self.model_choices = build_picker_items_unified(router_cfg, Some(&snap), &api_providers);
+        self.agents_snapshot = Some(snap);
+        self.api_providers = api_providers;
     }
 
     pub fn replace_tasks(&mut self, tasks: Vec<TaskRecord>) {
@@ -1298,9 +1319,43 @@ impl TuiApp {
                         vec![TuiAction::SetMode(mode)]
                     }
                     Err(err) => {
-                        self.set_notice(err);
-                        Vec::new()
+                        if !rest_raw.contains(char::is_whitespace)
+                            && jeo_bot_policy::validate_router_provider_name(rest_raw).is_ok()
+                        {
+                            vec![TuiAction::SelectProvider {
+                                provider: rest_raw.to_string(),
+                                model: None,
+                            }]
+                        } else {
+                            self.set_notice(err);
+                            Vec::new()
+                        }
                     }
+                }
+            }
+            "/provider" | "/providers" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() || parts[0].eq_ignore_ascii_case("list") {
+                    let mut actions = self.switch_view(TuiView::AgentsJev);
+                    actions.push(TuiAction::ShowProviders { refresh: false });
+                    actions
+                } else if parts[0].eq_ignore_ascii_case("refresh")
+                    || parts[0].eq_ignore_ascii_case("reload")
+                {
+                    vec![TuiAction::ShowProviders { refresh: true }]
+                } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 2 {
+                    vec![TuiAction::SelectProvider {
+                        provider: parts[1].to_string(),
+                        model: parts.get(2).map(|s| (*s).to_string()),
+                    }]
+                } else if jeo_bot_policy::validate_router_provider_name(parts[0]).is_ok() {
+                    vec![TuiAction::SelectProvider {
+                        provider: parts[0].to_string(),
+                        model: parts.get(1).map(|s| (*s).to_string()),
+                    }]
+                } else {
+                    self.set_notice("Usage: /provider [list|refresh|select <provider> [model]]");
+                    Vec::new()
                 }
             }
             "/agents" => {
@@ -1808,7 +1863,7 @@ pub fn agent_picker_items_from_snapshot(snap: &LoginRouterSnapshot) -> Vec<Model
             }
             items.push(ModelPickerItem {
                 label: format!("agent:{}/{}", st.agent.as_str(), model.id),
-                detail: format!("{} [{}]", st.agent.as_str(), model.source.as_str()),
+                detail: format!("[OAuth] {} [{}]", st.agent.as_str(), model.source.as_str()),
                 mode: ExecutionMode::agent(st.agent, Some(model.id.clone())),
             });
         }
@@ -1816,13 +1871,40 @@ pub fn agent_picker_items_from_snapshot(snap: &LoginRouterSnapshot) -> Vec<Model
     items
 }
 
-pub fn build_picker_items_from_snapshot(
+pub fn build_picker_items_unified(
     router_cfg: Option<&RouterConfig>,
     snap: Option<&LoginRouterSnapshot>,
+    api_providers: &[ApiProviderStatus],
 ) -> Vec<ModelPickerItem> {
     let mut items = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     if let Some(s) = snap {
-        items.extend(agent_picker_items_from_snapshot(s));
+        for it in agent_picker_items_from_snapshot(s) {
+            if seen.insert(it.label.clone()) {
+                items.push(it);
+            }
+        }
+    }
+    for p in api_providers {
+        if !p.available {
+            continue;
+        }
+        let tag = if p.kind == "local" {
+            "[Local]"
+        } else {
+            "[API]"
+        };
+        for m in &p.models {
+            let label = format!("pinned:{}/{m}", p.provider);
+            if seen.insert(label.clone()) {
+                let is_def = m == &p.default_model;
+                items.push(ModelPickerItem {
+                    label,
+                    detail: format!("{tag} {}{}", p.auth_source, if is_def { " *" } else { "" }),
+                    mode: ExecutionMode::pinned(p.provider.clone(), Some(m.clone())),
+                });
+            }
+        }
     }
     if let Some(cfg) = router_cfg {
         for r in &cfg.routes {
@@ -1832,25 +1914,20 @@ pub fn build_picker_items_from_snapshot(
             {
                 continue;
             }
-            items.push(ModelPickerItem {
-                label: format!("pinned:{}/{}", r.provider, r.model),
-                detail: format!("cost:{} prio:{}", r.cost_tier.as_str(), r.priority),
-                mode: ExecutionMode::pinned(r.provider.clone(), Some(r.model.clone())),
-            });
+            let label = format!("pinned:{}/{}", r.provider, r.model);
+            if seen.insert(label.clone()) {
+                let tag = if r.provider == "ollama" {
+                    "[Local]"
+                } else {
+                    "[API]"
+                };
+                items.push(ModelPickerItem {
+                    label,
+                    detail: format!("{tag} cost:{} prio:{}", r.cost_tier.as_str(), r.priority),
+                    mode: ExecutionMode::pinned(r.provider.clone(), Some(r.model.clone())),
+                });
+            }
         }
-    }
-    for (prov, model, detail) in [
-        ("anthropic", "claude-sonnet-4-6", "Anthropic API"),
-        ("openai", "gpt-4o-mini", "OpenAI standard"),
-        ("openai", "o3-mini", "OpenAI reasoning"),
-        ("gemini", "gemini-2.5-flash", "Google Gemini"),
-        ("ollama", "llama3.2", "Local Ollama"),
-    ] {
-        items.push(ModelPickerItem {
-            label: format!("pinned:{prov}/{model}"),
-            detail: detail.to_string(),
-            mode: ExecutionMode::pinned(prov, Some(model.to_string())),
-        });
     }
     items
 }
