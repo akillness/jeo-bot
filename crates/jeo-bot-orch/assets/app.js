@@ -301,6 +301,9 @@
       providersToastRemoved: "Removed provider configuration: ",
       providersToastSelected: "Selected provider/model: ",
       providersKeyRequired: "Enter an API key or switch to Environment Variable mode.",
+      providersVaultErrorTitle: "Credentials vault error",
+      providersVaultErrorHint: "Repair or replace ~/.jeo-bot/credentials.json, then click Refresh. OAuth CLI agents remain available below.",
+      providersVaultErrorBadge: "Vault error",
       agentsLoggedIn: "Logged in",
       agentsSignedOut: "Signed out",
       agentsNotInstalled: "Not installed",
@@ -637,6 +640,9 @@
       providersToastRemoved: "프로바이더 설정 제거 완료: ",
       providersToastSelected: "프로바이더/모델 선택 완료: ",
       providersKeyRequired: "API 키를 입력하거나 환경 변수 모드로 전환하세요.",
+      providersVaultErrorTitle: "자격 증명 저장소 오류",
+      providersVaultErrorHint: "~/.jeo-bot/credentials.json 파일을 복구하거나 교체한 뒤 새로고침을 누르세요. 아래 OAuth CLI 에이전트는 계속 사용할 수 있습니다.",
+      providersVaultErrorBadge: "저장소 오류",
       agentsLoggedIn: "로그인됨",
       agentsSignedOut: "로그아웃됨",
       agentsNotInstalled: "미설치",
@@ -713,6 +719,7 @@
     agentsBusy: false,
     apiProviders: [],
     providersBusy: false,
+    providersVaultError: null,
     providerDrafts: Object.create(null),
     composerRole: "chat",
     lastCodingPlan: null,
@@ -1431,6 +1438,7 @@
     state.agentsBusy = false;
     state.apiProviders = [];
     state.providersBusy = false;
+    state.providersVaultError = null;
     state.providerDrafts = Object.create(null);
     state.composerRole = "chat";
     state.lastCodingPlan = null;
@@ -3631,7 +3639,19 @@
     headerCard.appendChild(summaryRow);
     headerSlot.appendChild(headerCard);
 
-    if (apiList.length > 0) {
+    if (state.providersVaultError) {
+      clearNode(apiSlot);
+      const apiSubErr = el("div", "providers-subhead");
+      apiSubErr.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
+      apiSubErr.appendChild(el("span", "badge badge-danger", t("providersVaultErrorBadge")));
+      apiSlot.appendChild(apiSubErr);
+      const banner = el("div", "alert-banner is-danger providers-vault-error");
+      banner.setAttribute("role", "alert");
+      banner.appendChild(el("strong", "", t("providersVaultErrorTitle")));
+      banner.appendChild(el("div", "providers-vault-error-msg", safeStr(state.providersVaultError)));
+      banner.appendChild(el("div", "providers-vault-error-hint", t("providersVaultErrorHint")));
+      apiSlot.appendChild(banner);
+    } else if (apiList.length > 0) {
       let apiSub = apiSlot.querySelector(".providers-subhead");
       let apiGrid = apiSlot.querySelector(".providers-api-grid");
       if (!apiSub || !apiGrid) {
@@ -4157,11 +4177,22 @@
 
   function applyProvidersPayload(data, opts) {
     if (!data || typeof data !== "object") return;
+    state.providersVaultError = (typeof data.vault_error === "string" && data.vault_error) ? data.vault_error : null;
     if (data.oauth_providers && typeof data.oauth_providers === "object") {
       state.agents = data.oauth_providers;
+    } else if (Array.isArray(data.oauth_agents)) {
+      state.agents = {
+        agents: data.oauth_agents.slice(),
+        logged_in_agents: data.oauth_agents.filter(function (a) { return a && a.logged_in; }).map(function (a) { return a.agent; }),
+        orca_available: false,
+        total_available_models: 0,
+        ready_router_profiles: []
+      };
     }
     if (Array.isArray(data.api_providers)) {
       state.apiProviders = data.api_providers.slice();
+    } else if (state.providersVaultError) {
+      state.apiProviders = [];
     }
     if (data.router && typeof data.router === "object") {
       state.router = data.router;
@@ -4185,7 +4216,26 @@
       return;
     }
     if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
+      const errMsg = extractErrMsg(res.data, res.status);
+      showToast(errMsg, "error");
+      if (res.data && typeof res.data === "object" && (res.data.vault_error || res.data.oauth_providers || Array.isArray(res.data.oauth_agents))) {
+        const errPayload = Object.assign({}, res.data, {
+          vault_error: safeStr(res.data.vault_error || errMsg),
+          api_providers: []
+        });
+        applyProvidersPayload(errPayload, opts);
+      } else if (!state.agents) {
+        state.providersVaultError = errMsg;
+        state.apiProviders = [];
+        state.agents = {
+          agents: [],
+          logged_in_agents: [],
+          orca_available: false,
+          total_available_models: 0,
+          ready_router_profiles: []
+        };
+        renderAgentsSection(opts);
+      }
       return;
     }
     applyProvidersPayload(res.data, opts);

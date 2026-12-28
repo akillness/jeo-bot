@@ -14,8 +14,8 @@ use jeo_bot_store::now_iso;
 use jeo_bot_types::{
     api_provider_default_base_url, api_provider_default_model, api_provider_display_name,
     curated_models_for_api_provider, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
-    LoginRouterSnapshot, ProviderCredentialEntry, RouterConfig, RouterProfile, RoutingStrategy,
-    ThinkingLevel, API_PROVIDER_NAMES,
+    LoginRouterSnapshot, ProviderCredentialEntry, ProviderRouteEntry, RouterConfig, RouterProfile,
+    RoutingStrategy, ThinkingLevel, API_PROVIDER_NAMES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -204,7 +204,7 @@ impl BotOrchestrator {
                 if prov == "ollama" {
                     std::env::var("OLLAMA_HOST")
                         .ok()
-                        .map(|s| s.trim().to_string())
+                        .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
                         .filter(|s| !s.is_empty())
                         .filter(|u| validate_provider_base_url("ollama", u).is_ok())
                 } else {
@@ -439,9 +439,12 @@ impl BotOrchestrator {
         let run_inner = || -> Result<(bool, usize), jeo_bot_store::StoreError> {
             let mut file = self.home.load_provider_credentials()?;
             let prev = file.providers.get(&norm);
+            let prev_default_model = prev
+                .map(|e| e.default_model.trim().to_string())
+                .filter(|m| !m.is_empty());
             let default_model = explicit_model.clone().unwrap_or_else(|| {
-                prev.map(|e| e.default_model.clone())
-                    .filter(|m| !m.trim().is_empty())
+                prev_default_model
+                    .clone()
                     .unwrap_or_else(|| api_provider_default_model(&norm).to_string())
             });
             let base_url = match explicit_base_url_opt.clone() {
@@ -521,17 +524,27 @@ impl BotOrchestrator {
             // Validate full entry (including raw-secret checks on default_model, base_url, api_key_env) before any write (M2).
             jeo_bot_policy::validate_provider_credential_entry(&entry)?;
 
-            // Pre-build and pre-validate router.json BEFORE committing credentials.json (M2 atomic validation, H1 exact (provider, model) match).
+            // Pre-build and pre-validate router.json BEFORE committing credentials.json (M2 atomic validation, H1 exact (provider, model) match, N1 retarget default-synced route or prioritize ahead of same-provider default siblings).
             let planned_router = if params.sync_router {
                 let mut cfg = self
                     .home
                     .load_router_config()?
                     .unwrap_or_else(RouterConfig::default);
-                if let Some(existing_route) = cfg
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.provider == norm && r.model == entry.default_model)
-                {
+                let retarget_old_model = prev_default_model
+                    .as_deref()
+                    .filter(|old| *old != entry.default_model.as_str())
+                    .map(str::to_string);
+                let default_profiles = default_route_for_provider(&norm)
+                    .map(|r| r.profiles)
+                    .unwrap_or_default();
+                let is_default_synced_route = |r: &ProviderRouteEntry| -> bool {
+                    r.provider == norm
+                        && !is_non_default_api_key_env(&norm, r.api_key_env.as_deref())
+                        && (r.profiles.is_empty()
+                            || r.profiles == [RouterProfile::Default]
+                            || (!default_profiles.is_empty() && r.profiles == default_profiles))
+                };
+                let apply_entry_to_route = |existing_route: &mut ProviderRouteEntry| {
                     existing_route.enabled = entry.enabled;
                     if has_explicit_base_url || existing_route.base_url.is_none() {
                         existing_route.base_url = entry.base_url.clone();
@@ -549,6 +562,21 @@ impl BotOrchestrator {
                                 entry.api_key_env.clone()
                             };
                     }
+                };
+                if let Some(existing_route) = cfg
+                    .routes
+                    .iter_mut()
+                    .find(|r| r.provider == norm && r.model == entry.default_model)
+                {
+                    apply_entry_to_route(existing_route);
+                } else if let Some(old_idx) = retarget_old_model.as_deref().and_then(|old_m| {
+                    cfg.routes
+                        .iter()
+                        .position(|r| r.model == old_m && is_default_synced_route(r))
+                }) {
+                    let existing_route = &mut cfg.routes[old_idx];
+                    existing_route.model = entry.default_model.clone();
+                    apply_entry_to_route(existing_route);
                 } else if let Some(mut route) = default_route_for_provider(&norm) {
                     route.model = entry.default_model.clone();
                     route.base_url = entry.base_url.clone();
@@ -558,6 +586,28 @@ impl BotOrchestrator {
                     } else {
                         entry.api_key_env.clone()
                     };
+                    if let Some(min_p) = cfg
+                        .routes
+                        .iter()
+                        .filter(|r| {
+                            r.provider == norm
+                                && (r.profiles.is_empty()
+                                    || r.profiles.contains(&RouterProfile::Default))
+                        })
+                        .map(|r| r.priority)
+                        .min()
+                    {
+                        if min_p > 1 && !cfg.routes.iter().any(|r| r.priority == min_p - 1) {
+                            route.priority = min_p - 1;
+                        } else {
+                            for existing in &mut cfg.routes {
+                                if existing.priority >= min_p {
+                                    existing.priority = existing.priority.saturating_add(1);
+                                }
+                            }
+                            route.priority = min_p;
+                        }
+                    }
                     cfg.routes.push(route);
                 }
                 validate_router_config(&cfg)?;
@@ -939,7 +989,7 @@ mod tests {
     use super::*;
     use crate::CreateBotParams;
     use jeo_bot_store::{random_hex, BotHome};
-    use jeo_bot_types::AccessMode;
+    use jeo_bot_types::{AccessMode, CostTier};
     use std::fs;
 
     #[test]
@@ -1501,6 +1551,293 @@ mod tests {
             assert_eq!(auto_resp.provider, jeo_bot_ai::ProviderKind::ClaudeCli);
             assert_eq!(auto_resp.text, "oauth-fallback-ok");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n1_retarget_default_route_and_prioritize_over_custom_env_sibling() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-prov-n1-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        // (a) ollama model-a -> model-b -> model-c retargets in place with zero dead routes.
+        for model in ["model-a", "model-b", "model-c"] {
+            orch.provider_set(ProviderSetParams {
+                provider: "ollama".into(),
+                model: Some(model.into()),
+                auth_source: Some(ApiAuthSource::Local),
+                api_key: None,
+                api_key_env: None,
+                base_url: Some("http://127.0.0.1:11434".into()),
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+        }
+        let ollama_cfg = home.load_router_config().unwrap().unwrap();
+        let ollama_routes: Vec<_> = ollama_cfg
+            .routes
+            .iter()
+            .filter(|r| r.provider == "ollama")
+            .collect();
+        assert_eq!(
+            ollama_routes.len(),
+            1,
+            "expected zero dead ollama routes: {ollama_routes:?}"
+        );
+        assert_eq!(ollama_routes[0].model, "model-c");
+        let rt_ollama = orch
+            .router_test(
+                "hello",
+                None,
+                true,
+                None,
+                Some("/tmp/nonexistent-claude-cfg"),
+            )
+            .unwrap();
+        assert_eq!(
+            rt_ollama.decision.selected_provider.as_deref(),
+            Some("ollama")
+        );
+        assert_eq!(
+            rt_ollama.decision.selected_model.as_deref(),
+            Some("model-c")
+        );
+
+        // (c) custom-env default sibling is preserved while new default wins ahead of it,
+        // without changing other providers relative ordering (both wide gap and tight gap).
+        for custom_prio in [30u32, 6u32] {
+            let sub = dir.join(format!("gap-{custom_prio}"));
+            let h = BotHome::new(sub);
+            h.init().unwrap();
+            let o = BotOrchestrator::new(h.clone());
+            let seed = RouterConfig {
+                routes: vec![
+                    jeo_bot_types::ProviderRouteEntry {
+                        provider: "anthropic".into(),
+                        model: "claude-sonnet-4-6".into(),
+                        api_key_env: Some("ANTHROPIC_API_KEY".into()),
+                        base_url: None,
+                        cost_tier: CostTier::High,
+                        max_context_tokens: 200_000,
+                        priority: 5,
+                        enabled: true,
+                        cooldown_secs: 60,
+                        profiles: vec![RouterProfile::Default],
+                        agent: None,
+                        role: None,
+                        orca_account: None,
+                        managed_account: None,
+                        coding_workspace: None,
+                    },
+                    jeo_bot_types::ProviderRouteEntry {
+                        provider: "openai".into(),
+                        model: "gpt-custom".into(),
+                        api_key_env: Some("WORK_KEY".into()),
+                        base_url: None,
+                        cost_tier: CostTier::Low,
+                        max_context_tokens: 128_000,
+                        priority: custom_prio,
+                        enabled: true,
+                        cooldown_secs: 60,
+                        profiles: vec![RouterProfile::Default],
+                        agent: None,
+                        role: None,
+                        orca_account: None,
+                        managed_account: None,
+                        coding_workspace: None,
+                    },
+                    jeo_bot_types::ProviderRouteEntry {
+                        provider: "gemini".into(),
+                        model: "gemini-2.5-pro".into(),
+                        api_key_env: Some("GEMINI_API_KEY".into()),
+                        base_url: None,
+                        cost_tier: CostTier::Low,
+                        max_context_tokens: 1_000_000,
+                        priority: 40,
+                        enabled: true,
+                        cooldown_secs: 60,
+                        profiles: vec![RouterProfile::Default],
+                        agent: None,
+                        role: None,
+                        orca_account: None,
+                        managed_account: None,
+                        coding_workspace: None,
+                    },
+                ],
+                ..Default::default()
+            };
+            h.save_router_config(&seed).unwrap();
+            o.provider_set(ProviderSetParams {
+                provider: "openai".into(),
+                model: Some("gpt-4.1".into()),
+                auth_source: Some(ApiAuthSource::StoredKey),
+                api_key: Some("sk-proj-N1GAPTEST123456789".into()),
+                api_key_env: None,
+                base_url: None,
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+            let after = h.load_router_config().unwrap().unwrap();
+            let p_anth = after
+                .routes
+                .iter()
+                .find(|r| r.provider == "anthropic")
+                .unwrap()
+                .priority;
+            let p_new = after
+                .routes
+                .iter()
+                .find(|r| r.provider == "openai" && r.model == "gpt-4.1")
+                .unwrap()
+                .priority;
+            let custom = after
+                .routes
+                .iter()
+                .find(|r| r.provider == "openai" && r.model == "gpt-custom")
+                .unwrap();
+            let p_gem = after
+                .routes
+                .iter()
+                .find(|r| r.provider == "gemini")
+                .unwrap()
+                .priority;
+            assert_eq!(custom.api_key_env.as_deref(), Some("WORK_KEY"));
+            assert!(
+                p_anth < p_new && p_new < custom.priority && custom.priority < p_gem,
+                "gap={custom_prio}: anth={p_anth} new={p_new} custom={} gem={p_gem}",
+                custom.priority
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n5_edit_bot_and_create_bot_reject_coding_role_with_non_cli_provider() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-prov-n5-{}", random_hex(6).unwrap()));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        // create_bot rejects coding + openai
+        let create_err = orch
+            .create_bot(CreateBotParams {
+                name: "BadCoder".into(),
+                slug: Some("badcoder".into()),
+                description: None,
+                access_mode: AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: Some("gpt-4.1".into()),
+                provider: Some("openai".into()),
+                agent: None,
+                role: Some(AgentRole::Coding),
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(create_err.contains("coding"), "{create_err}");
+
+        // edit_bot rejects switching a coding bot to openai
+        orch.create_bot(CreateBotParams {
+            name: "Coder".into(),
+            slug: Some("coder".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let edit_err = orch
+            .edit_bot(
+                "coder",
+                EditBotParams {
+                    provider: Some("openai".into()),
+                    model: Some("gpt-4.1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(edit_err.contains("coding"), "{edit_err}");
+        assert!(edit_err.contains("chat"), "{edit_err}");
+
+        // edit_bot rejects switching a chat bot pinned to openai -> role coding
+        orch.create_bot(CreateBotParams {
+            name: "ChatApi".into(),
+            slug: Some("chatapi".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: Some("gpt-4.1".into()),
+            provider: Some("openai".into()),
+            agent: None,
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let role_err = orch
+            .edit_bot(
+                "chatapi",
+                EditBotParams {
+                    role: Some(AgentRole::Coding),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(role_err.contains("coding"), "{role_err}");
+        assert!(role_err.contains("openai"), "{role_err}");
+
+        // Switching to coding while clearing provider to auto succeeds!
+        let fixed = orch
+            .edit_bot(
+                "chatapi",
+                EditBotParams {
+                    role: Some(AgentRole::Coding),
+                    clear_provider: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fixed.role, Some(AgentRole::Coding));
+        assert_eq!(fixed.provider, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -142,6 +142,9 @@ pub struct EditBotParams {
     pub tools_allow: Option<Vec<String>>,
     pub skills_allow: Option<Vec<String>>,
     pub skills_dirs: Option<Vec<String>>,
+    pub clear_provider: bool,
+    pub clear_agent: bool,
+    pub clear_role: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -249,6 +252,23 @@ pub struct BotOrchestrator {
     pub home: BotHome,
     ai: AiRouter,
     binary_overrides: jeo_bot_ai::AgentBinaryOverrides,
+}
+
+pub(crate) fn validate_bot_role_provider_compat(
+    slug: &str,
+    role: Option<AgentRole>,
+    provider: Option<&str>,
+) -> Result<(), BotsError> {
+    if role == Some(AgentRole::Coding) {
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            if p != "router" && CliAgentKind::from_provider_name(p).is_none() {
+                return Err(BotsError::InvalidArg(format!(
+                    "bot '@{slug}' has role 'coding' and cannot use non-CLI provider '{p}'; coding-role bots require a coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi) or auto/router mode — select a coding CLI agent (e.g. `jeo-bot edit {slug} --agent claude`) or switch role to 'chat' (`jeo-bot edit {slug} --role chat`)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl BotOrchestrator {
@@ -633,6 +653,7 @@ impl BotOrchestrator {
             created_at: ts.clone(),
             updated_at: ts,
         };
+        validate_bot_role_provider_compat(&cfg.slug, cfg.role, cfg.provider.as_deref())?;
         Ok(self.home.create_bot(&cfg, &soul)?)
     }
 
@@ -762,6 +783,19 @@ impl BotOrchestrator {
         if let Some(v) = params.allow_mcp_in_readonly {
             bot.allow_mcp_in_readonly = v;
         }
+        if params.clear_provider {
+            bot.provider = None;
+            bot.model = None;
+            bot.agent = None;
+            bot.managed_account = None;
+        }
+        if params.clear_agent {
+            bot.agent = None;
+            bot.managed_account = None;
+        }
+        if params.clear_role {
+            bot.role = None;
+        }
         if let Some(v) = params.tools_allow {
             bot.tools_allow = Some(v);
         }
@@ -771,6 +805,7 @@ impl BotOrchestrator {
         if let Some(v) = params.skills_dirs {
             bot.skills_dirs = Some(v);
         }
+        validate_bot_role_provider_compat(&bot.slug, bot.role, bot.provider.as_deref())?;
         Ok(self.home.save_bot(&bot)?)
     }
 

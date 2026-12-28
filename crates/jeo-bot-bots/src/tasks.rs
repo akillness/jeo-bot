@@ -81,6 +81,62 @@ pub fn format_coding_confirm_question(
     )
 }
 
+impl BotOrchestrator {
+    /// Resolve the effective coding CLI agent/model labels for HITL confirmation cards (N4),
+    /// ensuring legacy non-CLI API providers stored on a coding bot are never displayed as if
+    /// they would run coding tasks.
+    pub(crate) fn resolve_effective_coding_card_labels(
+        &self,
+        bot: &BotConfig,
+        ask: &AskOptions,
+        prompt: &str,
+    ) -> (Option<String>, Option<String>) {
+        let explicit_agent = ask.agent.or(bot.agent).or_else(|| {
+            bot.provider
+                .as_deref()
+                .and_then(jeo_bot_types::CliAgentKind::from_provider_name)
+        });
+        let safe_bot_model = if bot.provider.as_deref().is_some_and(|p| {
+            p != "router" && jeo_bot_types::CliAgentKind::from_provider_name(p).is_none()
+        }) {
+            None
+        } else {
+            bot.model.clone()
+        };
+        let clean_model = ask
+            .model
+            .clone()
+            .or(safe_bot_model)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let mgr = jeo_bot_ai::AgentLoginManager::new(self.binary_overrides.clone());
+        if let Ok((candidates, _)) = self.resolve_coding_agent_candidates(
+            &mgr,
+            explicit_agent,
+            clean_model.as_deref(),
+            ask.managed_account.as_deref(),
+            bot.managed_account.as_deref(),
+            ask.router_profile
+                .unwrap_or(jeo_bot_types::RouterProfile::Coding),
+            prompt,
+            ask.claude_config_dir.as_deref(),
+        ) {
+            if let Some((agent, model)) = candidates.first() {
+                let model_lbl = model.clone().or_else(|| {
+                    jeo_bot_ai::default_route_for_provider(agent.provider_name()).map(|r| r.model)
+                });
+                return (Some(agent.as_str().to_string()), model_lbl);
+            }
+        }
+        (
+            explicit_agent
+                .map(|a| a.as_str().to_string())
+                .or_else(|| Some("auto-coding-cli".to_string())),
+            clean_model,
+        )
+    }
+}
+
 pub fn detect_confirmation_requirement_with_context(
     bot: &BotConfig,
     prompt: &str,
@@ -547,18 +603,12 @@ impl TaskExecutor {
         } else {
             false
         };
-        let coding_agent_lbl = if is_coding {
-            ask.agent
-                .or(bot.agent)
-                .map(|a| a.as_str().to_string())
-                .or_else(|| bot.provider.clone())
+        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
+            self.shared
+                .orch
+                .resolve_effective_coding_card_labels(&bot, &ask, trimmed_prompt)
         } else {
-            None
-        };
-        let coding_model_lbl = if is_coding {
-            ask.model.clone().or_else(|| bot.model.clone())
-        } else {
-            None
+            (None, None)
         };
         let coding_ws_lbl = if is_coding {
             effective_ws.map(|p| p.to_string_lossy().to_string())
@@ -972,19 +1022,12 @@ fn run_claimed_task(
             .as_deref()
             .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
             .or_else(|| Some(std::path::Path::new(&bot.workspace)));
-        let coding_agent_lbl = if is_coding {
-            ask_opts
-                .agent
-                .or(bot.agent)
-                .map(|a| a.as_str().to_string())
-                .or_else(|| bot.provider.clone())
+        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
+            shared
+                .orch
+                .resolve_effective_coding_card_labels(&bot, &ask_opts, &task.prompt)
         } else {
-            None
-        };
-        let coding_model_lbl = if is_coding {
-            ask_opts.model.clone().or_else(|| bot.model.clone())
-        } else {
-            None
+            (None, None)
         };
         let coding_ws_lbl = if is_coding {
             effective_ws.map(|p| p.to_string_lossy().to_string())
@@ -1363,19 +1406,10 @@ impl BotOrchestrator {
         } else {
             false
         };
-        let coding_agent_lbl = if is_coding {
-            opts.ask
-                .agent
-                .or(bot.agent)
-                .map(|a| a.as_str().to_string())
-                .or_else(|| bot.provider.clone())
+        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
+            self.resolve_effective_coding_card_labels(&bot, &opts.ask, trimmed)
         } else {
-            None
-        };
-        let coding_model_lbl = if is_coding {
-            opts.ask.model.clone().or_else(|| bot.model.clone())
-        } else {
-            None
+            (None, None)
         };
         let coding_ws_lbl = if is_coding {
             effective_ws.map(|p| p.to_string_lossy().to_string())
@@ -2264,6 +2298,102 @@ mod tests {
         let after = db.get_task(task.id).unwrap().unwrap();
         assert_eq!(after.state, TaskState::Failed);
         exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n4_coding_approval_card_resolves_effective_cli_agent_not_legacy_api_provider() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-n4-card-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+
+        let stub_claude = dir.join("claude");
+        fs::write(
+            &stub_claude,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'; exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\necho 'ok'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut bins = jeo_bot_ai::AgentBinaryOverrides::default();
+        for k in jeo_bot_types::CliAgentKind::ALL {
+            bins.bins.insert(
+                k,
+                dir.join(format!("missing-{}", k.as_str()))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        bins.bins.insert(
+            jeo_bot_types::CliAgentKind::Claude,
+            stub_claude.to_string_lossy().to_string(),
+        );
+
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins);
+        orch.create_bot(crate::CreateBotParams {
+            name: "Coder".into(),
+            slug: Some("coder".into()),
+            description: None,
+            access_mode: AccessMode::WorktreeWrite,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        // Inject legacy non-CLI provider directly on disk.
+        let mut legacy = home.load_bot("coder").unwrap();
+        legacy.provider = Some("openai".into());
+        legacy.model = Some("gpt-4.1".into());
+        legacy.agent = None;
+        home.save_bot(&legacy).unwrap();
+
+        let rec = orch
+            .submit_task_headless(
+                "coder",
+                "fix compile error",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        dry_run: false,
+                        role: Some(AgentRole::Coding),
+                        ..Default::default()
+                    },
+                    require_confirm: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let q = rec.confirm_question.unwrap_or_default();
+        assert!(
+            q.contains("claude/"),
+            "expected effective claude agent in card: {q}"
+        );
+        assert!(
+            !q.contains("openai"),
+            "legacy api provider leaked in card: {q}"
+        );
+        assert!(
+            !q.contains("gpt-4.1"),
+            "legacy api model leaked in card: {q}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

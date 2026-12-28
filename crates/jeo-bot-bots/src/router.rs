@@ -199,47 +199,38 @@ impl BotOrchestrator {
             }
             Ok(resp)
         } else {
-            // Neutral ExecutionMode::Auto fallback: when no active router routes and no explicit
-            // provider/model are set, prefer ready API/env providers (skipping stopped Ollama, L4;
-            // surfacing corrupt vault errors, L1), otherwise pick the first logged-in chat-capable
-            // OAuth CLI agent neutrally (no hardcoded claude-cli default).
+            // Neutral ExecutionMode::Auto fallback (L4 + N2):
+            // 1. If a ready cloud API/env provider exists, invoke it (also surfacing corrupt vault errors, L1).
+            // 2. Otherwise check configured Ollama + logged-in chat-capable OAuth CLI agents.
+            //    - If an OAuth agent exists: skip slow/unreachable Ollama and fall back cleanly to OAuth (L4).
+            //    - If NO other real provider exists: call AiRouter directly so a healthy-but-slow Ollama
+            //      returns a real reply and a stopped/unreachable Ollama returns a real error (never Mock, N2).
             if req.provider.is_none() && req.model.is_none() && !req.dry_run {
-                let has_ready_api = self.ai.has_any_ready_api_provider()?;
-                if !has_ready_api {
-                    let snap = self.auth_status(false, req.claude_config_dir.as_deref());
-                    if let Some(agent_st) =
-                        snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
-                    {
-                        let mut eff_req = req.clone();
-                        eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
-                        if eff_req.model.is_none() {
-                            eff_req.model = agent_st.default_model.clone();
-                        }
-                        return Ok(self.ai.complete(&eff_req)?);
-                    }
+                let has_ready_cloud = self.ai.has_any_ready_cloud_api_provider()?;
+                if has_ready_cloud {
+                    return Ok(self.ai.complete(req)?);
                 }
-                match self.ai.complete(req) {
-                    Ok(resp) => return Ok(resp),
-                    Err(
-                        err @ jeo_bot_ai::AiError::Http {
-                            provider: "ollama", ..
-                        },
-                    ) => {
-                        let snap = self.auth_status(false, req.claude_config_dir.as_deref());
-                        if let Some(agent_st) =
-                            snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
-                        {
-                            let mut eff_req = req.clone();
-                            eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
-                            if eff_req.model.is_none() {
-                                eff_req.model = agent_st.default_model.clone();
-                            }
-                            return Ok(self.ai.complete(&eff_req)?);
+                let has_ollama = self.ai.has_configured_ollama()?;
+                let snap = self.auth_status(false, req.claude_config_dir.as_deref());
+                if let Some(agent_st) = snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
+                {
+                    if has_ollama && self.ai.is_ollama_reachable_for_auto()? {
+                        match self.ai.complete(req) {
+                            Ok(resp) => return Ok(resp),
+                            Err(jeo_bot_ai::AiError::Http {
+                                provider: "ollama", ..
+                            }) => {}
+                            Err(err) => return Err(err.into()),
                         }
-                        return Err(err.into());
                     }
-                    Err(err) => return Err(err.into()),
+                    let mut eff_req = req.clone();
+                    eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
+                    if eff_req.model.is_none() {
+                        eff_req.model = agent_st.default_model.clone();
+                    }
+                    return Ok(self.ai.complete(&eff_req)?);
                 }
+                return Ok(self.ai.complete(req)?);
             }
             Ok(self.ai.complete(req)?)
         }
@@ -272,7 +263,8 @@ impl BotOrchestrator {
         let ollama_reachable = if probe_ollama {
             let host = std::env::var("OLLAMA_HOST")
                 .ok()
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| jeo_bot_ai::normalize_ollama_host(&v))
+                .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string());
             probe_ollama_reachable(&host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
         } else {

@@ -571,8 +571,9 @@ fn execute_proxy_target(
                 .provider
                 .as_deref()
                 .and_then(|p| jeo_bot_ai::ProviderKind::from_str(p).ok());
+            let has_enabled_routes = router_cfg.is_some_and(|c| c.routes.iter().any(|r| r.enabled));
             let use_router = bot_provider == Some(jeo_bot_ai::ProviderKind::Router)
-                || (bot_provider.is_none() && bot.model.is_none() && router_cfg.is_some());
+                || (bot_provider.is_none() && bot.model.is_none() && has_enabled_routes);
             let timeout = resolve_router_timeout_secs(
                 router_cfg.and_then(|c| c.default_timeout_secs),
                 std::env::var("JEO_BOT_ROUTER_TIMEOUT_SECS").ok().as_deref(),
@@ -649,18 +650,24 @@ fn execute_proxy_target(
                     )
                 })?
             } else {
-                jeo_bot_ai::AiRouter::with_timeout(timeout)
-                    .with_home(home.clone())
-                    .complete(&req)
-                    .map_err(|e| {
-                        (
-                            502,
-                            "Bad Gateway",
-                            "api_error",
-                            "upstream_error",
-                            redact_secrets(&e.to_string()).text,
-                        )
-                    })?
+                let ai = jeo_bot_ai::AiRouter::with_timeout(timeout).with_home(home.clone());
+                #[cfg(test)]
+                let ai = {
+                    let mut a = ai.with_test_loopback(runtime.router_test_loopback);
+                    if let Some(ref env) = runtime.router_test_env {
+                        a = a.with_test_env(env.clone());
+                    }
+                    a
+                };
+                ai.complete(&req).map_err(|e| {
+                    (
+                        502,
+                        "Bad Gateway",
+                        "api_error",
+                        "upstream_error",
+                        redact_secrets(&e.to_string()).text,
+                    )
+                })?
             }
         }
         ProxyTarget::Explicit { provider, model } => {
@@ -2911,6 +2918,155 @@ exit 0
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         assert!(resp.contains("CLAUDE_ID=proxy-acct"), "{resp}");
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n3_zero_route_router_json_falls_through_on_both_proxy_endpoints() {
+        use std::io::{Read, Write};
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-proxy-n3-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "AutoBot".into(),
+            slug: Some("autobot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(jeo_bot_types::AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        // Zero-route router.json left behind after provider unset
+        home.save_router_config(&RouterConfig {
+            routes: Vec::new(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Mock loopback Anthropic server (handles 2 requests: /v1/chat/completions and /v1/messages)
+        let mock_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_srv.local_addr().unwrap().port();
+        let mock_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = mock_srv.accept() {
+                    let mut req_bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) =
+                                    req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    break Some(pos + 4);
+                                }
+                            }
+                        }
+                    };
+                    if let Some(hdr_end) = header_end {
+                        let hdr_str = String::from_utf8_lossy(&req_bytes[..hdr_end]);
+                        let content_len = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while req_bytes.len() < hdr_end + content_len {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                    }
+                    let body = r#"{"content":[{"type":"text","text":"n3-anthropic-ok"}]}"#;
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(r.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+
+        let mut env = BTreeMap::new();
+        env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-N3TESTKEY123456".into());
+        env.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            format!("http://127.0.0.1:{mock_port}"),
+        );
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(env),
+            ..Default::default()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = PROXY_TOKEN.to_string();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(2), runtime);
+        });
+
+        let oai_body = json!({
+            "model": "bot:autobot",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let r_oai = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{oai_body}",
+                oai_body.len()
+            ),
+        );
+        assert!(r_oai.starts_with("HTTP/1.1 200 OK"), "{r_oai}");
+        assert!(r_oai.contains("n3-anthropic-ok"), "{r_oai}");
+
+        let ant_body = json!({
+            "model": "bot:autobot",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let r_ant = send_http(
+            addr,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ant_body}",
+                ant_body.len()
+            ),
+        );
+        assert!(r_ant.starts_with("HTTP/1.1 200 OK"), "{r_ant}");
+        assert!(r_ant.contains("n3-anthropic-ok"), "{r_ant}");
+
+        let _ = srv.join();
+        let _ = mock_handle.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

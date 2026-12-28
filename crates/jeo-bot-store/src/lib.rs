@@ -134,6 +134,128 @@ pub fn random_hex(bytes: usize) -> Result<String, StoreError> {
     Ok(hex_encode(&buf))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedLockInfo {
+    pid: Option<u32>,
+    nonce: Option<String>,
+    created_unix: Option<i64>,
+}
+
+fn parse_credentials_lock(raw: &str) -> ParsedLockInfo {
+    let mut info = ParsedLockInfo::default();
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            info.pid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("nonce=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                info.nonce = Some(trimmed.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("created_unix=") {
+            info.created_unix = v.trim().parse::<i64>().ok();
+        }
+    }
+    info
+}
+
+fn is_process_definitely_dead(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+        {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if stderr.contains("no such process") || stderr.contains("esrch") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_credentials_lock_stale(
+    meta: &fs::Metadata,
+    info: &ParsedLockInfo,
+    now: std::time::SystemTime,
+    stale_secs: u64,
+) -> bool {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let now_unix = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64);
+    let stale_dur = Duration::from_secs(stale_secs);
+    match meta.modified() {
+        Ok(mtime) => match now.duration_since(mtime) {
+            Ok(age) => age > stale_dur,
+            Err(skew_err) => {
+                // Future-dated mtime: never steal our own live fresh lock; reclaim if
+                // recorded age is stale, PID is definitely dead, or foreign clock skew > TTL.
+                if let (Some(nu), Some(cu)) = (now_unix, info.created_unix) {
+                    if nu.saturating_sub(cu) > stale_secs as i64 {
+                        return true;
+                    }
+                    if info.pid == Some(std::process::id()) && cu <= nu {
+                        return false;
+                    }
+                }
+                if let Some(pid) = info.pid {
+                    if is_process_definitely_dead(pid) {
+                        return true;
+                    }
+                    if pid == std::process::id() {
+                        return false;
+                    }
+                }
+                skew_err.duration() > stale_dur && info.pid != Some(std::process::id())
+            }
+        },
+        Err(_) => {
+            if let (Some(nu), Some(cu)) = (now_unix, info.created_unix) {
+                if nu.saturating_sub(cu) > stale_secs as i64 {
+                    return true;
+                }
+            }
+            info.pid.is_some_and(is_process_definitely_dead)
+        }
+    }
+}
+
+fn remove_lock_if_nonce_matches(
+    lock_path: &Path,
+    expected_nonce: Option<&str>,
+    expected_raw: &str,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(cur_raw) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let matched = match expected_nonce {
+        Some(exp) => parse_credentials_lock(&cur_raw).nonce.as_deref() == Some(exp),
+        None => cur_raw == expected_raw,
+    };
+    if matched {
+        fs::remove_file(lock_path).is_ok()
+    } else {
+        false
+    }
+}
+
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -276,21 +398,18 @@ impl BotHome {
         F: FnOnce() -> Result<T, StoreError>,
     {
         use std::io::Write;
-        use std::time::{Duration, Instant};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
         const CREDENTIALS_LOCK_WAIT_SECS: u64 = 15;
         const CREDENTIALS_LOCK_STALE_SECS: u64 = 30;
 
         struct CredentialsLockGuard {
             path: PathBuf,
+            nonce: String,
         }
         impl Drop for CredentialsLockGuard {
             fn drop(&mut self) {
-                if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-                        let _ = fs::remove_file(&self.path);
-                    }
-                }
+                remove_lock_if_nonce_matches(&self.path, Some(&self.nonce), "");
             }
         }
 
@@ -324,23 +443,52 @@ impl BotHome {
             }
             match opts.open(&lock_path) {
                 Ok(mut f) => {
-                    let nonce = random_hex(4).unwrap_or_else(|_| "0".to_string());
-                    let _ = write!(f, "pid={}\nnonce={nonce}\n", std::process::id());
+                    let nonce = random_hex(12).unwrap_or_else(|_| {
+                        format!(
+                            "{}-{}",
+                            std::process::id(),
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0)
+                        )
+                    });
+                    let created_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let _ = write!(
+                        f,
+                        "pid={}\nnonce={nonce}\ncreated_unix={created_unix}\n",
+                        std::process::id()
+                    );
                     let _ = f.flush();
                     drop(f);
-                    let _guard = CredentialsLockGuard { path: lock_path };
+                    let _guard = CredentialsLockGuard {
+                        path: lock_path,
+                        nonce,
+                    };
                     return op();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::symlink_metadata(&lock_path)
-                        .ok()
-                        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(CREDENTIALS_LOCK_STALE_SECS));
-                    if stale {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                            let inspected_raw = fs::read_to_string(&lock_path).unwrap_or_default();
+                            let inspected = parse_credentials_lock(&inspected_raw);
+                            if is_credentials_lock_stale(
+                                &meta,
+                                &inspected,
+                                SystemTime::now(),
+                                CREDENTIALS_LOCK_STALE_SECS,
+                            ) {
+                                let _ = remove_lock_if_nonce_matches(
+                                    &lock_path,
+                                    inspected.nonce.as_deref(),
+                                    &inspected_raw,
+                                );
+                                continue;
+                            }
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Err(StoreError::Conflict(
@@ -9302,6 +9450,102 @@ mod tests {
             }
             other => panic!("expected CorruptVault, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n8_credentials_lock_nonce_verification_and_future_mtime_handling() {
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-store-n8-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let lock_path = home.credentials_lock_path();
+
+        // 1. remove_lock_if_nonce_matches refuses to delete when nonce changed.
+        fs::write(
+            &lock_path,
+            "pid=99999999\nnonce=owner-b-nonce\ncreated_unix=1\n",
+        )
+        .unwrap();
+        assert!(!remove_lock_if_nonce_matches(
+            &lock_path,
+            Some("owner-a-nonce"),
+            ""
+        ));
+        assert!(lock_path.exists());
+        assert!(remove_lock_if_nonce_matches(
+            &lock_path,
+            Some("owner-b-nonce"),
+            ""
+        ));
+        assert!(!lock_path.exists());
+
+        // 2. with_provider_credentials_lease Drop does NOT delete a lock stolen/replaced with another nonce.
+        let stolen_written = home
+            .with_provider_credentials_lease(|| {
+                let raw = fs::read_to_string(&lock_path).unwrap();
+                let parsed = parse_credentials_lock(&raw);
+                assert_eq!(parsed.pid, Some(std::process::id()));
+                assert!(parsed.nonce.as_ref().is_some_and(|n| n.len() >= 16));
+                assert!(parsed.created_unix.is_some());
+                fs::write(
+                    &lock_path,
+                    "pid=424242\nnonce=different-owner-nonce\ncreated_unix=9999999999\n",
+                )
+                .unwrap();
+                Ok(true)
+            })
+            .unwrap();
+        assert!(stolen_written);
+        assert!(
+            lock_path.exists(),
+            "Drop must not unlink lock owned by different nonce"
+        );
+        assert!(fs::read_to_string(&lock_path)
+            .unwrap()
+            .contains("different-owner-nonce"));
+        let _ = fs::remove_file(&lock_path);
+
+        // 3. Future-dated mtime: live current-PID fresh lock is NOT stale; dead PID lock IS stale.
+        let now = std::time::SystemTime::now();
+        let now_unix = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        fs::write(
+            &lock_path,
+            format!(
+                "pid={}\nnonce=live-own\ncreated_unix={now_unix}\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("/usr/bin/touch")
+                .args(["-t", "209901010000", lock_path.to_str().unwrap()])
+                .status();
+            let meta = fs::symlink_metadata(&lock_path).unwrap();
+            let live_info = parse_credentials_lock(&fs::read_to_string(&lock_path).unwrap());
+            assert!(
+                !is_credentials_lock_stale(&meta, &live_info, now, 30),
+                "future-dated fresh lock owned by live current PID must not be stolen"
+            );
+
+            // Replace with dead PID and far-future mtime -> lease reclaims cleanly!
+            fs::write(
+                &lock_path,
+                format!("pid=99999999\nnonce=dead-owner\ncreated_unix={now_unix}\n"),
+            )
+            .unwrap();
+            let _ = std::process::Command::new("/usr/bin/touch")
+                .args(["-t", "209901010000", lock_path.to_str().unwrap()])
+                .status();
+            let meta_dead = fs::symlink_metadata(&lock_path).unwrap();
+            let dead_info = parse_credentials_lock(&fs::read_to_string(&lock_path).unwrap());
+            assert!(is_credentials_lock_stale(&meta_dead, &dead_info, now, 30));
+            let ok = home.with_provider_credentials_lease(|| Ok(42)).unwrap();
+            assert_eq!(ok, 42);
+            assert!(!lock_path.exists());
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

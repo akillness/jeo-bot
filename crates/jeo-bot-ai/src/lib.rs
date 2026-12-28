@@ -806,14 +806,33 @@ impl AiRouter {
         let env_base = match provider {
             "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
             "openai" => self.read_env("OPENAI_BASE_URL"),
-            "ollama" => self.read_env("OLLAMA_HOST"),
+            "ollama" => self
+                .read_env("OLLAMA_HOST")
+                .map(|h| normalize_ollama_host(&h)),
             _ => None,
         };
         let base_url = explicit_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| cred_entry.as_ref().and_then(|e| e.base_url.clone()))
+            .map(|s| {
+                if provider == "ollama" {
+                    normalize_ollama_host(s)
+                } else {
+                    s.to_string()
+                }
+            })
+            .or_else(|| {
+                cred_entry
+                    .as_ref()
+                    .and_then(|e| e.base_url.clone())
+                    .map(|s| {
+                        if provider == "ollama" {
+                            normalize_ollama_host(&s)
+                        } else {
+                            s
+                        }
+                    })
+            })
             .or(env_base)
             .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
 
@@ -825,7 +844,7 @@ impl AiRouter {
         Ok((key, base_url, default_model))
     }
 
-    fn is_ollama_reachable_for_auto(&self) -> Result<bool, AiError> {
+    pub fn is_ollama_reachable_for_auto(&self) -> Result<bool, AiError> {
         let (_, host, _) = self.resolve_api_provider_runtime("ollama", None, None)?;
         if self.verify_api_url("ollama", &host).is_err() {
             return Ok(false);
@@ -833,8 +852,7 @@ impl AiRouter {
         Ok(probe_ollama_reachable(&host, 250))
     }
 
-    pub fn has_any_ready_api_provider(&self) -> Result<bool, AiError> {
-        let mut ollama_configured = false;
+    pub fn has_any_ready_cloud_api_provider(&self) -> Result<bool, AiError> {
         if let Some(ref home) = self.home {
             let file = home.load_provider_credentials().map_err(|e| {
                 AiError::Router(format!(
@@ -843,12 +861,10 @@ impl AiRouter {
                 ))
             })?;
             for e in file.providers.values() {
-                if !e.enabled {
+                if !e.enabled || e.provider == "ollama" {
                     continue;
                 }
-                if e.provider == "ollama" {
-                    ollama_configured = true;
-                } else if e.has_stored_key()
+                if e.has_stored_key()
                     || e.api_key_env
                         .as_deref()
                         .is_some_and(|v| self.read_env(v).is_some())
@@ -857,15 +873,43 @@ impl AiRouter {
                 }
             }
         }
-        if self.read_env("ANTHROPIC_API_KEY").is_some()
+        Ok(self.read_env("ANTHROPIC_API_KEY").is_some()
             || self.read_env("OPENAI_API_KEY").is_some()
             || self.read_env("GEMINI_API_KEY").is_some()
             || self.read_env("GOOGLE_API_KEY").is_some()
-            || self.read_env("OPENROUTER_API_KEY").is_some()
-        {
+            || self.read_env("OPENROUTER_API_KEY").is_some())
+    }
+
+    pub fn has_configured_ollama(&self) -> Result<bool, AiError> {
+        if self.read_env("OLLAMA_HOST").is_some() {
             return Ok(true);
         }
-        if ollama_configured || self.read_env("OLLAMA_HOST").is_some() {
+        if let Some(ref home) = self.home {
+            let file = home.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?;
+            if file.providers.get("ollama").is_some_and(|e| e.enabled) {
+                return Ok(true);
+            }
+            if home.load_router_config().ok().flatten().is_some_and(|cfg| {
+                cfg.routes
+                    .iter()
+                    .any(|r| r.enabled && r.provider == "ollama")
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn has_any_ready_api_provider(&self) -> Result<bool, AiError> {
+        if self.has_any_ready_cloud_api_provider()? {
+            return Ok(true);
+        }
+        if self.has_configured_ollama()? {
             return self.is_ollama_reachable_for_auto();
         }
         Ok(false)
@@ -922,9 +966,9 @@ impl AiRouter {
         if self.read_env("OPENROUTER_API_KEY").is_some() {
             return Ok(ProviderKind::OpenRouter);
         }
-        if (ollama_configured || self.read_env("OLLAMA_HOST").is_some())
-            && self.is_ollama_reachable_for_auto()?
-        {
+        // N2: When Ollama is configured and no other real provider was selected,
+        // call Ollama directly instead of silently falling back to Mock.
+        if ollama_configured || self.read_env("OLLAMA_HOST").is_some() {
             return Ok(ProviderKind::Ollama);
         }
         if req.fail_on_unconfigured_provider {
@@ -4086,5 +4130,119 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             assert!(String::from_utf8_lossy(&out.stderr).contains("command not found: pnpm"));
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn n2_ollama_host_normalization_slow_reply_and_stopped_error_never_mock() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(
+            normalize_ollama_host("127.0.0.1:11434"),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            normalize_ollama_host("  http://localhost:11434  "),
+            "http://localhost:11434"
+        );
+        assert!(default_ollama_base_url_from_env(Some("169.254.169.254:11434")).is_none());
+        assert_eq!(
+            default_ollama_base_url_from_env(Some("127.0.0.1:11434")).as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // 1. Stopped Ollama + no other provider -> real error (never Mock!)
+        let mut env_stopped = BTreeMap::new();
+        env_stopped.insert(
+            "OLLAMA_HOST".into(),
+            format!("http://127.0.0.1:{closed_port}"),
+        );
+        let router_stopped = AiRouter::with_timeout(2)
+            .with_test_loopback(true)
+            .with_test_env(env_stopped);
+        let err_stopped = router_stopped
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_stopped,
+                AiError::Http {
+                    provider: "ollama",
+                    ..
+                }
+            ),
+            "expected real ollama HTTP error, got {err_stopped:?}"
+        );
+
+        // 2. Scheme-less OLLAMA_HOST=127.0.0.1:<closed> -> normalized & real error (never Mock!)
+        let mut env_schemeless = BTreeMap::new();
+        env_schemeless.insert("OLLAMA_HOST".into(), format!("127.0.0.1:{closed_port}"));
+        let router_schemeless = AiRouter::with_timeout(2)
+            .with_test_loopback(true)
+            .with_test_env(env_schemeless);
+        let err_sl = router_schemeless
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_sl,
+                AiError::Http {
+                    provider: "ollama",
+                    ..
+                }
+            ),
+            "expected real ollama HTTP error for scheme-less host, got {err_sl:?}"
+        );
+
+        // 3. 400ms slow loopback Ollama -> returns real reply (not Mock, not timed out by 250ms probe!)
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = srv.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                thread::sleep(Duration::from_millis(400));
+                let body = r#"{"choices":[{"message":{"content":"slow-ollama-real-reply"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let mut env_slow = BTreeMap::new();
+        env_slow.insert("OLLAMA_HOST".into(), format!("127.0.0.1:{port}"));
+        let router_slow = AiRouter::with_timeout(5)
+            .with_test_loopback(true)
+            .with_test_env(env_slow);
+        let resp_slow = router_slow
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp_slow.provider, ProviderKind::Ollama);
+        assert_eq!(resp_slow.text, "slow-ollama-real-reply");
+        assert!(!resp_slow.dry_run);
     }
 }

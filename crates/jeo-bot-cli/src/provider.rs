@@ -9,6 +9,42 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 use crate::{first_positional, flag_value, has_flag, positionals};
 
+fn is_safe_unknown_provider_flag(flag: &str) -> bool {
+    let Some(name) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) else {
+        return false;
+    };
+    if name.is_empty() || name.len() > 24 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk-", "aiza", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "akia", "eyj", "hf_", "r8_",
+        "gsk_", "pplx-", "ant-",
+    ];
+    if SECRET_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    jeo_bot_policy::redact_secrets(flag).text == flag
+        && jeo_bot_policy::redact_secrets(name).text == name
+}
+
+fn unknown_provider_flag_error(flag: &str) -> String {
+    if is_safe_unknown_provider_flag(flag) {
+        format!("unknown option '{flag}' for 'jeo-bot provider' (run `jeo-bot --help` for usage)")
+    } else {
+        "unknown option for 'jeo-bot provider' (run `jeo-bot --help` for usage; do not pass raw API keys on argv)"
+            .to_string()
+    }
+}
+
 fn validate_provider_flags(
     args: &[String],
     allowed_bool: &[&str],
@@ -29,10 +65,7 @@ fn validate_provider_flags(
                 if allowed_bool.contains(&flag) {
                     return Err(format!("flag '{flag}' does not accept a value"));
                 }
-                return Err(
-                    "unknown option for 'jeo-bot provider' (run `jeo-bot --help` for usage; do not pass raw API keys on argv)"
-                        .to_string(),
-                );
+                return Err(unknown_provider_flag_error(flag));
             }
             if allowed_val.contains(&a.as_str()) {
                 if args.get(i + 1).is_none() {
@@ -45,10 +78,7 @@ fn validate_provider_flags(
                 i += 1;
                 continue;
             }
-            return Err(
-                "unknown option for 'jeo-bot provider' (run `jeo-bot --help` for usage; do not pass raw API keys on argv)"
-                    .to_string(),
-            );
+            return Err(unknown_provider_flag_error(a));
         }
         i += 1;
     }
@@ -498,7 +528,8 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // L2: unknown provider subcommand and unknown flag tokens must NEVER echo secrets.
+        // L2: unknown provider subcommand and secret-looking/long unknown flag tokens must NEVER echo secrets.
+        // N9: safe short unknown flag names (e.g. --modle) are named cleanly without echoing values.
         let argv_leak = "sk-proj-SUBCMDFLAGSECRET777666";
         for bad in [
             vec![argv_leak.to_string()],
@@ -513,11 +544,44 @@ mod tests {
                 "openai".to_string(),
                 format!("--{argv_leak}=1"),
             ],
+            vec!["list".to_string(), "--AIzaSyTestKey12345".to_string()],
+            vec!["list".to_string(), "--ghp_abc123456".to_string()],
+            vec!["list".to_string(), "--xoxb-12345".to_string()],
+            vec!["list".to_string(), "--eyJhbGciOiJIUzI1NiJ9".to_string()],
+            vec![
+                "list".to_string(),
+                "--this-unknown-flag-is-way-too-long-to-echo".to_string(),
+            ],
         ] {
             let err = handle_provider(&orch, &bad).unwrap_err();
             assert!(!err.contains(argv_leak), "token echoed: {err}");
             assert!(!err.contains("SUBCMDFLAGSECRET"), "fragment echoed: {err}");
+            assert!(!err.contains("AIzaSyTestKey"), "token echoed: {err}");
+            assert!(!err.contains("ghp_abc123456"), "token echoed: {err}");
+            assert!(!err.contains("xoxb-12345"), "token echoed: {err}");
+            assert!(!err.contains("eyJhbGciOiJIUzI1NiJ9"), "token echoed: {err}");
+            assert!(
+                !err.contains("way-too-long-to-echo"),
+                "long token echoed: {err}"
+            );
         }
+        let typo_err =
+            handle_provider(&orch, &["set".into(), "openai".into(), "--modle".into()]).unwrap_err();
+        assert!(
+            typo_err.contains("unknown option '--modle' for 'jeo-bot provider'"),
+            "{typo_err}"
+        );
+        let typo_val_err = handle_provider(
+            &orch,
+            &[
+                "set".into(),
+                "openai".into(),
+                format!("--modle={argv_leak}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(typo_val_err.contains("--modle"), "{typo_val_err}");
+        assert!(!typo_val_err.contains("SUBCMDFLAGSECRET"), "{typo_val_err}");
 
         // L1: corrupt credentials.json must fail in list, set, and unset without leaking raw contents.
         fs::write(home.credentials_path(), "{corrupt sk-RAWVAULTCLI999").unwrap();

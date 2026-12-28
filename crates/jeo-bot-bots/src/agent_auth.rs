@@ -1868,7 +1868,7 @@ impl BotOrchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_coding_agent_candidates(
+    pub(crate) fn resolve_coding_agent_candidates(
         &self,
         mgr: &AgentLoginManager,
         explicit_agent: Option<CliAgentKind>,
@@ -3966,6 +3966,9 @@ exit 0"#,
                         tools_allow: None,
                         skills_allow: None,
                         skills_dirs: None,
+                        clear_provider: false,
+                        clear_agent: false,
+                        clear_role: false,
                     },
                 )
                 .unwrap();

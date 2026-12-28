@@ -60,13 +60,25 @@ pub fn resolve_router_timeout_secs(
     raw.clamp(1, MAX_CLI_TIMEOUT_SECS)
 }
 
-pub(crate) fn default_ollama_base_url_from_env(env_host: Option<&str>) -> Option<String> {
-    let trimmed = env_host?.trim();
+pub fn normalize_ollama_host(raw: &str) -> String {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+pub(crate) fn default_ollama_base_url_from_env(env_host: Option<&str>) -> Option<String> {
+    let normalized = normalize_ollama_host(env_host?);
+    if normalized.is_empty() {
         return None;
     }
-    if validate_provider_base_url("ollama", trimmed).is_ok() {
-        Some(trimmed.to_string())
+    if validate_provider_base_url("ollama", &normalized).is_ok() {
+        Some(normalized)
     } else {
         None
     }
@@ -357,14 +369,15 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
 }
 
 pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
-    if validate_provider_base_url("ollama", base_url).is_err() {
+    let normalized = normalize_ollama_host(base_url);
+    if validate_provider_base_url("ollama", &normalized).is_err() {
         return false;
     }
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(timeout_ms.max(50)))
         .redirects(0)
         .build();
-    let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    let url = format!("{}/api/tags", normalized.trim_end_matches('/'));
     agent.get(&url).call().is_ok_and(|resp| resp.status() < 500)
 }
 
@@ -704,7 +717,9 @@ impl SmartRouterProvider {
         let env_base = match provider {
             "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
             "openai" => self.read_env("OPENAI_BASE_URL"),
-            "ollama" => self.read_env("OLLAMA_HOST"),
+            "ollama" => self
+                .read_env("OLLAMA_HOST")
+                .map(|h| normalize_ollama_host(&h)),
             _ => None,
         };
         Ok(env_base

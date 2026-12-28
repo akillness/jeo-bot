@@ -2975,6 +2975,14 @@ fn scrub_submitted_secret(msg: &str, secret: Option<&str>) -> String {
     redact_secrets(&out).text
 }
 
+fn parse_optional_bool_field(obj: &Value, field: &str, default_val: bool) -> Result<bool, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(default_val),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("invalid_{field}_field_type")),
+    }
+}
+
 fn handle_ui_providers_list(
     home: &BotHome,
     stream: &TcpStream,
@@ -2994,11 +3002,24 @@ fn handle_ui_providers_list(
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
             let safe_msg = scrub_submitted_secret(&msg, None);
+            let orch = make_orch(home, ui_state);
+            let snap = orch.auth_status(refresh, None);
+            let oauth_payload = build_sanitized_agents_payload(home, &snap);
+            let (_, router_summary) = build_router_summary(home);
             write_ui_json_scrub(
                 stream,
                 status,
                 reason,
-                &json!({ "error": safe_msg }),
+                &json!({
+                    "error": safe_msg,
+                    "vault_error": safe_msg,
+                    "oauth_providers": oauth_payload,
+                    "oauth_agents": oauth_payload.get("agents").cloned().unwrap_or_else(|| json!([])),
+                    "api_providers": [],
+                    "ready_oauth_count": snap.logged_in_agents.len(),
+                    "ready_api_count": 0,
+                    "router": router_summary,
+                }),
                 &[],
                 Some(server_token),
             )
@@ -3109,10 +3130,19 @@ fn handle_ui_providers_configure(
             );
         }
     };
-    let sync_router = parsed
-        .get("sync_router")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let sync_router = match parse_optional_bool_field(&parsed, "sync_router", false) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
 
     if [
         Some(raw_provider),
@@ -3236,10 +3266,19 @@ fn handle_ui_providers_remove(
             );
         }
     };
-    let sync_router = parsed
-        .get("sync_router")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let sync_router = match parse_optional_bool_field(&parsed, "sync_router", true) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let orch = make_orch(home, ui_state);
     match orch.provider_unset(raw_provider, sync_router) {
         Ok(res) => {
@@ -3338,10 +3377,19 @@ fn handle_ui_providers_select(
             );
         }
     };
-    let sync_router = parsed
-        .get("sync_router")
-        .and_then(Value::as_bool)
-        .unwrap_or(raw_bot.is_none());
+    let sync_router = match parse_optional_bool_field(&parsed, "sync_router", raw_bot.is_none()) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
 
     if [Some(raw_provider), raw_model.as_deref(), raw_bot.as_deref()]
         .into_iter()
@@ -5909,7 +5957,23 @@ fn handle_ui_bot_config(
         }
     }
 
-    let mut updated = match orch.edit_bot(
+    let mut clear_provider = false;
+    if clear_provider_to_auto {
+        let has_enabled_routes = home
+            .load_router_config()
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.routes.iter().any(|r| r.enabled));
+        if has_enabled_routes {
+            new_provider = Some("router".to_string());
+        } else {
+            clear_provider = true;
+            new_provider = None;
+        }
+        new_model = None;
+    }
+
+    let updated = match orch.edit_bot(
         slug,
         EditBotParams {
             name: None,
@@ -5929,6 +5993,9 @@ fn handle_ui_bot_config(
             tools_allow: None,
             skills_allow: None,
             skills_dirs: None,
+            clear_provider,
+            clear_agent,
+            clear_role,
         },
     ) {
         Ok(b) => b,
@@ -5944,28 +6011,6 @@ fn handle_ui_bot_config(
             );
         }
     };
-    if clear_provider_to_auto || clear_agent || clear_role {
-        if clear_provider_to_auto {
-            let (has_router, _) = build_router_summary(home);
-            updated.provider = if has_router {
-                Some("router".to_string())
-            } else {
-                None
-            };
-            updated.model = None;
-            updated.managed_account = None;
-        }
-        if clear_agent {
-            updated.agent = None;
-            updated.managed_account = None;
-        }
-        if clear_role {
-            updated.role = None;
-        }
-        if let Ok(saved) = home.save_bot(&updated) {
-            updated = saved;
-        }
-    }
 
     {
         let mut profs = ui_state
@@ -10169,6 +10214,9 @@ esac"#,
                 tools_allow: None,
                 skills_allow: None,
                 skills_dirs: None,
+                clear_provider: false,
+                clear_agent: false,
+                clear_role: false,
             },
         )
         .unwrap();
@@ -11125,7 +11173,92 @@ exit 0
         );
         assert_eq!(http_status(&r_code_sel), 400, "{r_code_sel}");
 
-        // 12. L1: corrupt credentials.json returns HTTP 500 naming credentials.json without leaking raw bytes.
+        // 11b. N5: POST /api/ui/bots/{name}/config rejects coding-role + non-CLI API provider and role switch.
+        let bad_code_mode = json!({ "mode": "pinned:openai/gpt-4.1" }).to_string();
+        let r_bad_code_mode = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/codebot/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_code_mode}",
+                bad_code_mode.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_code_mode), 400, "{r_bad_code_mode}");
+        assert!(r_bad_code_mode.contains("coding"), "{r_bad_code_mode}");
+
+        // Pin chat bot `sec` to openai, then confirm switching role -> coding returns 400.
+        let pin_sec = json!({ "mode": "pinned:openai/gpt-4.1" }).to_string();
+        let r_pin_sec = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pin_sec}",
+                pin_sec.len()
+            ),
+        );
+        assert_eq!(http_status(&r_pin_sec), 200, "{r_pin_sec}");
+        let bad_role_sw = json!({ "role": "coding" }).to_string();
+        let r_bad_role_sw = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_role_sw}",
+                bad_role_sw.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_role_sw), 400, "{r_bad_role_sw}");
+        assert!(r_bad_role_sw.contains("openai"), "{r_bad_role_sw}");
+        // Switching role -> coding together with mode -> auto succeeds (200)!
+        let ok_role_sw = json!({ "role": "coding", "mode": "auto" }).to_string();
+        let r_ok_role_sw = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_role_sw}",
+                ok_role_sw.len()
+            ),
+        );
+        assert_eq!(http_status(&r_ok_role_sw), 200, "{r_ok_role_sw}");
+
+        // 11c. N6: non-boolean sync_router must return 400 across configure/remove/select.
+        for bad_sync in [json!("yes"), json!(1)] {
+            let b_cfg = json!({
+                "provider": "openai",
+                "auth_source": "env_var",
+                "api_key_env": "OPENAI_API_KEY",
+                "sync_router": bad_sync
+            })
+            .to_string();
+            let r_cfg = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b_cfg}",
+                    b_cfg.len()
+                ),
+            );
+            assert_eq!(http_status(&r_cfg), 400, "{r_cfg}");
+            assert!(r_cfg.contains("invalid_sync_router_field_type"), "{r_cfg}");
+
+            let b_rm = json!({ "provider": "openai", "sync_router": bad_sync }).to_string();
+            let r_rm = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/remove HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b_rm}",
+                    b_rm.len()
+                ),
+            );
+            assert_eq!(http_status(&r_rm), 400, "{r_rm}");
+
+            let b_sel = json!({ "provider": "openai", "sync_router": bad_sync }).to_string();
+            let r_sel = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b_sel}",
+                    b_sel.len()
+                ),
+            );
+            assert_eq!(http_status(&r_sel), 400, "{r_sel}");
+        }
+
+        // 12. L1 + N7: corrupt credentials.json returns HTTP 500 naming credentials.json,
+        // includes safe oauth_providers + oauth_agents so UI renders OAuth cards + inline banner,
+        // and leaks ZERO raw vault bytes.
         fs::write(home.credentials_path(), "{bad json sk-UICORRUPT999").unwrap();
         let r_corrupt = send_http(
             addr,
@@ -11136,6 +11269,29 @@ exit 0
         assert_eq!(http_status(&r_corrupt), 500, "{r_corrupt}");
         assert!(r_corrupt.contains("credentials.json"), "{r_corrupt}");
         assert!(!r_corrupt.contains("UICORRUPT"), "{r_corrupt}");
+        let corrupt_json: Value = serde_json::from_str(http_body(&r_corrupt)).unwrap();
+        assert!(
+            corrupt_json["vault_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("credentials.json")),
+            "{corrupt_json}"
+        );
+        assert_eq!(
+            corrupt_json["oauth_agents"].as_array().map(|a| a.len()),
+            Some(7),
+            "{corrupt_json}"
+        );
+        assert_eq!(
+            corrupt_json["oauth_providers"]["agents"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(7),
+            "{corrupt_json}"
+        );
+        assert_eq!(
+            corrupt_json["api_providers"].as_array().map(|a| a.len()),
+            Some(0)
+        );
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

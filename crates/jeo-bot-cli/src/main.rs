@@ -3362,6 +3362,9 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                         Some(dirs)
                     }
                 },
+                clear_provider: false,
+                clear_agent: false,
+                clear_role: false,
             },
         )
         .map_err(|e| e.to_string())?;
