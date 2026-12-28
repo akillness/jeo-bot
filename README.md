@@ -1,12 +1,26 @@
-# jeo-bot
+<p align="center">
+  <img src="./docs/assets/brand-hero.webp" alt="jeo-bot red crayfish coding-wizard mascot orchestrating plush companion bots at a 3-zone command console with a bronze gear and verified shield" width="100%" />
+</p>
 
-![jeo-bot Live Web Dashboard — Orca 3-zone dark glass shell with bot switcher, grouped 6-menu sidebar, Needs you approval banner, and active chat thread](./docs/assets/ui-chat-dark.png)
+<h1 align="center">jeo-bot</h1>
 
-**Rust SuperAgent Secretary Bot Framework + Rattle Verified Policy Core + Thin Bun/npm CLI**
+<p align="center">
+  <strong>Rust SuperAgent Secretary Bot Framework + Rattle Verified Policy Core + Thin Bun/npm CLI</strong>
+</p>
 
-[English](./README.md) · [한국어](./README.ko.md)
+<p align="center">
+  <a href="./README.md">English</a> · <a href="./README.ko.md">한국어</a>
+</p>
 
-[Installation](#installation) · [Quick Start](#quick-start--running) · [Live Web Dashboard](#live-web-dashboard--self-evolving-workflows) · [Command Cheatsheet](#command-cheatsheet) · [Architecture & Features](#architecture--features) · [Benchmarks](#verified-benchmarks) · [Documentation](#documentation)
+<p align="center">
+  <a href="#installation">Installation</a> · <a href="#quick-start--running">Quick Start</a> · <a href="#live-web-dashboard--self-evolving-workflows">Live Web Dashboard</a> · <a href="#command-cheatsheet">Command Cheatsheet</a> · <a href="#architecture--features">Architecture &amp; Features</a> · <a href="#verified-benchmarks">Benchmarks</a> · <a href="#documentation">Documentation</a>
+</p>
+
+<p align="center">
+  <img src="./docs/assets/brand-character.webp" alt="jeo-bot red crayfish coding-wizard mascot holding a verified shield-gear crest alongside a holographic checklist and plush companion bots" width="320" />
+</p>
+
+> **Visual note**: The top hero banner and mascot artwork above are illustrative `jeo-bot` brand character visuals (aligned with the JEO red crayfish coding-wizard identity); all Web Dashboard and CLI screenshots below are real live captures.
 
 `jeo-bot` mirrors the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code) while re-architecting the entire bot runtime in **zero-`unsafe` Rust 2021** (MSRV `1.87`). It pairs a lean SQLite WAL + FTS5 3-tier memory store (`state.db` v5 + isolated `kg.db` v1), Smart LLM Router (`ureq` + `rustls` plus local `claude-cli`), text-only OpenAI/Anthropic compatible proxy (`jeo-bot serve`), embedded Orca-inspired 3-zone Web Dashboard (`jeo-bot ui` / `jeo-bot serve --ui`), `ratatui` terminal UI, multi-bot rooms, Discord/Slack channels, scoped MCP stdio transport, JEV System-1 routing/RTK/gated CUA, standalone native orchestration (`tmux` → `headless`), and a thin cross-platform Bun/npm launcher (`jeo-bot` / `jb`).
 
@@ -316,6 +330,10 @@ The **Orca-inspired 3-zone glass shell** provides a monogram **Bots Switcher**, 
 All confirmation buttons use **`1`-based labels (`[1]`/`[2]`/`[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while REST `choice_index` remains 0-based. Toggle **EN/KO** and **Dark/Light** in the sidebar footer.
 
 > **Capture note**: The Web UI screenshots below were captured from the live `main` (`bde35cd7`) binary using 100% synthetic multi-bot data in an isolated temporary home alongside live local `qev-gateway` telemetry (zero secrets, real tokens, or personal paths).
+
+![jeo-bot Live Web Dashboard — Orca 3-zone dark glass shell with bot switcher, grouped 6-menu sidebar, Needs you approval banner, and active chat thread](./docs/assets/ui-chat-dark.png)
+
+*Chat Workspace (`1440×900`, dark, EN): Orca-inspired 3-zone dark glass shell with monogram bot switcher, grouped 6-menu sidebar, Needs you approval jump pill, and live active chat thread.*
 
 ![jeo-bot Tasks and Queue view with 1-based HITL confirmation buttons and slide-over Task Inspector](./docs/assets/ui-tasks-hitl-dark.png)
 

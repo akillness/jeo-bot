@@ -1,12 +1,26 @@
-# jeo-bot
+<p align="center">
+  <img src="./docs/assets/brand-hero.webp" alt="청동 기어와 검증 방패가 놓인 3-영역 커맨드 콘솔에서 봉제 동반자 봇들을 오케스트레이션하는 jeo-bot 붉은 가재 코딩 마법사 마스코트" width="100%" />
+</p>
 
-![jeo-bot 실동작 웹 대시보드 — 봇 스위처, 그룹별 6개 메뉴 사이드바, 승인 대기 배너 및 대화 스레드를 갖춘 Orca 3-영역 다크 글래스 셸](./docs/assets/ui-chat-dark.png)
+<h1 align="center">jeo-bot</h1>
 
-**Rust SuperAgent 비서 봇 프레임워크 + Rattle 검증 정책 코어 + 얇은 Bun/npm CLI**
+<p align="center">
+  <strong>Rust SuperAgent 비서 봇 프레임워크 + Rattle 검증 정책 코어 + 얇은 Bun/npm CLI</strong>
+</p>
 
-[English](./README.md) · [한국어](./README.ko.md)
+<p align="center">
+  <a href="./README.md">English</a> · <a href="./README.ko.md">한국어</a>
+</p>
 
-[설치](#설치) · [빠른 실행 가이드](#빠른-실행-가이드) · [실동작 웹 대시보드](#실동작-웹-대시보드-및-자가진화-워크플로우) · [명령어 요약](#명령어-요약) · [아키텍처 및 기능](#아키텍처-및-기능) · [검증 벤치마크](#검증-벤치마크) · [문서](#문서)
+<p align="center">
+  <a href="#설치">설치</a> · <a href="#빠른-실행-가이드">빠른 실행 가이드</a> · <a href="#실동작-웹-대시보드-및-자가진화-워크플로우">실동작 웹 대시보드</a> · <a href="#명령어-요약">명령어 요약</a> · <a href="#아키텍처-및-기능">아키텍처 및 기능</a> · <a href="#검증-벤치마크">검증 벤치마크</a> · <a href="#문서">문서</a>
+</p>
+
+<p align="center">
+  <img src="./docs/assets/brand-character.webp" alt="홀로그램 체크리스트와 봉제 동반자 봇들 곁에서 검증 방패-기어 문장을 들고 있는 jeo-bot 붉은 가재 코딩 마법사 마스코트" width="320" />
+</p>
+
+> **이미지 안내**: 상단의 히어로 배너와 마스코트 이미지는 JEO 붉은 가재 코딩 마법사 아이덴티티에 맞춘 `jeo-bot` 브랜드 캐릭터 일러스트이며, 아래의 모든 웹 대시보드·CLI 스크린샷은 실제 실행 화면 캡처입니다.
 
 `jeo-bot`은 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 미러링하면서 전체 런타임을 **zero-`unsafe` Rust 2021**(MSRV `1.87`)으로 재설계한 비서 봇 프레임워크입니다. 경량 SQLite WAL + FTS5 3계층 메모리 저장소(`state.db` v5 + 분리된 `kg.db` v1), `ureq` + `rustls` 기반 스마트 LLM 라우터(로컬 `claude-cli` 포함), 텍스트 전용 OpenAI/Anthropic 호환 프록시(`jeo-bot serve`), 내장 Orca 스타일 3-영역 웹 대시보드(`jeo-bot ui` / `jeo-bot serve --ui`), `ratatui` 터미널 UI, 멀티 봇 룸, Discord/Slack 채널, 스코프 제한 MCP stdio 전송, JEV System-1 라우팅·RTK·옵트인 CUA, 독립 실행 네이티브 오케스트레이션(`tmux` → `headless`), 그리고 얇은 크로스플랫폼 Bun/npm 런처(`jeo-bot` / `jb`)를 제공합니다.
 
@@ -316,6 +330,10 @@ jeo-bot serve --ui
 모든 승인 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 동일한 **1부터 시작하는 라벨(`[1]`/`[2]`/`[3]`)**을 표시하며 REST `choice_index`는 0-based입니다. 좌측 사이드바 하단에서 **EN/KO** 및 **다크/라이트**를 즉시 전환할 수 있습니다.
 
 > **캡처 안내**: 아래 웹 UI 스크린샷은 격리된 임시 홈의 100% 합성 멀티 봇 데이터와 로컬 `qev-gateway` 실시간 텔레메트리를 사용해 `main`(`bde35cd7`) 바이너리에서 직접 캡처했습니다(시크릿·실제 토큰·개인 경로 없음).
+
+![jeo-bot 실동작 웹 대시보드 — 봇 스위처, 그룹별 6개 메뉴 사이드바, 승인 대기 배너 및 대화 스레드를 갖춘 Orca 3-영역 다크 글래스 셸](./docs/assets/ui-chat-dark.png)
+
+*대화 워크스페이스 (`1440×900`, 다크, EN): 모노그램 봇 스위처, 그룹별 6개 사이드바 메뉴, 승인 대기(Needs you) 바로가기 배지 및 실시간 대화 스레드를 갖춘 Orca 스타일 3-영역 다크 글래스 셸.*
 
 ![jeo-bot 작업·확인함 화면: 1-based HITL 승인 버튼과 슬라이드 작업 상세 인스펙터](./docs/assets/ui-tasks-hitl-dark.png)
 
