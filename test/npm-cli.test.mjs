@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const binScript = path.join(root, "bin/jeo-bot.mjs");
+const binScript = path.join(root, "bin/jeobts.mjs");
 
 function makeIsolatedEnv(tmpBase) {
   const fakeHome = path.join(tmpBase, "home");

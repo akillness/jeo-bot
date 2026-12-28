@@ -323,7 +323,16 @@ impl BotOrchestrator {
                 let probe_key = if !enabled || explicit_local {
                     None
                 } else {
+                    // A stored key is bound to the origin it was saved for; `effective_host` may
+                    // come from `*_BASE_URL` instead, and must not receive that key.
                     entry
+                        .filter(|e| {
+                            jeo_bot_policy::base_url_origin_key(&default_base, Some(effective_host))
+                                == jeo_bot_policy::base_url_origin_key(
+                                    &default_base,
+                                    e.base_url.as_deref(),
+                                )
+                        })
                         .and_then(|e| e.api_key.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())

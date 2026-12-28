@@ -132,16 +132,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify release tag matches package version
+      - name: Verify release tag and monotonic +0.0.1 version parity
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$RELEASE_TAG" != "v${PKG_VERSION}" ]; then
-            echo "::error::Release tag ${RELEASE_TAG} does not match package.json version v${PKG_VERSION}"
-            exit 1
-          fi
+        run: node scripts/check-version.mjs --release-tag "$RELEASE_TAG"
 
       - name: Download release binaries
         uses: actions/download-artifact@v8
@@ -164,10 +158,11 @@ jobs:
           done
           ls -lh dist/jbs-*
 
-      - name: Add legacy asset names used by the jeo-bot <= 0.4.0 launcher
+      - name: Add jeobts and legacy asset names used by older launchers
         run: |
           set -euo pipefail
           for f in dist/jbs-*; do
+            cp "$f" "dist/jeobts-${f#dist/jbs-}"
             cp "$f" "dist/jeo-bot-${f#dist/jbs-}"
           done
 
@@ -175,7 +170,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/jbs-* dist/jeo-bot-* --clobber
+        run: gh release upload "$RELEASE_TAG" dist/jbs-* dist/jeobts-* dist/jeo-bot-* --clobber
 
   publish:
     name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN)
@@ -209,20 +204,18 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Verify release tag matches package version
+      - name: Verify release tag and monotonic +0.0.1 version parity
         if: ${{ github.event_name == 'release' }}
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$RELEASE_TAG" != "v${PKG_VERSION}" ]; then
-            echo "::error::Release tag ${RELEASE_TAG} does not match package.json version v${PKG_VERSION}"
-            exit 1
-          fi
+        run: node scripts/check-version.mjs --release-tag "$RELEASE_TAG"
 
-      - name: Pin npm 12.2.3 for Trusted Publishing
-        run: npm install -g npm@12.2.3 && npm --version
+      - name: Verify monotonic +0.0.1 version parity (dispatch)
+        if: ${{ github.event_name != 'release' }}
+        run: node scripts/check-version.mjs
+
+      - name: Upgrade npm to latest
+        run: npm install -g npm@latest && npm --version
 
       - name: Verify package, parity, and tests
         env:
@@ -270,16 +263,20 @@ jobs:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
           if [ -n "${NPM_TOKEN:-}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            npm whoami --registry https://registry.npmjs.org/
             npm publish --access public --registry https://registry.npmjs.org/
           else
             unset NODE_AUTH_TOKEN
             npm publish --access public --registry https://registry.npmjs.org/ --provenance
           fi
+          npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org/
 
       - name: Explain npm permission failures
         if: ${{ failure() && steps.publish.outcome == 'failure' }}
         run: |
-          echo "::error title=npm publish was rejected::An E404/E403 here usually means either (1) npmjs.com has no matching Trusted Publisher for this workflow (check package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions: owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank; when NPM_TOKEN is unset, OIDC Trusted Publishing is used), or (2) upstream npm/cli#9969 (GitHub immutable OIDC sub claim mismatch on repositories created after 2026-07-15). As a fallback, configure NPM_TOKEN secret or publish locally from clean main with 2FA: npm publish --access public --registry https://registry.npmjs.org/"
+          echo "::error title=npm publish was rejected::Repository akillness/jeo-bot has GitHub immutable OIDC subjects enabled (use_immutable_subject: true, upstream npm/cli#9969), so keyless OIDC publish currently returns E404. Set a Granular Access Token (Read & Write for packages, bypass 2FA) as GitHub Actions secret NPM_TOKEN via: gh secret set NPM_TOKEN -R akillness/jeo-bot. For initial package jeobts creation, also verify package scope/name permissions on npmjs.com."
           exit 1

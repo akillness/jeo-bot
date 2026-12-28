@@ -2,6 +2,12 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.1] - 2026-12-29
+
+- **Switched npm package to `jeobts` (starting at `0.0.1`)**: Renamed npm package from `jeo-bot` to `jeobts`, launcher from `bin/jeo-bot.mjs` to `bin/jeobts.mjs`, and registered `jbs`, `jeobts`, and `jb` CLI commands. Kept GitHub repo (`akillness/jeo-bot`), internal Cargo crates (`crates/jeo-bot-*`), `JEO_BOT_*` env vars, and `~/.jeo-bot` data compatibility intact.
+- **Monotonic `+0.0.1` versioning & hardened GitHub Actions release**: Added `scripts/check-version.mjs` (`npm run check:version`) and `scripts/bump-version.mjs` (`npm run bump:patch`) enforcing strict `package.json == Cargo.toml == tag` parity and single-step `+0.0.1` progression (ignoring legacy pre-rename tags `v0.1.0`–`v0.5.0`). Hardened `.github/workflows/ci.yml` and `.github/workflows/npm-publish.yml` with `npm@latest`, `jeobts-*` + `jbs-*` + `jeo-bot-*` release assets, `NPM_TOKEN` auth verification (`use_immutable_subject: true` / `npm/cli#9969` workaround), and post-publish registry confirmation.
+- **Stored key origin fix & SSE test stability**: Bound stored `llama-cpp` / `vllm` API keys in `jbs provider list` probes strictly to the origin they were saved for (matching `provider test` and routed calls), added regression coverage in `crates/jeo-bot-cli/tests/lc_auth_login_json.rs`, and hardened `read_sse_until` in `crates/jeo-bot-orch/src/ui.rs` to wait for the complete `\n\n` SSE frame.
+
 ## [0.5.0] - 2026-12-28
 
 - **Orca Bright Light-First Design System & Density Mode**: Redesigned the embedded Web Dashboard with an Orca-inspired crisp light-first framed shell (`#f5f5f5` outer frame + elevated `#ffffff` workspace card), 3-way Theme Mode (`light` / `dark` / `system`), 2-way Design Mode (`framed` / `compact`), zero muddy ambient glows, restored desktop keyboard shortcut hints (`1`–`8`), and fixed missing `.badge-bot` styling.

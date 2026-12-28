@@ -28,37 +28,37 @@
 
 ### 1. Bun (권장 / 빠름)
 
-**`postinstall` 스크립트가 없고 `--trust` / `trustedDependencies` 설정 없이** 바로 설치되며, `jbs` 명령과 짧은 별칭 `jb`를 등록합니다(기존 `jeo-bot` 명령도 계속 동작합니다).
+**`postinstall` 스크립트가 없고 `--trust` / `trustedDependencies` 설정 없이** 바로 설치되며, `jbs`, `jeobts`, 짧은 별칭 `jb` 명령을 등록합니다.
 
 ```bash
-# 전역 설치 (npm 패키지 `jeo-bot`, `jbs`·`jb`·기존 `jeo-bot` 명령 등록)
-bun add -g jeo-bot
+# 전역 설치 (npm 패키지 `jeobts`, `jbs`·`jeobts`·`jb` 명령 등록)
+bun add -g jeobts
 jbs --version
 
 # 전역 설치 없이 바로 실행
-bunx jeo-bot --version
-bunx --bun jeo-bot setup
+bunx jeobts --version
+bunx --bun jeobts setup
 
 # 업데이트 / 삭제
-bun update -g jeo-bot
-bun remove -g jeo-bot
+bun update -g jeobts
+bun remove -g jeobts
 ```
 
-> **`node`가 `PATH`에 없는 Bun 전용 환경**: `bunx --bun jeo-bot ...` 또는 `bun ~/.bun/bin/jbs ...` 형식으로 실행하면 Bun 런타임으로 직접 구동됩니다.
+> **`node`가 `PATH`에 없는 Bun 전용 환경**: `bunx --bun jeobts ...` 또는 `bun ~/.bun/bin/jbs ...` 형식으로 실행하면 Bun 런타임으로 직접 구동됩니다.
 
 ### 2. npm (Node.js `>= 20`)
 
 ```bash
-npm install -g jeo-bot
+npm install -g jeobts
 jbs --version
 
 # 또는 전역 설치 없이 실행
-npx -y jeo-bot setup
+npx -y jeobts setup
 ```
 
 ### 3. 사전 빌드 단독 바이너리 (GitHub Releases)
 
-`JeoBts` `v0.5.0`은 보안상 **`postinstall` 훅과 미검증 자동 다운로드를 포함하지 않습니다**. 새 머신에서는 [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest)에서 OS/아키텍처에 맞는 바이너리(`jbs-darwin-arm64`, `jbs-darwin-x64`, `jbs-linux-x64`, `jbs-win32-x64.exe`)를 내려받아 SHA-256 해시를 대조한 뒤 `~/.jeo-bot/bin/`에 두세요(Bun/Node 없이 단독 바이너리로도 직접 실행할 수 있습니다).
+`JeoBts` `v0.0.1`은 보안상 **`postinstall` 훅과 미검증 자동 다운로드를 포함하지 않습니다**. 새 머신에서는 [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest)에서 OS/아키텍처에 맞는 바이너리(`jbs-darwin-arm64`, `jbs-darwin-x64`, `jbs-linux-x64`, `jbs-win32-x64.exe`)를 내려받아 SHA-256 해시를 대조한 뒤 `~/.jeo-bot/bin/`에 두세요(Bun/Node 없이 단독 바이너리로도 직접 실행할 수 있습니다).
 
 ```bash
 # macOS (Apple Silicon)
@@ -100,13 +100,13 @@ cd jeo-bot
 # ~/.cargo/bin 에 `jbs` 직접 설치
 cargo install --path crates/jeo-bot-cli
 
-# 또는 릴리스 바이너리 빌드 (`bin/jeo-bot.mjs`가 자동 탐색)
+# 또는 릴리스 바이너리 빌드 (`bin/jeobts.mjs`가 자동 탐색)
 cargo build --release --bin jbs
 ```
 
 ### 바이너리 캐시, `JEO_BOT_BIN` 지정 및 상태 확인
 
-얇은 Bun/npm 런처(`bin/jeo-bot.mjs`, `fs.realpathSync`로 심볼릭 링크 해석)는 아래 순서로 네이티브 바이너리를 찾습니다.
+얇은 Bun/npm 런처(`bin/jeobts.mjs`, `fs.realpathSync`로 심볼릭 링크 해석)는 아래 순서로 네이티브 바이너리를 찾습니다.
 
 1. `JEO_BOT_BIN` (직접 경로 지정)
 2. `$JEO_BOT_HOME/bin/`
@@ -114,7 +114,7 @@ cargo build --release --bin jbs
 4. `~/.jeo-bot/bin/`
 5. `target/release/`, `target/debug/`
 
-위 경로에서 `jbs`를 먼저 찾고, 없으면 이전 이름인 `jeo-bot` 파일을 찾습니다. `v0.4.0` 이하 릴리스에는 `jeo-bot-<platform>-<arch>` 파일만 있으며, `jbs-*` 이름은 `v0.5.0`부터 제공됩니다.
+위 경로에서 `jbs`, `jeobts`, 이전 이름인 `jeo-bot` 순서로 찾습니다. `v0.4.0` 이하 릴리스에는 `jeo-bot-<platform>-<arch>` 파일만 있으며, `jbs-*`와 `jeobts-*`는 `jeobts` `v0.0.1`부터 제공됩니다.
 
 바이너리가 없으면 OS별 SHA-256 검증 다운로드 안내와 함께 종료 코드 `1`을 반환합니다. 설치 상태 확인:
 
@@ -127,7 +127,7 @@ jbs doctor          # 또는: jb doctor
 
 ## 빠른 실행 가이드
 
-> **버전 안내 (`v0.5.0`)**: `JeoBts v0.5.0`은 Orca 기반 밝은 라이트 퍼스트 웹 대시보드(`jbs ui` / `jbs serve --ui`), 세션별 봇 오케스트레이터(`state.db` `SCHEMA_VERSION = 6`), Discord/Slack 실시간 폴링 커넥터 UI, 멀티봇 룸 UI, 모바일 하단 내비게이션 UX, 실시간 JEV 모드 전환기, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, `--plain`을 포함합니다.
+> **버전 안내 (`jeobts v0.0.1`, 단조증가 `+0.0.1`)**: npm 패키지가 `0.0.1`부터 시작하는 **`jeobts`**로 전환되었으며(`jbs`·`jeobts`·`jb`), `npm run bump:patch`와 `scripts/check-version.mjs`로 뒤 한 자리 단조증가(`0.0.1` → `0.0.2` → `0.0.3` …)를 강제합니다. Orca 기반 밝은 라이트 퍼스트 웹 대시보드(`jbs ui` / `jbs serve --ui`), 세션별 봇 오케스트레이터(`state.db` `SCHEMA_VERSION = 6`), Discord/Slack 실시간 폴링 커넥터 UI, 멀티봇 룸 UI, 모바일 하단 내비게이션 UX, 실시간 JEV 모드 전환기, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, `--plain`을 포함합니다.
 
 ### 1단계 — 가이드 설정 및 진단 (`jbs setup` / `jbs doctor`)
 
@@ -437,7 +437,7 @@ jbs evolve jev shadow-report
 
 ## 명령어 요약
 
-모든 명령어는 `jbs`, 짧은 별칭 `jb`, 기존 이름 `jeo-bot`으로 동일하게 실행할 수 있습니다.
+모든 명령어는 `jbs`, `jeobts`, 또는 짧은 별칭 `jb`로 동일하게 실행할 수 있습니다.
 
 | 명령어 | 역할 |
 |---|---|
@@ -509,7 +509,7 @@ jbs evolve jev shadow-report
 | 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | **`0/100` 실패, locked 0건** (기존 `64/100` 실패에서 개선) |
 | Round 3 검증 및 Pass 2c | **PASS** (`0C / 0H`); Claude 실연동 `ask` **2.62초** (**97%** 절감), Slack ACK **15–19 ms** / 응답 **6.8초**, `84` 버스트 (`72` 수락 + `12` `503`), `40×5` **`0/200`**; `M1` **`v0.2.0`에서 종결** |
 | 스마트 라우터 & 호환 프록시 (`v0.3.0`) | 라이브 `ask --provider router` **2.3초**, OpenAI/Anthropic 2턴 프록시 **2.3초**, 무응답 기본 라우트 폴백 **3.0초**(HTTP) / **5.2초**(`claude-cli`) |
-| 현재 `main` / `v0.5.0` 정적 Rattle 패리티 | `6`개 Rattle 크레이트, **`140`개 상수/시그니처 + `36`개 `task_fsm` 전이** (`rattleCompilerExecuted: false`) |
+| 현재 `main` / `v0.5.1` 정적 Rattle 패리티 | `6`개 Rattle 크레이트, **`140`개 상수/시그니처 + `36`개 `task_fsm` 전이** (`rattleCompilerExecuted: false`) |
 
 ---
 

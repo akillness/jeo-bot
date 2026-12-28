@@ -1,13 +1,13 @@
 {
-  "name": "jeo-bot",
-  "version": "0.5.0",
+  "name": "jeobts",
+  "version": "0.0.1",
   "description": "JeoBts: Rust SuperAgent secretary bot framework with a Rattle verified policy core and thin cross-platform npm CLI",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "jbs": "bin/jeo-bot.mjs",
-    "jeo-bot": "bin/jeo-bot.mjs",
-    "jb": "bin/jeo-bot.mjs"
+    "jbs": "bin/jeobts.mjs",
+    "jeobts": "bin/jeobts.mjs",
+    "jb": "bin/jeobts.mjs"
   },
   "files": [
     "bin/",
@@ -54,6 +54,8 @@
   },
   "scripts": {
     "build:rust": "cargo build --release --bin jbs",
+    "check:version": "node scripts/check-version.mjs",
+    "bump:patch": "node scripts/bump-version.mjs",
     "check:rattle": "node scripts/check-rattle-parity.mjs",
     "check:package": "node scripts/check-package.mjs",
     "test": "node --test test/npm-cli.test.mjs test/bun-cli.test.mjs",

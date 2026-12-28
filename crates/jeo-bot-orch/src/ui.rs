@@ -10806,7 +10806,8 @@ mod tests {
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     let s = String::from_utf8_lossy(&buf);
-                    if s.contains(needle) {
+                    // Wait for the whole SSE frame: its data may arrive in a later read.
+                    if s.find(needle).is_some_and(|at| s[at..].contains("\n\n")) {
                         return s.into_owned();
                     }
                 }

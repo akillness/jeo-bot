@@ -1788,7 +1788,16 @@ mod tests {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            continue;
+                        }
                         Err(e) => panic!("mock server accept failed: {e:?}"),
                     }
                 };
@@ -1802,7 +1811,16 @@ mod tests {
                     let n = match stream.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            continue;
+                        }
                         Err(_) => break,
                     };
                     raw.extend_from_slice(&buf[..n]);

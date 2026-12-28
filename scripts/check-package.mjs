@@ -5,9 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const binPath = path.join(root, "bin/jeo-bot.mjs");
+const binPath = path.join(root, "bin/jeobts.mjs");
 
-// 1. Syntax-check bin/jeo-bot.mjs (Bun ignores --check and executes scripts)
+// 1. Syntax-check bin/jeobts.mjs (Bun ignores --check and executes scripts)
 if (typeof process.versions?.bun === "string") {
   new Bun.Transpiler({ loader: "js" }).transformSync(fs.readFileSync(binPath, "utf8"));
 } else {
@@ -30,7 +30,7 @@ const packed = new Set(files);
 
 const required = [
   "package.json",
-  "bin/jeo-bot.mjs",
+  "bin/jeobts.mjs",
   "Cargo.toml",
   "Cargo.lock",
   "LICENSE",
@@ -44,6 +44,8 @@ const required = [
   "rattle/MODULE.bazel",
   "rattle/BUILD.bazel",
   "scripts/check-rattle-parity.mjs",
+  "scripts/check-version.mjs",
+  "scripts/bump-version.mjs",
   "docs/ARCHITECTURE.md",
   "docs/CHANNELS.md",
   "docs/CHANNELS.ko.md",
@@ -78,14 +80,17 @@ const disallowed = [
 
 const errors = [];
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-if (pkg.bin?.jbs !== "bin/jeo-bot.mjs") {
-  errors.push(`package.json bin.jbs must be "bin/jeo-bot.mjs"`);
+if (pkg.name !== "jeobts") {
+  errors.push(`package.json name must be "jeobts" (found "${pkg.name}")`);
 }
-if (pkg.bin?.["jeo-bot"] !== "bin/jeo-bot.mjs") {
-  errors.push(`package.json bin["jeo-bot"] must be "bin/jeo-bot.mjs"`);
+if (pkg.bin?.jbs !== "bin/jeobts.mjs") {
+  errors.push(`package.json bin.jbs must be "bin/jeobts.mjs"`);
 }
-if (pkg.bin?.jb !== "bin/jeo-bot.mjs") {
-  errors.push(`package.json bin.jb must be "bin/jeo-bot.mjs"`);
+if (pkg.bin?.jeobts !== "bin/jeobts.mjs") {
+  errors.push(`package.json bin.jeobts must be "bin/jeobts.mjs"`);
+}
+if (pkg.bin?.jb !== "bin/jeobts.mjs") {
+  errors.push(`package.json bin.jb must be "bin/jeobts.mjs"`);
 }
 for (const hook of ["preinstall", "install", "postinstall"]) {
   if (pkg.scripts && Object.prototype.hasOwnProperty.call(pkg.scripts, hook)) {
@@ -95,7 +100,7 @@ for (const hook of ["preinstall", "install", "postinstall"]) {
 if (process.platform !== "win32") {
   const mode = fs.statSync(binPath).mode;
   if ((mode & 0o111) === 0) {
-    errors.push("bin/jeo-bot.mjs must remain executable (chmod +x)");
+    errors.push("bin/jeobts.mjs must remain executable (chmod +x)");
   }
 }
 for (const req of required) {

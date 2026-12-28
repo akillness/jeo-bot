@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const binScript = path.join(root, "bin/jeo-bot.mjs");
+const binScript = path.join(root, "bin/jeobts.mjs");
 const ext = process.platform === "win32" ? ".exe" : "";
 const platArch = `${process.platform}-${process.arch}`;
 
@@ -73,7 +73,7 @@ function findInstalledBin(binDir, name) {
   return null;
 }
 
-test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
+test("direct bun execution of bin/jeobts.mjs and maintenance scripts", (t) => {
   const bunBin = findBunBinary();
   if (!bunBin) {
     t.skip("bun binary not found on PATH");
@@ -113,6 +113,34 @@ test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
     assert.equal(parity.status, 0, parity.stderr);
     assert.equal(JSON.parse(parity.stdout).ok, true);
 
+    const verCheck = spawnSync(bunBin, [path.join(root, "scripts/check-version.mjs")], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    assert.equal(verCheck.status, 0, verCheck.stderr);
+    assert.equal(JSON.parse(verCheck.stdout).ok, true);
+    assert.equal(JSON.parse(verCheck.stdout).name, "jeobts");
+
+    const okBump = spawnSync(
+      bunBin,
+      [path.join(root, "scripts/check-version.mjs"), "--check-bump", "0.0.1", "0.0.2"],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(okBump.status, 0, okBump.stderr);
+
+    for (const [prev, next] of [
+      ["0.0.1", "0.1.0"],
+      ["0.0.1", "0.0.3"],
+      ["0.0.2", "0.0.1"],
+    ]) {
+      const badBump = spawnSync(
+        bunBin,
+        [path.join(root, "scripts/check-version.mjs"), "--check-bump", prev, next],
+        { cwd: root, encoding: "utf8" },
+      );
+      assert.notEqual(badBump.status, 0, `expected ${prev} -> ${next} to be rejected`);
+    }
+
     const pkgCheck = spawnSync(bunBin, [path.join(root, "scripts/check-package.mjs")], {
       cwd: root,
       encoding: "utf8",
@@ -124,7 +152,7 @@ test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
   }
 });
 
-test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, realpath, fallback)", (t) => {
+test("isolated bun add -g from packed tarball (no --trust, jbs + jeobts + jb, realpath, fallback)", (t) => {
   const bunBin = findBunBinary();
   if (!bunBin) {
     t.skip("bun binary not found on PATH");
@@ -134,9 +162,10 @@ test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, r
   assert.ok(nativeBin, "native JeoBts binary must exist or JEO_BOT_BIN must be set");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-  assert.equal(pkg.bin?.jbs, "bin/jeo-bot.mjs");
-  assert.equal(pkg.bin?.["jeo-bot"], "bin/jeo-bot.mjs");
-  assert.equal(pkg.bin?.jb, "bin/jeo-bot.mjs");
+  assert.equal(pkg.name, "jeobts");
+  assert.equal(pkg.bin?.jbs, "bin/jeobts.mjs");
+  assert.equal(pkg.bin?.jeobts, "bin/jeobts.mjs");
+  assert.equal(pkg.bin?.jb, "bin/jeobts.mjs");
   for (const hook of ["preinstall", "install", "postinstall"]) {
     assert.equal(
       Object.prototype.hasOwnProperty.call(pkg.scripts || {}, hook),
@@ -179,13 +208,13 @@ test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, r
     });
     assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
 
-    // 3. Verify jbs plus the jeo-bot and jb aliases exist in <BUN_INSTALL>/bin
+    // 3. Verify jbs plus the jeobts and jb aliases exist in <BUN_INSTALL>/bin
     const bunBinDir = path.join(bunInstallDir, "bin");
     const jbsCmd = findInstalledBin(bunBinDir, "jbs");
-    const legacyCmd = findInstalledBin(bunBinDir, "jeo-bot");
+    const jeobtsCmd = findInstalledBin(bunBinDir, "jeobts");
     const jbCmd = findInstalledBin(bunBinDir, "jb");
     assert.ok(jbsCmd, `jbs binary missing in ${bunBinDir}`);
-    assert.ok(legacyCmd, `jeo-bot binary missing in ${bunBinDir}`);
+    assert.ok(jeobtsCmd, `jeobts binary missing in ${bunBinDir}`);
     assert.ok(jbCmd, `jb binary missing in ${bunBinDir}`);
 
     // 4. Resolution via $JEO_BOT_HOME/bin (no JEO_BOT_BIN set)
@@ -200,9 +229,10 @@ test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, r
 
     for (const [label, cmd, args] of [
       ["jbs --version", jbsCmd, ["--version"]],
-      ["jeo-bot --version", legacyCmd, ["--version"]],
+      ["jeobts --version", jeobtsCmd, ["--version"]],
       ["jb --version", jbCmd, ["--version"]],
       ["bun jbs doctor --json", bunBin, [jbsCmd, "doctor", "--json"]],
+      ["bun jeobts doctor --json", bunBin, [jeobtsCmd, "doctor", "--json"]],
       ["bun jb doctor --json", bunBin, [jbCmd, "doctor", "--json"]],
     ]) {
       const res = spawnSync(cmd, args, { env: homeBinEnv, encoding: "utf8" });
@@ -235,7 +265,7 @@ test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, r
       "install",
       "global",
       "node_modules",
-      "jeo-bot",
+      "jeobts",
     );
     assert.equal(fs.existsSync(installedPkgDir), true, `missing ${installedPkgDir}`);
     const distDir = path.join(installedPkgDir, "dist");

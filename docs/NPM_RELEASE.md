@@ -1,36 +1,50 @@
-# npm Release & OIDC Trusted Publishing Guide
+# npm Release & Automated GitHub Actions Guide (`jeobts`)
 
-`JeoBts` publishes as the npm package `jeo-bot` (npm does not allow uppercase package names) to `https://registry.npmjs.org/` via **GitHub Actions OIDC Trusted Publishing** (`.github/workflows/npm-publish.yml`), with an optional `NPM_TOKEN` secret fallback only if explicitly configured.
+`JeoBts` publishes to `https://registry.npmjs.org/` as the npm package **`jeobts`** (bins: `jbs`, `jeobts`, `jb`; launcher: `bin/jeobts.mjs`). The GitHub repository (`akillness/jeo-bot`), internal Cargo crates (`crates/jeo-bot-*`), `JEO_BOT_*` environment variables, and `~/.jeo-bot` state directory remain unchanged for compatibility.
 
-## One-Time Initial Registration on `npmjs.com`
+## Monotonic `+0.0.1` Versioning Rule
 
-Because npm Trusted Publishers can only be bound to an existing package, complete these steps once for the first release (`0.1.0`):
+Starting from `0.0.1` on the `jeobts` package, versions increment strictly by one patch digit (`0.0.1` → `0.0.2` → `0.0.3` …):
 
-1. Authenticate locally (owner account):
+```bash
+# Bump package.json + Cargo.toml (+ Cargo.lock) by strictly +0.0.1
+npm run bump:patch
+
+# Verify strict equality, semver format, and monotonic +0.0.1 progression
+node scripts/check-version.mjs
+node scripts/check-version.mjs --release-tag v0.0.2
+```
+
+- Legacy pre-rename `jeo-bot` tags (`v0.1.0`–`v0.5.0`) are explicitly ignored by `scripts/check-version.mjs`.
+- Both `.github/workflows/ci.yml` and `.github/workflows/npm-publish.yml` enforce `check-version.mjs` (minor/major jumps, skipped patches, and regressions fail closed).
+
+## Zero-Failure Automated Publishing with `NPM_TOKEN`
+
+Repository `akillness/jeo-bot` has GitHub immutable OIDC subjects enabled (`use_immutable_subject: true`), which currently causes keyless npm OIDC Trusted Publishing to fail with `E404` ([npm/cli#9969](https://github.com/npm/cli/issues/9969)).
+
+To make GitHub Actions publish `jeobts` cleanly on every release without interactive 2FA:
+
+1. On `npmjs.com` → **Access Tokens** → **Generate New Token** → **Granular Access Token**:
+   - **Packages and scopes**: **Read and write** (All packages or selected `jeobts` once created)
+   - **Bypass 2FA**: enabled for automation (if permitted by your npm account policy)
+   - Set an expiration window you prefer and copy the generated token once.
+2. Register the token as a GitHub Actions secret (never commit it):
    ```bash
-   npm login
+   gh secret set NPM_TOKEN -R akillness/jeo-bot
    ```
-2. Verify tarball contents cleanly:
+3. Release any version (starting with `0.0.1`):
    ```bash
-   node scripts/check-package.mjs
-   npm publish --dry-run
+   git tag -a v0.0.1 -m "JeoBts v0.0.1"
+   git push origin v0.0.1
+   gh release create v0.0.1 --title "JeoBts v0.0.1" --generate-notes
    ```
-3. Publish the initial bootstrap version (after verifying CI passes):
-   ```bash
-   npm publish --access public --registry https://registry.npmjs.org/
-   ```
-4. Configure OIDC Trusted Publisher on `npmjs.com`:
-   - Open package **`jeo-bot`** → **Settings** → **Trusted Publisher** → **GitHub Actions**
-   - **Owner**: `akillness`
-   - **Repository**: `jeo-bot`
-   - **Workflow filename**: `npm-publish.yml`
-   - **Environment**: *(leave blank)*
-5. Subsequent releases: create a GitHub Release (e.g. `v0.4.0`) or manually dispatch `npm-publish.yml` with `ref` and `dry_run`. On `release` events:
-   - One consolidated `macos-15` job (`build-macos-binaries`) builds both `darwin-arm64` and `darwin-x64` release binaries with `--locked`, while `build-binaries` builds `linux-x64` (`ubuntu-24.04`) and `win32-x64` (`windows-latest`).
-   - A decoupled `attach-release-binaries` job (`permissions.contents: write`) verifies the release tag matches `package.json`, asserts all 4 artifacts exist and are non-empty, and uploads them via `gh release upload --clobber`.
-   - The `publish` job verifies tests/parity with `--locked`, uses OIDC Trusted Publishing (`--provenance`) when `NPM_TOKEN` is unset, and automatically falls back to `NODE_AUTH_TOKEN` (without `--provenance`) if an optional `NPM_TOKEN` secret is configured. (Manual `workflow_dispatch` builds artifacts and runs dry-run or publish without attaching to a GitHub Release.)
+   - `build-macos-binaries` builds `jbs-darwin-arm64` and `jbs-darwin-x64`.
+   - `build-binaries` builds `jbs-linux-x64` and `jbs-win32-x64.exe`.
+   - `attach-release-binaries` validates `--release-tag` and attaches `jbs-*`, `jeobts-*`, and legacy `jeo-bot-*` assets to the GitHub Release.
+   - `publish` runs `npm install -g npm@latest`, full Rust/parity/package/CLI checks, verifies `npm whoami` using `NPM_TOKEN` (no `--provenance` conflict), publishes `jeobts@<version>`, and confirms via `npm view jeobts@<version> version`.
+   - If the version is already on npm, the publish step logs a notice and exits `0` cleanly.
 
 ## CI Runner Resilience
 
-- `.github/workflows/ci.yml` always runs `verify (ubuntu-24.04)` on `push` and `pull_request`, while `verify (macos-15)` runs on the weekly Monday off-peak schedule (`0 3 * * 1`) and manual `workflow_dispatch` (`run_macos`), so hosted macOS arm64 capacity dropouts do not block push/PR CI.
-- `.github/workflows/rerun-macos-queue-timeout.yml` watches `Publish npm package` completions (bounded to `run_attempt < 3`) and triggers `rerun-failed-jobs` **only** when at least one job was cancelled with zero steps (`steps.length === 0`) and zero jobs failed, timed out, or were cancelled mid-run.
+- `.github/workflows/ci.yml` runs `verify (ubuntu-24.04)` on `push` and `pull_request`, while `verify (macos-15)` runs on the weekly Monday schedule (`0 3 * * 1`) and manual `workflow_dispatch` (`run_macos`), so hosted macOS arm64 capacity dropouts do not block push/PR CI.
+- `.github/workflows/rerun-macos-queue-timeout.yml` watches `Publish npm package` completions (`run_attempt < 3`) and triggers `rerun-failed-jobs` **only** when at least one job was cancelled with zero steps (`steps.length === 0`) and zero jobs failed, timed out, or were cancelled mid-run.

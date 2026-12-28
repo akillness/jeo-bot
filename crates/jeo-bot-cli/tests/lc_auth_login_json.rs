@@ -186,3 +186,106 @@ fn plain_repl_piped_stdin_api_command_exits_without_deadlock() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+/// Serves one `/v1/models` request and returns the raw request head.
+fn serve_models_once(srv: std::net::TcpListener) -> std::thread::JoinHandle<String> {
+    use std::io::{Read, Write};
+    srv.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stream = loop {
+            match srv.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("provider list never probed the server: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        String::from_utf8_lossy(&head).to_ascii_lowercase()
+    })
+}
+
+#[test]
+fn provider_list_probe_only_sends_stored_key_to_its_saved_origin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let exe = env!("CARGO_BIN_EXE_jbs");
+    for (provider, base_env) in [
+        ("vllm", "VLLM_BASE_URL"),
+        ("llama-cpp", "LLAMA_CPP_BASE_URL"),
+    ] {
+        for save_base_url in [false, true] {
+            let base = temp_dir("list-origin");
+            let home = base.join("home");
+            let jeo_home = base.join("jeo-bot-home");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&jeo_home).unwrap();
+            let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}/v1", srv.local_addr().unwrap().port());
+            let command = || {
+                let mut c = Command::new(exe);
+                c.env_clear()
+                    .env("HOME", &home)
+                    .env("JEO_BOT_HOME", &jeo_home)
+                    .env("PATH", "/usr/bin:/bin");
+                c
+            };
+
+            let mut set = command();
+            set.args(["provider", "set", provider, "--api-key-stdin", "--json"]);
+            if save_base_url {
+                set.args(["--base-url", &url]);
+            }
+            let mut child = set
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"dummy-stored-key-000111\n")
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+
+            let server = serve_models_once(srv);
+            let listed = command()
+                .env(base_env, &url)
+                .args(["provider", "list", "--json"])
+                .output()
+                .unwrap();
+            assert!(listed.status.success());
+            let head = server.join().unwrap();
+            assert!(head.starts_with("get /v1/models"), "{head}");
+            assert_eq!(
+                head.contains("dummy-stored-key-000111"),
+                save_base_url,
+                "{provider} save_base_url={save_base_url}: {head}"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+}

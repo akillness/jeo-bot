@@ -38,7 +38,7 @@ function resolveBinary() {
   }
   const botHome = process.env.JEO_BOT_HOME?.trim();
   // Prefer JeoBts binaries everywhere, then fall back to pre-rename `jeo-bot` ones.
-  for (const name of ["jbs", "jeo-bot"]) {
+  for (const name of ["jbs", "jeobts", "jeo-bot"]) {
     if (botHome) {
       candidates.push(
         path.join(botHome, "bin", `${name}-${platArch}${ext}`),

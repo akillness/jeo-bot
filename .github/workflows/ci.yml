@@ -61,6 +61,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin jbs
 
+      - name: Check monotonic version parity (Node)
+        run: node scripts/check-version.mjs
+
+      - name: Check monotonic version parity (Bun)
+        run: bun scripts/check-version.mjs
+
       - name: Check Rattle parity
         run: node scripts/check-rattle-parity.mjs
 
@@ -118,6 +124,12 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --bin jbs
+
+      - name: Check monotonic version parity (Node)
+        run: node scripts/check-version.mjs
+
+      - name: Check monotonic version parity (Bun)
+        run: bun scripts/check-version.mjs
 
       - name: Check Rattle parity
         run: node scripts/check-rattle-parity.mjs

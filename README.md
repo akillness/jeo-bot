@@ -28,37 +28,37 @@
 
 ### 1. Bun (Recommended / Fast)
 
-Installs cleanly with **no `postinstall` script** and **no `--trust` / `trustedDependencies` needed**, registering the `jbs` command plus the short `jb` alias (the previous `jeo-bot` command keeps working):
+Installs cleanly with **no `postinstall` script** and **no `--trust` / `trustedDependencies` needed**, registering the `jbs`, `jeobts`, and short `jb` commands:
 
 ```bash
-# Global install (npm package `jeo-bot`; registers `jbs`, `jb`, and the legacy `jeo-bot` command)
-bun add -g jeo-bot
+# Global install (npm package `jeobts`; registers `jbs`, `jeobts`, and `jb`)
+bun add -g jeobts
 jbs --version
 
 # Run without installing globally
-bunx jeo-bot --version
-bunx --bun jeo-bot setup
+bunx jeobts --version
+bunx --bun jeobts setup
 
 # Upgrade / uninstall
-bun update -g jeo-bot
-bun remove -g jeo-bot
+bun update -g jeobts
+bun remove -g jeobts
 ```
 
-> **Bun-only hosts (without `node` on `PATH`)**: run `bunx --bun jeo-bot ...` or `bun ~/.bun/bin/jbs ...` so the launcher executes under Bun's runtime directly.
+> **Bun-only hosts (without `node` on `PATH`)**: run `bunx --bun jeobts ...` or `bun ~/.bun/bin/jbs ...` so the launcher executes under Bun's runtime directly.
 
 ### 2. npm (Node.js `>= 20`)
 
 ```bash
-npm install -g jeo-bot
+npm install -g jeobts
 jbs --version
 
 # Or invoke without global installation
-npx -y jeo-bot setup
+npx -y jeobts setup
 ```
 
 ### 3. Prebuilt Standalone Binaries (GitHub Releases)
 
-`JeoBts` intentionally ships **no `postinstall` hook and no unverified auto-downloader** in `v0.5.0`. On a clean machine, download the matching binary from [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest) (`jbs-darwin-arm64`, `jbs-darwin-x64`, `jbs-linux-x64`, `jbs-win32-x64.exe`), verify its SHA-256 digest against the release metadata, and place it in `~/.jeo-bot/bin/` (you can also run the standalone binary directly without Bun or Node):
+`JeoBts` intentionally ships **no `postinstall` hook and no unverified auto-downloader** in `v0.0.1`. On a clean machine, download the matching binary from [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest) (`jbs-darwin-arm64`, `jbs-darwin-x64`, `jbs-linux-x64`, `jbs-win32-x64.exe`), verify its SHA-256 digest against the release metadata, and place it in `~/.jeo-bot/bin/` (you can also run the standalone binary directly without Bun or Node):
 
 ```bash
 # macOS (Apple Silicon)
@@ -100,13 +100,13 @@ cd jeo-bot
 # Install `jbs` directly to ~/.cargo/bin
 cargo install --path crates/jeo-bot-cli
 
-# Or build release binary (auto-discovered by bin/jeo-bot.mjs)
+# Or build release binary (auto-discovered by bin/jeobts.mjs)
 cargo build --release --bin jbs
 ```
 
 ### Binary Resolution, `JEO_BOT_BIN` Override & Health Check
 
-The thin Bun/npm launcher (`bin/jeo-bot.mjs`, symlinks resolved via `fs.realpathSync`) checks for the native binary in this order:
+The thin Bun/npm launcher (`bin/jeobts.mjs`, symlinks resolved via `fs.realpathSync`) checks for the native binary in this order:
 
 1. `JEO_BOT_BIN` (explicit path override)
 2. `$JEO_BOT_HOME/bin/`
@@ -114,7 +114,7 @@ The thin Bun/npm launcher (`bin/jeo-bot.mjs`, symlinks resolved via `fs.realpath
 4. `~/.jeo-bot/bin/`
 5. `target/release/` and `target/debug/`
 
-It looks for `jbs` in all of these first, then for the older `jeo-bot` file names. Release `v0.4.0` and earlier only provide `jeo-bot-<platform>-<arch>` assets; the `jbs-*` names start with `v0.5.0`.
+It looks for `jbs`, then `jeobts`, then the older `jeo-bot` file names. Release `v0.4.0` and earlier only provide `jeo-bot-<platform>-<arch>` assets; `jbs-*` and `jeobts-*` ship starting with the `jeobts` `v0.0.1` series.
 
 If no binary is found, it exits non-zero and prints exact SHA-256 verification commands for your OS. Verify your installation:
 
@@ -127,7 +127,7 @@ jbs doctor          # or: jb doctor
 
 ## Quick Start & Running
 
-> **Version note (`v0.5.0`)**: `JeoBts v0.5.0` ships the Orca-inspired bright light-first Web Dashboard (`jbs ui` / `jbs serve --ui`), per-session bot orchestrator (`state.db` `SCHEMA_VERSION = 6`), Discord/Slack live polling connector UI, multi-bot rooms UI, mobile bottom-nav UX, live JEV mode switcher, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, and `--plain`.
+> **Version note (`jeobts v0.0.1`, monotonic `+0.0.1`)**: The npm package is now **`jeobts`** starting at `0.0.1` (bins: `jbs`, `jeobts`, `jb`), incrementing strictly by `+0.0.1` (`0.0.1` → `0.0.2` → `0.0.3` …) via `npm run bump:patch` and verified by `scripts/check-version.mjs`. Ships the Orca-inspired bright light-first Web Dashboard (`jbs ui` / `jbs serve --ui`), per-session bot orchestrator (`state.db` `SCHEMA_VERSION = 6`), Discord/Slack live polling connector UI, multi-bot rooms UI, mobile bottom-nav UX, live JEV mode switcher, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, and `--plain`.
 
 ### Step 1 — Guided Setup & Diagnostics (`jbs setup` / `jbs doctor`)
 
@@ -437,7 +437,7 @@ See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./
 
 ## Command Cheatsheet
 
-Every command works with `jbs`, the short alias `jb`, or the legacy name `jeo-bot`.
+Every command works with `jbs`, `jeobts`, or the short alias `jb`.
 
 | Command | Purpose |
 |---|---|
@@ -509,7 +509,7 @@ Full structured tables, methodology notes, and finding-by-finding cross-review t
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | **`0/100` failed, 0 locked** (down from `64/100` failed) |
 | Round 3 verification & Pass 2c | **PASS** (`0C / 0H`); live Claude `ask` **2.62 s** (**97%** savings), Slack ACK **15–19 ms** / answered **6.8 s**, `84` burst (`72` accepted + `12` `503`), `40×5` **`0/200`**; `M1` **Closed in `v0.2.0`** |
 | Smart Router & Compatible Proxy (`v0.3.0`) | Live `ask --provider router` **2.3 s**, OpenAI/Anthropic 2-turn proxy **2.3 s**, hung primary failover **3.0 s** (HTTP) / **5.2 s** (`claude-cli`) |
-| Current `main` / `v0.5.0` static Rattle parity | `6` Rattle crates, **`140` constants/signatures + `36` `task_fsm` transitions** (`rattleCompilerExecuted: false`) |
+| Current `main` / `v0.5.1` static Rattle parity | `6` Rattle crates, **`140` constants/signatures + `36` `task_fsm` transitions** (`rattleCompilerExecuted: false`) |
 
 ---
 
