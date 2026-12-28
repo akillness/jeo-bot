@@ -42,7 +42,7 @@ npx -y jeo-bot setup
 
 ### 3. 사전 빌드 단독 바이너리 (GitHub Releases)
 
-`jeo-bot` `v0.3.0`은 보안상 **`postinstall` 훅과 미검증 자동 다운로드를 포함하지 않습니다**. 새 머신에서는 [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest)에서 OS/아키텍처에 맞는 바이너리(`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`)를 내려받아 SHA-256 해시를 대조한 뒤 `~/.jeo-bot/bin/`에 두세요(Bun/Node 없이 단독 바이너리로도 직접 실행할 수 있습니다).
+`jeo-bot` `v0.4.0`은 보안상 **`postinstall` 훅과 미검증 자동 다운로드를 포함하지 않습니다**. 새 머신에서는 [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest)에서 OS/아키텍처에 맞는 바이너리(`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`)를 내려받아 SHA-256 해시를 대조한 뒤 `~/.jeo-bot/bin/`에 두세요(Bun/Node 없이 단독 바이너리로도 직접 실행할 수 있습니다).
 
 ```bash
 # macOS (Apple Silicon)
@@ -109,7 +109,7 @@ jeo-bot doctor          # 또는: jb doctor
 
 ## 빠른 실행 가이드
 
-> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며([설치](#설치) 4번 소스 빌드 필요), 배포된 npm `v0.3.0` 패키지(`bunx jeo-bot` / `npx jeo-bot`) 및 GitHub Release 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+> **버전 안내 (`main` / `release/v0.4.0` vs 배포된 npm `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, `--plain`은 `main` 및 `release/v0.4.0`에 있으며(`--version` 출력 `jeo-bot v0.4.0`, [설치](#설치) 4번 소스 빌드 필요), 배포된 npm 레지스트리 패키지(`bunx jeo-bot` / `npx jeo-bot`) 및 GitHub Release 사전 빌드 바이너리는 `v0.4.0` GitHub Release / npm 배포 전까지 `v0.3.0`을 제공합니다.
 
 ### 1단계 — 가이드 설정 및 진단 (`jeo-bot setup` / `jeo-bot doctor`)
 
@@ -490,7 +490,7 @@ flowchart TD
 | 멀티 프로세스 SQLite 동시성 (개별 룸 `10p × 10`) | **`0/100` 실패, locked 0건** (기존 `64/100` 실패에서 개선) |
 | Round 3 검증 및 Pass 2c | **PASS** (`0C / 0H`); Claude 실연동 `ask` **2.62초** (**97%** 절감), Slack ACK **15–19 ms** / 응답 **6.8초**, `84` 버스트 (`72` 수락 + `12` `503`), `40×5` **`0/200`**; `M1` **`v0.2.0`에서 종결** |
 | 스마트 라우터 & 호환 프록시 (`v0.3.0`) | 라이브 `ask --provider router` **2.3초**, OpenAI/Anthropic 2턴 프록시 **2.3초**, 무응답 기본 라우트 폴백 **3.0초**(HTTP) / **5.2초**(`claude-cli`) |
-| 현재 `main` 정적 Rattle 패리티 | `6`개 Rattle 크레이트, **`140`개 상수/시그니처 + `36`개 `task_fsm` 전이** (`rattleCompilerExecuted: false`) |
+| 현재 `main` / `release/v0.4.0` 정적 Rattle 패리티 | `6`개 Rattle 크레이트, **`140`개 상수/시그니처 + `36`개 `task_fsm` 전이** (`rattleCompilerExecuted: false`) |
 
 ---
 

@@ -4,8 +4,15 @@ All notable changes to `jeo-bot` are documented in this file.
 
 ## [Unreleased]
 
-- Running `jeo-bot` with no arguments now chats live with the `secretary` bot when it exists; without it, the dry-run REPL opens as before.
-- The REPL now remembers the conversation with each bot until you exit (up to 20 exchanges or about 16,000 tokens, oldest dropped first). `/new` starts a new conversation.
+## [0.4.0] - 2026-12-28
+
+- **Stage 1 UX/UI & REPL Memory**: Added `ThinkingLevel` (`off`/`low`/`medium`/`high`/`max`), Rattle-mirrored `task_fsm` (`MAX_CONCURRENT_TASKS = 4`, atomic `NeedsConfirm`), SQLite v4 task ledger with dry-run isolation and OSC 52 terminal sanitization, full `ratatui` TUI (`Ctrl+M`, `Ctrl+T`, `Tab`, `x`, plain/non-TTY fallback), and live secretary REPL conversation memory (up to 20 exchanges or about 16,000 tokens, oldest dropped first, `/new` reset) plus install-first README and Bun CLI packaging hardening.
+- **Self-Evolving Phase A (`jeo-bot-jev`)**: Added the `jeo-bot-jev` crate (optional local JEV HTTP clients, priority bulkhead, circuit breakers, RTK output compression), `Bm25SkillRouter`, Rattle `skill_lifecycle_fsm` (expanding static Rattle parity to `6` spec crates, `140` constant/signature checks + `36` `task_fsm` transitions, `rattleCompilerExecuted: false`), lease fencing epochs, and security hardening.
+- **Stage 2 Embedded Web Dashboard (`jeo-bot ui`)**: Added zero-build embedded loopback Web UI (`jeo-bot ui` / `jeo-bot serve --ui`) with `HttpOnly`/`SameSite=Strict` session cookie auth, live SSE sync, non-loopback fail-closed guards, and linear `O(N)` split-secret / JWT redaction hardening.
+- **Self-Evolving Phase B (`jeo-bot-kg`)**: Added the `jeo-bot-kg` crate and isolated `kg.db` v1 (`max_page_count = 65536`, trigger-only FTS), `state.db` v5 schema, hybrid lexical/vector/rerank retrieval, continuous ontology with Ring-16 snapshots and rollback, and `jeo-bot evolve` CLI subcommands.
+- **Self-Evolving Phase C**: Integrated Self-Evolving Web UI panels (Skills HITL, Knowledge & Ontology, JEV Routing & RTK, Browser & CUA Gate), strict `Origin`/`Host` + per-session `X-Jeo-Csrf-Token` CSRF protection, default-off opt-in CUA risk pipeline (`100%` `Receipt v2` coverage), idle-only P2 evaluation runner, and Hangul-boundary secret forget hardening.
+- **Orca 3-Zone Glass Web UI Redesign & Bilingual Docs**: Redesigned the embedded Web Dashboard with an Orca-inspired 3-zone dark/light glass shell, grouped 6-menu sidebar, global `Needs you` jump badge, `1`-based confirmation parity across Web UI / TUI / CLI, mobile drawer focus and config-save race fixes, fresh live EN/KO captures, and legacy cleanup.
+- **Multi-Provider & Multi-Account Agent Login Router**: Added native multi-provider/multi-account managed login profiles (`jeo-bot account`, `jeo-bot auth` / `agents`, `jeo-bot code`) for `agy`, `claude`, `codex`, and `jeo` (including `jeo` upstream providers), optional Orca account CLI bridge, dual-role Chat/Coding agent execution, 6-view TUI parity, and CI process-spawn / Unix process-group kill / HTTP+SSE test stability hardening.
 
 ## [0.3.0] - 2026-12-26
 

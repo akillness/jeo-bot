@@ -42,7 +42,7 @@ npx -y jeo-bot setup
 
 ### 3. Prebuilt Standalone Binaries (GitHub Releases)
 
-`jeo-bot` intentionally ships **no `postinstall` hook and no unverified auto-downloader** in `v0.3.0`. On a clean machine, download the matching binary from [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest) (`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`), verify its SHA-256 digest against the release metadata, and place it in `~/.jeo-bot/bin/` (you can also run the standalone binary directly without Bun or Node):
+`jeo-bot` intentionally ships **no `postinstall` hook and no unverified auto-downloader** in `v0.4.0`. On a clean machine, download the matching binary from [GitHub Releases](https://github.com/akillness/jeo-bot/releases/latest) (`jeo-bot-darwin-arm64`, `jeo-bot-darwin-x64`, `jeo-bot-linux-x64`, `jeo-bot-win32-x64.exe`), verify its SHA-256 digest against the release metadata, and place it in `~/.jeo-bot/bin/` (you can also run the standalone binary directly without Bun or Node):
 
 ```bash
 # macOS (Apple Silicon)
@@ -109,7 +109,7 @@ jeo-bot doctor          # or: jb doctor
 
 ## Quick Start & Running
 
-> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` live on `main` (build from source via [Installation](#installation), section 4) and are **not** included in the published npm `v0.3.0` package (`bunx jeo-bot` / `npx jeo-bot`) or prebuilt GitHub Release binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+> **Version note (`main` / `release/v0.4.0` vs published npm `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, and `--plain` live on `main` and `release/v0.4.0` (`jeo-bot v0.4.0` on `--version`; build from source via [Installation](#installation), section 4). The published npm registry package (`bunx jeo-bot` / `npx jeo-bot`) and prebuilt GitHub Release binaries still serve `v0.3.0` until a `v0.4.0` GitHub Release / npm publish is run.
 
 ### Step 1 — Guided Setup & Diagnostics (`jeo-bot setup` / `jeo-bot doctor`)
 
@@ -490,7 +490,7 @@ Full structured tables, methodology notes, and finding-by-finding cross-review t
 | Multi-process SQLite concurrency (`10p × 10` sep. rooms) | **`0/100` failed, 0 locked** (down from `64/100` failed) |
 | Round 3 verification & Pass 2c | **PASS** (`0C / 0H`); live Claude `ask` **2.62 s** (**97%** savings), Slack ACK **15–19 ms** / answered **6.8 s**, `84` burst (`72` accepted + `12` `503`), `40×5` **`0/200`**; `M1` **Closed in `v0.2.0`** |
 | Smart Router & Compatible Proxy (`v0.3.0`) | Live `ask --provider router` **2.3 s**, OpenAI/Anthropic 2-turn proxy **2.3 s**, hung primary failover **3.0 s** (HTTP) / **5.2 s** (`claude-cli`) |
-| Current `main` static Rattle parity | `6` Rattle crates, **`140` constants/signatures + `36` `task_fsm` transitions** (`rattleCompilerExecuted: false`) |
+| Current `main` / `release/v0.4.0` static Rattle parity | `6` Rattle crates, **`140` constants/signatures + `36` `task_fsm` transitions** (`rattleCompilerExecuted: false`) |
 
 ---
 

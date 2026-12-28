@@ -12,6 +12,7 @@ This document records verified runtime evaluations, token-optimization measureme
 - **Pass 2c Hardening Target**: current `main` (resolves `R3-M1`, `R3-M2`, worker panic guard, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6`; `R3-L3` documented honestly)
 - **Release Target (`v0.2.0`)**: bumped `main` to `0.2.0` (`release/v0.2.0` + tag `v0.2.0`), closing `M1` release drift.
 - **Release Target (`v0.3.0`)**: bumped `main` to `0.3.0` (`release/v0.3.0` + tag `v0.3.0`), hardening `R1`/`R2`/`L13` alongside Smart Router & Compatible Proxy (`58` static Rattle parity checks, `rattleCompilerExecuted: false`).
+- **Release Branch Target (`v0.4.0`)**: bumped `main` to `0.4.0` and cut `release/v0.4.0` (no `v0.4.0` GitHub Release / npm publish yet; npm still serves `0.3.0`), covering Stage 1 TUI/`task_fsm`, Self-Evolving Phases A–C (`jeo-bot-jev`, `jeo-bot-kg` / `kg.db` v1, `state.db` v5, gated CUA), Stage 2 + Orca 3-zone Web UI, and Multi-Provider/Multi-Account Agent Login & Model Router (`6` Rattle spec crates, `140` constant/signature checks + `36` `task_fsm` transitions, `rattleCompilerExecuted: false`).
 
 ---
 

@@ -12,6 +12,7 @@
 - **Pass 2c 강화 대상**: 현재 `main` (`R3-M1`, `R3-M2`, 워커 패닉 가드, `R3-L1`, `R3-L2`, `R3-L4`, `R3-L5`, `R3-L6` 조치 완료; `R3-L3` 정직 문서화)
 - **릴리스 대상 (`v0.2.0`)**: `main`을 `0.2.0`으로 범프(`release/v0.2.0` + 태그 `v0.2.0`), `M1` 릴리스 드리프트 종결.
 - **릴리스 대상 (`v0.3.0`)**: `main`을 `0.3.0`으로 범프(`release/v0.3.0` + 태그 `v0.3.0`), 스마트 라우터·호환 프록시와 `R1`/`R2`/`L13` 하드닝 반영 (`58` Rattle 정적 패리티 체크, `rattleCompilerExecuted: false`).
+- **릴리스 브랜치 대상 (`v0.4.0`)**: `main`을 `0.4.0`으로 범프하고 `release/v0.4.0`을 분기(`v0.4.0` GitHub Release / npm 배포는 미실행, npm은 `0.3.0` 유지); Stage 1 TUI/`task_fsm`, 자가진화 Phase A–C(`jeo-bot-jev`, `jeo-bot-kg` / `kg.db` v1, `state.db` v5, 옵트인 CUA), Stage 2 + Orca 3-영역 웹 UI, 멀티 프로바이더·멀티 계정 에이전트 로그인·모델 라우터 반영 (`6`개 Rattle 명세 크레이트, `140`개 상수/시그니처 + `36`개 `task_fsm` 전이 정적 패리티, `rattleCompilerExecuted: false`).
 
 ---
 

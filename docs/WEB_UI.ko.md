@@ -2,7 +2,7 @@
 
 `jeo-bot ui`는 빌드 단계 없는 루프백 전용 웹 대시보드를 `jeo-bot` 바이너리에 내장(`include_str!`, 외부 CDN·외부 폰트·Node 빌드 없음)하여 제공합니다. `jeo-bot tui` 및 `jeo-bot tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 5`, `kg.db` v1과 분리)를 공유합니다.
 
-> **버전 안내 (`main` vs 배포된 `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, `--plain`은 `main`에 있으며(Cargo 소스 빌드 필요), 배포된 npm `v0.3.0` 패키지 및 사전 빌드 바이너리에는 **포함되어 있지 않습니다**. 다음 릴리스 버전 업 전까지 `main`도 `--version`에서 `jeo-bot v0.3.0`을 출력합니다.
+> **버전 안내 (`main` / `release/v0.4.0` vs 배포된 npm `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, `--plain`은 `main` 및 `release/v0.4.0`에 있으며(`--version` 출력 `jeo-bot v0.4.0`, Cargo 소스 빌드 필요), 배포된 npm 패키지 및 GitHub Release 사전 빌드 바이너리는 `v0.4.0` GitHub Release / npm 배포 전까지 `v0.3.0`을 제공합니다.
 
 ## 빠른 시작
 

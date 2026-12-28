@@ -2,7 +2,7 @@
 
 `jeo-bot ui` serves a zero-build, loopback-only web dashboard embedded directly inside the `jeo-bot` binary (`include_str!`, no external CDN, no external fonts, no Node build step). It shares SQLite WAL `state.db` (`SCHEMA_VERSION = 5`, isolated from `kg.db` v1) with `jeo-bot tui` and `jeo-bot tasks`.
 
-> **Version note (`main` vs published `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `--thinking`, and `--plain` live on `main` (build from source with Cargo) and are **not** included in the published npm `v0.3.0` package or prebuilt binaries. Until the next release bump, `main` still prints `jeo-bot v0.3.0` on `--version`.
+> **Version note (`main` / `release/v0.4.0` vs published npm `v0.3.0`)**: `ui`, `serve --ui`, `tui`, `tasks`, `evolve`, `mcp call`, `account`, `auth`, `code`, `--thinking`, and `--plain` live on `main` and `release/v0.4.0` (`jeo-bot v0.4.0` on `--version`; build from source with Cargo). The published npm package and prebuilt GitHub Release binaries still serve `v0.3.0` until a `v0.4.0` GitHub Release / npm publish is run.
 
 ## Quick Start
 
