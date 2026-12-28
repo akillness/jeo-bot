@@ -21,3 +21,4 @@ pub use jeo_bot_types::{
     JevConfigFile, JevError, JevGateVerdict, JevHealthStatus, JevPriorityLane, JevQuestion,
     JevRawResponse, JevRuntimeMode, JevUsage, RerankClient, RerankScore, SystemOneRequest,
 };
+pub use serde_json::Value as JevStateValue;

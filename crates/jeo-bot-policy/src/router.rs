@@ -13,11 +13,16 @@ use jeo_bot_types::{
 use std::net::IpAddr;
 use thiserror::Error;
 
-pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
+pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 29] = [
     "anthropic",
     "openai",
     "gemini",
     "openrouter",
+    "deepseek",
+    "lmstudio",
+    "llama-cpp",
+    "vllm",
+    "openai-compat",
     "claude-cli",
     "agy-cli",
     "codex-cli",
@@ -25,12 +30,33 @@ pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
     "gemini-cli",
     "opencode-cli",
     "pi-cli",
+    "grok-acp",
+    "cursor-acp",
+    "copilot-acp",
+    "kimi-acp",
+    "kiro-acp",
+    "goose-acp",
+    "hermes-acp",
+    "qwen-code-acp",
+    "cline-acp",
+    "droid-acp",
+    "devin-acp",
     "ollama",
     "mock",
 ];
 
-pub const API_VAULT_PROVIDERS: [&str; 5] =
-    ["openai", "anthropic", "gemini", "openrouter", "ollama"];
+pub const API_VAULT_PROVIDERS: [&str; 10] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "deepseek",
+    "ollama",
+    "lmstudio",
+    "llama-cpp",
+    "vllm",
+    "openai-compat",
+];
 
 pub const MAX_API_KEY_LEN: usize = 512;
 
@@ -40,7 +66,7 @@ pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterPolicyError {
-    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, ollama, mock)")]
+    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, deepseek, lmstudio, llama-cpp, vllm, openai-compat, ollama, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, grok-acp, cursor-acp, copilot-acp, kimi-acp, kiro-acp, goose-acp, hermes-acp, qwen-code-acp, cline-acp, droid-acp, devin-acp, mock)")]
     UnsupportedProvider,
     #[error("invalid model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,
@@ -57,9 +83,14 @@ pub enum RouterPolicyError {
 pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPolicyError> {
     let norm = match provider.trim().to_ascii_lowercase().as_str() {
         "anthropic" | "claude" => "anthropic",
-        "openai" | "codex" | "openai-compat" => "openai",
+        "openai" | "codex" => "openai",
+        "openai-compat" | "openai_compat" | "custom-openai" => "openai-compat",
         "gemini" | "google" => "gemini",
         "openrouter" => "openrouter",
+        "deepseek" => "deepseek",
+        "lmstudio" | "lm-studio" | "lm_studio" => "lmstudio",
+        "llama-cpp" | "llama_cpp" | "llama-server" | "llama_server" | "llamacpp" => "llama-cpp",
+        "vllm" => "vllm",
         "claude-cli" | "claude-code" | "claude_cli" | "claude_code" => "claude-cli",
         "agy" | "agy-cli" | "antigravity" => "agy-cli",
         "codex-cli" | "codex_cli" => "codex-cli",
@@ -67,6 +98,18 @@ pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPol
         "gemini-cli" | "gemini_cli" => "gemini-cli",
         "opencode" | "opencode-cli" | "opencode_cli" => "opencode-cli",
         "pi" | "pi-cli" | "pi_cli" => "pi-cli",
+        "grok" | "grok-acp" | "grok-cli" | "grok_acp" => "grok-acp",
+        "cursor" | "cursor-agent" | "cursor-acp" | "cursor-cli" | "cursor_acp" => "cursor-acp",
+        "copilot" | "copilot-acp" | "copilot-cli" | "github-copilot" => "copilot-acp",
+        "kimi" | "kimi-acp" | "kimi-cli" | "kimi-code" => "kimi-acp",
+        "kiro" | "kiro-acp" | "kiro-cli" => "kiro-acp",
+        "goose" | "goose-acp" | "goose-cli" => "goose-acp",
+        "hermes" | "hermes-acp" | "hermes-cli" => "hermes-acp",
+        "qwen-code" | "qwen_code" | "qwen" | "qwen-code-acp" | "qwen-code-cli" | "qwen-acp"
+        | "qwen-cli" => "qwen-code-acp",
+        "cline" | "cline-acp" | "cline-cli" => "cline-acp",
+        "droid" | "droid-acp" | "droid-cli" | "factory-droid" => "droid-acp",
+        "devin" | "devin-acp" | "devin-cli" => "devin-acp",
         "ollama" | "local" => "ollama",
         "mock" | "dry-run" | "offline" => "mock",
         _ => return Err(RouterPolicyError::UnsupportedProvider),
@@ -115,6 +158,11 @@ pub fn default_api_key_env_for_provider(provider: &str) -> Option<&'static str> 
         "openai" => Some("OPENAI_API_KEY"),
         "gemini" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "lmstudio" => Some("LM_STUDIO_API_KEY"),
+        "llama-cpp" => Some("LLAMA_CPP_API_KEY"),
+        "vllm" => Some("VLLM_API_KEY"),
+        "openai-compat" => Some("OPENAI_COMPAT_API_KEY"),
         _ => None,
     }
 }
@@ -125,7 +173,7 @@ pub fn validate_api_vault_provider_name(provider: &str) -> Result<String, Router
         Ok(norm)
     } else {
         Err(RouterPolicyError::InvalidConfig(
-            "unsupported API credential provider (expected: openai, anthropic, gemini, openrouter, ollama)"
+            "unsupported API credential provider (expected: openai, anthropic, gemini, openrouter, deepseek, ollama, lmstudio, llama-cpp, vllm, openai-compat)"
                 .to_string(),
         ))
     }
@@ -154,6 +202,214 @@ pub fn validate_api_key_secret_format(raw: &str) -> Result<String, RouterPolicyE
     Ok(trimmed.to_string())
 }
 
+pub fn canonical_url_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_l = scheme.to_ascii_lowercase();
+    if scheme_l != "http" && scheme_l != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port_opt) = if let Some(after) = authority.strip_prefix('[') {
+        let close = after.find(']')?;
+        let host_inner = &after[..close];
+        let trailing = &after[close + 1..];
+        let port = if trailing.is_empty() {
+            None
+        } else {
+            Some(trailing.strip_prefix(':')?)
+        };
+        (format!("[{}]", host_inner.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() {
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            return None;
+        }
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    let default_port = if scheme_l == "https" { "443" } else { "80" };
+    match port_opt {
+        Some(p) => {
+            let num: u16 = p.parse().ok()?;
+            if num == 0 {
+                return None;
+            }
+            let num_s = num.to_string();
+            if num_s == default_port {
+                Some(format!("{scheme_l}://{host_raw}"))
+            } else {
+                Some(format!("{scheme_l}://{host_raw}:{num_s}"))
+            }
+        }
+        None => Some(format!("{scheme_l}://{host_raw}")),
+    }
+}
+
+pub fn is_ip_private_or_reserved(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // CGNAT 100.64.0.0/10
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                // Benchmarking 198.18.0.0/15
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                // Reserved 240.0.0.0/4
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_ip_private_or_reserved(IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // ULA fc00::/7
+                || (seg[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfe80
+                // Documentation 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
+    }
+}
+
+fn is_numeric_or_obfuscated_ip_host(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('[') || host.ends_with(']') || host.contains(':') {
+        return true;
+    }
+    // Single integer, hex (0x...), or octal dotted hostnames (e.g., 2130706433, 0x7f000001, 0177.0.0.1)
+    let lower = host.to_ascii_lowercase();
+    if lower.starts_with("0x") || lower.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let parts: Vec<&str> = lower.split('.').collect();
+    if parts.len() <= 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || (p.starts_with("0x") && p[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn is_forbidden_private_or_rebinding_domain(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".arpa")
+        || h.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    const REBIND_DOMAINS: &[&str] = &[
+        "nip.io",
+        "sslip.io",
+        "xip.io",
+        "lvh.me",
+        "localtest.me",
+        "vcap.me",
+    ];
+    REBIND_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Strictly validate a public HTTPS URL (for `openai-compat`, non-loopback `llama-cpp`/`vllm`,
+/// and external proxy image URLs). Rejects non-HTTPS, userinfo, IP literals, integer/hex/octal IPs,
+/// `.local`/`.internal`/`.localhost`/`.arpa`, and common DNS-rebinding domains.
+pub fn validate_public_https_url_ssrf(url: &str) -> Result<String, String> {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return Err("URL is empty or contains whitespace/control chars".to_string());
+    }
+    if url.contains('#') || url.contains('\\') {
+        return Err("URL fragments and backslashes are forbidden".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err("percent-encoded path separators/dots are forbidden".to_string());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("missing scheme".to_string());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("URL scheme must be strictly https://".to_string());
+    }
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path_and_q = &rest[authority_end..];
+    let path = path_and_q.split('?').next().unwrap_or(path_and_q);
+    if authority.is_empty() || authority.contains('@') {
+        return Err("missing host or forbidden userinfo (@)".to_string());
+    }
+    for seg in path.split('/') {
+        if seg == "." || seg == ".." {
+            return Err("path traversal segments are forbidden".to_string());
+        }
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return Err("IPv6 literal hosts are forbidden".to_string());
+    }
+    let (host_raw, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt {
+        let port_num: u16 = p
+            .parse()
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| "invalid port".to_string())?;
+        if port_num != 443 {
+            return Err("only standard HTTPS port 443 is allowed".to_string());
+        }
+    }
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return Err("hostname must be a valid public FQDN".to_string());
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err("hostname contains invalid characters".to_string());
+    }
+    if is_numeric_or_obfuscated_ip_host(&host) {
+        return Err("IP literal and numeric/obfuscated IP hosts are forbidden".to_string());
+    }
+    if is_forbidden_private_or_rebinding_domain(&host) {
+        return Err(format!(
+            "host '{host}' is a local, internal, or DNS-rebinding domain"
+        ));
+    }
+    Ok(host)
+}
+
 pub fn validate_provider_credential_entry(
     entry: &ProviderCredentialEntry,
 ) -> Result<(), RouterPolicyError> {
@@ -163,15 +419,38 @@ pub fn validate_provider_credential_entry(
         validate_env_var_name("api_key_env", env_name)?;
     }
     if let Some(ref base_url) = entry.base_url {
-        validate_provider_base_url(&norm, base_url)?;
+        validate_provider_base_url_with_local_opt_in(&norm, base_url, entry.allow_local)?;
     }
     let non_secret_meta = serde_json::json!({
         "provider": &norm,
         "default_model": &entry.default_model,
         "api_key_env": &entry.api_key_env,
         "base_url": &entry.base_url,
+        "allow_local": entry.allow_local,
+        "key_origin": &entry.key_origin,
     });
     assert_no_raw_bot_secrets(&non_secret_meta)?;
+
+    let effective_base = entry
+        .base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| jeo_bot_types::api_provider_default_base_url(&norm));
+    let effective_origin = if effective_base.is_empty() {
+        None
+    } else {
+        canonical_url_origin(effective_base)
+    };
+    if let Some(ref bound_origin) = entry.key_origin {
+        if let Some(ref eff) = effective_origin {
+            if bound_origin != eff {
+                return Err(RouterPolicyError::InvalidConfig(format!(
+                    "stored key origin '{bound_origin}' does not match provider base_url origin '{eff}'"
+                )));
+            }
+        }
+    }
+
     if norm == "ollama" {
         if entry.auth_source != ApiAuthSource::Local {
             return Err(RouterPolicyError::InvalidConfig(
@@ -185,10 +464,33 @@ pub fn validate_provider_credential_entry(
         }
         return Ok(());
     }
+    if norm == "openai-compat"
+        && entry
+            .base_url
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(RouterPolicyError::InvalidConfig(
+            "openai-compat requires an explicit base_url".to_string(),
+        ));
+    }
+
+    let is_keyless_local_capable = matches!(norm.as_str(), "lmstudio" | "llama-cpp" | "vllm")
+        || (norm == "openai-compat" && entry.allow_local);
     match entry.auth_source {
-        ApiAuthSource::Local => Err(RouterPolicyError::InvalidConfig(
-            "cloud API providers cannot use auth_source 'local'".to_string(),
-        )),
+        ApiAuthSource::Local => {
+            if !is_keyless_local_capable {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "cloud API providers cannot use auth_source 'local' (set allow_local for local openai-compat)".to_string(),
+                ));
+            }
+            if entry.api_key.is_some() {
+                return Err(RouterPolicyError::InvalidConfig(
+                    "local auth_source must not contain a stored api_key".to_string(),
+                ));
+            }
+            Ok(())
+        }
         ApiAuthSource::StoredKey => {
             let Some(ref raw_key) = entry.api_key else {
                 return Err(RouterPolicyError::InvalidConfig(
@@ -339,15 +641,28 @@ fn pinned_cloud_host(provider: &str) -> Option<&'static str> {
         "openai" => Some("api.openai.com"),
         "gemini" => Some("generativelanguage.googleapis.com"),
         "openrouter" => Some("openrouter.ai"),
+        "deepseek" => Some("api.deepseek.com"),
         _ => None,
     }
 }
 
 /// Strictly validate provider `base_url` against SSRF pinning rules.
-/// - Cloud providers are pinned to official HTTPS hosts with no explicit port, userinfo, query, fragment, or IP literal.
-/// - `ollama` is pinned to loopback (`127.0.0.1`, `localhost`, `::1`) over `http://` or `https://`.
-/// - `claude-cli` and `mock` reject any `base_url`.
+/// - Cloud providers (`anthropic`, `openai`, `gemini`, `openrouter`, `deepseek`) are pinned to
+///   official HTTPS hosts with no explicit port, userinfo, query, fragment, or IP literal.
+/// - `ollama` and `lmstudio` are pinned strictly to loopback (`127.0.0.1`, `localhost`, `::1`).
+/// - `llama-cpp` and `vllm` allow loopback `http/https` OR SSRF-safe public `https://` hostname.
+/// - `openai-compat` allows SSRF-safe public `https://` hostname, or loopback `http/https` when
+///   `allow_local` is explicitly enabled.
+/// - CLI/ACP/mock providers reject any `base_url`.
 pub fn validate_provider_base_url(provider: &str, url: &str) -> Result<(), RouterPolicyError> {
+    validate_provider_base_url_with_local_opt_in(provider, url, false)
+}
+
+pub fn validate_provider_base_url_with_local_opt_in(
+    provider: &str,
+    url: &str,
+    allow_local: bool,
+) -> Result<(), RouterPolicyError> {
     let norm = validate_router_provider_name(provider)?;
     let reject = |reason: &str| RouterPolicyError::SsrfRejected {
         provider: norm.clone(),
@@ -410,28 +725,53 @@ pub fn validate_provider_base_url(provider: &str, url: &str) -> Result<(), Route
         return Ok(());
     }
 
-    if norm == "ollama" {
+    if norm == "ollama" || norm == "lmstudio" {
         let Some((parsed_scheme, host, has_query)) = parse_http_url_host(url) else {
-            return Err(reject("malformed ollama URL"));
+            return Err(reject(&format!("malformed {norm} URL")));
         };
         if has_query || (parsed_scheme != "http" && parsed_scheme != "https") {
-            return Err(reject(
-                "ollama URL must use http:// or https:// without query parameters",
-            ));
+            return Err(reject(&format!(
+                "{norm} URL must use http:// or https:// without query parameters"
+            )));
         }
         if let Some(port_str) = extract_optional_port(authority) {
             let port_num: u16 = port_str
                 .parse()
                 .ok()
                 .filter(|p| *p >= 1)
-                .ok_or_else(|| reject("invalid ollama port"))?;
+                .ok_or_else(|| reject(&format!("invalid {norm} port")))?;
             let _ = port_num;
         }
         if !is_exact_loopback_host(&host) {
             return Err(reject(&format!(
-                "ollama host '{host}' must be loopback (127.0.0.1, localhost, or ::1)"
+                "{norm} host '{host}' must be loopback (127.0.0.1, localhost, or ::1)"
             )));
         }
+        return Ok(());
+    }
+
+    if norm == "llama-cpp" || norm == "vllm" || (norm == "openai-compat" && allow_local) {
+        if let Some((parsed_scheme, host, has_query)) = parse_http_url_host(url) {
+            if !has_query
+                && (parsed_scheme == "http" || parsed_scheme == "https")
+                && is_exact_loopback_host(&host)
+            {
+                if let Some(port_str) = extract_optional_port(authority) {
+                    let _: u16 = port_str
+                        .parse()
+                        .ok()
+                        .filter(|p| *p >= 1)
+                        .ok_or_else(|| reject(&format!("invalid {norm} port")))?;
+                }
+                return Ok(());
+            }
+        }
+        validate_public_https_url_ssrf(url).map_err(|r| reject(&r))?;
+        return Ok(());
+    }
+
+    if norm == "openai-compat" {
+        validate_public_https_url_ssrf(url).map_err(|r| reject(&r))?;
         return Ok(());
     }
 
@@ -696,6 +1036,8 @@ mod tests {
             base_url: Some("https://api.openai.com/v1".into()),
             default_model: "gpt-4.1".into(),
             enabled: true,
+            allow_local: false,
+            key_origin: Some("https://api.openai.com".into()),
             updated_at: String::new(),
         };
         assert!(validate_provider_credential_entry(&valid_stored).is_ok());
@@ -724,6 +1066,8 @@ mod tests {
             base_url: None,
             default_model: "claude-sonnet-4-6".into(),
             enabled: true,
+            allow_local: false,
+            key_origin: None,
             updated_at: String::new(),
         };
         assert!(validate_provider_credential_entry(&valid_env).is_ok());
@@ -740,6 +1084,8 @@ mod tests {
             base_url: Some("http://127.0.0.1:11434".into()),
             default_model: "llama3.2".into(),
             enabled: true,
+            allow_local: true,
+            key_origin: None,
             updated_at: String::new(),
         };
         assert!(validate_provider_credential_entry(&valid_ollama).is_ok());

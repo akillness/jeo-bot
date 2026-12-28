@@ -151,6 +151,7 @@ fn home_fallback_rel_dirs(kind: CliAgentKind) -> &'static [&'static str] {
         CliAgentKind::Gemini => &[".gemini/bin", ".local/bin", ".bun/bin"],
         CliAgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin"],
         CliAgentKind::Pi => &[".local/bin", ".bun/bin"],
+        _ => &[".local/bin", ".bun/bin"],
     }
 }
 
@@ -169,7 +170,7 @@ pub fn find_cli_agent_binary_in(
     if let Some(raw) = override_bin {
         return Some(PathBuf::from(raw));
     }
-    let name = kind.as_str();
+    let name = kind.default_binary_name();
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -348,6 +349,13 @@ pub fn adapter_for(kind: CliAgentKind) -> Box<dyn CliAgentAdapter> {
         CliAgentKind::Gemini => Box::new(GeminiAdapter),
         CliAgentKind::OpenCode => Box::new(OpenCodeAdapter),
         CliAgentKind::Pi => Box::new(PiAdapter),
+        other => {
+            if let Some(acp) = crate::acp_adapter::GenericAcpAdapter::new(other) {
+                Box::new(acp)
+            } else {
+                Box::new(PiAdapter)
+            }
+        }
     }
 }
 
@@ -415,6 +423,12 @@ pub fn build_cli_agent_env_with_profile(
                 filtered.insert("XDG_STATE_HOME".to_string(), state_home);
             }
             CliAgentKind::Claude => {}
+            _ => {
+                filtered.insert("HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
         }
         return Ok(filtered);
     }
@@ -449,7 +463,7 @@ pub fn build_cli_agent_env_from_base(
     Ok(filtered)
 }
 
-fn sanitize_output(raw: &str) -> String {
+pub(crate) fn sanitize_output(raw: &str) -> String {
     let stripped = strip_ansi_bidi_and_controls(raw);
     redact_secrets(&stripped).text.trim().to_string()
 }
@@ -470,7 +484,7 @@ fn safe_prompt_arg(prompt: &str) -> String {
     }
 }
 
-fn validate_optional_model(
+pub(crate) fn validate_optional_model(
     provider: &'static str,
     model: Option<&str>,
 ) -> Result<Option<String>, AiError> {
@@ -514,21 +528,46 @@ fn build_catalog_models(
         .collect()
 }
 
-fn probe_version(
+pub(crate) struct ProbeTempDir(PathBuf);
+
+impl ProbeTempDir {
+    pub(crate) fn create() -> Option<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jeo-bot-probe-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ProbeTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn probe_version(
     provider: &'static str,
     bin: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<String>, AiError> {
     let args = vec!["--version".to_string()];
+    let probe_dir = ProbeTempDir::create();
+    let cwd = probe_dir.as_ref().map(ProbeTempDir::path);
     let out = run_cli_bounded(
         provider,
         bin,
         &args,
         env,
-        None,
+        cwd,
         None,
         AGENT_PROBE_TIMEOUT_SECS,
     )?;
+    drop(probe_dir);
     if !out.status.success() {
         return Err(AiError::Cli {
             provider,
@@ -539,7 +578,7 @@ fn probe_version(
     Ok(sanitize_version(&out.stdout).or_else(|| sanitize_version(&out.stderr)))
 }
 
-fn compose_cli_prompt(system_prompt: &str, user_prompt: &str) -> String {
+pub(crate) fn compose_cli_prompt(system_prompt: &str, user_prompt: &str) -> String {
     if system_prompt.trim().is_empty() {
         user_prompt.to_string()
     } else {
@@ -793,6 +832,9 @@ fn parse_ndjson_cli_output(
             router_trace: None,
             thinking_level: Some(thinking),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         });
     }
     if is_coding {
@@ -1513,7 +1555,32 @@ impl CliAgentAdapter for ClaudeAdapter {
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| claude_config_dir.map(str::to_string));
         let st = probe_claude_cli_with_bin(bin, effective_cfg.as_deref());
-        let models = build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None);
+        let discovered = if st.logged_in {
+            if let Ok(env) = build_cli_agent_env_with_profile(
+                CliAgentKind::Claude,
+                effective_cfg.as_deref(),
+                profile_dir,
+            ) {
+                probe_agent_models(
+                    CliAgentKind::Claude,
+                    bin,
+                    &["models"],
+                    &env,
+                    true,
+                    vec![AgentRole::Chat, AgentRole::Coding],
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let has_discovered = !discovered.is_empty();
+        let models = if has_discovered {
+            discovered
+        } else {
+            build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None)
+        };
         let default_model = models.first().map(|m| m.id.clone());
         AgentProbeResult {
             installed: st.available,
@@ -1530,7 +1597,7 @@ impl CliAgentAdapter for ClaudeAdapter {
             models,
             supports_chat: true,
             supports_coding: true,
-            supports_model_discovery: false,
+            supports_model_discovery: has_discovered,
             auth_note: None,
         }
     }
@@ -1815,7 +1882,24 @@ impl CliAgentAdapter for CodexAdapter {
             }
             Err(_) => (false, None),
         };
-        let models = build_catalog_models(CliAgentKind::Codex, CODEX_CATALOG, logged_in, None);
+        let discovered = if logged_in {
+            probe_agent_models(
+                CliAgentKind::Codex,
+                bin,
+                &["models"],
+                &env,
+                true,
+                vec![AgentRole::Chat, AgentRole::Coding],
+            )
+        } else {
+            Vec::new()
+        };
+        let has_discovered = !discovered.is_empty();
+        let models = if has_discovered {
+            discovered
+        } else {
+            build_catalog_models(CliAgentKind::Codex, CODEX_CATALOG, logged_in, None)
+        };
         let default_model = models.first().map(|m| m.id.clone());
         AgentProbeResult {
             installed: true,
@@ -1832,7 +1916,7 @@ impl CliAgentAdapter for CodexAdapter {
             models,
             supports_chat: true,
             supports_coding: true,
-            supports_model_discovery: false,
+            supports_model_discovery: has_discovered,
             auth_note: None,
         }
     }
@@ -1968,6 +2052,9 @@ impl CliAgentAdapter for CodexAdapter {
             router_trace: None,
             thinking_level: Some(requested_thinking),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         })
     }
 
@@ -3137,7 +3224,139 @@ impl CliAgentAdapter for PiAdapter {
     }
 }
 
-fn unavailable_probe(
+pub fn parse_discovered_models_output(
+    agent: CliAgentKind,
+    raw: &str,
+    logged_in: bool,
+    roles: Vec<AgentRole>,
+) -> Vec<AgentModelInfo> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let push_model = |out: &mut Vec<AgentModelInfo>,
+                      seen: &mut BTreeSet<String>,
+                      id_raw: &str,
+                      display_opt: Option<&str>| {
+        let id = id_raw.trim();
+        if validate_agent_model_id(id).is_err() || !seen.insert(id.to_string()) {
+            return;
+        }
+        let display = display_opt
+            .map(sanitize_output)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let is_default = out.is_empty();
+        out.push(AgentModelInfo {
+            agent,
+            id: id.to_string(),
+            display_name: display,
+            source: ModelSource::Discovered,
+            available: logged_in,
+            is_default,
+            roles: roles.clone(),
+            supports_thinking: true,
+            locked_reason: if logged_in {
+                None
+            } else {
+                Some(format!("Run `{}` to unlock", agent.login_hint()))
+            },
+        });
+    };
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let arr_opt = val
+                .as_array()
+                .or_else(|| val.get("data").and_then(Value::as_array))
+                .or_else(|| val.get("models").and_then(Value::as_array));
+            if let Some(arr) = arr_opt {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_model(&mut out, &mut seen, s, None);
+                    } else if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        let name = item
+                            .get("display_name")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str);
+                        push_model(&mut out, &mut seen, id, name);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+
+    for seg in trimmed.split(['\r', '\n']) {
+        let clean = sanitize_output(seg);
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.contains("fetching available models")
+            || lower.starts_with("usage:")
+            || lower.starts_with("available models")
+            || lower.starts_with("error:")
+            || lower.starts_with("unknown ")
+        {
+            continue;
+        }
+        let mut parts = clean.splitn(2, char::is_whitespace);
+        let Some(id_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if !id_raw.contains('-')
+            && !id_raw.contains('/')
+            && !id_raw.bytes().any(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if id_raw.ends_with('.') || id_raw.ends_with('-') || id_raw.ends_with('/') {
+            continue;
+        }
+        push_model(&mut out, &mut seen, id_raw, parts.next());
+    }
+    out
+}
+
+pub fn probe_agent_models(
+    agent: CliAgentKind,
+    bin: &str,
+    models_args: &[&str],
+    env: &BTreeMap<String, String>,
+    logged_in: bool,
+    roles: Vec<AgentRole>,
+) -> Vec<AgentModelInfo> {
+    if !logged_in || models_args.is_empty() {
+        return Vec::new();
+    }
+    let args: Vec<String> = models_args.iter().map(|s| (*s).to_string()).collect();
+    let probe_dir = ProbeTempDir::create();
+    let cwd = probe_dir.as_ref().map(ProbeTempDir::path);
+    let Ok(out) = run_cli_bounded(
+        agent.provider_name(),
+        bin,
+        &args,
+        env,
+        cwd,
+        None,
+        AGENT_PROBE_TIMEOUT_SECS,
+    ) else {
+        return Vec::new();
+    };
+    drop(probe_dir);
+    if !out.status.success() || out.stdout_truncated {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_discovered_models_output(agent, &raw, logged_in, roles)
+}
+
+pub(crate) fn unavailable_probe(
     supports_chat: bool,
     supports_coding: bool,
     supports_model_discovery: bool,
@@ -3275,6 +3494,9 @@ fn parse_generic_cli_output_inner(
             router_trace: None,
             thinking_level: Some(thinking),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         });
     }
 
@@ -3288,6 +3510,9 @@ fn parse_generic_cli_output_inner(
             router_trace: None,
             thinking_level: Some(thinking),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         });
     }
 
@@ -3804,6 +4029,9 @@ fn merge_probe_and_orca(
         supports_chat: probe.supports_chat,
         supports_coding: probe.supports_coding,
         supports_model_discovery: probe.supports_model_discovery,
+        is_acp: kind.is_acp(),
+        auto_switch_eligible: kind.supports_auto_switch(),
+        capabilities: kind.session_capabilities(),
     }
 }
 
@@ -4256,6 +4484,12 @@ exit 1"#,
                 CliAgentKind::Gemini => assert!(joined.contains("--approval-mode plan")),
                 CliAgentKind::Pi => assert!(joined.contains("--no-tools")),
                 CliAgentKind::OpenCode => unreachable!(),
+                other => {
+                    assert!(
+                        other.is_acp() && !argv.is_empty(),
+                        "expected non-empty ACP argv for {other}"
+                    );
+                }
             }
         }
     }

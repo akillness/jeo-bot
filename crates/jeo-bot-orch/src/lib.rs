@@ -1284,7 +1284,21 @@ fn handle_connection(
                 );
             }
         };
-        if content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize {
+        const MAX_MULTIMODAL_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+        let is_proxy_completion = matches!(
+            (method, path),
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages")
+        );
+        let allow_multimodal_body = is_proxy_completion
+            && headers
+                .get("x-jeo-multimodal")
+                .is_some_and(|v| v.trim() == "1");
+        let max_proxy_body = if allow_multimodal_body {
+            MAX_MULTIMODAL_PROXY_BODY_BYTES
+        } else {
+            MAX_PROXY_REQUEST_BODY_BYTES as usize
+        };
+        if content_len > max_proxy_body {
             return write_http_json_reject_and_drain(
                 &stream,
                 413,
@@ -1302,10 +1316,6 @@ fn handle_connection(
         }
         // Bound concurrent LLM completion slots below MAX_CONNS so slow proxy completions never
         // starve /healthz, read-only GET /v1/models & /v1/router/status, or signed webhooks.
-        let is_proxy_completion = matches!(
-            (method, path),
-            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages")
-        );
         let _proxy_guard = if is_proxy_completion {
             match try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns) {
                 Some(g) => Some(g),

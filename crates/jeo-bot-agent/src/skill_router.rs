@@ -531,6 +531,9 @@ impl SkillRouter for Bm25SkillRouter {
         for idx_doc in &indexed {
             let exact_name =
                 !idx_doc.name_lower.is_empty() && raw_set.contains(idx_doc.name_lower.as_str());
+            if idx_doc.doc.manual_only && !exact_name {
+                continue;
+            }
             let all_name_rare = !idx_doc.name_terms.is_empty()
                 && idx_doc.name_terms.iter().all(|t| query_set.contains(t))
                 && idx_doc
@@ -629,6 +632,7 @@ mod tests {
             full_chars,
             full_token_weight: full_chars,
             external: false,
+            manual_only: false,
         }
     }
 

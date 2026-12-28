@@ -346,11 +346,17 @@ fn load_parent_history_chain(
         let mut exchange = vec![ChatMessage {
             role: "user".to_string(),
             content: anc.prompt,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }];
         if let Some(ans) = anc.result_text {
             exchange.push(ChatMessage {
                 role: "assistant".to_string(),
                 content: ans,
+                parts: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             });
         }
         chain_rev.push(exchange);

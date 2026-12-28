@@ -1613,7 +1613,17 @@ mod tests {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
                         Err(e) => panic!("mock server accept failed: {e:?}"),
                     }
                 };
@@ -2529,7 +2539,7 @@ mod tests {
         std::fs::write(
             &mock_codex,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\necho RAN > '{}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ran\"}}}}'\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\nif [ \"$1\" = \"models\" ]; then exit 1; fi\necho RAN > '{}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ran\"}}}}'\n",
                 sentinel.display()
             ),
         )

@@ -750,6 +750,9 @@ mod tests {
                     supports_chat: true,
                     supports_coding: true,
                     supports_model_discovery: true,
+                    is_acp: false,
+                    auto_switch_eligible: true,
+                    capabilities: CliAgentKind::Agy.session_capabilities(),
                 },
                 AgentAuthStatus {
                     agent: jeo_bot_types::CliAgentKind::Claude,
@@ -783,6 +786,9 @@ mod tests {
                     supports_chat: true,
                     supports_coding: true,
                     supports_model_discovery: false,
+                    is_acp: false,
+                    auto_switch_eligible: true,
+                    capabilities: CliAgentKind::Claude.session_capabilities(),
                 },
             ],
             logged_in_agents: vec![CliAgentKind::Agy],
@@ -891,6 +897,12 @@ mod tests {
             jev: jeo_bot_bots::JevOverviewView {
                 mode: "advisory".into(),
                 op_modes: std::collections::BTreeMap::new(),
+                backend: "local_qev_gateway".into(),
+                backend_url: Some("http://127.0.0.1:8017".into()),
+                backend_model: None,
+                api_key_env: None,
+                review_on_error: "pass".into(),
+                fallback_backends: Vec::new(),
                 qev_gateway_url: "http://127.0.0.1:8017".into(),
                 bge_embed_url: "http://127.0.0.1:18018".into(),
                 bge_reranker_url: "http://127.0.0.1:18019".into(),
@@ -1224,6 +1236,12 @@ mod tests {
             jev: jeo_bot_bots::JevOverviewView {
                 mode: "off".into(),
                 op_modes: std::collections::BTreeMap::new(),
+                backend: "offline_fallback".into(),
+                backend_url: None,
+                backend_model: None,
+                api_key_env: None,
+                review_on_error: "pass".into(),
+                fallback_backends: Vec::new(),
                 qev_gateway_url: "http://127.0.0.1:8017".into(),
                 bge_embed_url: "http://127.0.0.1:18018".into(),
                 bge_reranker_url: "http://127.0.0.1:18019".into(),
@@ -1345,6 +1363,9 @@ mod tests {
                 supports_chat: true,
                 supports_coding: true,
                 supports_model_discovery: false,
+                is_acp: kind.is_acp(),
+                auto_switch_eligible: kind.supports_auto_switch(),
+                capabilities: kind.session_capabilities(),
             })
             .collect();
         app.agents_snapshot = Some(jeo_bot_types::LoginRouterSnapshot {
@@ -1424,6 +1445,9 @@ mod tests {
                 supports_chat: true,
                 supports_coding: true,
                 supports_model_discovery: true,
+                is_acp: false,
+                auto_switch_eligible: true,
+                capabilities: jeo_bot_types::CliAgentKind::Agy.session_capabilities(),
             }],
             logged_in_agents: vec![jeo_bot_types::CliAgentKind::Agy],
             total_available_models: 1,
@@ -1446,6 +1470,8 @@ mod tests {
                 availability_reason: Some("stored key".into()),
                 models: vec!["gpt-custom-tui".into()],
                 updated_at: None,
+                allow_local: false,
+                key_origin_bound: true,
             },
             jeo_bot_types::ApiProviderStatus {
                 provider: "ollama".into(),
@@ -1464,6 +1490,8 @@ mod tests {
                 availability_reason: Some("reachable".into()),
                 models: vec!["llama3.2".into()],
                 updated_at: None,
+                allow_local: true,
+                key_origin_bound: false,
             },
         ];
 
@@ -1579,6 +1607,9 @@ mod tests {
                 supports_chat: agent != jeo_bot_types::CliAgentKind::OpenCode,
                 supports_coding: true,
                 supports_model_discovery: false,
+                is_acp: agent.is_acp(),
+                auto_switch_eligible: agent.supports_auto_switch(),
+                capabilities: agent.session_capabilities(),
             })
             .collect();
         let snap = jeo_bot_types::LoginRouterSnapshot {
@@ -1593,7 +1624,7 @@ mod tests {
             jeo_bot_types::API_PROVIDER_NAMES
                 .iter()
                 .map(|&name| {
-                    let is_local = name == "ollama";
+                    let is_local = matches!(name, "ollama" | "lmstudio");
                     jeo_bot_types::ApiProviderStatus {
                         provider: name.into(),
                         display_name: jeo_bot_types::api_provider_display_name(name).into(),
@@ -1611,6 +1642,8 @@ mod tests {
                         availability_reason: None,
                         models: vec![jeo_bot_types::api_provider_default_model(name).into()],
                         updated_at: None,
+                        allow_local: is_local,
+                        key_origin_bound: name == "openai",
                     }
                 })
                 .collect();
@@ -1618,11 +1651,13 @@ mod tests {
         app.apply_providers_snapshot(snap, api_providers, None);
         app.switch_view(state::TuiView::AgentsJev);
 
+        let total_rows =
+            jeo_bot_types::CliAgentKind::ALL.len() + jeo_bot_types::API_PROVIDER_NAMES.len();
         for (w, h) in [(80u16, 24u16), (110u16, 30u16)] {
             app.agent_cursor = 0;
             let mut seen_providers = std::collections::BTreeSet::new();
             let mut saw_cli_hint = false;
-            for step in 0..12 {
+            for step in 0..total_rows {
                 let screen = render_to_string(&app, w, h);
                 assert!(
                     !screen.contains("/provider set"),
@@ -1636,7 +1671,7 @@ mod tests {
                         seen_providers.insert(name);
                     }
                 }
-                if step < 11 {
+                if step + 1 < total_rows {
                     let actions = app.handle_key(key(KeyCode::Down));
                     assert!(actions.is_empty());
                 }
@@ -1650,8 +1685,8 @@ mod tests {
             }
         }
 
-        // Pressing Enter on available API row (openai, idx 7) emits SelectProvider without panicking.
-        app.agent_cursor = 7;
+        // Pressing Enter on available API row (openai, immediately after all OAuth/ACP rows) emits SelectProvider without panicking.
+        app.agent_cursor = jeo_bot_types::CliAgentKind::ALL.len();
         let acts = app.handle_key(key(KeyCode::Enter));
         assert_eq!(
             acts,
@@ -1660,8 +1695,8 @@ mod tests {
                 model: Some("gpt-4o-mini".into()),
             }]
         );
-        // Pressing Enter on unavailable API row (anthropic, idx 8) sets safe CLI hint notice.
-        app.agent_cursor = 8;
+        // Pressing Enter on unavailable API row (anthropic, 2nd API row) sets safe CLI hint notice.
+        app.agent_cursor = jeo_bot_types::CliAgentKind::ALL.len() + 1;
         let acts2 = app.handle_key(key(KeyCode::Enter));
         assert!(acts2.is_empty());
         assert!(app
@@ -1818,5 +1853,220 @@ mod tests {
                 custom_text: None,
             }]
         );
+    }
+
+    #[test]
+    fn wave2_agents_capabilities_jev_slash_and_80x24_en_ko_render() {
+        let mut app = TuiApp::new(
+            "sec",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        for (cmd, expected) in [
+            (
+                "/agents capabilities grok",
+                TuiAction::ShowAgentCapabilities {
+                    agent: jeo_bot_types::CliAgentKind::Grok,
+                },
+            ),
+            ("/jev status", TuiAction::RefreshEvolve),
+            (
+                "/jev backend ollama",
+                TuiAction::SetJevBackend {
+                    backend: jeo_bot_types::JevBackendKind::Ollama,
+                },
+            ),
+            ("/jev trace", TuiAction::ShowJevTrace),
+        ] {
+            app.focus = state::FocusPane::Input;
+            app.input = cmd.to_string();
+            app.cursor_chars = cmd.chars().count();
+            assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![expected], "{cmd}");
+        }
+
+        let snap = jeo_bot_types::LoginRouterSnapshot {
+            checked_at: "2026-12-29T00:00:00Z".into(),
+            orca_available: false,
+            orca_error: None,
+            agents: vec![jeo_bot_types::AgentAuthStatus {
+                agent: jeo_bot_types::CliAgentKind::Grok,
+                display_name: "Grok ACP".into(),
+                installed: true,
+                version: Some("1.0.0".into()),
+                logged_in: true,
+                cli_session_logged_in: true,
+                auth_source: jeo_bot_types::AuthSource::CliSession,
+                auth_method: Some("acp".into()),
+                account_label: None,
+                default_model: Some("grok-4".into()),
+                models: vec![jeo_bot_types::AgentModelInfo {
+                    agent: jeo_bot_types::CliAgentKind::Grok,
+                    id: "grok-4".into(),
+                    display_name: "Grok 4".into(),
+                    source: jeo_bot_types::ModelSource::Discovered,
+                    available: true,
+                    is_default: true,
+                    roles: vec![jeo_bot_types::AgentRole::Chat],
+                    supports_thinking: true,
+                    locked_reason: None,
+                }],
+                orca_accounts: Vec::new(),
+                orca_active_account: None,
+                orca_selection_applies_to_direct_cli: false,
+                managed_accounts: vec![jeo_bot_types::ManagedAccountSummary {
+                    id: "acct-1".into(),
+                    agent: jeo_bot_types::CliAgentKind::Grok,
+                    label: "work".into(),
+                    jeo_provider: None,
+                    active: true,
+                    logged_in: true,
+                    model_count: 1,
+                    applies_to_direct_cli: true,
+                    is_system: false,
+                    cooldown_until: Some("2026-12-29T01:00:00Z".into()),
+                    last_error_kind: Some("rate_limit".into()),
+                    consecutive_failures: 1,
+                    auto_switch_eligible: false,
+                    in_cooldown: true,
+                }],
+                active_managed_account: Some("acct-1".into()),
+                auth_note: None,
+                remediation: None,
+                supports_chat: true,
+                supports_coding: true,
+                supports_model_discovery: true,
+                is_acp: true,
+                auto_switch_eligible: false,
+                capabilities: jeo_bot_types::CliAgentKind::Grok.session_capabilities(),
+            }],
+            logged_in_agents: vec![jeo_bot_types::CliAgentKind::Grok],
+            total_available_models: 1,
+        };
+        app.apply_providers_snapshot(snap, Vec::new(), None);
+        app.evolve_overview = Some(jeo_bot_bots::EvolveOverview {
+            bot: Some("sec".into()),
+            jev: jeo_bot_bots::JevOverviewView {
+                mode: "advisory".into(),
+                op_modes: std::collections::BTreeMap::new(),
+                backend: "lm_studio".into(),
+                backend_url: Some("http://127.0.0.1:1234".into()),
+                backend_model: Some("qev-0.8b".into()),
+                api_key_env: None,
+                review_on_error: "deny".into(),
+                fallback_backends: vec!["offline_fallback".into()],
+                qev_gateway_url: "http://127.0.0.1:8017".into(),
+                bge_embed_url: "http://127.0.0.1:18018".into(),
+                bge_reranker_url: "http://127.0.0.1:18019".into(),
+                config_error: None,
+                bulkhead_in_flight: false,
+                bulkhead_high_waiters: 0,
+                bulkhead_wait_cap_ms: 500,
+                cache_entries: 0,
+                breakers: Vec::new(),
+                recent_decisions: Vec::new(),
+                receipt_entries: Vec::new(),
+                shadow_report: jeo_bot_kg::JevShadowReport {
+                    total_rows: 0,
+                    agreements: 0,
+                    agreement_rate: 0.0,
+                    avg_baseline_latency_ms: 0.0,
+                    avg_jev_latency_ms: 0.0,
+                    avg_confidence: 0.0,
+                    by_op: std::collections::BTreeMap::new(),
+                },
+                recent_shadow: Vec::new(),
+                rtk: jeo_bot_bots::RtkCompressionSummary {
+                    total_runs: 0,
+                    total_original_bytes: 0,
+                    total_compressed_bytes: 0,
+                    total_omitted_bytes: 0,
+                    estimated_tokens_saved: 0,
+                    savings_percent: 0,
+                    recent_recalls: Vec::new(),
+                },
+                p2_eval: jeo_bot_jev::IdleP2EvalSnapshot {
+                    active_interactive_turns: 0,
+                    bulkhead_in_flight: false,
+                    bulkhead_high_waiters: 0,
+                    completed: 0,
+                    yielded_busy: 0,
+                    deferred: 0,
+                },
+            },
+            ontology: jeo_bot_bots::OntologyOverviewView {
+                kg_storage: jeo_bot_bots::KgStorageSummary {
+                    exists: true,
+                    schema_version: 1,
+                    db_bytes: 4096,
+                    wal_bytes: 0,
+                    total_bytes: 4096,
+                    max_bytes: 1024 * 1024,
+                    page_size: 4096,
+                    page_count: 1,
+                    max_page_count: 256,
+                    usage_percent: 0.4,
+                    pending_wal_scrub: false,
+                },
+                bot_slug: Some("sec".into()),
+                drift: jeo_bot_kg::OntologyDriftOverview {
+                    bot_slug: "sec".into(),
+                    active_types: 0,
+                    candidate_types: 0,
+                    active_predicates: 0,
+                    entities: 0,
+                    relations: 0,
+                    latest_version: None,
+                    latest_schema_hash: None,
+                    drift_score: 0.0,
+                    reclassified_ratio: 0.0,
+                    drift_threshold: 0.35,
+                    drift_halted: false,
+                    violations: Vec::new(),
+                    snapshots: Vec::new(),
+                },
+            },
+            skills: jeo_bot_bots::SkillsOverviewView {
+                pending_confirm: Vec::new(),
+                quarantined: Vec::new(),
+                all_skills: Vec::new(),
+            },
+            cua: jeo_bot_bots::CuaStatusView {
+                enabled: false,
+                allowed_actions: Vec::new(),
+                max_actions_per_min: 10,
+                max_steps: 20,
+                max_repeats: 3,
+                require_jev_p0_enforce: true,
+                require_hitl_for_sensitive: true,
+                config_error: None,
+                evaluated_count: 0,
+                receipt_count: 0,
+                receipt_coverage_pct: None,
+                allowed_count: 0,
+                denied_count: 0,
+                needs_confirm_count: 0,
+                recent_receipts: Vec::new(),
+                recent_denials: Vec::new(),
+            },
+            rattle_compiler_executed: false,
+        });
+        app.switch_view(state::TuiView::AgentsJev);
+        for lang in [state::TuiLang::En, state::TuiLang::Ko] {
+            app.lang = lang;
+            let screen = render_to_string(&app, 80, 24);
+            assert!(screen.contains("[ACP]"), "{lang:?}:\n{screen}");
+            assert!(screen.contains("CD"), "{lang:?}:\n{screen}");
+            assert!(screen.contains("lm_studio"), "{lang:?}:\n{screen}");
+            assert!(screen.contains("deny"), "{lang:?}:\n{screen}");
+            for line in screen.lines() {
+                assert!(
+                    Span::raw(line).width() <= 80,
+                    "{lang:?} 80-col overflow: {line:?}"
+                );
+            }
+        }
     }
 }

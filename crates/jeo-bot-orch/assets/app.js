@@ -407,7 +407,37 @@
       w1Empty: "No records yet.",
       w1Dirty: "dirty",
       w1Clean: "clean",
-      w1Depth: "depth"
+      w1Depth: "depth",
+      w2AcpBadge: "ACP",
+      w2AutoSwitchBadge: "Auto-switch",
+      w2CapsLabel: "Capabilities",
+      w2CapFork: "fork",
+      w2CapRewind: "rewind",
+      w2CapCompact: "compact",
+      w2CapResume: "resume",
+      w2CapSteering: "steering",
+      w2CooldownBadge: "Cooldown",
+      w2ClearCooldownBtn: "Clear cooldown",
+      w2CooldownCleared: "Account cooldown cleared.",
+      w2OriginBoundBadge: "Origin-bound",
+      w2AllowLocalLabel: "Allow local loopback endpoint",
+      w2AllowLocalHint: "Permit 127.0.0.1 / localhost / ::1 for custom or local servers",
+      w2JevBackendTitle: "JEV Backend & Safety Policy",
+      w2JevBackendLabel: "Backend",
+      w2JevModeLabel: "Runtime mode",
+      w2JevBackendUrlLabel: "Backend URL",
+      w2JevBackendModelLabel: "Model ID",
+      w2JevApiKeyEnvLabel: "API key env var",
+      w2JevReviewOnErrorLabel: "Review on error",
+      w2JevReviewPass: "pass",
+      w2JevReviewDeny: "deny",
+      w2JevSaveBackendBtn: "Save backend",
+      w2JevBackendSaved: "JEV backend configuration saved.",
+      w2JevOpsTitle: "JEV Operation Traces (Receipt v2)",
+      w2JevOpRouteSkills: "RouteSkills",
+      w2JevOpPruneContext: "PruneContext",
+      w2JevOpReview: "Review",
+      w2JevNoOpTraces: "No traces recorded yet."
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -794,7 +824,37 @@
       w1Empty: "기록이 없습니다.",
       w1Dirty: "변경됨",
       w1Clean: "깨끗함",
-      w1Depth: "깊이"
+      w1Depth: "깊이",
+      w2AcpBadge: "ACP",
+      w2AutoSwitchBadge: "자동전환",
+      w2CapsLabel: "지원 기능",
+      w2CapFork: "분기",
+      w2CapRewind: "되감기",
+      w2CapCompact: "압축",
+      w2CapResume: "재개",
+      w2CapSteering: "조향",
+      w2CooldownBadge: "쿨다운",
+      w2ClearCooldownBtn: "쿨다운 해제",
+      w2CooldownCleared: "계정 쿨다운이 해제되었습니다.",
+      w2OriginBoundBadge: "출원고정",
+      w2AllowLocalLabel: "로컬 루프백 엔드포인트 허용",
+      w2AllowLocalHint: "로컬/커스텀 서버에서 127.0.0.1 / localhost / ::1 허용",
+      w2JevBackendTitle: "JEV 백엔드 및 안전 정책",
+      w2JevBackendLabel: "백엔드",
+      w2JevModeLabel: "실행 모드",
+      w2JevBackendUrlLabel: "백엔드 URL",
+      w2JevBackendModelLabel: "모델 ID",
+      w2JevApiKeyEnvLabel: "API 키 환경 변수",
+      w2JevReviewOnErrorLabel: "오류 시 검토 정책",
+      w2JevReviewPass: "통과(pass)",
+      w2JevReviewDeny: "차단(deny)",
+      w2JevSaveBackendBtn: "백엔드 저장",
+      w2JevBackendSaved: "JEV 백엔드 설정이 저장되었습니다.",
+      w2JevOpsTitle: "JEV 작업 추적 (영수증 v2)",
+      w2JevOpRouteSkills: "RouteSkills",
+      w2JevOpPruneContext: "PruneContext",
+      w2JevOpReview: "Review",
+      w2JevNoOpTraces: "아직 기록된 추적이 없습니다."
     }
   };
 
@@ -3432,6 +3492,163 @@
     ));
     dom.jevContent.appendChild(heroes);
 
+    // Wave 2: JEV Backend & Safety Policy Card
+    const beCard = el("div", "glass-card");
+    beCard.appendChild(el("h3", "card-title", t("w2JevBackendTitle")));
+    const beForm = el("div", "w2-jev-form");
+
+    const mkField = function (labelTxt, inputEl) {
+      const f = el("div", "provider-field");
+      f.appendChild(el("label", "compact-label", labelTxt));
+      f.appendChild(inputEl);
+      return f;
+    };
+
+    const beSel = el("select", "select-input");
+    beSel.setAttribute("aria-label", t("w2JevBackendLabel"));
+    const curBackend = safeStr(jev.backend || "offline_fallback");
+    [
+      "local_qev_gateway",
+      "api",
+      "local_direct_llama",
+      "gemini_decision",
+      "ollama",
+      "lm_studio",
+      "local_bge_embed",
+      "local_bge_reranker",
+      "harness_subprocess",
+      "offline_fallback"
+    ].forEach(function (kind) {
+      const opt = el("option", "", kind);
+      opt.value = kind;
+      if (kind === curBackend) opt.selected = true;
+      beSel.appendChild(opt);
+    });
+    beForm.appendChild(mkField(t("w2JevBackendLabel"), beSel));
+
+    const modeSel = el("select", "select-input");
+    modeSel.setAttribute("aria-label", t("w2JevModeLabel"));
+    ["off", "shadow", "advisory", "enforce"].forEach(function (m) {
+      const opt = el("option", "", m);
+      opt.value = m;
+      if (m === mode) opt.selected = true;
+      modeSel.appendChild(opt);
+    });
+    beForm.appendChild(mkField(t("w2JevModeLabel"), modeSel));
+
+    const revSel = el("select", "select-input");
+    revSel.setAttribute("aria-label", t("w2JevReviewOnErrorLabel"));
+    const curRev = safeStr(jev.review_on_error || "pass");
+    [
+      ["pass", t("w2JevReviewPass")],
+      ["deny", t("w2JevReviewDeny")]
+    ].forEach(function (pair) {
+      const opt = el("option", "", pair[1]);
+      opt.value = pair[0];
+      if (pair[0] === curRev) opt.selected = true;
+      revSel.appendChild(opt);
+    });
+    beForm.appendChild(mkField(t("w2JevReviewOnErrorLabel"), revSel));
+
+    const urlInp = el("input", "text-input");
+    urlInp.type = "text";
+    urlInp.autocomplete = "off";
+    urlInp.spellcheck = false;
+    urlInp.value = safeStr(jev.backend_url || jev.qev_gateway_url || "");
+    urlInp.setAttribute("aria-label", t("w2JevBackendUrlLabel"));
+    beForm.appendChild(mkField(t("w2JevBackendUrlLabel"), urlInp));
+
+    const beModelInp = el("input", "text-input");
+    beModelInp.type = "text";
+    beModelInp.autocomplete = "off";
+    beModelInp.spellcheck = false;
+    beModelInp.value = safeStr(jev.backend_model || "");
+    beModelInp.setAttribute("aria-label", t("w2JevBackendModelLabel"));
+    beForm.appendChild(mkField(t("w2JevBackendModelLabel"), beModelInp));
+
+    const beEnvInp = el("input", "text-input");
+    beEnvInp.type = "text";
+    beEnvInp.autocomplete = "off";
+    beEnvInp.spellcheck = false;
+    beEnvInp.value = safeStr(jev.api_key_env || "");
+    beEnvInp.setAttribute("aria-label", t("w2JevApiKeyEnvLabel"));
+    beForm.appendChild(mkField(t("w2JevApiKeyEnvLabel"), beEnvInp));
+
+    beCard.appendChild(beForm);
+    const beActions = el("div", "provider-actions-row");
+    const beSaveBtn = el("button", "btn btn-primary btn-xs", t("w2JevSaveBackendBtn"));
+    beSaveBtn.type = "button";
+    beSaveBtn.addEventListener("click", function () {
+      saveJevBackend({
+        backend: beSel.value,
+        mode: modeSel.value,
+        review_on_error: revSel.value,
+        url: urlInp.value.trim(),
+        model: beModelInp.value.trim(),
+        api_key_env: beEnvInp.value.trim()
+      });
+    });
+    beActions.appendChild(beSaveBtn);
+    beCard.appendChild(beActions);
+    dom.jevContent.appendChild(beCard);
+
+    // Wave 2: Operation Live Trace Cards (RouteSkills / PruneContext / Review)
+    const opsCard = el("div", "glass-card");
+    opsCard.appendChild(el("h3", "card-title", t("w2JevOpsTitle")));
+    const opsGrid = el("div", "w2-ops-grid");
+    const opReceipts = Array.isArray(jev.receipt_entries) ? jev.receipt_entries : [];
+    const opDecisions = Array.isArray(jev.recent_decisions) ? jev.recent_decisions : [];
+    [
+      { label: t("w2JevOpRouteSkills"), keys: ["route_skills", "route-skills", "routeskills"] },
+      { label: t("w2JevOpPruneContext"), keys: ["prune_context", "prune-context", "prunecontext"] },
+      { label: t("w2JevOpReview"), keys: ["review"] }
+    ].forEach(function (spec) {
+      const box = el("div", "w1-card");
+      const matchesOp = function (raw) {
+        const s = safeStr(raw || "").toLowerCase();
+        return spec.keys.some(function (k) { return s.indexOf(k) !== -1; });
+      };
+      const matchedRec = opReceipts.filter(function (r) {
+        const d = r && r.detail ? r.detail : {};
+        return matchesOp(r && r.action) || matchesOp(d.op) || matchesOp(d.operation);
+      });
+      const matchedDec = opDecisions.filter(function (d) {
+        return matchesOp(d && d.op);
+      });
+      const head = el("div", "w1-card-head");
+      head.appendChild(el("strong", "w1-panel-title", spec.label));
+      head.appendChild(el("span", "badge badge-neutral", String(matchedRec.length + matchedDec.length)));
+      box.appendChild(head);
+      if (matchedRec.length === 0 && matchedDec.length === 0) {
+        box.appendChild(el("div", "agent-orca-note", t("w2JevNoOpTraces")));
+      } else {
+        const latestRec = matchedRec[0];
+        if (latestRec) {
+          const det = latestRec.detail || {};
+          const meta = el("div", "w2-pill-row");
+          if (det.backend) meta.appendChild(el("span", "meta-pill", safeStr(det.backend)));
+          if (det.verdict) meta.appendChild(el("span", "badge badge-neutral", safeStr(det.verdict)));
+          box.appendChild(meta);
+          if (det.receipt_sha256) {
+            box.appendChild(makeHashPill(det.receipt_sha256, "v2"));
+          }
+        } else {
+          const latestDec = matchedDec[matchedDec.length - 1];
+          const meta = el("div", "w2-pill-row");
+          if (latestDec.backend) meta.appendChild(el("span", "meta-pill", safeStr(latestDec.backend)));
+          if (latestDec.verdict) meta.appendChild(el("span", "badge badge-neutral", safeStr(latestDec.verdict)));
+          meta.appendChild(el("span", "mono-cell", Number(latestDec.latency_ms || 0) + "ms"));
+          box.appendChild(meta);
+          if (latestDec.receipt_sha256) {
+            box.appendChild(makeHashPill(latestDec.receipt_sha256, "v2"));
+          }
+        }
+      }
+      opsGrid.appendChild(box);
+    });
+    opsCard.appendChild(opsGrid);
+    dom.jevContent.appendChild(opsCard);
+
     // Non-wrapping Circuit Breakers Card
     const brCard = el("div", "glass-card");
     brCard.appendChild(el("h3", "card-title", t("evolveBreakers")));
@@ -3854,9 +4071,12 @@
 
       const cHead = el("div", "agent-card-head");
       const nameWrap = el("div", "agent-title-wrap");
-      nameWrap.appendChild(el("span", "badge badge-neutral", t("providersOauthBadge")));
+      nameWrap.appendChild(el("span", "badge " + (ag.is_acp ? "badge-bot" : "badge-neutral"), ag.is_acp ? t("w2AcpBadge") : t("providersOauthBadge")));
       nameWrap.appendChild(el("strong", "agent-name", safeStr(ag.display_name || ag.agent)));
       nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ag.agent)));
+      if (ag.auto_switch_eligible) {
+        nameWrap.appendChild(el("span", "badge badge-neutral", t("w2AutoSwitchBadge")));
+      }
       cHead.appendChild(nameWrap);
 
       let badgeCls = "badge-neutral";
@@ -3894,6 +4114,25 @@
           (lockedCount > 0 ? " · " + lockedCount + " " + t("agentsLockedCount") : "")
       ));
       card.appendChild(meta);
+
+      if (ag.capabilities && typeof ag.capabilities === "object") {
+        const caps = ag.capabilities;
+        const capRow = el("div", "w2-pill-row");
+        capRow.appendChild(el("span", "compact-label", t("w2CapsLabel") + ":"));
+        if (caps.protocol) {
+          capRow.appendChild(el("span", "w2-cap-pill", safeStr(caps.protocol)));
+        }
+        if (caps.fork && caps.fork !== "unsupported") {
+          capRow.appendChild(el("span", "w2-cap-pill is-on", t("w2CapFork") + ":" + safeStr(caps.fork)));
+        }
+        if (caps.rewind) capRow.appendChild(el("span", "w2-cap-pill is-on", t("w2CapRewind")));
+        if (caps.compact) capRow.appendChild(el("span", "w2-cap-pill is-on", t("w2CapCompact")));
+        if (caps.resume) capRow.appendChild(el("span", "w2-cap-pill is-on", t("w2CapResume")));
+        if (caps.steering && caps.steering !== "none" && caps.steering !== "unsupported") {
+          capRow.appendChild(el("span", "w2-cap-pill is-on", t("w2CapSteering") + ":" + safeStr(caps.steering)));
+        }
+        card.appendChild(capRow);
+      }
 
       if (ag.logged_in && availModels.length > 0) {
         const modelRow = el("div", "agent-select-row");
@@ -3969,6 +4208,29 @@
         })(ag.agent, mgSel));
         mgRow.appendChild(switchBtn);
         mgWrap.appendChild(mgRow);
+        for (let cIdx = 0; cIdx < managedAccounts.length; cIdx += 1) {
+          const ma = managedAccounts[cIdx];
+          if (!ma || !ma.in_cooldown) continue;
+          const cdRow = el("div", "w2-cooldown-row");
+          cdRow.appendChild(el("span", "badge badge-confirm", t("w2CooldownBadge")));
+          cdRow.appendChild(el("span", "mono-cell", safeStr(ma.label || ma.id)));
+          if (ma.last_error_kind) {
+            cdRow.appendChild(el("span", "meta-pill", safeStr(ma.last_error_kind)));
+          }
+          if (ma.cooldown_until) {
+            cdRow.appendChild(el("span", "task-time", safeStr(ma.cooldown_until)));
+          }
+          const clrBtn = el("button", "btn btn-ghost btn-xs", t("w2ClearCooldownBtn"));
+          clrBtn.type = "button";
+          clrBtn.disabled = state.agentsBusy;
+          clrBtn.addEventListener("click", (function (agentId, acctId) {
+            return function () {
+              clearAccountCooldown(agentId, acctId);
+            };
+          })(ag.agent, safeStr(ma.id)));
+          cdRow.appendChild(clrBtn);
+          mgWrap.appendChild(cdRow);
+        }
         mgWrap.appendChild(el("div", "agent-orca-note", t("agentsManagedNote")));
         card.appendChild(mgWrap);
       }
@@ -4055,15 +4317,19 @@
   }
 
   function buildApiProviderCard(ap) {
-    const isLocal = ap.kind === "local";
     const provKey = safeStr(ap.provider);
+    const isLocal = ap.kind === "local";
+    const supportsLocalOpt = isLocal || provKey === "llama-cpp" || provKey === "vllm" || provKey === "openai-compat";
     const draft = state.providerDrafts[provKey] || {};
     const effectiveModel = typeof draft.model === "string" ? draft.model : safeStr(ap.default_model);
     const effectiveBase = typeof draft.base_url === "string" ? draft.base_url : safeStr(ap.base_url || "");
     const effectiveEnv = typeof draft.api_key_env === "string" ? draft.api_key_env : safeStr(ap.api_key_env || "");
+    const effectiveAllowLocal = typeof draft.allow_local === "boolean" ? draft.allow_local : Boolean(ap.allow_local);
     const effectiveAuth = typeof draft.auth_source === "string"
       ? draft.auth_source
-      : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var");
+      : (supportsLocalOpt && ap.auth_source === "local"
+        ? "local"
+        : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var"));
 
     const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
     card.setAttribute("data-provider-card", provKey);
@@ -4074,6 +4340,9 @@
     nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
     nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
     nameWrap.appendChild(el("span", "mono-cell agent-slug", provKey));
+    if (ap.key_origin_bound) {
+      nameWrap.appendChild(el("span", "badge badge-live", t("w2OriginBoundBadge")));
+    }
     cHead.appendChild(nameWrap);
 
     let statusCls = "badge-neutral";
@@ -4135,6 +4404,7 @@
     let authSel = null;
     let keyInput = null;
     let envInput = null;
+    let localChk = null;
 
     if (!isLocal) {
       const authField = el("div", "provider-field");
@@ -4145,13 +4415,14 @@
       optStored.value = "stored_key";
       const optEnv = el("option", "", t("providersAuthEnvVar"));
       optEnv.value = "env_var";
-      if (effectiveAuth === "env_var") {
-        optEnv.selected = true;
-      } else {
-        optStored.selected = true;
-      }
       authSel.appendChild(optStored);
       authSel.appendChild(optEnv);
+      if (supportsLocalOpt) {
+        const optLocal = el("option", "", t("providersAuthLocal"));
+        optLocal.value = "local";
+        authSel.appendChild(optLocal);
+      }
+      authSel.value = effectiveAuth;
       authField.appendChild(authSel);
       form.appendChild(authField);
 
@@ -4183,9 +4454,9 @@
       form.appendChild(envField);
 
       const syncAuthVisibility = function () {
-        const isStored = authSel.value === "stored_key";
-        keyField.hidden = !isStored;
-        envField.hidden = isStored;
+        const val = authSel.value;
+        keyField.hidden = val !== "stored_key";
+        envField.hidden = val !== "env_var";
       };
       authSel.addEventListener("change", (function (pId) {
         return function () {
@@ -4196,6 +4467,23 @@
       syncAuthVisibility();
     } else {
       form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
+    }
+
+    if (supportsLocalOpt && !isLocal) {
+      const localWrap = el("label", "w2-checkbox-row");
+      localChk = el("input", "");
+      localChk.type = "checkbox";
+      localChk.checked = effectiveAllowLocal;
+      localChk.setAttribute("aria-label", provKey + " allow local");
+      localChk.addEventListener("change", (function (pId) {
+        return function () {
+          saveProviderDraft(pId, { allow_local: this.checked });
+        };
+      })(provKey));
+      localWrap.appendChild(localChk);
+      localWrap.appendChild(el("span", "compact-label", t("w2AllowLocalLabel")));
+      form.appendChild(localWrap);
+      form.appendChild(el("div", "agent-orca-note", t("w2AllowLocalHint")));
     }
 
     const baseField = el("div", "provider-field");
@@ -4222,7 +4510,7 @@
     saveBtn.type = "button";
     saveBtn.setAttribute("data-provider-action", "save");
     saveBtn.disabled = state.providersBusy;
-    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, localFlag) {
+    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, lChk, hasKey, localFlag) {
       return function () {
         const modelVal = mInp.value.trim();
         const baseVal = bInp.value.trim();
@@ -4233,8 +4521,13 @@
           sync_router: true,
         };
         const draftPatch = { model: mInp.value, base_url: bInp.value };
+        if (lChk) {
+          body.allow_local = Boolean(lChk.checked);
+          draftPatch.allow_local = Boolean(lChk.checked);
+        }
         if (localFlag) {
           body.auth_source = "local";
+          body.allow_local = true;
           draftPatch.auth_source = "local";
         } else {
           const src = aSel.value;
@@ -4247,7 +4540,7 @@
               return;
             }
             if (kv) body.api_key = kv;
-          } else {
+          } else if (src === "env_var") {
             body.api_key_env = eInp.value.trim();
             draftPatch.api_key_env = eInp.value;
           }
@@ -4256,7 +4549,7 @@
         saveProviderDraft(provId, draftPatch);
         configureApiProvider(body, kInp);
       };
-    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, isLocal));
+    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, localChk, ap.has_stored_key === true, isLocal));
     actions.appendChild(saveBtn);
 
     const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
@@ -4681,6 +4974,62 @@
     renderAgentsSection();
     renderSidebar();
     showToast(t("agentsAccountSwitched"), "success");
+  }
+
+  async function clearAccountCooldown(agentId, accountId) {
+    if (state.agentsBusy) return;
+    state.agentsBusy = true;
+    renderAgentsSection();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/accounts/clear-cooldown", {
+        method: "POST",
+        body: { agent: agentId, account: accountId || undefined },
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    } finally {
+      state.agentsBusy = false;
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderAgentsSection();
+      return;
+    }
+    if (res.data && res.data.agents) {
+      state.agents = res.data.agents;
+      if (res.data.agents.router) {
+        state.router = res.data.agents.router;
+      }
+    }
+    renderAgentsSection();
+    showToast(t("w2CooldownCleared"), "success");
+  }
+
+  async function saveJevBackend(payload) {
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/evolve/jev/backend", {
+        method: "POST",
+        body: payload,
+      });
+    } catch (_err) {
+      res = { ok: false, status: 0, data: { error: t("networkError") } };
+    }
+    if (res.status === 401) {
+      showAuthOverlay(t("authErr401"));
+      return;
+    }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      return;
+    }
+    showToast(t("w2JevBackendSaved"), "success");
+    await loadEvolveOverview();
   }
 
   async function loadEvolveOverview() {

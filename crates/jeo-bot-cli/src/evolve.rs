@@ -803,7 +803,10 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 
 fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: jeo-bot evolve jev <status|shadow-report> [options]".to_string());
+        return Err(
+            "usage: jeo-bot evolve jev <status|set-backend|trace|shadow-report> [options]"
+                .to_string(),
+        );
     };
     let rest = &args[1..];
     match sub {
@@ -841,8 +844,23 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let clean_qev = strip_url_credentials_and_query(&cfg.qev_gateway_url);
             let clean_embed = strip_url_credentials_and_query(&cfg.bge_embed_url);
             let clean_rerank = strip_url_credentials_and_query(&cfg.bge_reranker_url);
+            let clean_backend_url = cfg
+                .backend_url
+                .as_deref()
+                .map(strip_url_credentials_and_query);
+            let backend_str = cfg
+                .backend
+                .unwrap_or(jeo_bot_types::JevBackendKind::LocalQevGateway)
+                .as_str();
+            let fallbacks: Vec<&str> = cfg.fallback_backends.iter().map(|b| b.as_str()).collect();
             let out = json!({
                 "mode": cfg.mode.as_str(),
+                "backend": backend_str,
+                "backend_url": clean_backend_url,
+                "backend_model": cfg.backend_model,
+                "api_key_env": cfg.api_key_env,
+                "review_on_error": cfg.review_on_error.as_str(),
+                "fallback_backends": fallbacks,
                 "config_path": orch.home.jev_config_path().to_string_lossy(),
                 "qev_gateway_url": clean_qev,
                 "bge_embed_url": clean_embed,
@@ -855,14 +873,141 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 print_sanitized_json(&out)?;
             } else {
                 print_sanitized_line(&format!(
-                    "JEV mode={} qev={} embed={} reranker={} (rattleCompilerExecuted=false)",
+                    "JEV mode={} backend={} review_on_error={} qev={} embed={} reranker={} (rattleCompilerExecuted=false)",
                     cfg.mode.as_str(),
+                    backend_str,
+                    cfg.review_on_error.as_str(),
                     clean_qev,
                     clean_embed,
                     clean_rerank
                 ));
                 if let Some(pr) = probe_result {
                     print_sanitized_line(&format!("Probe: {pr}"));
+                }
+            }
+            Ok(())
+        }
+        "set-backend" => {
+            let p = parse_args(
+                rest,
+                &["--json"],
+                &[
+                    "--backend",
+                    "--url",
+                    "--model",
+                    "--api-key-env",
+                    "--review-on-error",
+                    "--fallback",
+                    "--mode",
+                ],
+            )?;
+            let raw_backend = p
+                .get("--backend")
+                .or_else(|| p.positionals.first().map(String::as_str))
+                .ok_or_else(|| {
+                    "usage: jeo-bot evolve jev set-backend --backend <kind> [--url <url>] [--model <m>] [--api-key-env <ENV>] [--review-on-error pass|deny] [--fallback <k1,k2>] [--mode off|shadow|advisory|enforce] [--json]"
+                        .to_string()
+                })?;
+            let backend = raw_backend.parse::<jeo_bot_types::JevBackendKind>()?;
+            let review_on_error = p
+                .get("--review-on-error")
+                .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                    "pass" => Ok(jeo_bot_types::JevReviewOnError::Pass),
+                    "deny" => Ok(jeo_bot_types::JevReviewOnError::Deny),
+                    _ => Err("invalid --review-on-error (expected: pass, deny)".to_string()),
+                })
+                .transpose()?;
+            let fallback_backends = p
+                .get("--fallback")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<jeo_bot_types::JevBackendKind>())
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let mode = p
+                .get("--mode")
+                .map(|raw| raw.parse::<jeo_bot_types::JevRuntimeMode>())
+                .transpose()?;
+            let cfg = orch
+                .set_jev_backend(
+                    backend,
+                    p.get("--url"),
+                    p.get("--model"),
+                    p.get("--api-key-env"),
+                    review_on_error,
+                    fallback_backends,
+                    mode,
+                )
+                .map_err(|e| e.to_string())?;
+            let out = json!({
+                "ok": true,
+                "mode": cfg.mode.as_str(),
+                "backend": cfg.backend.map(|b| b.as_str()),
+                "backend_url": cfg.backend_url.as_deref().map(strip_url_credentials_and_query),
+                "backend_model": cfg.backend_model,
+                "api_key_env": cfg.api_key_env,
+                "review_on_error": cfg.review_on_error.as_str(),
+                "fallback_backends": cfg.fallback_backends.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+            });
+            if p.has("--json") {
+                print_sanitized_json(&out)?;
+            } else {
+                print_sanitized_line(&format!(
+                    "Updated JEV backend={} mode={} review_on_error={}",
+                    cfg.backend
+                        .unwrap_or(jeo_bot_types::JevBackendKind::LocalQevGateway)
+                        .as_str(),
+                    cfg.mode.as_str(),
+                    cfg.review_on_error.as_str()
+                ));
+            }
+            Ok(())
+        }
+        "trace" => {
+            let p = parse_args(rest, &["--json"], &["--limit"])?;
+            let limit = p
+                .get("--limit")
+                .map(|s| s.parse::<usize>().map_err(|_| "invalid --limit value"))
+                .transpose()?
+                .unwrap_or(20)
+                .clamp(1, 200);
+            let db = orch.home.open_db().map_err(|e| e.to_string())?;
+            let events = db
+                .list_audit_events_by_category("jev_receipt", None, limit)
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<Value> = events
+                .into_iter()
+                .map(|ev| {
+                    json!({
+                        "id": ev.id,
+                        "action": ev.action,
+                        "bot_slug": ev.bot_slug,
+                        "created_at": ev.created_at,
+                        "detail": ev.detail,
+                    })
+                })
+                .collect();
+            if p.has("--json") {
+                print_sanitized_json(&json!({ "count": rows.len(), "traces": rows }))?;
+            } else if rows.is_empty() {
+                print_sanitized_line("No JEV Receipt v2 traces recorded.");
+            } else {
+                for r in rows {
+                    let op = r["detail"]["op"].as_str().unwrap_or("-");
+                    let verdict = r["detail"]["verdict"].as_str().unwrap_or("-");
+                    let sha = r["detail"]["receipt_sha256"].as_str().unwrap_or("-");
+                    let backend = r["detail"]["backend"].as_str().unwrap_or("-");
+                    print_sanitized_line(&format!(
+                        "{} op={} verdict={} backend={} sha256={}",
+                        r["created_at"].as_str().unwrap_or("-"),
+                        op,
+                        verdict,
+                        backend,
+                        &sha[..sha.len().min(12)]
+                    ));
                 }
             }
             Ok(())
@@ -888,7 +1033,7 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown jev subcommand '{other}' (expected: status, shadow-report)"
+            "unknown jev subcommand '{other}' (expected: status, set-backend, trace, shadow-report)"
         )),
     }
 }

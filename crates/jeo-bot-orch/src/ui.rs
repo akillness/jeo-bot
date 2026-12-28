@@ -1841,10 +1841,12 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
             | "/api/ui/accounts/select"
+            | "/api/ui/accounts/clear-cooldown"
             | "/api/ui/providers/configure"
             | "/api/ui/providers/remove"
             | "/api/ui/providers/select"
             | "/api/ui/code"
+            | "/api/ui/evolve/jev/backend"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
@@ -1862,10 +1864,12 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
             | "/api/ui/accounts/select"
+            | "/api/ui/accounts/clear-cooldown"
             | "/api/ui/providers/configure"
             | "/api/ui/providers/remove"
             | "/api/ui/providers/select"
             | "/api/ui/code"
+            | "/api/ui/evolve/jev/backend"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
@@ -2345,6 +2349,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", "/api/ui/accounts/select") => {
             handle_ui_accounts_select(home, stream, ui_state, &body, server_token)
         }
+        ("POST", "/api/ui/accounts/clear-cooldown") => {
+            handle_ui_accounts_clear_cooldown(home, stream, ui_state, &body, server_token)
+        }
         ("POST", "/api/ui/agents/refresh") => {
             handle_ui_agents_refresh(home, stream, ui_state, server_token)
         }
@@ -2369,6 +2376,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", "/api/ui/evolve/cua") => {
             handle_ui_evolve_cua(home, stream, &query_params, server_token)
+        }
+        ("POST", "/api/ui/evolve/jev/backend") => {
+            handle_ui_evolve_jev_backend(home, stream, ui_state, &body, server_token)
         }
         ("POST", "/api/ui/evolve/ontology/rollback") => {
             handle_ui_evolve_ontology_rollback(home, stream, ui_state, &body, server_token)
@@ -2914,6 +2924,11 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
                         "model_count": clean.model_count,
                         "applies_to_direct_cli": true,
                         "is_system": clean.is_system,
+                        "cooldown_until": clean.cooldown_until,
+                        "in_cooldown": clean.in_cooldown,
+                        "last_error_kind": clean.last_error_kind,
+                        "consecutive_failures": clean.consecutive_failures,
+                        "auto_switch_eligible": clean.auto_switch_eligible,
                     })
                 })
                 .collect();
@@ -2921,6 +2936,9 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
                 "agent": st.agent.as_str(),
                 "provider": st.agent.provider_name(),
                 "display_name": st.display_name,
+                "is_acp": st.is_acp,
+                "auto_switch_eligible": st.auto_switch_eligible,
+                "capabilities": st.capabilities,
                 "installed": st.installed,
                 "version": st.version.as_deref().map(sanitize_agent_text),
                 "logged_in": st.logged_in,
@@ -3072,6 +3090,224 @@ fn handle_ui_providers_list(
     }
 }
 
+fn handle_ui_accounts_clear_cooldown(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_json" }),
+            &[],
+            Some(server_token),
+        );
+    };
+    let raw_agent = parsed
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let agent = match jeo_bot_policy::validate_cli_agent_name(raw_agent) {
+        Ok(a) => a,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let account = parsed
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let orch = make_orch(home, ui_state);
+    match orch.account_clear_cooldown(agent, account) {
+        Ok(cleared) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let snap = orch.auth_status(false, None).sanitized();
+            let agents = build_sanitized_agents_payload(home, &snap);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "agent": agent.as_str(), "cleared": cleared, "agents": agents }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(e) => write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": redact_secrets(&e.to_string()).text }),
+            &[],
+            Some(server_token),
+        ),
+    }
+}
+
+fn handle_ui_evolve_jev_backend(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_json" }),
+            &[],
+            Some(server_token),
+        );
+    };
+    let raw_backend = parsed
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let backend = match jeo_bot_types::JevBackendKind::from_str(raw_backend) {
+        Ok(b) => b,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let url = parsed.get("url").and_then(Value::as_str);
+    let model = parsed.get("model").and_then(Value::as_str);
+    let api_key_env = parsed.get("api_key_env").and_then(Value::as_str);
+    let review_on_error = match parsed.get("review_on_error").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "pass" => Some(jeo_bot_types::JevReviewOnError::Pass),
+            "deny" => Some(jeo_bot_types::JevReviewOnError::Deny),
+            _ => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid review_on_error (expected: pass, deny)" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+        _ => None,
+    };
+    let mode = match parsed.get("mode").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => {
+            match jeo_bot_types::JevRuntimeMode::from_str(raw.trim()) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    return write_ui_json_scrub(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": e }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
+    let fallback_backends = match parsed.get("fallback_backends").and_then(Value::as_array) {
+        Some(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().unwrap_or("");
+                match jeo_bot_types::JevBackendKind::from_str(s) {
+                    Ok(k) => out.push(k),
+                    Err(e) => {
+                        return write_ui_json_scrub(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": e }),
+                            &[],
+                            Some(server_token),
+                        );
+                    }
+                }
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    if [url, model, api_key_env]
+        .into_iter()
+        .flatten()
+        .any(|v| contains_active_token(v, server_token))
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    match orch.set_jev_backend(
+        backend,
+        url,
+        model,
+        api_key_env,
+        review_on_error,
+        fallback_backends,
+        mode,
+    ) {
+        Ok(cfg) => {
+            ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+            let overview = orch
+                .evolve_overview(None)
+                .map(|ov| serde_json::to_value(ov.jev).unwrap_or_else(|_| json!({})))
+                .unwrap_or_else(|_| json!({}));
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "backend": cfg.backend.map(|b| b.as_str()),
+                    "mode": cfg.mode.as_str(),
+                    "review_on_error": cfg.review_on_error.as_str(),
+                    "jev": overview,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(e) => write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": redact_secrets(&e.to_string()).text }),
+            &[],
+            Some(server_token),
+        ),
+    }
+}
+
 fn handle_ui_providers_configure(
     home: &BotHome,
     stream: &TcpStream,
@@ -3188,6 +3424,19 @@ fn handle_ui_providers_configure(
             );
         }
     };
+    let allow_local = match parse_optional_bool_field(&parsed, "allow_local", false) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
 
     if [
         Some(raw_provider),
@@ -3237,6 +3486,7 @@ fn handle_ui_providers_configure(
         api_key: raw_api_key,
         api_key_env: raw_api_key_env,
         base_url: raw_base_url,
+        allow_local,
         enabled: Some(true),
         sync_router,
     }) {
@@ -11305,6 +11555,7 @@ exit 0
             api_key: Some("sk-proj-CODETESTKEY123456".into()),
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: false,
         })
@@ -11424,14 +11675,14 @@ exit 0
         );
         assert_eq!(
             corrupt_json["oauth_agents"].as_array().map(|a| a.len()),
-            Some(7),
+            Some(jeo_bot_types::CliAgentKind::ALL.len()),
             "{corrupt_json}"
         );
         assert_eq!(
             corrupt_json["oauth_providers"]["agents"]
                 .as_array()
                 .map(|a| a.len()),
-            Some(7),
+            Some(jeo_bot_types::CliAgentKind::ALL.len()),
             "{corrupt_json}"
         );
         assert_eq!(

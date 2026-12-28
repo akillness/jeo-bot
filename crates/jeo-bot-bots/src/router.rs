@@ -621,6 +621,8 @@ impl BotOrchestrator {
                 agent_role: None,
                 orca_account: None,
                 require_agent_login_even_in_dry_run: false,
+                tools: Vec::new(),
+                tool_choice: None,
                 progress_tx: None,
             },
         )?;

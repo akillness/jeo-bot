@@ -1607,6 +1607,9 @@ impl ReplHistory {
             turns.push(ChatMessage {
                 role: role.to_string(),
                 content: content.to_string(),
+                parts: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             });
         }
         let mut tokens: usize = turns.iter().map(|m| estimate_tokens(&m.content)).sum();
@@ -2353,13 +2356,87 @@ fn run_tui_session(
                 .collect();
             let api_ready = api_p.iter().filter(|p| p.available).count();
             let summary = format!(
-                "OAuth [{} models | orca:{}] {} | API ready:{api_ready}",
+                "OAuth/ACP [{} models | orca:{}] {} | API ready:{api_ready}",
                 snap.total_available_models,
                 if snap.orca_available { "on" } else { "off" },
                 parts.join(" ")
             );
             app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
             app.notice = Some(summary);
+            Ok(())
+        }
+        tui::TuiAction::ShowAgentCapabilities { agent } => {
+            let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+            if let Some(st) = snap.agents.iter().find(|s| s.agent == agent) {
+                let c = &st.capabilities;
+                app.notice = Some(format!(
+                    "{} [{}]: protocol={} fork={} rewind={} compact={} resume={} steering={} auto_switch={}",
+                    agent.as_str(),
+                    if st.is_acp { "ACP" } else { "OAuth" },
+                    c.protocol,
+                    c.fork.as_str(),
+                    c.rewind,
+                    c.compact,
+                    c.resume,
+                    c.steering.as_str(),
+                    st.auto_switch_eligible
+                ));
+            } else {
+                app.notice = Some(format!("Unknown agent: {}", agent.as_str()));
+            }
+            Ok(())
+        }
+        tui::TuiAction::ClearAccountCooldown { agent, account } => {
+            match orch.account_clear_cooldown(agent, account.as_deref()) {
+                Ok(cleared) => {
+                    let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.notice = Some(format!(
+                        "Cleared cooldown for {} ({cleared} account(s))",
+                        agent.as_str()
+                    ));
+                }
+                Err(e) => app.notice = Some(format!("Clear cooldown failed: {e}")),
+            }
+            Ok(())
+        }
+        tui::TuiAction::ShowJevTrace => {
+            match orch.evolve_overview(Some(&app.active_bot)) {
+                Ok(ov) => {
+                    let summary = format!(
+                        "JEV backend={} mode={} review_on_error={} decisions={} receipts={}",
+                        ov.jev.backend,
+                        ov.jev.mode,
+                        ov.jev.review_on_error,
+                        ov.jev.recent_decisions.len(),
+                        ov.jev.receipt_entries.len()
+                    );
+                    app.evolve_overview = Some(ov);
+                    app.notice = Some(summary);
+                }
+                Err(e) => app.notice = Some(format!("JEV trace failed: {e}")),
+            }
+            Ok(())
+        }
+        tui::TuiAction::SetJevBackend { backend } => {
+            match orch.set_jev_backend(backend, None, None, None, None, None, None) {
+                Ok(cfg) => {
+                    if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+                        app.evolve_overview = Some(ov);
+                    }
+                    app.notice = Some(format!(
+                        "JEV backend set to {} (mode={}, review_on_error={})",
+                        cfg.backend
+                            .map(|b| b.as_str())
+                            .unwrap_or("offline_fallback"),
+                        cfg.mode.as_str(),
+                        cfg.review_on_error.as_str()
+                    ));
+                }
+                Err(e) => app.notice = Some(format!("Set JEV backend failed: {e}")),
+            }
             Ok(())
         }
         tui::TuiAction::ShowProviders { refresh } => {
@@ -3028,11 +3105,17 @@ fn run_repl(
                                         opts.history.push(ChatMessage {
                                             role: "user".to_string(),
                                             content: parent.prompt,
+                                            parts: Vec::new(),
+                                            tool_calls: Vec::new(),
+                                            tool_call_id: None,
                                         });
                                         if let Some(ans) = parent.result_text {
                                             opts.history.push(ChatMessage {
                                                 role: "assistant".to_string(),
                                                 content: ans,
+                                                parts: Vec::new(),
+                                                tool_calls: Vec::new(),
+                                                tool_call_id: None,
                                             });
                                         }
                                         repl_ask(orch, &mut history, slug, body.trim(), &opts);
@@ -5264,6 +5347,8 @@ exit 0"#,
             api_key: Some(secret.into()),
             api_key_env: None,
             base_url: None,
+            key_origin: Some("https://api.openai.com".into()),
+            allow_local: false,
             default_model: "gpt-neutral-test".into(),
             enabled: true,
             updated_at: String::new(),

@@ -12,12 +12,28 @@ pub const MAX_AGENT_MODEL_LEN: usize = 128;
 pub const MAX_ORCA_ACCOUNT_SELECTOR_LEN: usize = 160;
 pub const MAX_MANAGED_ACCOUNT_ID_LEN: usize = 48;
 pub const MAX_MANAGED_ACCOUNT_LABEL_LEN: usize = 64;
+pub const ACCOUNT_COOLDOWN_MIN_SECS: u64 = 60;
+pub const ACCOUNT_COOLDOWN_MAX_SECS: u64 = 3600;
 pub const JEO_UPSTREAM_PROVIDERS: [&str; 5] =
     ["anthropic", "openai", "gemini", "antigravity", "ollama"];
 
+/// Compute a bounded exponential account cooldown (`60s..=3600s`).
+/// Honors an explicit Retry-After hint when present, clamped to `[60, 3600]`.
+pub fn compute_account_cooldown_secs(
+    consecutive_failures: u32,
+    retry_after_hint_secs: Option<u64>,
+) -> u64 {
+    if let Some(hint) = retry_after_hint_secs.filter(|v| *v > 0) {
+        return hint.clamp(ACCOUNT_COOLDOWN_MIN_SECS, ACCOUNT_COOLDOWN_MAX_SECS);
+    }
+    let exp = consecutive_failures.saturating_sub(1).min(6);
+    let raw = ACCOUNT_COOLDOWN_MIN_SECS.saturating_mul(1u64 << exp);
+    raw.clamp(ACCOUNT_COOLDOWN_MIN_SECS, ACCOUNT_COOLDOWN_MAX_SECS)
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AgentLoginPolicyError {
-    #[error("invalid CLI agent name (expected: agy, claude, codex, jeo, gemini, opencode, pi)")]
+    #[error("invalid CLI agent name (expected: agy, claude, codex, jeo, gemini, opencode, pi, grok, cursor, copilot, kimi, kiro, goose, hermes, qwen-code, cline, droid, devin)")]
     InvalidAgent,
     #[error("invalid agent model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,

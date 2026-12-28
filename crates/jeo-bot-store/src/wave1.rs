@@ -1160,6 +1160,51 @@ impl StateDb {
         })
     }
 
+    /// Atomically finalize an active (`starting` or `running`) worker dispatch.
+    /// Returns `Ok(true)` iff this caller transitioned the row from active to terminal
+    /// (`changes() == 1`), ensuring side effects (mail, task status, failure counters)
+    /// execute strictly once even under concurrent pollers/reapers/stop requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_worker_dispatch_if_active(
+        &self,
+        id: &str,
+        state: WorkerDispatchState,
+        liveness: LivenessVerdict,
+        liveness_reason: Option<&str>,
+        exit_code: Option<i32>,
+        stdout_preview: Option<&str>,
+        stderr_preview: Option<&str>,
+        finished_at: &str,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_finalize_worker", |conn| {
+            let changed = conn.execute(
+                "UPDATE worker_dispatches
+                 SET state = ?1,
+                     liveness = ?2,
+                     liveness_reason = ?3,
+                     exit_code = COALESCE(?4, exit_code),
+                     stdout_preview = COALESCE(?5, stdout_preview),
+                     stderr_preview = COALESCE(?6, stderr_preview),
+                     finished_at = COALESCE(?7, finished_at),
+                     updated_at = ?8
+                 WHERE id = ?9 AND state IN ('starting', 'running')",
+                params![
+                    state.as_str(),
+                    liveness.as_str(),
+                    liveness_reason,
+                    exit_code.map(|v| v as i64),
+                    stdout_preview,
+                    stderr_preview,
+                    finished_at,
+                    ts,
+                    id,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     // ------------------------------------------------------------------
     // Agent Mail
     // ------------------------------------------------------------------

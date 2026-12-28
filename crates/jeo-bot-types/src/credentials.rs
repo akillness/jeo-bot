@@ -3,7 +3,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-pub const API_PROVIDER_NAMES: [&str; 5] = ["openai", "anthropic", "gemini", "openrouter", "ollama"];
+pub const API_PROVIDER_NAMES: [&str; 10] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "deepseek",
+    "ollama",
+    "lmstudio",
+    "llama-cpp",
+    "vllm",
+    "openai-compat",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +75,10 @@ pub struct ProviderCredentialEntry {
     #[serde(default = "default_cred_enabled")]
     pub enabled: bool,
     #[serde(default)]
+    pub allow_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_origin: Option<String>,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -90,6 +105,8 @@ impl fmt::Debug for ProviderCredentialEntry {
             .field("base_url", &self.base_url)
             .field("default_model", &self.default_model)
             .field("enabled", &self.enabled)
+            .field("allow_local", &self.allow_local)
+            .field("key_origin", &self.key_origin)
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -150,6 +167,10 @@ pub struct ApiProviderStatus {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub allow_local: bool,
+    #[serde(default)]
+    pub key_origin_bound: bool,
 }
 
 pub fn api_provider_display_name(provider: &str) -> &'static str {
@@ -158,7 +179,12 @@ pub fn api_provider_display_name(provider: &str) -> &'static str {
         "anthropic" => "Anthropic API",
         "gemini" => "Google Gemini API",
         "openrouter" => "OpenRouter API",
+        "deepseek" => "DeepSeek API",
         "ollama" => "Ollama (Local)",
+        "lmstudio" => "LM Studio (Local)",
+        "llama-cpp" => "llama.cpp Server",
+        "vllm" => "vLLM Server",
+        "openai-compat" => "OpenAI-Compatible",
         _ => "API Provider",
     }
 }
@@ -169,7 +195,12 @@ pub fn api_provider_default_base_url(provider: &str) -> &'static str {
         "anthropic" => "https://api.anthropic.com",
         "gemini" => "https://generativelanguage.googleapis.com",
         "openrouter" => "https://openrouter.ai/api/v1",
+        "deepseek" => "https://api.deepseek.com",
         "ollama" => "http://127.0.0.1:11434",
+        "lmstudio" => "http://127.0.0.1:1234/v1",
+        "llama-cpp" => "http://127.0.0.1:8080/v1",
+        "vllm" => "http://127.0.0.1:8000/v1",
+        "openai-compat" => "",
         _ => "",
     }
 }
@@ -180,7 +211,12 @@ pub fn api_provider_default_model(provider: &str) -> &'static str {
         "anthropic" => "claude-sonnet-4-6",
         "gemini" => "gemini-2.5-flash",
         "openrouter" => "anthropic/claude-3.5-sonnet",
+        "deepseek" => "deepseek-chat",
         "ollama" => "llama3.2",
+        "lmstudio" => "local-model",
+        "llama-cpp" => "default",
+        "vllm" => "default",
+        "openai-compat" => "default",
         _ => "default",
     }
 }
@@ -201,7 +237,12 @@ pub fn curated_models_for_api_provider(provider: &str) -> &'static [&'static str
             "google/gemini-2.5-flash",
             "deepseek/deepseek-chat",
         ],
+        "deepseek" => &["deepseek-chat", "deepseek-reasoner"],
         "ollama" => &["llama3.2", "llama3.3", "qwen2.5-coder", "mistral"],
+        "lmstudio" => &["local-model"],
+        "llama-cpp" => &["default"],
+        "vllm" => &["default"],
+        "openai-compat" => &["default"],
         _ => &[],
     }
 }
@@ -221,6 +262,8 @@ mod tests {
             base_url: None,
             default_model: "gpt-4o-mini".to_string(),
             enabled: true,
+            allow_local: false,
+            key_origin: Some("https://api.openai.com".to_string()),
             updated_at: "2026-12-28T00:00:00Z".to_string(),
         };
         assert!(entry.has_stored_key());

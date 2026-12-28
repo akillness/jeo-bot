@@ -3,22 +3,26 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin,
-    scrub_key, AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest,
-    ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
+    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, origin_bound_stored_key,
+    probe_claude_cli_with_bin, scrub_key, verify_runtime_dns_not_private, AgentBinaryOverrides,
+    AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind,
+    DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
+#[cfg(test)]
+use jeo_bot_policy::canonical_url_origin;
 use jeo_bot_policy::{
-    clamp_fallback_hops, classify_prompt_task, default_api_key_env_for_provider, redact_secrets,
-    validate_managed_profile_dir_containment, validate_provider_base_url, validate_router_config,
+    clamp_fallback_hops, classify_prompt_task, compute_account_cooldown_secs,
+    default_api_key_env_for_provider, is_exact_loopback_host, parse_http_url_host, redact_secrets,
+    validate_managed_profile_dir_containment, validate_provider_base_url,
+    validate_provider_base_url_with_local_opt_in, validate_router_config,
     validate_router_provider_name,
 };
-#[cfg(any(test, feature = "test-loopback"))]
-use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    CliAgentKind, CostTier, ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo,
+    api_provider_default_base_url, AccountRotationTrace, CliAgentKind, CostTier,
+    ManagedAccountEntry, ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo,
     RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow,
     RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
@@ -346,6 +350,116 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             managed_account: None,
             coding_workspace: None,
         },
+        "deepseek" => ProviderRouteEntry {
+            provider: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            api_key_env: Some("DEEPSEEK_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 35,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
+        "lmstudio" => ProviderRouteEntry {
+            provider: "lmstudio".to_string(),
+            model: "default".to_string(),
+            api_key_env: Some("LM_STUDIO_API_KEY".to_string()),
+            base_url: Some("http://127.0.0.1:1234/v1".to_string()),
+            cost_tier: CostTier::Free,
+            max_context_tokens: 32_768,
+            priority: 62,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Local,
+            ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
+        "llama-cpp" => ProviderRouteEntry {
+            provider: "llama-cpp".to_string(),
+            model: "default".to_string(),
+            api_key_env: Some("LLAMA_CPP_API_KEY".to_string()),
+            base_url: Some("http://127.0.0.1:8080/v1".to_string()),
+            cost_tier: CostTier::Free,
+            max_context_tokens: 32_768,
+            priority: 64,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Local,
+            ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
+        "vllm" => ProviderRouteEntry {
+            provider: "vllm".to_string(),
+            model: "default".to_string(),
+            api_key_env: Some("VLLM_API_KEY".to_string()),
+            base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+            cost_tier: CostTier::Free,
+            max_context_tokens: 65_536,
+            priority: 66,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Fast,
+                RouterProfile::Cheap,
+                RouterProfile::Local,
+            ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
+        "openai-compat" => ProviderRouteEntry {
+            provider: "openai-compat".to_string(),
+            model: "default".to_string(),
+            api_key_env: Some("OPENAI_COMPAT_API_KEY".to_string()),
+            base_url: None,
+            cost_tier: CostTier::Medium,
+            max_context_tokens: 128_000,
+            priority: 68,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![
+                RouterProfile::Default,
+                RouterProfile::Coding,
+                RouterProfile::Reasoning,
+            ],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
         "mock" => ProviderRouteEntry {
             provider: "mock".to_string(),
             model: "mock-offline-v1".to_string(),
@@ -363,7 +477,29 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             managed_account: None,
             coding_workspace: None,
         },
-        _ => return None,
+        other => {
+            let kind = CliAgentKind::from_provider_name(other)?;
+            if !kind.is_acp() {
+                return None;
+            }
+            ProviderRouteEntry {
+                provider: kind.provider_name().to_string(),
+                model: "default".to_string(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: CostTier::Free,
+                max_context_tokens: 128_000,
+                priority: 19,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default, RouterProfile::Coding],
+                agent: Some(kind),
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            }
+        }
     };
     Some(entry)
 }
@@ -373,8 +509,12 @@ pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
     if validate_provider_base_url("ollama", &normalized).is_err() {
         return false;
     }
+    let timeout = Duration::from_millis(timeout_ms.max(50));
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(timeout_ms.max(50)))
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .max_idle_connections(0)
         .redirects(0)
         .build();
     let url = format!("{}/api/tags", normalized.trim_end_matches('/'));
@@ -520,9 +660,18 @@ impl SmartRouterProvider {
     }
 
     fn verify_url(&self, provider: &str, url: &str) -> Result<(), AiError> {
+        self.verify_url_with_local(provider, url, false)
+    }
+
+    fn verify_url_with_local(
+        &self,
+        provider: &str,
+        url: &str,
+        allow_local: bool,
+    ) -> Result<(), AiError> {
         #[cfg(any(test, feature = "test-loopback"))]
         if self.test_loopback {
-            if validate_provider_base_url(provider, url).is_ok() {
+            if validate_provider_base_url_with_local_opt_in(provider, url, allow_local).is_ok() {
                 return Ok(());
             }
             if let Some((scheme, host, has_query)) = parse_http_url_host(url) {
@@ -534,7 +683,24 @@ impl SmartRouterProvider {
                 "test loopback rejected URL for provider '{provider}'"
             )));
         }
-        validate_provider_base_url(provider, url).map_err(|e| AiError::Router(e.to_string()))
+        validate_provider_base_url_with_local_opt_in(provider, url, allow_local)
+            .map_err(|e| AiError::Router(e.to_string()))?;
+        if matches!(provider, "openai-compat" | "llama-cpp" | "vllm") {
+            let is_loop =
+                parse_http_url_host(url).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
+            if !is_loop {
+                verify_runtime_dns_not_private(url).map_err(AiError::Router)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_provider_allow_local(&self, provider: &str) -> bool {
+        self.home
+            .load_provider_credentials()
+            .ok()
+            .and_then(|f| f.providers.get(provider).map(|e| e.allow_local))
+            .unwrap_or(false)
     }
 
     fn validate_config_for_runtime(&self, cfg: &RouterConfig) -> Result<(), AiError> {
@@ -640,30 +806,43 @@ impl SmartRouterProvider {
         provider: &str,
         route_api_key_env: Option<&str>,
     ) -> Result<Option<(String, String)>, AiError> {
+        self.resolve_route_api_key_for_base(provider, route_api_key_env, None)
+    }
+
+    pub fn resolve_route_api_key_for_base(
+        &self,
+        provider: &str,
+        route_api_key_env: Option<&str>,
+        target_base_url: Option<&str>,
+    ) -> Result<Option<(String, String)>, AiError> {
         // 1. Explicit route.api_key_env env var (if set & non-empty)
         if let Some(env_name) = route_api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(val) = self.read_env(env_name) {
                 return Ok(Some((val, format!("api key env {env_name} set"))));
             }
         }
-        // 2. Secure local ~/.jeo-bot/credentials.json stored key (or entry api_key_env)
+        // 2. Secure local ~/.jeo-bot/credentials.json stored key (STRICT origin-binding!)
         let file = self.home.load_provider_credentials().map_err(|e| {
             AiError::Router(format!(
                 "failed to load credentials.json: {}",
                 redact_secrets(&e.to_string()).text
             ))
         })?;
+        let effective_base = target_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                file.providers
+                    .get(provider)
+                    .filter(|e| e.enabled)
+                    .and_then(|e| e.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
         if let Some(entry) = file.providers.get(provider).filter(|e| e.enabled) {
-            if let Some(k) = entry
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Ok(Some((
-                    k.to_string(),
-                    "stored key in credentials.json".to_string(),
-                )));
+            if let Some(k) = origin_bound_stored_key(provider, entry, &effective_base) {
+                return Ok(Some((k, "stored key in credentials.json".to_string())));
             }
             if let Some(env_name) = entry
                 .api_key_env
@@ -717,13 +896,23 @@ impl SmartRouterProvider {
         let env_base = match provider {
             "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
             "openai" => self.read_env("OPENAI_BASE_URL"),
+            "deepseek" => self.read_env("DEEPSEEK_BASE_URL"),
             "ollama" => self
                 .read_env("OLLAMA_HOST")
                 .map(|h| normalize_ollama_host(&h)),
+            "lmstudio" => self
+                .read_env("LM_STUDIO_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "llama-cpp" => self
+                .read_env("LLAMA_CPP_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "vllm" => self
+                .read_env("VLLM_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "openai-compat" => self.read_env("OPENAI_COMPAT_BASE_URL"),
             _ => None,
         };
-        Ok(env_base
-            .unwrap_or_else(|| jeo_bot_types::api_provider_default_base_url(provider).to_string()))
+        Ok(env_base.unwrap_or_else(|| api_provider_default_base_url(provider).to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -808,9 +997,11 @@ impl SmartRouterProvider {
                     .to_string(),
                 )
             }
-            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli"
+            | "grok-acp" | "cursor-acp" | "copilot-acp" | "kimi-acp" | "kiro-acp" | "goose-acp"
+            | "hermes-acp" | "qwen-code-acp" | "cline-acp" | "droid-acp" | "devin-acp" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
-                    .expect("known cli agent provider");
+                    .expect("known cli/acp agent provider");
                 #[cfg(any(test, feature = "test-loopback"))]
                 if let Some(ref forced_map) = self.test_agent_logins {
                     if let Some(&forced) = forced_map.get(&kind) {
@@ -889,8 +1080,17 @@ impl SmartRouterProvider {
                     .to_string(),
                 )
             }
-            "anthropic" | "openai" | "gemini" | "openrouter" => {
-                match self.resolve_route_api_key(&route.provider, route.api_key_env.as_deref()) {
+            "anthropic" | "openai" | "gemini" | "openrouter" | "deepseek" => {
+                let base =
+                    match self.resolve_route_base_url(&route.provider, route.base_url.as_deref()) {
+                        Ok(b) => b,
+                        Err(e) => return (false, format!("credentials.json error: {e}")),
+                    };
+                match self.resolve_route_api_key_for_base(
+                    &route.provider,
+                    route.api_key_env.as_deref(),
+                    Some(&base),
+                ) {
                     Ok(Some((_key, reason))) => (true, reason),
                     Ok(None) => {
                         let expected = route
@@ -900,7 +1100,54 @@ impl SmartRouterProvider {
                             .unwrap_or("API_KEY");
                         (
                             false,
-                            format!("missing stored key in credentials.json or env {expected}"),
+                            format!(
+                                "missing origin-bound key in credentials.json or env {expected}"
+                            ),
+                        )
+                    }
+                    Err(e) => (false, format!("credentials.json error: {e}")),
+                }
+            }
+            "lmstudio" | "llama-cpp" | "vllm" | "openai-compat" => {
+                let base =
+                    match self.resolve_route_base_url(&route.provider, route.base_url.as_deref()) {
+                        Ok(b) => b,
+                        Err(e) => return (false, format!("credentials.json error: {e}")),
+                    };
+                let allow_local = self.resolve_provider_allow_local(&route.provider);
+                if self
+                    .verify_url_with_local(&route.provider, &base, allow_local)
+                    .is_err()
+                {
+                    return (
+                        false,
+                        format!("{} base_url rejected by SSRF policy", route.provider),
+                    );
+                }
+                let keyless_local =
+                    matches!(route.provider.as_str(), "lmstudio" | "llama-cpp" | "vllm")
+                        || (route.provider == "openai-compat" && allow_local);
+                match self.resolve_route_api_key_for_base(
+                    &route.provider,
+                    route.api_key_env.as_deref(),
+                    Some(&base),
+                ) {
+                    Ok(Some((_key, reason))) => (true, reason),
+                    Ok(None) if keyless_local => (
+                        true,
+                        format!("{} local endpoint configured", route.provider),
+                    ),
+                    Ok(None) => {
+                        let expected = route
+                            .api_key_env
+                            .as_deref()
+                            .or_else(|| default_api_key_env_for_provider(&route.provider))
+                            .unwrap_or("OPENAI_COMPAT_API_KEY");
+                        (
+                            false,
+                            format!(
+                                "missing origin-bound key in credentials.json or env {expected}"
+                            ),
                         )
                     }
                     Err(e) => (false, format!("credentials.json error: {e}")),
@@ -1029,23 +1276,44 @@ impl SmartRouterProvider {
             // Multi-account Chat failover: when neither caller nor route pinned a specific
             // managed account, expose remaining logged-in managed accounts for this CLI agent
             // right after the primary entry so 429/quota errors fail over cleanly across accounts.
+            // Cooldown-aware: mark active entry cooling if its account cooldown_until is in the future,
+            // and skip cooling alternative accounts when auto-switch is eligible.
             if profile != RouterProfile::Coding
                 && base_profile_dir.is_none()
                 && route.managed_account.is_none()
                 && route.enabled
             {
                 if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
-                    let active_id = accounts
+                    let active_entry = accounts
                         .accounts
                         .iter()
-                        .find(|a| a.agent == kind && a.active)
-                        .map(|a| a.id.as_str());
-                    for extra in accounts
-                        .accounts
-                        .iter()
-                        .filter(|a| a.agent == kind && a.last_logged_in)
-                    {
+                        .find(|a| a.agent == kind && a.active);
+                    let active_id = active_entry.map(|a| a.id.as_str());
+                    if let Some(ae) = active_entry {
+                        if let Some(ev) = evaluated.last_mut() {
+                            if is_account_in_cooldown(ae, now) && kind.supports_auto_switch() {
+                                ev.in_cooldown = true;
+                                ev.cooldown_until = ae.cooldown_until.clone();
+                                ev.cooldown_dt = ae
+                                    .cooldown_until
+                                    .as_deref()
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.with_timezone(&Utc));
+                                ev.reason = format!(
+                                    "account '{}' in cooldown until {}",
+                                    ae.id,
+                                    ae.cooldown_until.as_deref().unwrap_or("later")
+                                );
+                            }
+                        }
+                    }
+                    for extra in accounts.accounts.iter().filter(|a| {
+                        a.agent == kind && a.last_logged_in && a.is_auto_switch_eligible()
+                    }) {
                         if active_id == Some(extra.id.as_str()) {
+                            continue;
+                        }
+                        if is_account_in_cooldown(extra, now) {
                             continue;
                         }
                         if evaluated.iter().any(|e| {
@@ -1407,7 +1675,7 @@ impl SmartRouterProvider {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
-        let (decision, candidates) = self.plan_routes_with_profile(
+        let (decision, mut candidates) = self.plan_routes_with_profile(
             cfg,
             &req.user_prompt,
             req.router_profile.or(jev_profile),
@@ -1415,6 +1683,27 @@ impl SmartRouterProvider {
             req.claude_config_dir.as_deref(),
             req.profile_dir.as_deref(),
         )?;
+        if req.requires_tools_or_images() {
+            candidates.retain(|r| {
+                matches!(
+                    r.provider.as_str(),
+                    "openai"
+                        | "anthropic"
+                        | "openrouter"
+                        | "deepseek"
+                        | "lmstudio"
+                        | "llama-cpp"
+                        | "vllm"
+                        | "openai-compat"
+                )
+            });
+            if candidates.is_empty() {
+                return Err(AiError::UnsupportedCapability {
+                    provider: "router",
+                    message: "no enabled route supports structured tools or image inputs; configure openai, anthropic, openrouter, deepseek, lmstudio, llama-cpp, vllm, or openai-compat".to_string(),
+                });
+            }
+        }
 
         let requested_is_auto = match req.thinking {
             Some(ThinkingLevel::Auto) => true,
@@ -1496,6 +1785,9 @@ impl SmartRouterProvider {
                     router_trace: Some(trace),
                     thinking_level: Some(effective_thinking),
                     thinking_note: None,
+                    tool_calls: Vec::new(),
+                    stop_reason: None,
+                    account_rotation: None,
                 },
                 decision,
             ));
@@ -1516,8 +1808,18 @@ impl SmartRouterProvider {
 
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
+        let mut pending_rotation: Option<AccountRotationTrace> = None;
         let mut hop_count = 0usize;
         let mut idx = 0usize;
+        let accounts_snapshot = self.home.load_accounts_file().ok();
+        let pinned_accounts: BTreeMap<CliAgentKind, bool> = cfg
+            .routes
+            .iter()
+            .filter_map(|r| {
+                CliAgentKind::from_provider_name(&r.provider)
+                    .map(|k| (k, r.managed_account.is_some() || req.profile_dir.is_some()))
+            })
+            .collect();
 
         while idx < candidates.len() && hop_count < max_hops {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1554,6 +1856,24 @@ impl SmartRouterProvider {
                     let fallback_used = fallback_attempts > 0;
                     let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
                     resp.thinking_level = Some(final_thinking);
+                    if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                        if let Some(acct_id) = resolve_attempt_account_id(
+                            kind,
+                            route.managed_account.as_deref(),
+                            accounts_snapshot.as_ref(),
+                        ) {
+                            let _ = self.home.record_account_success(kind, &acct_id);
+                            if let Some(ref mut rot) = pending_rotation {
+                                if rot.agent == kind && rot.to_account.is_empty() {
+                                    rot.to_account = acct_id;
+                                }
+                            }
+                        }
+                    }
+                    if resp.account_rotation.is_none() {
+                        resp.account_rotation =
+                            pending_rotation.take().filter(|r| !r.to_account.is_empty());
+                    }
                     attempts.push(RouterAttemptRecord {
                         provider: route.provider.clone(),
                         model: resp.model.clone(),
@@ -1597,6 +1917,51 @@ impl SmartRouterProvider {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
                     let action = classify_failure(&err);
                     let err_code = failure_code(&err);
+                    if is_rotation_trigger_error(&err) {
+                        if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                            let is_pinned = pinned_accounts.get(&kind).copied().unwrap_or(false);
+                            if !is_pinned && kind.supports_auto_switch() {
+                                if let Some(acct_id) = resolve_attempt_account_id(
+                                    kind,
+                                    route.managed_account.as_deref(),
+                                    accounts_snapshot.as_ref(),
+                                ) {
+                                    let prev_failures = accounts_snapshot
+                                        .as_ref()
+                                        .and_then(|f| {
+                                            f.accounts
+                                                .iter()
+                                                .find(|a| a.agent == kind && a.id == acct_id)
+                                        })
+                                        .map(|a| a.consecutive_failures)
+                                        .unwrap_or(0);
+                                    let (cd_secs, cd_until) = match self.home.mark_account_cooldown(
+                                        kind,
+                                        &acct_id,
+                                        &err_code,
+                                        Some(route.cooldown_secs),
+                                    ) {
+                                        Ok(Some((_failures, secs, until))) => (secs, Some(until)),
+                                        _ => (
+                                            compute_account_cooldown_secs(
+                                                prev_failures.saturating_add(1),
+                                                Some(route.cooldown_secs),
+                                            ),
+                                            None,
+                                        ),
+                                    };
+                                    pending_rotation = Some(AccountRotationTrace {
+                                        agent: kind,
+                                        from_account: acct_id,
+                                        to_account: String::new(),
+                                        reason: err_code.clone(),
+                                        cooldown_secs: cd_secs,
+                                        cooldown_until: cd_until.unwrap_or_default(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     let safe_err = redact_secrets(&err.to_string()).text;
                     let has_more_hops = hop_count < max_hops && idx + 1 < candidates.len();
 
@@ -1851,12 +2216,37 @@ impl SmartRouterProvider {
         base_req: &ChatRequest,
         remaining: Duration,
     ) -> Result<ChatResponse, AiError> {
+        if base_req.requires_tools_or_images()
+            && !matches!(
+                route.provider.as_str(),
+                "openai"
+                    | "anthropic"
+                    | "openrouter"
+                    | "deepseek"
+                    | "lmstudio"
+                    | "llama-cpp"
+                    | "vllm"
+                    | "openai-compat"
+            )
+        {
+            return Err(AiError::UnsupportedCapability {
+                provider: "router",
+                message: format!(
+                    "provider '{}' does not support structured tools or image inputs; route to openai, anthropic, openrouter, deepseek, lmstudio, llama-cpp, vllm, or openai-compat",
+                    route.provider
+                ),
+            });
+        }
         let mut req = base_req.clone();
         req.model = Some(route.model.clone());
         req.timeout_secs = Some(remaining.as_secs().max(1));
 
+        let timeout = remaining.max(Duration::from_millis(100));
         let agent = ureq::AgentBuilder::new()
-            .timeout(remaining.max(Duration::from_millis(100)))
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .max_idle_connections(0)
             .redirects(0)
             .build();
         let ai = AiRouter::with_claude_bin(&self.claude_bin)
@@ -1883,9 +2273,11 @@ impl SmartRouterProvider {
                 req.provider = Some(ProviderKind::ClaudeCli);
                 ai.complete(&req)
             }
-            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli"
+            | "grok-acp" | "cursor-acp" | "copilot-acp" | "kimi-acp" | "kiro-acp" | "goose-acp"
+            | "hermes-acp" | "qwen-code-acp" | "cline-acp" | "droid-acp" | "devin-acp" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
-                    .expect("known cli agent provider");
+                    .expect("known cli/acp agent provider");
                 let accounts = self
                     .home
                     .load_accounts_file()
@@ -1902,52 +2294,123 @@ impl SmartRouterProvider {
                 ai.complete(&req)
             }
             "anthropic" => {
-                let (key, _) = self
-                    .resolve_route_api_key("anthropic", route.api_key_env.as_deref())?
-                    .ok_or_else(|| {
-                        AiError::Router(
-                            "missing stored key or env var for provider 'anthropic'".to_string(),
-                        )
-                    })?;
                 let base = self.resolve_route_base_url("anthropic", route.base_url.as_deref())?;
                 self.verify_url("anthropic", &base)?;
+                let (key, _) = self
+                    .resolve_route_api_key_for_base(
+                        "anthropic",
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing origin-bound key or env var for provider 'anthropic'"
+                                .to_string(),
+                        )
+                    })?;
                 ai.complete_anthropic_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openai" => {
-                let (key, _) = self
-                    .resolve_route_api_key("openai", route.api_key_env.as_deref())?
-                    .ok_or_else(|| {
-                        AiError::Router(
-                            "missing stored key or env var for provider 'openai'".to_string(),
-                        )
-                    })?;
                 let base = self.resolve_route_base_url("openai", route.base_url.as_deref())?;
                 self.verify_url("openai", &base)?;
+                let (key, _) = self
+                    .resolve_route_api_key_for_base(
+                        "openai",
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing origin-bound key or env var for provider 'openai'".to_string(),
+                        )
+                    })?;
                 ai.complete_openai_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "gemini" => {
-                let (key, _) = self
-                    .resolve_route_api_key("gemini", route.api_key_env.as_deref())?
-                    .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
                 let base = self.resolve_route_base_url("gemini", route.base_url.as_deref())?;
                 self.verify_url("gemini", &base)?;
+                let (key, _) = self
+                    .resolve_route_api_key_for_base(
+                        "gemini",
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
                 ai.complete_gemini_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openrouter" => {
-                let (key, _) = self
-                    .resolve_route_api_key("openrouter", route.api_key_env.as_deref())?
-                    .ok_or_else(|| {
-                        AiError::Router(
-                            "missing stored key or env var for provider 'openrouter'".to_string(),
-                        )
-                    })?;
                 let base = self.resolve_route_base_url("openrouter", route.base_url.as_deref())?;
                 self.verify_url("openrouter", &base)?;
+                let (key, _) = self
+                    .resolve_route_api_key_for_base(
+                        "openrouter",
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .ok_or_else(|| {
+                        AiError::Router(
+                            "missing origin-bound key or env var for provider 'openrouter'"
+                                .to_string(),
+                        )
+                    })?;
                 ai.complete_openrouter_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "deepseek" => {
+                let base = self.resolve_route_base_url("deepseek", route.base_url.as_deref())?;
+                self.verify_url("deepseek", &base)?;
+                let (key, _) = self
+                    .resolve_route_api_key_for_base(
+                        "deepseek",
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .ok_or(AiError::MissingApiKey("DEEPSEEK_API_KEY", "deepseek"))?;
+                ai.complete_openai_compat_with_target(
+                    &agent,
+                    &req,
+                    ProviderKind::DeepSeek,
+                    "deepseek",
+                    &base,
+                    Some(&key),
+                )
+                .map_err(|e| scrub_ai_error(e, &key))
+            }
+            "lmstudio" | "llama-cpp" | "vllm" | "openai-compat" => {
+                let (prov_kind, prov_label, allow_keyless_default) = match route.provider.as_str() {
+                    "lmstudio" => (ProviderKind::LmStudio, "lmstudio", true),
+                    "llama-cpp" => (ProviderKind::LlamaCpp, "llama-cpp", true),
+                    "vllm" => (ProviderKind::Vllm, "vllm", true),
+                    _ => (ProviderKind::OpenAiCompat, "openai-compat", false),
+                };
+                let base = self.resolve_route_base_url(prov_label, route.base_url.as_deref())?;
+                let allow_local = self.resolve_provider_allow_local(prov_label);
+                self.verify_url_with_local(prov_label, &base, allow_local)?;
+                let key_opt = self
+                    .resolve_route_api_key_for_base(
+                        prov_label,
+                        route.api_key_env.as_deref(),
+                        Some(&base),
+                    )?
+                    .map(|(k, _)| k);
+                if key_opt.is_none() && !allow_keyless_default && !allow_local {
+                    return Err(AiError::MissingApiKey("OPENAI_COMPAT_API_KEY", prov_label));
+                }
+                let res = ai.complete_openai_compat_with_target(
+                    &agent,
+                    &req,
+                    prov_kind,
+                    prov_label,
+                    &base,
+                    key_opt.as_deref(),
+                );
+                match (res, key_opt.as_deref()) {
+                    (Err(e), Some(k)) => Err(scrub_ai_error(e, k)),
+                    (other, _) => other,
+                }
             }
             "ollama" => {
                 let base = self.resolve_route_base_url("ollama", route.base_url.as_deref())?;
@@ -1961,13 +2424,71 @@ impl SmartRouterProvider {
     }
 }
 
+fn is_account_in_cooldown(entry: &ManagedAccountEntry, now: DateTime<Utc>) -> bool {
+    entry
+        .cooldown_until
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.with_timezone(&Utc) > now)
+}
+
+fn resolve_attempt_account_id(
+    kind: CliAgentKind,
+    route_managed_account: Option<&str>,
+    accounts: Option<&ManagedAccountsFile>,
+) -> Option<String> {
+    if let Some(sel) = route_managed_account
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if sel.eq_ignore_ascii_case("system") {
+            return None;
+        }
+        return accounts
+            .and_then(|f| {
+                f.accounts
+                    .iter()
+                    .find(|a| a.agent == kind && (a.id == sel || a.label.eq_ignore_ascii_case(sel)))
+                    .map(|a| a.id.clone())
+            })
+            .or_else(|| Some(sel.to_string()));
+    }
+    accounts.and_then(|f| {
+        f.accounts
+            .iter()
+            .find(|a| a.agent == kind && a.active)
+            .map(|a| a.id.clone())
+    })
+}
+
+fn is_rotation_trigger_error(err: &AiError) -> bool {
+    match err {
+        AiError::HttpStatus { status: 429, .. } | AiError::NotAuthenticated { .. } => true,
+        AiError::Cli { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("429")
+                || lower.contains("rate limit")
+                || lower.contains("rate_limit")
+                || lower.contains("quota")
+                || lower.contains("hit your limit")
+                || lower.contains("limit reached")
+                || lower.contains("not authenticated")
+                || lower.contains("not logged in")
+                || lower.contains("unauthorized")
+        }
+        _ => false,
+    }
+}
+
 fn is_local_route(route: &ProviderRouteEntry) -> bool {
-    route.provider == "ollama"
-        || (route.profiles.contains(&RouterProfile::Local)
-            && route.provider != "anthropic"
-            && route.provider != "openai"
-            && route.provider != "gemini"
-            && route.provider != "openrouter")
+    matches!(
+        route.provider.as_str(),
+        "ollama" | "lmstudio" | "llama-cpp" | "vllm"
+    ) || (route.profiles.contains(&RouterProfile::Local)
+        && !matches!(
+            route.provider.as_str(),
+            "anthropic" | "openai" | "gemini" | "openrouter" | "deepseek"
+        ))
 }
 
 fn profile_match_rank(route: &ProviderRouteEntry, profile: RouterProfile) -> u8 {
@@ -1993,16 +2514,18 @@ fn task_affinity_rank(route: &ProviderRouteEntry, task: TaskKind) -> u8 {
         },
         TaskKind::Coding => match route.provider.as_str() {
             "agy-cli" | "claude-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli"
-            | "pi-cli" | "anthropic" => 0,
-            "openai" | "openrouter" => 1,
+            | "pi-cli" | "anthropic" | "deepseek" => 0,
+            p if p.ends_with("-acp") => 0,
+            "openai" | "openrouter" | "openai-compat" => 1,
             "gemini" => 2,
-            "ollama" => 3,
+            "ollama" | "lmstudio" | "llama-cpp" | "vllm" => 3,
             _ => 4,
         },
         TaskKind::Reasoning => match route.provider.as_str() {
-            "agy-cli" | "anthropic" | "claude-cli" | "codex-cli" | "jeo-cli" => 0,
-            "gemini" | "gemini-cli" | "openai" | "openrouter" => 1,
-            "ollama" => 2,
+            "agy-cli" | "anthropic" | "claude-cli" | "codex-cli" | "jeo-cli" | "deepseek" => 0,
+            p if p.ends_with("-acp") => 0,
+            "gemini" | "gemini-cli" | "openai" | "openrouter" | "openai-compat" => 1,
+            "ollama" | "lmstudio" | "llama-cpp" | "vllm" => 2,
             _ => 3,
         },
         TaskKind::Balanced => 0,
@@ -2108,9 +2631,10 @@ fn classify_failure(err: &AiError) -> FailureAction {
         AiError::MissingApiKey(_, _)
         | AiError::NotInstalled { .. }
         | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
-        AiError::NoProviderConfigured(_) | AiError::BadResponse { .. } | AiError::Router(_) => {
-            FailureAction::StopNoRetry
-        }
+        AiError::NoProviderConfigured(_)
+        | AiError::BadResponse { .. }
+        | AiError::UnsupportedCapability { .. }
+        | AiError::Router(_) => FailureAction::StopNoRetry,
     }
 }
 
@@ -2125,6 +2649,7 @@ fn failure_code(err: &AiError) -> String {
         AiError::MissingApiKey(_, _) => "missing_api_key".to_string(),
         AiError::NoProviderConfigured(_) => "no_provider".to_string(),
         AiError::BadResponse { .. } => "bad_response".to_string(),
+        AiError::UnsupportedCapability { .. } => "unsupported_capability".to_string(),
         AiError::Router(_) => "router_error".to_string(),
     }
 }
@@ -2214,12 +2739,28 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(Mutex::new(0usize));
         let count_c = Arc::clone(&count);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let handle = thread::spawn(move || {
+            let _ = ready_tx.send(());
             for (status, reason, body) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 read_http_request(&mut stream);
                 *count_c.lock().unwrap() += 1;
                 let resp = format!(
@@ -2229,8 +2770,12 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
+        let _ = ready_rx.recv();
         (format!("http://{addr}"), count, handle)
     }
 
@@ -2618,26 +3163,45 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(Mutex::new(0usize));
         let count_c = Arc::clone(&count);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         thread::spawn(move || {
-            for incoming in listener.incoming().take(1) {
-                let Ok(mut stream) = incoming else {
-                    break;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                read_http_request(&mut stream);
-                *count_c.lock().unwrap() += 1;
-                if !delay.is_zero() {
-                    thread::sleep(delay);
+            let _ = ready_tx.send(());
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 }
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            read_http_request(&mut stream);
+            *count_c.lock().unwrap() += 1;
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(resp.as_bytes()).is_ok() {
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
+        let _ = ready_rx.recv();
         (format!("http://{addr}"), count)
     }
 
@@ -3353,6 +3917,8 @@ mod tests {
             base_url: None,
             default_model: "custom-vault-model".to_string(),
             enabled: true,
+            allow_local: false,
+            key_origin: canonical_url_origin("https://api.openai.com"),
             updated_at: String::new(),
         })
         .unwrap();
@@ -3410,9 +3976,28 @@ mod tests {
         let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
         let captured_auth = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_clone = Arc::clone(&captured_auth);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let server = thread::spawn(move || {
+            let _ = ready_tx.send(());
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut hdr_end = None;
@@ -3452,17 +4037,24 @@ mod tests {
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
+        let _ = ready_rx.recv();
 
         home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
-            provider: "openai".to_string(),
+            provider: "openai-compat".to_string(),
             auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
             api_key: Some(stored_key.to_string()),
             api_key_env: None,
-            base_url: None,
+            base_url: Some(base_url.clone()),
             default_model: "custom-vault-model".to_string(),
             enabled: true,
+            allow_local: true,
+            key_origin: canonical_url_origin(&base_url),
             updated_at: String::new(),
         })
         .unwrap();
@@ -3472,7 +4064,7 @@ mod tests {
             .with_test_loopback(true)
             .with_test_env(BTreeMap::new());
         let mut route = make_route(
-            "openai",
+            "openai-compat",
             "custom-vault-model",
             Some(base_url.clone()),
             1,
@@ -3499,7 +4091,7 @@ mod tests {
 
         // (b) Direct pinned AiRouter completion with zero API key env vars (base URL override only)
         let mut base_only_env = BTreeMap::new();
-        base_only_env.insert("OPENAI_BASE_URL".to_string(), base_url);
+        base_only_env.insert("OPENAI_COMPAT_BASE_URL".to_string(), base_url);
         let direct_ai = AiRouter::new()
             .with_home(home)
             .with_test_loopback(true)
@@ -3509,7 +4101,7 @@ mod tests {
             .complete(&ChatRequest {
                 bot_slug: "sec".into(),
                 user_prompt: "ping2".into(),
-                provider: Some(ProviderKind::OpenAi),
+                provider: Some(ProviderKind::OpenAiCompat),
                 ..Default::default()
             })
             .unwrap();
@@ -3535,8 +4127,27 @@ mod tests {
         let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
         let captured = Arc::new(Mutex::new(String::new()));
         let cap_clone = Arc::clone(&captured);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let _ = ready_tx.send(());
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
             let mut hdr_end = None;
@@ -3576,7 +4187,12 @@ mod tests {
             );
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+            let mut drain = [0u8; 256];
+            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
         });
+        let _ = ready_rx.recv();
 
         let mut route = make_route("openai", "gpt-fast", None, 10, CostTier::Low, 128_000);
         route.api_key_env = Some("WORK_KEY".to_string());
@@ -3638,6 +4254,191 @@ mod tests {
         assert!(c_err.contains("credentials.json"), "{c_err}");
         assert!(!c_err.contains("RAWVAULTSECRET"), "{c_err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_acp_mock_adapter_scrubs_env_and_exposes_capabilities() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _home) = make_temp_home("wave2-acp");
+        let shim = dir.join("mock-grok");
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "grok-mock 1.0.0"
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  echo '{"data":[{"id":"grok-4-custom","name":"Grok 4 Custom"}]}'
+  exit 0
+fi
+if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENAI_API_KEY:-}" ]; then
+  echo "LEAKED_SECRET_ENV"
+  exit 2
+fi
+cat >/dev/null
+echo '{"result":"acp-reply-ok","model":"grok-4-custom"}'
+"#;
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Grok, shim.to_string_lossy().to_string());
+        let caps = CliAgentKind::Grok.session_capabilities();
+        assert_eq!(caps.protocol, "acp-jsonrpc-stdio");
+        let mgr = AgentLoginManager::new(bins);
+        let resp = mgr
+            .execute_chat(
+                CliAgentKind::Grok,
+                &ChatRequest {
+                    bot_slug: "dev".into(),
+                    user_prompt: "ping acp".into(),
+                    model: Some("grok-4-custom".into()),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.provider, ProviderKind::GrokAcp);
+        assert_eq!(resp.text, "acp-reply-ok");
+        assert_eq!(resp.model, "grok-4-custom");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_origin_bound_key_never_leaks_to_mismatched_origin() {
+        let (dir, home) = make_temp_home("wave2-origin-bind");
+        let secret = "sk-proj-BOUNDORIGINSECRET998877";
+        home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
+            provider: "openai".to_string(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some(secret.to_string()),
+            api_key_env: None,
+            base_url: Some("https://api.openai.com/v1".to_string()),
+            default_model: "gpt-4o-mini".to_string(),
+            enabled: true,
+            allow_local: false,
+            key_origin: canonical_url_origin("https://api.openai.com"),
+            updated_at: String::new(),
+        })
+        .unwrap();
+
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(BTreeMap::new());
+        // Matching origin releases key
+        assert!(router
+            .resolve_route_api_key_for_base("openai", None, Some("https://api.openai.com/v1"))
+            .unwrap()
+            .is_some());
+        // Different origin MUST NOT release stored key
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let other_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        drop(listener);
+        assert!(
+            router
+                .resolve_route_api_key_for_base("openai", None, Some(&other_url))
+                .unwrap()
+                .is_none(),
+            "stored key must never be released to a different origin"
+        );
+        let direct = AiRouter::new()
+            .with_home(home)
+            .with_test_loopback(true)
+            .with_test_env(BTreeMap::new());
+        let (k, _, _) = direct
+            .resolve_api_provider_runtime("openai", None, Some(&other_url))
+            .unwrap();
+        assert!(
+            k.is_none(),
+            "direct runtime leaked key to mismatched origin"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_keyless_local_providers_and_unsupported_capability_error() {
+        let (dir, home) = make_temp_home("wave2-local-cap");
+        let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok("lmstudio-ok"))]);
+        home.upsert_provider_credential(jeo_bot_types::ProviderCredentialEntry {
+            provider: "openai-compat".to_string(),
+            auth_source: jeo_bot_types::ApiAuthSource::Local,
+            api_key: None,
+            api_key_env: None,
+            base_url: Some(u_ok.clone()),
+            default_model: "local-qwen".to_string(),
+            enabled: true,
+            allow_local: true,
+            key_origin: None,
+            updated_at: String::new(),
+        })
+        .unwrap();
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(BTreeMap::new());
+        let cfg = RouterConfig {
+            routes: vec![make_route(
+                "lmstudio",
+                "local-qwen",
+                Some(u_ok),
+                1,
+                CostTier::Free,
+                32_768,
+            )],
+            ..Default::default()
+        };
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "dev".into(),
+                    user_prompt: "hi local".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.provider, ProviderKind::LmStudio);
+        assert_eq!(resp.text, "lmstudio-ok");
+        assert_eq!(*c_ok.lock().unwrap(), 1);
+        let _ = h_ok.join();
+
+        // Text-only routes must fail explicitly with UnsupportedCapability when tools/images present.
+        let text_only_cfg = RouterConfig {
+            routes: vec![make_route(
+                "ollama",
+                "llama3.2",
+                Some("http://127.0.0.1:11434".into()),
+                1,
+                CostTier::Free,
+                32_768,
+            )],
+            ..Default::default()
+        };
+        let router_ol = SmartRouterProvider::new(home)
+            .with_test_loopback(true)
+            .with_test_env(BTreeMap::new())
+            .with_test_probes(Some(false), Some(true));
+        let err = router_ol
+            .complete_with_config(
+                &text_only_cfg,
+                &ChatRequest {
+                    bot_slug: "dev".into(),
+                    user_prompt: "use tool".into(),
+                    tools: vec![crate::ToolDefinition {
+                        name: "calc".into(),
+                        description: Some("add".into()),
+                        input_schema: serde_json::json!({"type":"object"}),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, AiError::UnsupportedCapability { .. }),
+            "expected UnsupportedCapability, got {err:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

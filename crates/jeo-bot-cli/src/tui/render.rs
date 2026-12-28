@@ -1124,12 +1124,22 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             } else {
                 "NO"
             };
+            let kind_tag = if ag.is_acp { "[ACP]" } else { "[OAuth]" };
+            let in_cd = ag.managed_accounts.iter().any(|m| m.in_cooldown);
+            let flags = match (ag.auto_switch_eligible, in_cd) {
+                (true, true) => "AS!CD",
+                (true, false) => "AS",
+                (false, true) => "CD",
+                (false, false) => "",
+            };
             let line = format!(
-                "{} [OAuth] {:<8} {:<3} acct:{:<12} models:{} (D:{}/C:{}) {}",
+                "{} {:<7} {:<9} {:<3} {:<5} acct:{:<9} m:{} (D:{}/C:{}) {}",
                 if sel { "▸" } else { " " },
-                ag.agent.as_str(),
+                kind_tag,
+                truncate_width(ag.agent.as_str(), 9),
                 badge,
-                truncate_width(&sanitize_tui_text(active_acct), 12),
+                flags,
+                truncate_width(&sanitize_tui_text(active_acct), 9),
                 avail,
                 disc,
                 cat,
@@ -1179,14 +1189,21 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 } else {
                     "OFF"
                 };
+                let sec_tag = match (ap.allow_local, ap.key_origin_bound) {
+                    (true, true) => "LOCAL·BND",
+                    (true, false) => "LOCAL",
+                    (false, true) => "BOUND",
+                    (false, false) => "",
+                };
                 let line = format!(
-                    "{} {:<7} {:<10} {:<3} {:<10} {}",
+                    "{} {:<7} {:<13} {:<3} {:<9} {:<9} {}",
                     if sel { "▸" } else { " " },
                     kind_tag,
-                    ap.provider,
+                    truncate_width(&ap.provider, 13),
                     state_tag,
-                    truncate_width(&sanitize_tui_text(&ap.auth_source), 10),
-                    truncate_width(&sanitize_tui_text(&ap.default_model), 28)
+                    sec_tag,
+                    truncate_width(&sanitize_tui_text(&ap.auth_source), 9),
+                    truncate_width(&sanitize_tui_text(&ap.default_model), 20)
                 );
                 top_lines.push(Line::from(Span::styled(
                     truncate_width(&line, max_w),
@@ -1203,6 +1220,32 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             }
         }
         if let Some(sel_ag) = snap.agents.get(app.agent_cursor) {
+            let caps = &sel_ag.capabilities;
+            let cap_line = if app.lang == TuiLang::Ko {
+                format!(
+                    "기능: {} fork:{} rewind:{} compact:{} resume:{} steer:{}",
+                    caps.protocol,
+                    caps.fork.as_str(),
+                    if caps.rewind { "Y" } else { "N" },
+                    if caps.compact { "Y" } else { "N" },
+                    if caps.resume { "Y" } else { "N" },
+                    caps.steering.as_str()
+                )
+            } else {
+                format!(
+                    "Caps: {} fork:{} rewind:{} compact:{} resume:{} steer:{}",
+                    caps.protocol,
+                    caps.fork.as_str(),
+                    if caps.rewind { "Y" } else { "N" },
+                    if caps.compact { "Y" } else { "N" },
+                    if caps.resume { "Y" } else { "N" },
+                    caps.steering.as_str()
+                )
+            };
+            top_lines.push(Line::from(Span::styled(
+                truncate_width(&cap_line, max_w),
+                Style::default().fg(Color::DarkGray),
+            )));
             let add_hint = if sel_ag.agent == jeo_bot_types::CliAgentKind::Jeo {
                 "Add: jeo-bot account add --agent jeo --provider anthropic --label work".to_string()
             } else {
@@ -1268,13 +1311,19 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     if let Some(ov) = app.evolve_overview.as_ref() {
         let j = &ov.jev;
         let max_w = chunks[1].width.saturating_sub(4) as usize;
-        bot_lines.push(Line::from(format!(
-            "mode:{}  breakers:{}  p2_done:{}  p2_yielded:{}  receipts:{}",
-            sanitize_tui_text(&j.mode),
-            j.breakers.len(),
-            j.p2_eval.completed,
-            j.p2_eval.yielded_busy,
-            j.receipt_entries.len()
+        bot_lines.push(Line::from(Span::styled(
+            truncate_width(
+                &format!(
+                    "mode:{}  backend:{}  review_on_error:{}  breakers:{}  receipts:{}",
+                    sanitize_tui_text(&j.mode),
+                    sanitize_tui_text(&j.backend),
+                    sanitize_tui_text(&j.review_on_error),
+                    j.breakers.len(),
+                    j.receipt_entries.len()
+                ),
+                max_w,
+            ),
+            Style::default(),
         )));
         bot_lines.push(Line::from(format!(
             "RTK runs:{}  saved:{}B ({}%)  est_tokens_saved:{}",

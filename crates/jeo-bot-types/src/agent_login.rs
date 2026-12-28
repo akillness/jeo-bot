@@ -211,7 +211,7 @@ pub fn redact_workspace_display(raw: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum CliAgentKind {
     Agy,
     Claude,
@@ -220,12 +220,91 @@ pub enum CliAgentKind {
     Gemini,
     OpenCode,
     Pi,
+    // Orca ACP coding/chat agents (Wave 2)
+    Grok,
+    Cursor,
+    Copilot,
+    Kimi,
+    Kiro,
+    Goose,
+    Hermes,
+    #[serde(rename = "qwen-code")]
+    QwenCode,
+    Cline,
+    Droid,
+    Devin,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkMode {
+    Native,
+    SessionCopy,
+    #[default]
+    Unsupported,
+}
+
+impl ForkMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::SessionCopy => "session_copy",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl fmt::Display for ForkMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringMode {
+    MidTurn,
+    Queued,
+    #[default]
+    Unsupported,
+}
+
+impl SteeringMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MidTurn => "mid_turn",
+            Self::Queued => "queued",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl fmt::Display for SteeringMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionCapabilities {
+    #[serde(default)]
+    pub fork: ForkMode,
+    #[serde(default)]
+    pub rewind: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default)]
+    pub steering: SteeringMode,
+    #[serde(default)]
+    pub protocol: String,
 }
 
 impl CliAgentKind {
     pub const FIRST_CLASS: [Self; 4] = [Self::Agy, Self::Claude, Self::Codex, Self::Jeo];
 
-    pub const ALL: [Self; 7] = [
+    pub const CORE_SEVEN: [Self; 7] = [
         Self::Agy,
         Self::Claude,
         Self::Codex,
@@ -234,6 +313,231 @@ impl CliAgentKind {
         Self::OpenCode,
         Self::Pi,
     ];
+
+    pub const ACP_AGENTS: [Self; 11] = [
+        Self::Grok,
+        Self::Cursor,
+        Self::Copilot,
+        Self::Kimi,
+        Self::Kiro,
+        Self::Goose,
+        Self::Hermes,
+        Self::QwenCode,
+        Self::Cline,
+        Self::Droid,
+        Self::Devin,
+    ];
+
+    pub const ALL: [Self; 18] = [
+        Self::Agy,
+        Self::Claude,
+        Self::Codex,
+        Self::Jeo,
+        Self::Gemini,
+        Self::OpenCode,
+        Self::Pi,
+        Self::Grok,
+        Self::Cursor,
+        Self::Copilot,
+        Self::Kimi,
+        Self::Kiro,
+        Self::Goose,
+        Self::Hermes,
+        Self::QwenCode,
+        Self::Cline,
+        Self::Droid,
+        Self::Devin,
+    ];
+
+    pub const AUTO_SWITCH: [Self; 6] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Agy,
+        Self::OpenCode,
+        Self::Devin,
+        Self::Jeo,
+    ];
+
+    pub const fn is_acp(self) -> bool {
+        matches!(
+            self,
+            Self::Grok
+                | Self::Cursor
+                | Self::Copilot
+                | Self::Kimi
+                | Self::Kiro
+                | Self::Goose
+                | Self::Hermes
+                | Self::QwenCode
+                | Self::Cline
+                | Self::Droid
+                | Self::Devin
+        )
+    }
+
+    pub const fn supports_auto_switch(self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Agy | Self::OpenCode | Self::Devin | Self::Jeo
+        )
+    }
+
+    pub const fn default_binary_name(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor-agent",
+            Self::QwenCode => "qwen",
+            _ => self.as_str(),
+        }
+    }
+
+    pub fn session_capabilities(self) -> AgentSessionCapabilities {
+        match self {
+            Self::Claude => AgentSessionCapabilities {
+                fork: ForkMode::Native,
+                rewind: true,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::MidTurn,
+                protocol: "cli-json".to_string(),
+            },
+            Self::Codex => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "cli-jsonl".to_string(),
+            },
+            Self::Agy => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "cli-json".to_string(),
+            },
+            Self::Jeo => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: true,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "cli-json".to_string(),
+            },
+            Self::Gemini => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Unsupported,
+                protocol: "cli-json".to_string(),
+            },
+            Self::OpenCode => AgentSessionCapabilities {
+                fork: ForkMode::Native,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "cli-ndjson".to_string(),
+            },
+            Self::Pi => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: false,
+                resume: false,
+                steering: SteeringMode::Unsupported,
+                protocol: "cli-ndjson".to_string(),
+            },
+            Self::Grok => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: false,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Cursor => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Copilot => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: false,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Kimi => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Unsupported,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Kiro => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Goose => AgentSessionCapabilities {
+                fork: ForkMode::Native,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Hermes => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: false,
+                resume: true,
+                steering: SteeringMode::Unsupported,
+                protocol: "acp-cli-flag".to_string(),
+            },
+            Self::QwenCode => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+            Self::Cline => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-cli-flag".to_string(),
+            },
+            Self::Droid => AgentSessionCapabilities {
+                fork: ForkMode::Unsupported,
+                rewind: false,
+                compact: false,
+                resume: true,
+                steering: SteeringMode::Queued,
+                protocol: "acp-cli-flag".to_string(),
+            },
+            Self::Devin => AgentSessionCapabilities {
+                fork: ForkMode::SessionCopy,
+                rewind: false,
+                compact: true,
+                resume: true,
+                steering: SteeringMode::MidTurn,
+                protocol: "acp-jsonrpc-stdio".to_string(),
+            },
+        }
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -244,6 +548,17 @@ impl CliAgentKind {
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
+            Self::Grok => "grok",
+            Self::Cursor => "cursor",
+            Self::Copilot => "copilot",
+            Self::Kimi => "kimi",
+            Self::Kiro => "kiro",
+            Self::Goose => "goose",
+            Self::Hermes => "hermes",
+            Self::QwenCode => "qwen-code",
+            Self::Cline => "cline",
+            Self::Droid => "droid",
+            Self::Devin => "devin",
         }
     }
 
@@ -256,6 +571,17 @@ impl CliAgentKind {
             Self::Gemini => "Gemini CLI",
             Self::OpenCode => "OpenCode CLI",
             Self::Pi => "Pi CLI",
+            Self::Grok => "Grok Build ACP",
+            Self::Cursor => "Cursor Agent ACP",
+            Self::Copilot => "GitHub Copilot ACP",
+            Self::Kimi => "Kimi Code ACP",
+            Self::Kiro => "Kiro CLI ACP",
+            Self::Goose => "Goose ACP",
+            Self::Hermes => "Hermes ACP",
+            Self::QwenCode => "Qwen Code ACP",
+            Self::Cline => "Cline ACP",
+            Self::Droid => "Factory Droid ACP",
+            Self::Devin => "Devin ACP",
         }
     }
 
@@ -268,6 +594,17 @@ impl CliAgentKind {
             Self::Gemini => "gemini-cli",
             Self::OpenCode => "opencode-cli",
             Self::Pi => "pi-cli",
+            Self::Grok => "grok-acp",
+            Self::Cursor => "cursor-acp",
+            Self::Copilot => "copilot-acp",
+            Self::Kimi => "kimi-acp",
+            Self::Kiro => "kiro-acp",
+            Self::Goose => "goose-acp",
+            Self::Hermes => "hermes-acp",
+            Self::QwenCode => "qwen-code-acp",
+            Self::Cline => "cline-acp",
+            Self::Droid => "droid-acp",
+            Self::Devin => "devin-acp",
         }
     }
 
@@ -280,6 +617,17 @@ impl CliAgentKind {
             "gemini-cli" => Some(Self::Gemini),
             "opencode-cli" => Some(Self::OpenCode),
             "pi-cli" => Some(Self::Pi),
+            "grok-acp" | "grok-cli" => Some(Self::Grok),
+            "cursor-acp" | "cursor-cli" => Some(Self::Cursor),
+            "copilot-acp" | "copilot-cli" => Some(Self::Copilot),
+            "kimi-acp" | "kimi-cli" => Some(Self::Kimi),
+            "kiro-acp" | "kiro-cli" => Some(Self::Kiro),
+            "goose-acp" | "goose-cli" => Some(Self::Goose),
+            "hermes-acp" | "hermes-cli" => Some(Self::Hermes),
+            "qwen-code-acp" | "qwen-code-cli" | "qwen-acp" | "qwen-cli" => Some(Self::QwenCode),
+            "cline-acp" | "cline-cli" => Some(Self::Cline),
+            "droid-acp" | "droid-cli" => Some(Self::Droid),
+            "devin-acp" | "devin-cli" => Some(Self::Devin),
             _ => None,
         }
     }
@@ -290,7 +638,8 @@ impl CliAgentKind {
             Self::Claude => Some("claude"),
             Self::Codex => Some("codex"),
             Self::OpenCode => Some("opencode"),
-            Self::Jeo | Self::Gemini | Self::Pi => None,
+            Self::Devin => Some("devin"),
+            _ => None,
         }
     }
 
@@ -307,6 +656,17 @@ impl CliAgentKind {
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode auth login",
             Self::Pi => "pi",
+            Self::Grok => "grok login",
+            Self::Cursor => "cursor-agent login",
+            Self::Copilot => "copilot auth login",
+            Self::Kimi => "kimi login",
+            Self::Kiro => "kiro auth login",
+            Self::Goose => "goose configure",
+            Self::Hermes => "hermes login",
+            Self::QwenCode => "qwen login",
+            Self::Cline => "cline auth",
+            Self::Droid => "droid login",
+            Self::Devin => "devin login",
         }
     }
 }
@@ -331,8 +691,22 @@ impl FromStr for CliAgentKind {
             "gemini" | "gemini-cli" | "gemini_cli" => Ok(Self::Gemini),
             "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCode),
             "pi" | "pi-cli" | "pi_cli" => Ok(Self::Pi),
+            "grok" | "grok-acp" | "grok-cli" | "grok_acp" | "grok_cli" => Ok(Self::Grok),
+            "cursor" | "cursor-agent" | "cursor-acp" | "cursor-cli" | "cursor_acp" => {
+                Ok(Self::Cursor)
+            }
+            "copilot" | "copilot-acp" | "copilot-cli" | "github-copilot" => Ok(Self::Copilot),
+            "kimi" | "kimi-acp" | "kimi-cli" | "kimi-code" => Ok(Self::Kimi),
+            "kiro" | "kiro-acp" | "kiro-cli" => Ok(Self::Kiro),
+            "goose" | "goose-acp" | "goose-cli" => Ok(Self::Goose),
+            "hermes" | "hermes-acp" | "hermes-cli" => Ok(Self::Hermes),
+            "qwen-code" | "qwen_code" | "qwen" | "qwen-code-acp" | "qwen-code-cli"
+            | "qwen-acp" | "qwen-cli" => Ok(Self::QwenCode),
+            "cline" | "cline-acp" | "cline-cli" => Ok(Self::Cline),
+            "droid" | "droid-acp" | "droid-cli" | "factory-droid" => Ok(Self::Droid),
+            "devin" | "devin-acp" | "devin-cli" => Ok(Self::Devin),
             _ => Err(
-                "invalid agent (expected: agy, claude, codex, jeo, gemini, opencode, pi)"
+                "invalid agent (expected: agy, claude, codex, jeo, gemini, opencode, pi, grok, cursor, copilot, kimi, kiro, goose, hermes, qwen-code, cline, droid, devin)"
                     .to_string(),
             ),
         }
@@ -478,6 +852,16 @@ impl OrcaAccountSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRotationTrace {
+    pub agent: CliAgentKind,
+    pub from_account: String,
+    pub to_account: String,
+    pub reason: String,
+    pub cooldown_secs: u64,
+    pub cooldown_until: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedAccountEntry {
     pub id: String,
     pub agent: CliAgentKind,
@@ -493,9 +877,22 @@ pub struct ManagedAccountEntry {
     pub last_logged_in: bool,
     #[serde(default)]
     pub last_model_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_switch_eligible: Option<bool>,
 }
 
 impl ManagedAccountEntry {
+    pub fn is_auto_switch_eligible(&self) -> bool {
+        self.auto_switch_eligible
+            .unwrap_or_else(|| self.agent.supports_auto_switch())
+    }
+
     pub fn sanitized(&self) -> Self {
         Self {
             id: if self.id.contains('@') {
@@ -515,6 +912,10 @@ impl ManagedAccountEntry {
             last_verified_at_ms: self.last_verified_at_ms,
             last_logged_in: self.last_logged_in,
             last_model_count: self.last_model_count,
+            cooldown_until: self.cooldown_until.clone(),
+            last_error_kind: self.last_error_kind.as_deref().map(sanitize_agent_text),
+            consecutive_failures: self.consecutive_failures,
+            auto_switch_eligible: self.auto_switch_eligible,
         }
     }
 }
@@ -570,6 +971,16 @@ pub struct ManagedAccountSummary {
     pub applies_to_direct_cli: bool,
     #[serde(default)]
     pub is_system: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub auto_switch_eligible: bool,
+    #[serde(default)]
+    pub in_cooldown: bool,
 }
 
 impl ManagedAccountSummary {
@@ -592,6 +1003,11 @@ impl ManagedAccountSummary {
             model_count: self.model_count,
             applies_to_direct_cli: self.applies_to_direct_cli,
             is_system: self.is_system,
+            cooldown_until: self.cooldown_until.clone(),
+            last_error_kind: self.last_error_kind.as_deref().map(sanitize_agent_text),
+            consecutive_failures: self.consecutive_failures,
+            auto_switch_eligible: self.auto_switch_eligible,
+            in_cooldown: self.in_cooldown,
         }
     }
 }
@@ -635,6 +1051,12 @@ pub struct AgentAuthStatus {
     pub supports_coding: bool,
     #[serde(default)]
     pub supports_model_discovery: bool,
+    #[serde(default)]
+    pub is_acp: bool,
+    #[serde(default)]
+    pub auto_switch_eligible: bool,
+    #[serde(default)]
+    pub capabilities: AgentSessionCapabilities,
 }
 
 impl AgentAuthStatus {
@@ -682,6 +1104,9 @@ impl AgentAuthStatus {
             supports_chat: self.supports_chat,
             supports_coding: self.supports_coding,
             supports_model_discovery: self.supports_model_discovery,
+            is_acp: self.is_acp,
+            auto_switch_eligible: self.auto_switch_eligible,
+            capabilities: self.capabilities.clone(),
         }
     }
 }
@@ -844,6 +1269,8 @@ pub struct CodingRunResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_rotation: Option<AccountRotationTrace>,
 }
 
 #[cfg(test)]
@@ -973,6 +1400,9 @@ mod tests {
                 supports_chat: true,
                 supports_coding: true,
                 supports_model_discovery: false,
+                is_acp: false,
+                auto_switch_eligible: true,
+                capabilities: CliAgentKind::Claude.session_capabilities(),
             }],
             logged_in_agents: vec![CliAgentKind::Claude],
             total_available_models: 0,

@@ -35,6 +35,74 @@ impl JevBackendKind {
             Self::OfflineFallback => "offline_fallback",
         }
     }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "api" | "typesafe" | "typesafe_api" => Some(Self::Api),
+            "local_qev_gateway" | "local-qev-gateway" | "qev-gateway" | "qev" => {
+                Some(Self::LocalQevGateway)
+            }
+            "local_direct_llama" | "local-direct-llama" | "llama" | "llama-cpp" => {
+                Some(Self::LocalDirectLlama)
+            }
+            "gemini_decision" | "gemini-decision" | "gemini" => Some(Self::GeminiDecision),
+            "ollama" => Some(Self::Ollama),
+            "lm_studio" | "lm-studio" | "lmstudio" => Some(Self::LmStudio),
+            "local_bge_embed" | "local-bge-embed" | "bge-embed" => Some(Self::LocalBgeEmbed),
+            "local_bge_reranker" | "local-bge-reranker" | "bge-reranker" => {
+                Some(Self::LocalBgeReranker)
+            }
+            "harness_subprocess" | "harness-subprocess" => Some(Self::HarnessSubprocess),
+            "offline_fallback" | "offline-fallback" | "offline" => Some(Self::OfflineFallback),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for JevBackendKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_strict(s).ok_or_else(|| {
+            "invalid JEV backend (expected: api, local_qev_gateway, local_direct_llama, gemini_decision, ollama, lm_studio, local_bge_embed, local_bge_reranker, harness_subprocess, offline_fallback)"
+                .to_string()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JevReviewOnError {
+    #[default]
+    Pass,
+    Deny,
+}
+
+impl JevReviewOnError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl fmt::Display for JevReviewOnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for JevReviewOnError {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pass" | "allow" | "open" => Ok(Self::Pass),
+            "deny" | "block" | "closed" => Ok(Self::Deny),
+            _ => Err("invalid review_on_error policy (expected: pass, deny)".to_string()),
+        }
+    }
 }
 
 impl fmt::Display for JevBackendKind {
@@ -524,6 +592,18 @@ pub struct JevConfigFile {
     pub calibrated_tpr_bps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_tnr_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<JevBackendKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub review_on_error: JevReviewOnError,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_backends: Vec<JevBackendKind>,
     #[serde(default)]
     pub cua: CuaConfigFile,
 }
@@ -556,6 +636,12 @@ impl Default for JevConfigFile {
             attested_model: None,
             calibrated_tpr_bps: None,
             calibrated_tnr_bps: None,
+            backend: None,
+            backend_url: None,
+            backend_model: None,
+            api_key_env: None,
+            review_on_error: JevReviewOnError::Pass,
+            fallback_backends: Vec::new(),
             cua: CuaConfigFile::default(),
         }
     }

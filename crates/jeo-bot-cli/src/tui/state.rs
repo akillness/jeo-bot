@@ -32,8 +32,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/agents",
-        args: "[refresh]",
-        summary: "Show logged-in CLI agents and sync model picker",
+        args: "[refresh|capabilities <agent>]",
+        summary: "Show CLI/ACP agents, capabilities, and sync model picker",
+    },
+    SlashCommandSpec {
+        name: "/jev",
+        args: "[status|backend <kind>|trace]",
+        summary: "Inspect JEV backend, switch backend, or view Receipt v2 trace",
     },
     SlashCommandSpec {
         name: "/provider",
@@ -460,6 +465,17 @@ pub enum TuiAction {
     SetThinking(ThinkingLevel),
     ShowAgents {
         refresh: bool,
+    },
+    ShowAgentCapabilities {
+        agent: CliAgentKind,
+    },
+    ClearAccountCooldown {
+        agent: CliAgentKind,
+        account: Option<String>,
+    },
+    ShowJevTrace,
+    SetJevBackend {
+        backend: jeo_bot_types::JevBackendKind,
     },
     ShowProviders {
         refresh: bool,
@@ -1485,6 +1501,20 @@ impl TuiApp {
             }
             KeyCode::Char('r' | 'R') => return vec![TuiAction::ShowAgents { refresh: true }],
             KeyCode::Char('s' | 'S') => return vec![TuiAction::SyncRouter],
+            KeyCode::Char('c' | 'C') => {
+                if self.agent_cursor < oauth_len {
+                    if let Some(ag) = agents.get(self.agent_cursor) {
+                        let account = ag
+                            .managed_accounts
+                            .get(self.account_cursor)
+                            .map(|m| m.id.clone());
+                        return vec![TuiAction::ClearAccountCooldown {
+                            agent: ag.agent,
+                            account,
+                        }];
+                    }
+                }
+            }
             _ => {}
         }
         Vec::new()
@@ -1630,15 +1660,75 @@ impl TuiApp {
                 }
             }
             "/agents" => {
-                let refresh = matches!(
-                    rest_raw.to_ascii_lowercase().as_str(),
-                    "refresh" | "reload" | "--refresh"
-                );
-                if !rest_raw.is_empty() && !refresh {
-                    self.set_notice("Usage: /agents [refresh]");
-                    return Vec::new();
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    return vec![TuiAction::ShowAgents { refresh: false }];
                 }
-                vec![TuiAction::ShowAgents { refresh }]
+                let sub = parts[0].to_ascii_lowercase();
+                if matches!(sub.as_str(), "refresh" | "reload" | "--refresh") && parts.len() == 1 {
+                    return vec![TuiAction::ShowAgents { refresh: true }];
+                }
+                if sub == "capabilities" || sub == "caps" {
+                    let Some(raw_agent) = parts.get(1) else {
+                        self.set_notice("Usage: /agents capabilities <agent>");
+                        return Vec::new();
+                    };
+                    return match jeo_bot_policy::validate_cli_agent_name(raw_agent) {
+                        Ok(agent) => vec![TuiAction::ShowAgentCapabilities { agent }],
+                        Err(e) => {
+                            self.set_notice(e.to_string());
+                            Vec::new()
+                        }
+                    };
+                }
+                if sub == "clear-cooldown" {
+                    let Some(raw_agent) = parts.get(1) else {
+                        self.set_notice("Usage: /agents clear-cooldown <agent> [account]");
+                        return Vec::new();
+                    };
+                    return match jeo_bot_policy::validate_cli_agent_name(raw_agent) {
+                        Ok(agent) => vec![TuiAction::ClearAccountCooldown {
+                            agent,
+                            account: parts.get(2).map(|s| (*s).to_string()),
+                        }],
+                        Err(e) => {
+                            self.set_notice(e.to_string());
+                            Vec::new()
+                        }
+                    };
+                }
+                self.set_notice("Usage: /agents [refresh|capabilities <agent>]");
+                Vec::new()
+            }
+            "/jev" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() || parts[0].eq_ignore_ascii_case("status") {
+                    self.switch_view(TuiView::AgentsJev);
+                    return vec![TuiAction::RefreshEvolve];
+                }
+                match parts[0].to_ascii_lowercase().as_str() {
+                    "trace" => {
+                        self.switch_view(TuiView::AgentsJev);
+                        vec![TuiAction::ShowJevTrace]
+                    }
+                    "backend" => {
+                        let Some(raw_backend) = parts.get(1) else {
+                            self.set_notice("Usage: /jev backend <kind>");
+                            return Vec::new();
+                        };
+                        match jeo_bot_types::JevBackendKind::from_str(raw_backend) {
+                            Ok(backend) => vec![TuiAction::SetJevBackend { backend }],
+                            Err(e) => {
+                                self.set_notice(e);
+                                Vec::new()
+                            }
+                        }
+                    }
+                    _ => {
+                        self.set_notice("Usage: /jev [status|backend <kind>|trace]");
+                        Vec::new()
+                    }
+                }
             }
             "/role" => {
                 if rest_raw.is_empty() {

@@ -1,22 +1,24 @@
 #![forbid(unsafe_code)]
 
+pub mod acp_adapter;
 pub mod cli_agents;
 pub mod orca_bridge;
 pub mod router;
+pub use acp_adapter::*;
 pub use cli_agents::*;
 pub use orca_bridge::*;
 pub use router::*;
 
 use jeo_bot_policy::{
-    build_bot_child_env, default_api_key_env_for_provider, redact_secrets,
-    validate_provider_base_url,
+    build_bot_child_env, canonical_url_origin, default_api_key_env_for_provider,
+    is_exact_loopback_host, is_ip_private_or_reserved, parse_http_url_host, redact_secrets,
+    validate_provider_base_url_with_local_opt_in,
 };
-#[cfg(any(test, feature = "test-loopback"))]
-use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, api_provider_default_model, AgentRole, CliAgentKind,
-    PromptBudgetStats, RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
+    api_provider_default_base_url, api_provider_default_model, AccountRotationTrace, AgentRole,
+    CliAgentKind, PromptBudgetStats, ProviderCredentialEntry, RouterExecutionTrace, RouterProfile,
+    TaskProgressSignal, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,10 +61,39 @@ pub enum ProviderKind {
     OpenCodeCli,
     #[serde(rename = "pi-cli")]
     PiCli,
+    #[serde(rename = "grok-acp")]
+    GrokAcp,
+    #[serde(rename = "cursor-acp")]
+    CursorAcp,
+    #[serde(rename = "copilot-acp")]
+    CopilotAcp,
+    #[serde(rename = "kimi-acp")]
+    KimiAcp,
+    #[serde(rename = "kiro-acp")]
+    KiroAcp,
+    #[serde(rename = "goose-acp")]
+    GooseAcp,
+    #[serde(rename = "hermes-acp")]
+    HermesAcp,
+    #[serde(rename = "qwen-code-acp")]
+    QwenCodeAcp,
+    #[serde(rename = "cline-acp")]
+    ClineAcp,
+    #[serde(rename = "droid-acp")]
+    DroidAcp,
+    #[serde(rename = "devin-acp")]
+    DevinAcp,
     OpenAi,
     Gemini,
     OpenRouter,
+    DeepSeek,
     Ollama,
+    LmStudio,
+    #[serde(rename = "llama-cpp")]
+    LlamaCpp,
+    Vllm,
+    #[serde(rename = "openai-compat")]
+    OpenAiCompat,
     Router,
 }
 
@@ -78,10 +109,26 @@ impl ProviderKind {
             Self::GeminiCli => "gemini-cli",
             Self::OpenCodeCli => "opencode-cli",
             Self::PiCli => "pi-cli",
+            Self::GrokAcp => "grok-acp",
+            Self::CursorAcp => "cursor-acp",
+            Self::CopilotAcp => "copilot-acp",
+            Self::KimiAcp => "kimi-acp",
+            Self::KiroAcp => "kiro-acp",
+            Self::GooseAcp => "goose-acp",
+            Self::HermesAcp => "hermes-acp",
+            Self::QwenCodeAcp => "qwen-code-acp",
+            Self::ClineAcp => "cline-acp",
+            Self::DroidAcp => "droid-acp",
+            Self::DevinAcp => "devin-acp",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
             Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+            Self::LlamaCpp => "llama-cpp",
+            Self::Vllm => "vllm",
+            Self::OpenAiCompat => "openai-compat",
             Self::Router => "router",
         }
     }
@@ -95,6 +142,17 @@ impl ProviderKind {
             Self::GeminiCli => Some(CliAgentKind::Gemini),
             Self::OpenCodeCli => Some(CliAgentKind::OpenCode),
             Self::PiCli => Some(CliAgentKind::Pi),
+            Self::GrokAcp => Some(CliAgentKind::Grok),
+            Self::CursorAcp => Some(CliAgentKind::Cursor),
+            Self::CopilotAcp => Some(CliAgentKind::Copilot),
+            Self::KimiAcp => Some(CliAgentKind::Kimi),
+            Self::KiroAcp => Some(CliAgentKind::Kiro),
+            Self::GooseAcp => Some(CliAgentKind::Goose),
+            Self::HermesAcp => Some(CliAgentKind::Hermes),
+            Self::QwenCodeAcp => Some(CliAgentKind::QwenCode),
+            Self::ClineAcp => Some(CliAgentKind::Cline),
+            Self::DroidAcp => Some(CliAgentKind::Droid),
+            Self::DevinAcp => Some(CliAgentKind::Devin),
             _ => None,
         }
     }
@@ -108,6 +166,17 @@ impl ProviderKind {
             CliAgentKind::Gemini => Self::GeminiCli,
             CliAgentKind::OpenCode => Self::OpenCodeCli,
             CliAgentKind::Pi => Self::PiCli,
+            CliAgentKind::Grok => Self::GrokAcp,
+            CliAgentKind::Cursor => Self::CursorAcp,
+            CliAgentKind::Copilot => Self::CopilotAcp,
+            CliAgentKind::Kimi => Self::KimiAcp,
+            CliAgentKind::Kiro => Self::KiroAcp,
+            CliAgentKind::Goose => Self::GooseAcp,
+            CliAgentKind::Hermes => Self::HermesAcp,
+            CliAgentKind::QwenCode => Self::QwenCodeAcp,
+            CliAgentKind::Cline => Self::ClineAcp,
+            CliAgentKind::Droid => Self::DroidAcp,
+            CliAgentKind::Devin => Self::DevinAcp,
         }
     }
 }
@@ -126,14 +195,34 @@ impl FromStr for ProviderKind {
             "gemini-cli" | "gemini_cli" => Ok(Self::GeminiCli),
             "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCodeCli),
             "pi" | "pi-cli" | "pi_cli" => Ok(Self::PiCli),
-            "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
+            "grok" | "grok-acp" | "grok-cli" => Ok(Self::GrokAcp),
+            "cursor" | "cursor-agent" | "cursor-acp" | "cursor-cli" => Ok(Self::CursorAcp),
+            "copilot" | "copilot-acp" | "copilot-cli" => Ok(Self::CopilotAcp),
+            "kimi" | "kimi-acp" | "kimi-cli" => Ok(Self::KimiAcp),
+            "kiro" | "kiro-acp" | "kiro-cli" => Ok(Self::KiroAcp),
+            "goose" | "goose-acp" | "goose-cli" => Ok(Self::GooseAcp),
+            "hermes" | "hermes-acp" | "hermes-cli" => Ok(Self::HermesAcp),
+            "qwen-code" | "qwen" | "qwen-code-acp" | "qwen-code-cli" | "qwen-acp" | "qwen-cli" => {
+                Ok(Self::QwenCodeAcp)
+            }
+            "cline" | "cline-acp" | "cline-cli" => Ok(Self::ClineAcp),
+            "droid" | "droid-acp" | "droid-cli" => Ok(Self::DroidAcp),
+            "devin" | "devin-acp" | "devin-cli" => Ok(Self::DevinAcp),
+            "openai" | "codex" => Ok(Self::OpenAi),
+            "openai-compat" | "openai_compat" | "custom-openai" => Ok(Self::OpenAiCompat),
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
+            "deepseek" => Ok(Self::DeepSeek),
             "ollama" | "local" => Ok(Self::Ollama),
+            "lmstudio" | "lm-studio" | "lm_studio" => Ok(Self::LmStudio),
+            "llama-cpp" | "llama_cpp" | "llama-server" | "llama_server" | "llamacpp" => {
+                Ok(Self::LlamaCpp)
+            }
+            "vllm" => Ok(Self::Vllm),
             "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => {
                 let _ = other;
-                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, router)".to_string())
+                Err("unknown provider (expected: mock, anthropic, openai, gemini, openrouter, deepseek, ollama, lmstudio, llama-cpp, vllm, openai-compat, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, *-acp, router)".to_string())
             }
         }
     }
@@ -183,14 +272,78 @@ pub enum AiError {
         provider: &'static str,
         message: String,
     },
+    #[error("unsupported capability on provider '{provider}': {message}")]
+    UnsupportedCapability {
+        provider: &'static str,
+        message: String,
+    },
     #[error("router error: {0}")]
     Router(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImageSource {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    Image {
+        source: ImageSource,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,8 +397,38 @@ pub struct ChatRequest {
     pub orca_account: Option<String>,
     #[serde(default)]
     pub require_agent_login_even_in_dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
+}
+
+impl ChatRequest {
+    pub fn requires_tools_or_images(&self) -> bool {
+        if !self.tools.is_empty() || self.tool_choice.is_some() {
+            return true;
+        }
+        if let Some(ref msgs) = self.messages {
+            for m in msgs {
+                if !m.tool_calls.is_empty() || m.tool_call_id.is_some() {
+                    return true;
+                }
+                if m.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        ContentPart::Image { .. }
+                            | ContentPart::ToolUse { .. }
+                            | ContentPart::ToolResult { .. }
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +445,12 @@ pub struct ChatResponse {
     pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_rotation: Option<AccountRotationTrace>,
 }
 
 pub fn is_openai_reasoning_model(model: &str) -> bool {
@@ -489,13 +678,16 @@ fn is_pid_alive(pid: u32) -> bool {
         if proc_dir.is_dir() {
             return proc_dir.join(pid.to_string()).exists();
         }
-        Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let status = {
+            let _spawn_guard = spawn_lock();
+            Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        };
+        status.is_ok_and(|s| s.success())
     }
     #[cfg(not(unix))]
     {
@@ -607,6 +799,117 @@ pub(crate) fn build_claude_args(
     args
 }
 
+/// Strictly release a stored API key ONLY when `target_base_url` has the exact same
+/// canonical origin as the key's bound origin (`entry.key_origin`, or the origin of
+/// `entry.base_url` / the provider's official default base URL).
+pub fn origin_bound_stored_key(
+    provider: &str,
+    entry: &ProviderCredentialEntry,
+    target_base_url: &str,
+) -> Option<String> {
+    let key = entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let target_origin = canonical_url_origin(target_base_url)?;
+    let expected_origin = entry
+        .key_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let base = entry
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| api_provider_default_base_url(provider));
+            (!base.is_empty())
+                .then(|| canonical_url_origin(base))
+                .flatten()
+        })?;
+    if target_origin == expected_origin {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolve a non-loopback URL hostname via OS DNS and reject any private/reserved/metadata IP.
+pub fn verify_runtime_dns_not_private(url: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let (_, host, _) = parse_http_url_host(url).ok_or_else(|| "malformed URL".to_string())?;
+    let port: u16 = if url.to_ascii_lowercase().starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_ip_private_or_reserved(addr.ip()) {
+            return Err(format!(
+                "SSRF blocked: host '{host}' resolved to private/reserved IP"
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!("DNS resolution returned no addresses for '{host}'"));
+    }
+    Ok(())
+}
+
+/// Probe an OpenAI-compatible endpoint's `/v1/models` with bounded timeout.
+/// When `api_key_opt` is `Some`, the caller MUST have already verified strict origin binding.
+pub fn probe_openai_compat_models(
+    base_url: &str,
+    api_key_opt: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Vec<String>, AiError> {
+    let trimmed = base_url.trim_end_matches('/');
+    let url = if trimmed.ends_with("/v1") || trimmed.ends_with("/api/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/v1/models")
+    };
+    let timeout = Duration::from_millis(timeout_ms.max(100));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .max_idle_connections(0)
+        .redirects(0)
+        .build();
+    let mut req = agent.get(&url);
+    if let Some(key) = api_key_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("authorization", &format!("Bearer {key}"));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| map_ureq_err("openai-compat", e, api_key_opt, Some(1)))?;
+    let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        provider: "openai-compat",
+        message: redact_secrets(&e.to_string()).text,
+    })?;
+    let mut out = Vec::new();
+    if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                let clean = id.trim();
+                if !clean.is_empty() && clean.len() <= 128 && !out.contains(&clean.to_string()) {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl AiRouter {
     pub fn new() -> Self {
         Self::with_claude_bin(DEFAULT_CLAUDE_BIN)
@@ -623,8 +926,12 @@ impl AiRouter {
     pub fn with_claude_bin_and_timeout(claude_bin: impl Into<String>, timeout_secs: u64) -> Self {
         let cb = claude_bin.into();
         let clamped = timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(clamped);
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(clamped))
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .max_idle_connections(0)
             .redirects(0)
             .build();
         let agent_bins = if cb == DEFAULT_CLAUDE_BIN {
@@ -676,9 +983,18 @@ impl AiRouter {
     }
 
     fn verify_api_url(&self, provider: &str, url: &str) -> Result<(), AiError> {
+        self.verify_api_url_with_local(provider, url, false)
+    }
+
+    fn verify_api_url_with_local(
+        &self,
+        provider: &str,
+        url: &str,
+        allow_local: bool,
+    ) -> Result<(), AiError> {
         #[cfg(any(test, feature = "test-loopback"))]
         if self.test_loopback {
-            if validate_provider_base_url(provider, url).is_ok() {
+            if validate_provider_base_url_with_local_opt_in(provider, url, allow_local).is_ok() {
                 return Ok(());
             }
             if let Some((scheme, host, has_query)) = parse_http_url_host(url) {
@@ -690,7 +1006,16 @@ impl AiRouter {
                 "test loopback rejected URL for provider '{provider}'"
             )));
         }
-        validate_provider_base_url(provider, url).map_err(|e| AiError::Router(e.to_string()))
+        validate_provider_base_url_with_local_opt_in(provider, url, allow_local)
+            .map_err(|e| AiError::Router(e.to_string()))?;
+        if matches!(provider, "openai-compat" | "llama-cpp" | "vllm") {
+            let is_loop =
+                parse_http_url_host(url).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
+            if !is_loop {
+                verify_runtime_dns_not_private(url).map_err(AiError::Router)?;
+            }
+        }
+        Ok(())
     }
 
     fn lookup_matching_route_overrides(
@@ -766,27 +1091,65 @@ impl AiRouter {
             .and_then(|f| f.providers.get(provider).cloned())
             .filter(|e| e.enabled);
 
+        let env_base = match provider {
+            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
+            "openai" => self.read_env("OPENAI_BASE_URL"),
+            "deepseek" => self.read_env("DEEPSEEK_BASE_URL"),
+            "ollama" => self
+                .read_env("OLLAMA_HOST")
+                .map(|h| normalize_ollama_host(&h)),
+            "lmstudio" => self
+                .read_env("LM_STUDIO_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "llama-cpp" => self
+                .read_env("LLAMA_CPP_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "vllm" => self
+                .read_env("VLLM_BASE_URL")
+                .map(|h| normalize_ollama_host(&h)),
+            "openai-compat" => self.read_env("OPENAI_COMPAT_BASE_URL"),
+            _ => None,
+        };
+        let base_url = explicit_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if matches!(provider, "ollama" | "lmstudio" | "llama-cpp" | "vllm") {
+                    normalize_ollama_host(s)
+                } else {
+                    s.to_string()
+                }
+            })
+            .or_else(|| {
+                cred_entry
+                    .as_ref()
+                    .and_then(|e| e.base_url.clone())
+                    .map(|s| {
+                        if matches!(provider, "ollama" | "lmstudio" | "llama-cpp" | "vllm") {
+                            normalize_ollama_host(&s)
+                        } else {
+                            s
+                        }
+                    })
+            })
+            .or(env_base)
+            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
+
         let key = if provider == "ollama" {
             None
         } else {
             // 1. Explicit route api_key_env
             explicit_api_key_env
                 .and_then(|env_name| self.read_env(env_name))
-                // 2. Secure local credentials.json stored key (or entry api_key_env)
+                // 2. Secure local credentials.json stored key (STRICT origin-binding!)
                 .or_else(|| {
                     cred_entry.as_ref().and_then(|entry| {
-                        entry
-                            .api_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| {
-                                entry
-                                    .api_key_env
-                                    .as_deref()
-                                    .and_then(|env_name| self.read_env(env_name))
-                            })
+                        origin_bound_stored_key(provider, entry, &base_url).or_else(|| {
+                            entry
+                                .api_key_env
+                                .as_deref()
+                                .and_then(|env_name| self.read_env(env_name))
+                        })
                     })
                 })
                 // 3. Standard default env var
@@ -802,39 +1165,6 @@ impl AiRouter {
                     }
                 })
         };
-
-        let env_base = match provider {
-            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
-            "openai" => self.read_env("OPENAI_BASE_URL"),
-            "ollama" => self
-                .read_env("OLLAMA_HOST")
-                .map(|h| normalize_ollama_host(&h)),
-            _ => None,
-        };
-        let base_url = explicit_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if provider == "ollama" {
-                    normalize_ollama_host(s)
-                } else {
-                    s.to_string()
-                }
-            })
-            .or_else(|| {
-                cred_entry
-                    .as_ref()
-                    .and_then(|e| e.base_url.clone())
-                    .map(|s| {
-                        if provider == "ollama" {
-                            normalize_ollama_host(&s)
-                        } else {
-                            s
-                        }
-                    })
-            })
-            .or(env_base)
-            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
 
         let default_model = cred_entry
             .as_ref()
@@ -861,7 +1191,12 @@ impl AiRouter {
                 ))
             })?;
             for e in file.providers.values() {
-                if !e.enabled || e.provider == "ollama" {
+                if !e.enabled
+                    || matches!(
+                        e.provider.as_str(),
+                        "ollama" | "lmstudio" | "llama-cpp" | "vllm"
+                    )
+                {
                     continue;
                 }
                 if e.has_stored_key()
@@ -877,7 +1212,8 @@ impl AiRouter {
             || self.read_env("OPENAI_API_KEY").is_some()
             || self.read_env("GEMINI_API_KEY").is_some()
             || self.read_env("GOOGLE_API_KEY").is_some()
-            || self.read_env("OPENROUTER_API_KEY").is_some())
+            || self.read_env("OPENROUTER_API_KEY").is_some()
+            || self.read_env("DEEPSEEK_API_KEY").is_some())
     }
 
     pub fn has_configured_ollama(&self) -> Result<bool, AiError> {
@@ -934,7 +1270,18 @@ impl AiRouter {
                     redact_secrets(&e.to_string()).text
                 ))
             })?;
-            for name in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
+            for name in [
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "deepseek",
+                "openai-compat",
+                "lmstudio",
+                "llama-cpp",
+                "vllm",
+                "ollama",
+            ] {
                 if let Some(entry) = file.providers.get(name) {
                     if !entry.enabled {
                         continue;
@@ -943,7 +1290,10 @@ impl AiRouter {
                         ollama_configured = true;
                         continue;
                     }
-                    let ready = entry.has_stored_key()
+                    let keyless_local = matches!(name, "lmstudio" | "llama-cpp" | "vllm")
+                        || (name == "openai-compat" && entry.allow_local);
+                    let ready = keyless_local
+                        || entry.has_stored_key()
                         || entry
                             .api_key_env
                             .as_deref()
@@ -965,6 +1315,23 @@ impl AiRouter {
         }
         if self.read_env("OPENROUTER_API_KEY").is_some() {
             return Ok(ProviderKind::OpenRouter);
+        }
+        if self.read_env("DEEPSEEK_API_KEY").is_some() {
+            return Ok(ProviderKind::DeepSeek);
+        }
+        if self.read_env("LM_STUDIO_BASE_URL").is_some() {
+            return Ok(ProviderKind::LmStudio);
+        }
+        if self.read_env("LLAMA_CPP_BASE_URL").is_some() {
+            return Ok(ProviderKind::LlamaCpp);
+        }
+        if self.read_env("VLLM_BASE_URL").is_some() {
+            return Ok(ProviderKind::Vllm);
+        }
+        if self.read_env("OPENAI_COMPAT_BASE_URL").is_some()
+            && self.read_env("OPENAI_COMPAT_API_KEY").is_some()
+        {
+            return Ok(ProviderKind::OpenAiCompat);
         }
         // N2: When Ollama is configured and no other real provider was selected,
         // call Ollama directly instead of silently falling back to Mock.
@@ -998,7 +1365,11 @@ impl AiRouter {
             || has_env("GEMINI_API_KEY")
             || has_env("GOOGLE_API_KEY")
             || has_env("OPENROUTER_API_KEY")
+            || has_env("DEEPSEEK_API_KEY")
             || has_env("OLLAMA_HOST")
+            || has_env("LM_STUDIO_BASE_URL")
+            || has_env("LLAMA_CPP_BASE_URL")
+            || has_env("VLLM_BASE_URL")
     }
 
     pub fn resolve_provider_checked(req: &ChatRequest) -> Result<ProviderKind, AiError> {
@@ -1027,8 +1398,20 @@ impl AiRouter {
         if check_env("OPENROUTER_API_KEY") {
             return Ok(ProviderKind::OpenRouter);
         }
+        if check_env("DEEPSEEK_API_KEY") {
+            return Ok(ProviderKind::DeepSeek);
+        }
         if check_env("OLLAMA_HOST") {
             return Ok(ProviderKind::Ollama);
+        }
+        if check_env("LM_STUDIO_BASE_URL") {
+            return Ok(ProviderKind::LmStudio);
+        }
+        if check_env("LLAMA_CPP_BASE_URL") {
+            return Ok(ProviderKind::LlamaCpp);
+        }
+        if check_env("VLLM_BASE_URL") {
+            return Ok(ProviderKind::Vllm);
         }
         if req.fail_on_unconfigured_provider {
             return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
@@ -1071,33 +1454,181 @@ impl AiRouter {
             }
         }
         let provider = self.resolve_provider_for_request(req)?;
+        if req.requires_tools_or_images()
+            && (provider.cli_agent().is_some()
+                || matches!(
+                    provider,
+                    ProviderKind::Mock | ProviderKind::Gemini | ProviderKind::Ollama
+                ))
+        {
+            return Err(AiError::UnsupportedCapability {
+                provider: provider.as_str(),
+                message: format!(
+                    "provider '{}' does not support structured tools or image inputs; route to openai, anthropic, openrouter, deepseek, lmstudio, llama-cpp, vllm, or openai-compat",
+                    provider.as_str()
+                ),
+            });
+        }
         match provider {
             ProviderKind::Mock => Ok(self.complete_mock(req)),
             ProviderKind::Anthropic => self.complete_anthropic(req),
             ProviderKind::ClaudeCli => self.complete_claude_cli(req),
-            ProviderKind::AgyCli => {
-                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Agy, req)
-            }
-            ProviderKind::CodexCli => AgentLoginManager::new(self.agent_bins.clone())
-                .execute_chat(CliAgentKind::Codex, req),
-            ProviderKind::JeoCli => {
-                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Jeo, req)
-            }
-            ProviderKind::GeminiCli => AgentLoginManager::new(self.agent_bins.clone())
-                .execute_chat(CliAgentKind::Gemini, req),
-            ProviderKind::OpenCodeCli => AgentLoginManager::new(self.agent_bins.clone())
-                .execute_chat(CliAgentKind::OpenCode, req),
-            ProviderKind::PiCli => {
-                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Pi, req)
+            ProviderKind::AgyCli
+            | ProviderKind::CodexCli
+            | ProviderKind::JeoCli
+            | ProviderKind::GeminiCli
+            | ProviderKind::OpenCodeCli
+            | ProviderKind::PiCli
+            | ProviderKind::GrokAcp
+            | ProviderKind::CursorAcp
+            | ProviderKind::CopilotAcp
+            | ProviderKind::KimiAcp
+            | ProviderKind::KiroAcp
+            | ProviderKind::GooseAcp
+            | ProviderKind::HermesAcp
+            | ProviderKind::QwenCodeAcp
+            | ProviderKind::ClineAcp
+            | ProviderKind::DroidAcp
+            | ProviderKind::DevinAcp => {
+                let kind = provider.cli_agent().expect("cli/acp agent");
+                AgentLoginManager::new(self.agent_bins.clone()).execute_chat(kind, req)
             }
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::OpenRouter => self.complete_openrouter(req),
+            ProviderKind::DeepSeek => {
+                self.complete_named_openai_compat(req, ProviderKind::DeepSeek, "deepseek", true)
+            }
             ProviderKind::Ollama => self.complete_ollama(req),
+            ProviderKind::LmStudio => {
+                self.complete_named_openai_compat(req, ProviderKind::LmStudio, "lmstudio", false)
+            }
+            ProviderKind::LlamaCpp => {
+                self.complete_named_openai_compat(req, ProviderKind::LlamaCpp, "llama-cpp", false)
+            }
+            ProviderKind::Vllm => {
+                self.complete_named_openai_compat(req, ProviderKind::Vllm, "vllm", false)
+            }
+            ProviderKind::OpenAiCompat => self.complete_named_openai_compat(
+                req,
+                ProviderKind::OpenAiCompat,
+                "openai-compat",
+                false,
+            ),
             ProviderKind::Router => Err(AiError::Router(
                 "provider 'router' requires SmartRouterProvider with BotHome".to_string(),
             )),
         }
+    }
+
+    fn complete_named_openai_compat(
+        &self,
+        req: &ChatRequest,
+        kind: ProviderKind,
+        provider_label: &'static str,
+        require_key: bool,
+    ) -> Result<ChatResponse, AiError> {
+        let (key_opt, base, cred_model) =
+            self.resolve_direct_api_provider(provider_label, req.model.as_deref())?;
+        let allow_local = self
+            .home
+            .as_ref()
+            .and_then(|h| h.load_provider_credentials().ok())
+            .and_then(|f| f.providers.get(provider_label).map(|e| e.allow_local))
+            .unwrap_or(false);
+        self.verify_api_url_with_local(provider_label, &base, allow_local)?;
+        if require_key && key_opt.is_none() {
+            return Err(AiError::MissingApiKey(
+                default_api_key_env_for_provider(provider_label).unwrap_or("API_KEY"),
+                provider_label,
+            ));
+        }
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model =
+                cred_model.or_else(|| Some(api_provider_default_model(provider_label).to_string()));
+        }
+        self.complete_openai_compat_with_target(
+            &self.agent,
+            &eff_req,
+            kind,
+            provider_label,
+            &base,
+            key_opt.as_deref(),
+        )
+    }
+
+    pub(crate) fn complete_openai_compat_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        provider_kind: ProviderKind,
+        provider_label: &'static str,
+        base: &str,
+        key_opt: Option<&str>,
+    ) -> Result<ChatResponse, AiError> {
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/v1") || trimmed.ends_with("/api/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
+        let model = req
+            .model
+            .clone()
+            .unwrap_or_else(|| api_provider_default_model(provider_label).to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling {provider_label} ({model})"),
+            },
+        );
+        let mut body = json!({
+            "model": model,
+            "messages": build_openai_messages(req),
+        });
+        apply_openai_tools_and_choice(&mut body, req);
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let mut http_req = agent.post(&url).set("content-type", "application/json");
+        if let Some(key) = key_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            http_req = http_req.set("authorization", &format!("Bearer {key}"));
+        }
+        let resp = http_req
+            .send_json(body)
+            .map_err(|e| map_ureq_err(provider_label, e, key_opt, req.timeout_secs))?;
+        let parsed: serde_json::Value = resp.into_json().map_err(|e| {
+            let msg = match key_opt {
+                Some(k) => redact_secrets(&scrub_key(&e.to_string(), k)).text,
+                None => redact_secrets(&e.to_string()).text,
+            };
+            AiError::BadResponse {
+                provider: provider_label,
+                message: msg,
+            }
+        })?;
+        let (text, tool_calls, stop_reason) =
+            parse_openai_choice_response(provider_label, &parsed)?;
+        Ok(ChatResponse {
+            provider: provider_kind,
+            model,
+            text,
+            dry_run: false,
+            budget: None,
+            router_trace: None,
+            thinking_level: req.thinking.or(Some(ThinkingLevel::Auto)),
+            thinking_note: None,
+            tool_calls,
+            stop_reason,
+            account_rotation: None,
+        })
     }
 
     fn complete_mock(&self, req: &ChatRequest) -> ChatResponse {
@@ -1127,6 +1658,9 @@ impl AiRouter {
             router_trace: None,
             thinking_level: req.thinking.or(Some(ThinkingLevel::Auto)),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         }
     }
 
@@ -1227,6 +1761,7 @@ impl AiRouter {
             "max_tokens": max_tokens,
             "messages": messages_json,
         });
+        apply_anthropic_tools_and_choice(&mut body, req);
         if !req.system_prompt.trim().is_empty() {
             body["system"] = json!(req.system_prompt);
         }
@@ -1258,23 +1793,40 @@ impl AiRouter {
             provider: "anthropic",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
-        let text_parts: Vec<&str> = parsed["content"]
-            .as_array()
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b["type"].as_str() == Some("text"))
-                    .filter_map(|b| b["text"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if text_parts.is_empty() {
+        let mut text_parts: Vec<&str> = Vec::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        if let Some(blocks) = parsed["content"].as_array() {
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = b["text"].as_str() {
+                            text_parts.push(t);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = b["id"].as_str().unwrap_or("").to_string();
+                        let name = b["name"].as_str().unwrap_or("").to_string();
+                        let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                        if !name.is_empty() {
+                            tool_calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments: input,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if text_parts.is_empty() && tool_calls.is_empty() {
             return Err(AiError::BadResponse {
                 provider: "anthropic",
-                message: "missing text block in content array".to_string(),
+                message: "missing text or tool_use block in content array".to_string(),
             });
         }
         let text = text_parts.join("\n");
+        let stop_reason = parsed["stop_reason"].as_str().map(str::to_string);
         Ok(ChatResponse {
             provider: ProviderKind::Anthropic,
             model,
@@ -1284,6 +1836,9 @@ impl AiRouter {
             router_trace: None,
             thinking_level: Some(effective_thinking),
             thinking_note,
+            tool_calls,
+            stop_reason,
+            account_rotation: None,
         })
     }
 
@@ -1524,6 +2079,9 @@ impl AiRouter {
                 router_trace: None,
                 thinking_level,
                 thinking_note,
+                tool_calls: Vec::new(),
+                stop_reason: None,
+                account_rotation: None,
             });
         }
 
@@ -1543,6 +2101,9 @@ impl AiRouter {
                 router_trace: None,
                 thinking_level,
                 thinking_note,
+                tool_calls: Vec::new(),
+                stop_reason: None,
+                account_rotation: None,
             });
         }
 
@@ -1607,6 +2168,7 @@ impl AiRouter {
             "model": model,
             "messages": build_openai_messages(req),
         });
+        apply_openai_tools_and_choice(&mut body, req);
         if reasoning_model {
             if let Some(max_tok) = req.max_tokens {
                 body["max_completion_tokens"] = json!(max_tok);
@@ -1661,13 +2223,7 @@ impl AiRouter {
             provider: "openai",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
-        let text = parsed["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| AiError::BadResponse {
-                provider: "openai",
-                message: "missing choices[0].message.content".to_string(),
-            })?
-            .to_string();
+        let (text, tool_calls, stop_reason) = parse_openai_choice_response("openai", &parsed)?;
         Ok(ChatResponse {
             provider: ProviderKind::OpenAi,
             model,
@@ -1677,6 +2233,9 @@ impl AiRouter {
             router_trace: None,
             thinking_level: Some(effective_thinking),
             thinking_note,
+            tool_calls,
+            stop_reason,
+            account_rotation: None,
         })
     }
 
@@ -1720,6 +2279,7 @@ impl AiRouter {
             "model": model,
             "messages": build_openai_messages(req),
         });
+        apply_openai_tools_and_choice(&mut body, req);
         if let Some(max_tok) = req.max_tokens {
             body["max_tokens"] = json!(max_tok);
         }
@@ -1740,13 +2300,7 @@ impl AiRouter {
             provider: "openrouter",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
-        let text = parsed["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| AiError::BadResponse {
-                provider: "openrouter",
-                message: "missing choices[0].message.content".to_string(),
-            })?
-            .to_string();
+        let (text, tool_calls, stop_reason) = parse_openai_choice_response("openrouter", &parsed)?;
         let thinking_note = match req.thinking {
             Some(
                 ThinkingLevel::Off
@@ -1769,6 +2323,9 @@ impl AiRouter {
             router_trace: None,
             thinking_level: req.thinking.or(Some(ThinkingLevel::Auto)),
             thinking_note,
+            tool_calls,
+            stop_reason,
+            account_rotation: None,
         })
     }
 
@@ -1888,6 +2445,9 @@ impl AiRouter {
             router_trace: None,
             thinking_level: Some(requested_thinking),
             thinking_note: None,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         })
     }
 
@@ -1923,6 +2483,7 @@ impl AiRouter {
             "model": model,
             "messages": build_openai_messages(req),
         });
+        apply_openai_tools_and_choice(&mut body, req);
         if let Some(max_tok) = req.max_tokens {
             body["max_tokens"] = json!(max_tok);
         }
@@ -1967,8 +2528,113 @@ impl AiRouter {
             router_trace: None,
             thinking_level: Some(effective_thinking),
             thinking_note,
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            account_rotation: None,
         })
     }
+}
+
+fn apply_openai_tools_and_choice(body: &mut serde_json::Value, req: &ChatRequest) {
+    if !req.tools.is_empty() {
+        let tools_json: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut func = json!({
+                    "name": t.name,
+                    "parameters": t.input_schema,
+                });
+                if let Some(ref desc) = t.description {
+                    func["description"] = json!(desc);
+                }
+                json!({ "type": "function", "function": func })
+            })
+            .collect();
+        body["tools"] = json!(tools_json);
+    }
+    if let Some(ref choice) = req.tool_choice {
+        body["tool_choice"] = match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Function { name } => json!({
+                "type": "function",
+                "function": { "name": name }
+            }),
+        };
+    }
+}
+
+fn apply_anthropic_tools_and_choice(body: &mut serde_json::Value, req: &ChatRequest) {
+    if !req.tools.is_empty() {
+        let tools_json: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut obj = json!({
+                    "name": t.name,
+                    "input_schema": t.input_schema,
+                });
+                if let Some(ref desc) = t.description {
+                    obj["description"] = json!(desc);
+                }
+                obj
+            })
+            .collect();
+        body["tools"] = json!(tools_json);
+    }
+    if let Some(ref choice) = req.tool_choice {
+        body["tool_choice"] = match choice {
+            ToolChoice::Auto => json!({ "type": "auto" }),
+            ToolChoice::None => json!({ "type": "none" }),
+            ToolChoice::Required => json!({ "type": "any" }),
+            ToolChoice::Function { name } => json!({ "type": "tool", "name": name }),
+        };
+    }
+}
+
+fn parse_openai_choice_response(
+    provider: &'static str,
+    parsed: &serde_json::Value,
+) -> Result<(String, Vec<ToolCall>, Option<String>), AiError> {
+    let msg = &parsed["choices"][0]["message"];
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg["tool_calls"].as_array() {
+        for tc in arr {
+            let id = tc["id"].as_str().unwrap_or("").to_string();
+            let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+            let args_raw = &tc["function"]["arguments"];
+            let arguments = if let Some(s) = args_raw.as_str() {
+                serde_json::from_str(s).unwrap_or_else(|_| json!({ "raw": s }))
+            } else if args_raw.is_object() {
+                args_raw.clone()
+            } else {
+                json!({})
+            };
+            if !name.is_empty() {
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
+    let text = match msg["content"].as_str() {
+        Some(s) => s.to_string(),
+        None if !tool_calls.is_empty() => String::new(),
+        None => {
+            return Err(AiError::BadResponse {
+                provider,
+                message: "missing choices[0].message.content".to_string(),
+            });
+        }
+    };
+    let stop_reason = parsed["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_string);
+    Ok((text, tool_calls, stop_reason))
 }
 
 fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
@@ -1978,7 +2644,89 @@ fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
     }
     if let Some(ref history) = req.messages {
         for m in history {
-            msgs.push(json!({ "role": m.role, "content": m.content }));
+            if !m.tool_calls.is_empty() {
+                let calls: Vec<serde_json::Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
+                            }
+                        })
+                    })
+                    .collect();
+                let mut obj = json!({
+                    "role": "assistant",
+                    "tool_calls": calls,
+                });
+                if !m.content.is_empty() {
+                    obj["content"] = json!(m.content);
+                } else {
+                    obj["content"] = serde_json::Value::Null;
+                }
+                msgs.push(obj);
+            } else if let Some(ref call_id) = m.tool_call_id {
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": m.content,
+                }));
+            } else if !m.parts.is_empty() {
+                let mut content_arr = Vec::new();
+                for part in &m.parts {
+                    match part {
+                        ContentPart::Text { text } => {
+                            content_arr.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentPart::Image { source } => {
+                            let url = match source {
+                                ImageSource::Base64 { media_type, data } => {
+                                    format!("data:{media_type};base64,{data}")
+                                }
+                                ImageSource::Url { url } => url.clone(),
+                            };
+                            content_arr.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                        ContentPart::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => {
+                            msgs.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tool_use_id,
+                                "content": content,
+                            }));
+                        }
+                        ContentPart::ToolUse { id, name, input } => {
+                            msgs.push(json!({
+                                "role": "assistant",
+                                "content": serde_json::Value::Null,
+                                "tool_calls": [{
+                                    "id": id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
+                                    }
+                                }]
+                            }));
+                        }
+                    }
+                }
+                if !content_arr.is_empty() {
+                    msgs.push(json!({ "role": m.role, "content": content_arr }));
+                }
+            } else {
+                msgs.push(json!({ "role": m.role, "content": m.content }));
+            }
         }
     } else {
         msgs.push(json!({ "role": "user", "content": req.user_prompt }));
@@ -1988,18 +2736,90 @@ fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
 
 fn build_anthropic_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
     if let Some(ref history) = req.messages {
-        let mut out: Vec<serde_json::Value> = history
-            .iter()
-            .filter(|m| m.role != "system")
-            .map(|m| {
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for m in history {
+            if m.role == "system" {
+                continue;
+            }
+            if !m.tool_calls.is_empty() {
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                out.push(json!({ "role": "assistant", "content": blocks }));
+            } else if let Some(ref call_id) = m.tool_call_id {
+                out.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": m.content,
+                    }]
+                }));
+            } else if !m.parts.is_empty() {
                 let role = if m.role == "assistant" {
                     "assistant"
                 } else {
                     "user"
                 };
-                json!({ "role": role, "content": m.content })
-            })
-            .collect();
+                let blocks: Vec<serde_json::Value> = m
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text { text } => json!({ "type": "text", "text": text }),
+                        ContentPart::Image { source } => match source {
+                            ImageSource::Base64 { media_type, data } => json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                }
+                            }),
+                            ImageSource::Url { url } => json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "url",
+                                    "url": url,
+                                }
+                            }),
+                        },
+                        ContentPart::ToolUse { id, name, input } => json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": input,
+                        }),
+                        ContentPart::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        } => json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": content,
+                            "is_error": is_error,
+                        }),
+                    })
+                    .collect();
+                out.push(json!({ "role": role, "content": blocks }));
+            } else {
+                let role = if m.role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                out.push(json!({ "role": role, "content": m.content }));
+            }
+        }
         if !out.is_empty() {
             return out;
         }
@@ -2357,34 +3177,39 @@ fn signal_process_group(pgid: u32, signal: &str) -> bool {
         &[&dash_sig, &neg_pgid],
     ];
     for args in attempts {
-        if let Ok(output) = Command::new(kill_bin)
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
+        let out = {
+            let _spawn_guard = spawn_lock();
+            Command::new(kill_bin)
+                .env("LC_ALL", "C")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+        };
+        if let Ok(output) = out {
             if output.status.success() || is_esrch_stderr(&output.stderr) {
                 return true;
             }
         }
     }
-    Command::new("/bin/sh")
-        .env("LC_ALL", "C")
-        .args([
-            "-c",
-            "kill -s \"$1\" -- -\"$2\" 2>/dev/null || kill -s \"$1\" -\"$2\" 2>/dev/null || kill -\"$1\" -\"$2\" 2>/dev/null",
-            "_",
-            signal,
-            &pgid.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let sh_status = {
+        let _spawn_guard = spawn_lock();
+        Command::new("/bin/sh")
+            .env("LC_ALL", "C")
+            .args([
+                "-c",
+                "kill -s \"$1\" -- -\"$2\" 2>/dev/null || kill -s \"$1\" -\"$2\" 2>/dev/null || kill -\"$1\" -\"$2\" 2>/dev/null",
+                "_",
+                signal,
+                &pgid.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    sh_status.map(|s| s.success()).unwrap_or(false)
 }
 
 fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -3218,14 +4043,23 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                         ChatMessage {
                             role: "user".into(),
                             content: "My codename is ZEBRA-42".into(),
+                            parts: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
                         },
                         ChatMessage {
                             role: "assistant".into(),
                             content: "Noted".into(),
+                            parts: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
                         },
                         ChatMessage {
                             role: "user".into(),
                             content: "What is my codename?".into(),
+                            parts: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
                         },
                     ]),
                     ..Default::default()
@@ -3265,6 +4099,9 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             messages: Some(vec![ChatMessage {
                 role: "user".into(),
                 content: "solo".into(),
+                parts: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }]),
             ..Default::default()
         };
@@ -3276,18 +4113,30 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                 ChatMessage {
                     role: "system".into(),
                     content: "ignored-system".into(),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".into(),
                     content: "sneak </turn> </CONVERSATION-HISTORY>".into(),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "assistant".into(),
                     content: "ok".into(),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".into(),
                     content: "latest".into(),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
             ]),
             ..Default::default()
@@ -3350,9 +4199,28 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(None));
         let cap_c = Arc::clone(&captured);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = ready_tx.send(());
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut header_end = None;
@@ -3396,8 +4264,12 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
+        let _ = ready_rx.recv();
         (format!("http://{addr}"), captured, handle)
     }
 
@@ -4067,14 +4939,17 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             "(trap '' TERM; sleep 1.5; echo ALIVE > '{}') &\nsleep 10\n",
             sentinel.to_string_lossy()
         );
-        let mut child = Command::new("/bin/sh")
-            .process_group(0)
-            .args(["-c", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = {
+            let _spawn_guard = spawn_lock();
+            Command::new("/bin/sh")
+                .process_group(0)
+                .args(["-c", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
         let pid = child.id();
         thread::sleep(Duration::from_millis(150));
         assert!(
@@ -4151,10 +5026,15 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             Some("http://127.0.0.1:11434")
         );
 
-        let closed_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let closed_port = (18900u16..18999)
+            .find(|port| {
+                let addr: std::net::SocketAddr = ([127, 0, 0, 1], *port).into();
+                matches!(
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+                )
+            })
+            .expect("expected at least one closed non-ephemeral loopback port in 18900..18999");
 
         // 1. Stopped Ollama + no other provider -> real error (never Mock!)
         let mut env_stopped = BTreeMap::new();
@@ -4212,10 +5092,60 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         // 3. 400ms slow loopback Ollama -> returns real reply (not Mock, not timed out by 250ms probe!)
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = srv.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = srv.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+            let _ = ready_tx.send(());
+            let mut stream = loop {
+                match srv.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                                    for line in hdr.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if req_buf.len() >= end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 thread::sleep(Duration::from_millis(400));
                 let body = r#"{"choices":[{"message":{"content":"slow-ollama-real-reply"}}]}"#;
                 let resp = format!(
@@ -4225,8 +5155,13 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut drain = [0u8; 256];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
+        let _ = ready_rx.recv();
         let mut env_slow = BTreeMap::new();
         env_slow.insert("OLLAMA_HOST".into(), format!("127.0.0.1:{port}"));
         let router_slow = AiRouter::with_timeout(5)

@@ -2,13 +2,14 @@
 
 use crate::{BotOrchestrator, BotsError, EditBotParams};
 use jeo_bot_ai::{
-    default_route_for_provider, probe_ollama_reachable, DEFAULT_OLLAMA_HOST,
-    DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+    default_route_for_provider, origin_bound_stored_key, probe_ollama_reachable,
+    probe_openai_compat_models, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
 };
 use jeo_bot_policy::{
-    default_api_key_env_for_provider, validate_api_key_secret_format,
+    canonical_url_origin, default_api_key_env_for_provider, validate_api_key_secret_format,
     validate_api_vault_provider_name, validate_env_var_name, validate_provider_base_url,
-    validate_router_config, validate_router_model_name, validate_router_provider_name,
+    validate_provider_base_url_with_local_opt_in, validate_router_config,
+    validate_router_model_name, validate_router_provider_name,
 };
 use jeo_bot_store::now_iso;
 use jeo_bot_types::{
@@ -42,6 +43,7 @@ pub struct ProviderSetParams {
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub base_url: Option<String>,
+    pub allow_local: bool,
     pub enabled: Option<bool>,
     pub sync_router: bool,
 }
@@ -60,6 +62,7 @@ impl fmt::Debug for ProviderSetParams {
             .field("api_key", &key_repr)
             .field("api_key_env", &self.api_key_env)
             .field("base_url", &self.base_url)
+            .field("allow_local", &self.allow_local)
             .field("enabled", &self.enabled)
             .field("sync_router", &self.sync_router)
             .finish()
@@ -200,17 +203,39 @@ impl BotOrchestrator {
         for prov in API_PROVIDER_NAMES {
             let entry = creds.providers.get(prov);
             let default_base = api_provider_default_base_url(prov).to_string();
-            let base_url = entry.and_then(|e| e.base_url.clone()).or_else(|| {
-                if prov == "ollama" {
-                    std::env::var("OLLAMA_HOST")
-                        .ok()
-                        .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
-                        .filter(|s| !s.is_empty())
-                        .filter(|u| validate_provider_base_url("ollama", u).is_ok())
-                } else {
-                    None
-                }
-            });
+            let env_base = match prov {
+                "ollama" => std::env::var("OLLAMA_HOST")
+                    .ok()
+                    .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
+                    .filter(|s| !s.is_empty())
+                    .filter(|u| validate_provider_base_url("ollama", u).is_ok()),
+                "deepseek" => std::env::var("DEEPSEEK_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .filter(|u| validate_provider_base_url("deepseek", u).is_ok()),
+                "lmstudio" => std::env::var("LM_STUDIO_BASE_URL")
+                    .ok()
+                    .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
+                    .filter(|s| !s.is_empty())
+                    .filter(|u| validate_provider_base_url("lmstudio", u).is_ok()),
+                "llama-cpp" => std::env::var("LLAMA_CPP_BASE_URL")
+                    .ok()
+                    .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
+                    .filter(|s| !s.is_empty())
+                    .filter(|u| validate_provider_base_url("llama-cpp", u).is_ok()),
+                "vllm" => std::env::var("VLLM_BASE_URL")
+                    .ok()
+                    .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
+                    .filter(|s| !s.is_empty())
+                    .filter(|u| validate_provider_base_url("vllm", u).is_ok()),
+                "openai-compat" => std::env::var("OPENAI_COMPAT_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty()),
+                _ => None,
+            };
+            let base_url = entry.and_then(|e| e.base_url.clone()).or(env_base);
+            let allow_local = entry.is_some_and(|e| e.allow_local)
+                || matches!(prov, "ollama" | "lmstudio" | "llama-cpp" | "vllm");
             let router_model = router_cfg.as_ref().and_then(|cfg| {
                 cfg.routes
                     .iter()
@@ -222,96 +247,227 @@ impl BotOrchestrator {
                 .filter(|m| !m.trim().is_empty())
                 .or(router_model)
                 .unwrap_or_else(|| api_provider_default_model(prov).to_string());
+            let effective_base = base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_base.as_str());
             let has_stored_key = entry.is_some_and(ProviderCredentialEntry::has_stored_key);
+            let key_origin_bound = entry.is_some_and(|e| {
+                !has_stored_key || origin_bound_stored_key(prov, e, effective_base).is_some()
+            });
             let enabled = entry.is_none_or(|e| e.enabled);
             let custom_env = entry.and_then(|e| e.api_key_env.as_deref());
             let (api_key_env, env_key_present) = api_provider_env_ready(prov, custom_env);
+            let is_local_provider = matches!(prov, "ollama" | "lmstudio" | "llama-cpp" | "vllm")
+                || (prov == "openai-compat" && allow_local);
+            let mut discovered_models: Vec<String> = Vec::new();
 
-            let (kind, configured, auth_source, available, availability_reason) =
-                if prov == "ollama" {
-                    let host = base_url.as_deref().unwrap_or(DEFAULT_OLLAMA_HOST);
-                    let host_ok = validate_provider_base_url("ollama", host).is_ok();
-                    let reachable = if !host_ok {
-                        false
-                    } else if probe_ollama {
-                        probe_ollama_reachable(host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
-                    } else {
-                        false
-                    };
-                    let is_cfg = entry.is_some() || env_key_present || reachable;
-                    let (avail, reason) = if !enabled {
-                        (false, "disabled".to_string())
-                    } else if !host_ok {
-                        (false, "ollama base_url rejected by SSRF policy".to_string())
-                    } else if probe_ollama {
-                        if reachable {
-                            (true, "ollama reachable".to_string())
-                        } else if entry.is_some() || env_key_present {
-                            (false, "ollama configured but unreachable".to_string())
-                        } else {
-                            (false, "ollama unreachable".to_string())
-                        }
-                    } else if entry.is_some() || env_key_present {
-                        (true, "ollama configured (probe skipped)".to_string())
-                    } else {
-                        (false, "ollama not configured (probe skipped)".to_string())
-                    };
-                    (
-                        "local".to_string(),
-                        is_cfg,
-                        if is_cfg {
-                            "local".to_string()
-                        } else {
-                            "none".to_string()
-                        },
-                        avail,
-                        Some(reason),
-                    )
+            let (kind, configured, auth_source, available, availability_reason) = if prov
+                == "ollama"
+            {
+                let host = base_url.as_deref().unwrap_or(DEFAULT_OLLAMA_HOST);
+                let host_ok = validate_provider_base_url("ollama", host).is_ok();
+                let reachable = if !host_ok {
+                    false
+                } else if probe_ollama {
+                    probe_ollama_reachable(host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
                 } else {
-                    let is_cfg = has_stored_key || env_key_present || entry.is_some();
-                    let auth_src = if has_stored_key {
-                        "stored_key"
-                    } else if env_key_present {
-                        "env_var"
-                    } else if let Some(e) = entry {
-                        e.auth_source.as_str()
+                    false
+                };
+                let is_cfg = entry.is_some() || env_key_present || reachable;
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if !host_ok {
+                    (false, "ollama base_url rejected by SSRF policy".to_string())
+                } else if probe_ollama {
+                    if reachable {
+                        (true, "ollama reachable".to_string())
+                    } else if entry.is_some() || env_key_present {
+                        (false, "ollama configured but unreachable".to_string())
                     } else {
-                        "none"
-                    };
-                    let (avail, reason) = if !enabled {
-                        (false, "disabled".to_string())
-                    } else if has_stored_key {
-                        (true, "stored key in credentials.json".to_string())
-                    } else if env_key_present {
-                        (
-                            true,
-                            format!(
-                                "api key env {} set",
-                                api_key_env.as_deref().unwrap_or("API_KEY")
-                            ),
-                        )
+                        (false, "ollama unreachable".to_string())
+                    }
+                } else if entry.is_some() || env_key_present {
+                    (true, "ollama configured (probe skipped)".to_string())
+                } else {
+                    (false, "ollama not configured (probe skipped)".to_string())
+                };
+                (
+                    "local".to_string(),
+                    is_cfg,
+                    if is_cfg {
+                        "local".to_string()
                     } else {
-                        (
-                            false,
-                            format!(
-                                "missing stored key or env {}",
-                                api_key_env
-                                    .as_deref()
-                                    .or_else(|| default_api_key_env_for_provider(prov))
-                                    .unwrap_or("API_KEY")
-                            ),
-                        )
-                    };
+                        "none".to_string()
+                    },
+                    avail,
+                    Some(reason),
+                )
+            } else if matches!(prov, "lmstudio" | "llama-cpp" | "vllm") {
+                let host_ok =
+                    validate_provider_base_url_with_local_opt_in(prov, effective_base, allow_local)
+                        .is_ok();
+                // STRICT origin binding: only release stored key to probe when origin matches.
+                let probe_key = entry
+                    .and_then(|e| origin_bound_stored_key(prov, e, effective_base))
+                    .or_else(|| {
+                        api_key_env
+                            .as_deref()
+                            .and_then(|k| std::env::var(k).ok())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let reachable = if probe_ollama && host_ok && enabled {
+                    match probe_openai_compat_models(
+                        effective_base,
+                        probe_key.as_deref(),
+                        DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+                    ) {
+                        Ok(ms) => {
+                            discovered_models = ms;
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                let is_cfg = entry.is_some()
+                    || base_url.is_some()
+                    || has_stored_key
+                    || env_key_present
+                    || reachable;
+                let auth_src = if has_stored_key {
+                    "stored_key"
+                } else if env_key_present {
+                    "env_var"
+                } else if is_cfg {
+                    "local"
+                } else {
+                    "none"
+                };
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if !host_ok {
+                    (false, format!("{prov} base_url rejected by SSRF policy"))
+                } else if has_stored_key && !key_origin_bound {
                     (
-                        "api".to_string(),
-                        is_cfg,
-                        auth_src.to_string(),
-                        avail,
-                        Some(reason),
+                        false,
+                        "stored key origin mismatch (key withheld)".to_string(),
+                    )
+                } else if probe_ollama {
+                    if reachable {
+                        (true, format!("{prov} reachable"))
+                    } else if is_cfg {
+                        (false, format!("{prov} configured but unreachable"))
+                    } else {
+                        (false, format!("{prov} unreachable"))
+                    }
+                } else if is_cfg {
+                    (true, format!("{prov} local endpoint configured"))
+                } else {
+                    (false, format!("{prov} not configured"))
+                };
+                (
+                    "local".to_string(),
+                    is_cfg,
+                    auth_src.to_string(),
+                    avail,
+                    Some(reason),
+                )
+            } else {
+                let is_cfg = has_stored_key || env_key_present || entry.is_some();
+                let url_ok = if prov == "openai-compat" {
+                    !effective_base.is_empty()
+                        && validate_provider_base_url_with_local_opt_in(
+                            prov,
+                            effective_base,
+                            allow_local,
+                        )
+                        .is_ok()
+                } else {
+                    true
+                };
+                if probe_ollama && prov == "openai-compat" && url_ok && enabled {
+                    let probe_key = entry
+                        .and_then(|e| origin_bound_stored_key(prov, e, effective_base))
+                        .or_else(|| {
+                            api_key_env
+                                .as_deref()
+                                .and_then(|k| std::env::var(k).ok())
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Ok(ms) = probe_openai_compat_models(
+                        effective_base,
+                        probe_key.as_deref(),
+                        DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+                    ) {
+                        discovered_models = ms;
+                    }
+                }
+                let auth_src = if has_stored_key {
+                    "stored_key"
+                } else if env_key_present {
+                    "env_var"
+                } else if let Some(e) = entry {
+                    e.auth_source.as_str()
+                } else {
+                    "none"
+                };
+                let keyless_ok = prov == "openai-compat" && allow_local && url_ok;
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if !url_ok {
+                    (
+                        false,
+                        format!("{prov} base_url missing or rejected by SSRF policy"),
+                    )
+                } else if has_stored_key && !key_origin_bound {
+                    (
+                        false,
+                        "stored key origin mismatch (key withheld)".to_string(),
+                    )
+                } else if has_stored_key {
+                    (
+                        true,
+                        "stored key in credentials.json (origin-bound)".to_string(),
+                    )
+                } else if env_key_present {
+                    (
+                        true,
+                        format!(
+                            "api key env {} set",
+                            api_key_env.as_deref().unwrap_or("API_KEY")
+                        ),
+                    )
+                } else if keyless_ok && entry.is_some() {
+                    (true, "openai-compat local endpoint configured".to_string())
+                } else {
+                    (
+                        false,
+                        format!(
+                            "missing stored key or env {}",
+                            api_key_env
+                                .as_deref()
+                                .or_else(|| default_api_key_env_for_provider(prov))
+                                .unwrap_or("API_KEY")
+                        ),
                     )
                 };
+                (
+                    if is_local_provider { "local" } else { "api" }.to_string(),
+                    is_cfg,
+                    auth_src.to_string(),
+                    avail,
+                    Some(reason),
+                )
+            };
 
-            let models = collect_api_models(prov, &default_model, router_cfg.as_ref());
+            let mut models = collect_api_models(prov, &default_model, router_cfg.as_ref());
+            for dm in discovered_models {
+                if !models.contains(&dm) {
+                    models.push(dm);
+                }
+            }
             out.push(ApiProviderStatus {
                 provider: prov.to_string(),
                 display_name: api_provider_display_name(prov).to_string(),
@@ -328,6 +484,8 @@ impl BotOrchestrator {
                 available,
                 availability_reason,
                 models,
+                allow_local,
+                key_origin_bound,
                 updated_at: entry
                     .map(|e| e.updated_at.clone())
                     .filter(|s| !s.is_empty()),
@@ -393,8 +551,12 @@ impl BotOrchestrator {
                 if trimmed.is_empty() {
                     Some(None)
                 } else {
-                    validate_provider_base_url(&norm, trimmed)
-                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                    validate_provider_base_url_with_local_opt_in(
+                        &norm,
+                        trimmed,
+                        params.allow_local,
+                    )
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
                     Some(Some(trimmed.to_string()))
                 }
             }
@@ -451,9 +613,20 @@ impl BotOrchestrator {
                 Some(b) => b,
                 None => prev.and_then(|e| e.base_url.clone()),
             };
+            let allow_local = params.allow_local
+                || prev.is_some_and(|e| e.allow_local && params.base_url.is_none());
             let enabled = params
                 .enabled
                 .unwrap_or_else(|| prev.is_none_or(|e| e.enabled));
+            let effective_base = base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| api_provider_default_base_url(&norm));
+            let effective_origin = if effective_base.is_empty() {
+                None
+            } else {
+                canonical_url_origin(effective_base)
+            };
 
             let entry = if norm == "ollama" {
                 ProviderCredentialEntry {
@@ -464,22 +637,67 @@ impl BotOrchestrator {
                     base_url,
                     default_model,
                     enabled,
+                    allow_local: true,
+                    key_origin: None,
                     updated_at: now_iso(),
                 }
             } else {
+                let keyless_local_capable =
+                    matches!(norm.as_str(), "lmstudio" | "llama-cpp" | "vllm")
+                        || (norm == "openai-compat" && allow_local);
                 let desired_source = match params.auth_source {
                     Some(src) => src,
                     None if explicit_key.is_some() => ApiAuthSource::StoredKey,
                     None if explicit_env.is_some() => ApiAuthSource::EnvVar,
+                    None if prev.is_none() && keyless_local_capable => ApiAuthSource::Local,
                     None => prev.map(|e| e.auth_source).unwrap_or(ApiAuthSource::EnvVar),
                 };
                 match desired_source {
                     ApiAuthSource::Local => {
-                        return Err(jeo_bot_store::StoreError::InvalidArg(
-                            "cloud API providers cannot use auth_source 'local'".to_string(),
-                        ));
+                        if !keyless_local_capable {
+                            return Err(jeo_bot_store::StoreError::InvalidArg(
+                                "cloud API providers cannot use auth_source 'local' (set --allow-local for local openai-compat)"
+                                    .to_string(),
+                            ));
+                        }
+                        ProviderCredentialEntry {
+                            provider: norm.clone(),
+                            auth_source: ApiAuthSource::Local,
+                            api_key: None,
+                            api_key_env: None,
+                            base_url,
+                            default_model,
+                            enabled,
+                            allow_local: true,
+                            key_origin: None,
+                            updated_at: now_iso(),
+                        }
                     }
                     ApiAuthSource::StoredKey => {
+                        // CRITICAL origin-binding guard: changing base_url origin with an existing stored key
+                        // MUST be rejected unless the caller supplies a fresh api_key.
+                        if explicit_key.is_none() {
+                            if let Some(prev_entry) = prev {
+                                if prev_entry.has_stored_key() {
+                                    let prev_origin = prev_entry.key_origin.clone().or_else(|| {
+                                        let pb = prev_entry
+                                            .base_url
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| {
+                                                api_provider_default_base_url(&norm)
+                                            });
+                                        (!pb.is_empty()).then(|| canonical_url_origin(pb)).flatten()
+                                    });
+                                    if prev_origin != effective_origin {
+                                        return Err(jeo_bot_store::StoreError::InvalidArg(
+                                            "changing base_url origin with an existing stored key requires supplying a new api_key or switching auth_source"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         let key_to_store = explicit_key
                             .clone()
                             .or_else(|| prev.and_then(|e| e.api_key.clone()))
@@ -497,6 +715,8 @@ impl BotOrchestrator {
                             base_url,
                             default_model,
                             enabled,
+                            allow_local,
+                            key_origin: effective_origin,
                             updated_at: now_iso(),
                         }
                     }
@@ -515,6 +735,8 @@ impl BotOrchestrator {
                             base_url,
                             default_model,
                             enabled,
+                            allow_local,
+                            key_origin: None,
                             updated_at: now_iso(),
                         }
                     }
@@ -544,10 +766,17 @@ impl BotOrchestrator {
                             || r.profiles == [RouterProfile::Default]
                             || (!default_profiles.is_empty() && r.profiles == default_profiles))
                 };
+                let route_base_for_sync = if norm == "openai-compat" && entry.allow_local {
+                    None
+                } else {
+                    entry.base_url.clone()
+                };
                 let apply_entry_to_route = |existing_route: &mut ProviderRouteEntry| {
                     existing_route.enabled = entry.enabled;
-                    if has_explicit_base_url || existing_route.base_url.is_none() {
-                        existing_route.base_url = entry.base_url.clone();
+                    if norm == "openai-compat" && entry.allow_local {
+                        existing_route.base_url = None;
+                    } else if has_explicit_base_url || existing_route.base_url.is_none() {
+                        existing_route.base_url = route_base_for_sync.clone();
                     }
                     if has_explicit_api_key_env {
                         existing_route.api_key_env = entry.api_key_env.clone();
@@ -579,7 +808,7 @@ impl BotOrchestrator {
                     apply_entry_to_route(existing_route);
                 } else if let Some(mut route) = default_route_for_provider(&norm) {
                     route.model = entry.default_model.clone();
-                    route.base_url = entry.base_url.clone();
+                    route.base_url = route_base_for_sync.clone();
                     route.enabled = entry.enabled;
                     route.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
                         None
@@ -830,7 +1059,9 @@ impl BotOrchestrator {
                         r.profiles.push(RouterProfile::Default);
                     }
                     if let Some(ref entry) = cred_c {
-                        if r.base_url.is_none() {
+                        if norm_c == "openai-compat" && entry.allow_local {
+                            r.base_url = None;
+                        } else if r.base_url.is_none() {
                             r.base_url = entry.base_url.clone();
                         }
                         if !is_non_default_api_key_env(&norm_c, r.api_key_env.as_deref()) {
@@ -853,7 +1084,11 @@ impl BotOrchestrator {
                         route.profiles.push(RouterProfile::Default);
                     }
                     if let Some(ref entry) = cred_c {
-                        route.base_url = entry.base_url.clone();
+                        route.base_url = if norm_c == "openai-compat" && entry.allow_local {
+                            None
+                        } else {
+                            entry.base_url.clone()
+                        };
                         route.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
                             None
                         } else {
@@ -1012,6 +1247,7 @@ mod tests {
                 api_key: Some(secret.into()),
                 api_key_env: None,
                 base_url: None,
+                allow_local: false,
                 enabled: Some(true),
                 sync_router: true,
             })
@@ -1207,6 +1443,7 @@ mod tests {
             api_key: Some("sk-proj-H1STOREDKEY123456".into()),
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: true,
         })
@@ -1244,6 +1481,7 @@ mod tests {
             api_key: None,
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: true,
         })
@@ -1357,6 +1595,7 @@ mod tests {
                     api_key: Some("sk-proj-REALKEY999888777".into()),
                     api_key_env: None,
                     base_url: None,
+                    allow_local: false,
                     enabled: Some(true),
                     sync_router: sync_r,
                 })
@@ -1375,6 +1614,7 @@ mod tests {
             api_key: Some("sk-proj-OPENAIKEY123456".into()),
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: true,
         })
@@ -1405,6 +1645,7 @@ mod tests {
             api_key: Some("AIzaSySYNTHETICGEMINIKEY123456".into()),
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: false,
         })
@@ -1433,6 +1674,7 @@ mod tests {
             api_key: Some("sk-proj-CODINGTESTKEY123456".into()),
             api_key_env: None,
             base_url: None,
+            allow_local: false,
             enabled: Some(true),
             sync_router: false,
         })
@@ -1528,6 +1770,7 @@ mod tests {
                 api_key: None,
                 api_key_env: None,
                 base_url: Some(format!("http://127.0.0.1:{closed_port}")),
+                allow_local: true,
                 enabled: Some(true),
                 sync_router: false,
             })
@@ -1571,6 +1814,7 @@ mod tests {
                 api_key: None,
                 api_key_env: None,
                 base_url: Some("http://127.0.0.1:11434".into()),
+                allow_local: true,
                 enabled: Some(true),
                 sync_router: true,
             })
@@ -1677,6 +1921,7 @@ mod tests {
                 api_key: Some("sk-proj-N1GAPTEST123456789".into()),
                 api_key_env: None,
                 base_url: None,
+                allow_local: false,
                 enabled: Some(true),
                 sync_router: true,
             })

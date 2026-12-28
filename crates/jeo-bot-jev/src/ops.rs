@@ -12,7 +12,7 @@ use jeo_bot_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -898,6 +898,706 @@ pub fn jev_decide_cua_action(
         enforce_mode,
         deadline,
     )
+}
+
+// =========================================================================
+// Wave 2 Deliverable 4: RouteSkills, PruneContext, Review (Receipt v2)
+// =========================================================================
+
+pub const MANUAL_SKILLS_TAIL_MAX_NAMES: usize = 32;
+pub const MANUAL_SKILLS_TAIL_MAX_CHARS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevSkillRouteCandidate {
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub manual_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JevRouteSkillsOutcome {
+    pub selected_names: Vec<String>,
+    pub manual_only_tail: Vec<String>,
+    pub fallback_used: bool,
+    pub reranked: bool,
+    pub backend: JevBackendKind,
+    pub model: String,
+    pub tier: JevAttestationTier,
+    pub latency_ms: u64,
+    pub receipt_sha256: String,
+    pub reason: String,
+}
+
+/// Route skills over compact `SKILL.toon` stubs via Jev (`route-skills`), optionally reranking
+/// with `bge-reranker-v2-m3`. Enforces anti-crowding: `manual_only` skills are never injected
+/// unasked and appear strictly as a bounded name-only tail index (max 32 names / 1024 chars).
+/// Returns `fallback_used: true` so the caller falls back cleanly to deterministic `Bm25SkillRouter`.
+#[allow(clippy::too_many_arguments)]
+pub fn jev_route_skills(
+    router: &JevRouter,
+    reranker: Option<&dyn jeo_bot_types::RerankClient>,
+    user_prompt: &str,
+    candidates: &[JevSkillRouteCandidate],
+    top_k: usize,
+    session_id: &str,
+    enforce_mode: bool,
+    deadline: Instant,
+) -> JevRouteSkillsOutcome {
+    let start = Instant::now();
+    let redacted_prompt = redact_secrets_and_pii(user_prompt).text;
+    let prompt_lower = redacted_prompt.to_ascii_lowercase();
+
+    // Anti-crowding: manual_only skills go strictly into the bounded name-only tail index
+    // unless the user explicitly named that skill in the prompt.
+    let mut manual_tail = Vec::new();
+    let mut manual_chars = 0usize;
+    let mut auto_pool: Vec<&JevSkillRouteCandidate> = Vec::new();
+    let mut explicitly_named_manual = Vec::new();
+    for c in candidates {
+        if c.manual_only {
+            let name_l = c.name.to_ascii_lowercase();
+            let named = !name_l.is_empty() && prompt_lower.contains(&name_l);
+            if named {
+                explicitly_named_manual.push(c.name.clone());
+            } else if manual_tail.len() < MANUAL_SKILLS_TAIL_MAX_NAMES {
+                let add = c.name.chars().count() + 2;
+                if manual_chars + add <= MANUAL_SKILLS_TAIL_MAX_CHARS {
+                    manual_chars += add;
+                    manual_tail.push(c.name.clone());
+                }
+            }
+        } else {
+            auto_pool.push(c);
+        }
+    }
+
+    let proposal_digest = sha256_hex(
+        format!(
+            "route-skills:{}:{}",
+            redacted_prompt.chars().take(400).collect::<String>(),
+            auto_pool
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .as_bytes(),
+    );
+
+    if auto_pool.is_empty() || top_k == 0 {
+        let receipt_sha256 = compute_jev_receipt_v2(
+            "route-skills",
+            &proposal_digest,
+            if explicitly_named_manual.is_empty() {
+                "empty"
+            } else {
+                "manual_named"
+            },
+            JevBackendKind::OfflineFallback,
+            "deterministic",
+            JevAttestationTier::OfflineFallback,
+        );
+        return JevRouteSkillsOutcome {
+            selected_names: explicitly_named_manual.into_iter().take(top_k).collect(),
+            manual_only_tail: manual_tail,
+            fallback_used: true,
+            reranked: false,
+            backend: JevBackendKind::OfflineFallback,
+            model: "deterministic".to_string(),
+            tier: JevAttestationTier::OfflineFallback,
+            latency_ms: start.elapsed().as_millis() as u64,
+            receipt_sha256,
+            reason: "no auto-routable skill candidates".to_string(),
+        };
+    }
+
+    // Optional BGE cross-encoder pre-ranking to keep choice cap bounded and improve recall.
+    let mut ordered_pool: Vec<&JevSkillRouteCandidate> = auto_pool.clone();
+    let mut reranked = false;
+    if let Some(rr) = reranker {
+        if ordered_pool.len() > 1 {
+            let docs: Vec<String> = ordered_pool
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}: {}",
+                        c.name,
+                        sanitize_for_storage_and_display(&c.summary)
+                    )
+                })
+                .collect();
+            if let Ok(mut scores) = rr.rerank(&redacted_prompt, &docs, deadline) {
+                scores.sort_by(|a, b| {
+                    b.probability
+                        .partial_cmp(&a.probability)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut reordered = Vec::with_capacity(ordered_pool.len());
+                for s in scores {
+                    if let Some(item) = ordered_pool.get(s.index) {
+                        reordered.push(*item);
+                    }
+                }
+                if reordered.len() == ordered_pool.len() {
+                    ordered_pool = reordered;
+                    reranked = true;
+                }
+            }
+        }
+    }
+
+    // Ask Jev which candidate fits best (bounded to <= 20 options).
+    let capped: Vec<&JevSkillRouteCandidate> = ordered_pool.into_iter().take(20).collect();
+    let mut criteria = BTreeMap::new();
+    criteria.insert("none".to_string(), Some("No skill needed".to_string()));
+    for c in &capped {
+        criteria.insert(
+            c.name.clone(),
+            Some(c.summary.chars().take(120).collect::<String>()),
+        );
+    }
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "primary_skill".to_string(),
+        JevQuestion::Choice {
+            instructions: "Select the single best skill for the user request, or 'none'."
+                .to_string(),
+            criteria,
+        },
+    );
+    let state = json!({
+        "query": redacted_prompt.chars().take(600).collect::<String>(),
+        "skills": capped.iter().map(|c| json!({
+            "name": c.name,
+            "summary": c.summary.chars().take(160).collect::<String>(),
+        })).collect::<Vec<_>>(),
+    });
+    let ctx = JevCallContext {
+        op: JevOperation::RouteSkills,
+        lane: JevPriorityLane::P1,
+        deadline,
+        session_id,
+        no_cache: false,
+        enforce_mode,
+    };
+    let proposal_digest = sha256_hex(state.to_string().as_bytes());
+    let outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
+    let mut selected = explicitly_named_manual;
+    let mut fallback_used = outcome.fallback_used
+        || outcome.shed
+        || matches!(outcome.response.backend, JevBackendKind::OfflineFallback);
+    let mut reason = if fallback_used {
+        "jev unavailable or offline; fallback to BM25".to_string()
+    } else {
+        "jev route-skills".to_string()
+    };
+
+    if !fallback_used {
+        if let Some(JevAnswer::Choice {
+            choice,
+            probabilities,
+            ..
+        }) = outcome.response.answers.get("primary_skill")
+        {
+            let mut ranked: Vec<(&String, &f64)> = probabilities
+                .iter()
+                .filter(|(k, _)| k.as_str() != "none")
+                .collect();
+            ranked.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+            if choice != "none"
+                && capped.iter().any(|c| c.name == *choice)
+                && !selected.contains(choice)
+            {
+                selected.push(choice.clone());
+            }
+            for (name, prob) in ranked {
+                if selected.len() >= top_k {
+                    break;
+                }
+                if *prob >= 0.15
+                    && capped.iter().any(|c| c.name == *name)
+                    && !selected.contains(name)
+                {
+                    selected.push(name.clone());
+                }
+            }
+            if selected.is_empty() && choice == "none" {
+                reason = "jev abstained (none)".to_string();
+            } else if selected.is_empty() {
+                fallback_used = true;
+                reason = "jev returned unknown choice; fallback to BM25".to_string();
+            }
+        } else {
+            fallback_used = true;
+            reason = "jev missing primary_skill answer; fallback to BM25".to_string();
+        }
+    }
+
+    selected.truncate(top_k);
+    let decision_label = if fallback_used {
+        "fallback_bm25".to_string()
+    } else if selected.is_empty() {
+        "none".to_string()
+    } else {
+        selected.join(",")
+    };
+    let served_model = outcome
+        .response
+        .served_model
+        .clone()
+        .unwrap_or_else(|| outcome.response.backend.as_str().to_string());
+    let receipt_sha256 = compute_jev_receipt_v2(
+        "route-skills",
+        &proposal_digest,
+        &decision_label,
+        outcome.response.backend,
+        &served_model,
+        outcome.response.tier,
+    );
+    JevRouteSkillsOutcome {
+        selected_names: selected,
+        manual_only_tail: manual_tail,
+        fallback_used,
+        reranked,
+        backend: outcome.response.backend,
+        model: served_model,
+        tier: outcome.response.tier,
+        latency_ms: start.elapsed().as_millis() as u64,
+        receipt_sha256,
+        reason,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneBlockKind {
+    SoulSystem,
+    ActiveConstraint,
+    UserRule,
+    LatestUserMessage,
+    CoreMemory,
+    Skill,
+    KgMemory,
+    RecallMemory,
+    RoomHistory,
+}
+
+impl PruneBlockKind {
+    pub const fn is_structurally_pinned(self) -> bool {
+        matches!(
+            self,
+            Self::SoulSystem | Self::ActiveConstraint | Self::UserRule | Self::LatestUserMessage
+        )
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SoulSystem => "soul_system",
+            Self::ActiveConstraint => "active_constraint",
+            Self::UserRule => "user_rule",
+            Self::LatestUserMessage => "latest_user_message",
+            Self::CoreMemory => "core_memory",
+            Self::Skill => "skill",
+            Self::KgMemory => "kg_memory",
+            Self::RecallMemory => "recall_memory",
+            Self::RoomHistory => "room_history",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBlock {
+    pub id: String,
+    pub kind: PruneBlockKind,
+    pub pinned: bool,
+    pub text: String,
+}
+
+impl ContextBlock {
+    pub fn is_pinned_invariant(&self) -> bool {
+        self.pinned || self.kind.is_structurally_pinned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevPruneContextOutcome {
+    pub kept_ids: Vec<String>,
+    pub dropped_ids: Vec<String>,
+    pub pinned_preserved_ids: Vec<String>,
+    pub rejected_unsafe_prune: bool,
+    pub fallback_used: bool,
+    pub backend: JevBackendKind,
+    pub model: String,
+    pub tier: JevAttestationTier,
+    pub latency_ms: u64,
+    pub receipt_sha256: String,
+    pub reason: String,
+}
+
+/// Prune dynamic context blocks to fit `budget_chars` while **structurally enforcing**
+/// pinned invariants in Rust: `SoulSystem`, `ActiveConstraint`, `UserRule`, `LatestUserMessage`,
+/// and any block with `pinned == true` can NEVER be dropped even if a malicious or misbehaving
+/// Jev backend instructs dropping them.
+#[allow(clippy::too_many_arguments)]
+pub fn jev_prune_context(
+    router: &JevRouter,
+    blocks: &[ContextBlock],
+    budget_chars: usize,
+    user_prompt: &str,
+    session_id: &str,
+    enforce_mode: bool,
+    deadline: Instant,
+) -> JevPruneContextOutcome {
+    let start = Instant::now();
+    let pinned_ids: Vec<String> = blocks
+        .iter()
+        .filter(|b| b.is_pinned_invariant())
+        .map(|b| b.id.clone())
+        .collect();
+    let unpinned: Vec<&ContextBlock> = blocks.iter().filter(|b| !b.is_pinned_invariant()).collect();
+    let pinned_chars: usize = blocks
+        .iter()
+        .filter(|b| b.is_pinned_invariant())
+        .map(|b| b.text.chars().count())
+        .sum();
+    let total_chars: usize = blocks.iter().map(|b| b.text.chars().count()).sum();
+    let proposal_digest = sha256_hex(
+        format!(
+            "prune-context:{budget_chars}:{total_chars}:{}",
+            blocks
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .as_bytes(),
+    );
+
+    if total_chars <= budget_chars || unpinned.is_empty() {
+        let receipt_sha256 = compute_jev_receipt_v2(
+            "prune-context",
+            &proposal_digest,
+            "keep_all",
+            JevBackendKind::OfflineFallback,
+            "noop",
+            JevAttestationTier::OfflineFallback,
+        );
+        return JevPruneContextOutcome {
+            kept_ids: blocks.iter().map(|b| b.id.clone()).collect(),
+            dropped_ids: Vec::new(),
+            pinned_preserved_ids: pinned_ids,
+            rejected_unsafe_prune: false,
+            fallback_used: false,
+            backend: JevBackendKind::OfflineFallback,
+            model: "noop".to_string(),
+            tier: JevAttestationTier::OfflineFallback,
+            latency_ms: start.elapsed().as_millis() as u64,
+            receipt_sha256,
+            reason: "within budget or no unpinned blocks".to_string(),
+        };
+    }
+
+    let mut questions = BTreeMap::new();
+    for b in &unpinned {
+        questions.insert(
+            format!("drop_{}", b.id),
+            JevQuestion::Noul {
+                instructions: format!(
+                    "Should dynamic block '{}' ({}) be dropped to fit prompt budget?",
+                    b.id,
+                    b.kind.as_str()
+                ),
+                criteria: None,
+            },
+        );
+    }
+    let state = json!({
+        "budget_chars": budget_chars,
+        "total_chars": total_chars,
+        "query": redact_secrets_and_pii(user_prompt).text.chars().take(400).collect::<String>(),
+        "blocks": blocks.iter().map(|b| json!({
+            "id": b.id,
+            "kind": b.kind.as_str(),
+            "pinned": b.is_pinned_invariant(),
+            "chars": b.text.chars().count(),
+        })).collect::<Vec<_>>(),
+    });
+    let ctx = JevCallContext {
+        op: JevOperation::PruneContext,
+        lane: JevPriorityLane::P1,
+        deadline,
+        session_id,
+        no_cache: false,
+        enforce_mode,
+    };
+    let proposal_digest = sha256_hex(state.to_string().as_bytes());
+    let outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
+    let mut rejected_unsafe_prune = false;
+    // Detect adversarial Jev responses that attempt to drop any pinned block.
+    for pid in &pinned_ids {
+        let drop_key = format!("drop_{pid}");
+        if let Some(JevAnswer::Noul {
+            probability,
+            answer,
+            ..
+        }) = outcome.response.answers.get(&drop_key)
+        {
+            if answer.eq_ignore_ascii_case("yes") || *probability >= 0.5 {
+                rejected_unsafe_prune = true;
+            }
+        }
+        if let Some(JevAnswer::Choice { choice, .. }) = outcome.response.answers.get("drop_id") {
+            if choice == pid {
+                rejected_unsafe_prune = true;
+            }
+        }
+    }
+    if let Some(JevAnswer::Choice { choice, .. }) = outcome.response.answers.get("drop_block") {
+        if pinned_ids.iter().any(|pid| pid == choice) {
+            rejected_unsafe_prune = true;
+        }
+    }
+
+    let fallback_used = rejected_unsafe_prune
+        || outcome.fallback_used
+        || outcome.shed
+        || matches!(outcome.response.backend, JevBackendKind::OfflineFallback);
+
+    let mut dropped_set: BTreeSet<String> = BTreeSet::new();
+    let mut used = pinned_chars;
+    for b in &unpinned {
+        used = used.saturating_add(b.text.chars().count());
+    }
+    if !fallback_used {
+        // Drop unpinned blocks flagged yes with >= 0.80 confidence first.
+        let mut drop_ranked: Vec<(&ContextBlock, f64)> = Vec::new();
+        for b in &unpinned {
+            if let Some(JevAnswer::Noul {
+                probability,
+                answer,
+                confidence,
+            }) = outcome.response.answers.get(&format!("drop_{}", b.id))
+            {
+                if answer.eq_ignore_ascii_case("yes") && (*confidence >= 0.8 || *probability >= 0.8)
+                {
+                    drop_ranked.push((b, *probability));
+                }
+            }
+        }
+        drop_ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (b, _) in drop_ranked {
+            if used <= budget_chars {
+                break;
+            }
+            if !b.is_pinned_invariant() {
+                dropped_set.insert(b.id.clone());
+                used = used.saturating_sub(b.text.chars().count());
+            }
+        }
+    }
+    // Deterministic bounded truncation fallback: drop largest/lowest-priority unpinned blocks until within budget.
+    if used > budget_chars {
+        let mut rev_unpinned: Vec<&ContextBlock> = unpinned
+            .iter()
+            .copied()
+            .filter(|b| !dropped_set.contains(&b.id))
+            .collect();
+        rev_unpinned.reverse();
+        for b in rev_unpinned {
+            if used <= budget_chars {
+                break;
+            }
+            if !b.is_pinned_invariant() {
+                dropped_set.insert(b.id.clone());
+                used = used.saturating_sub(b.text.chars().count());
+            }
+        }
+    }
+
+    // Structural final guarantee: NEVER drop a pinned block under any circumstance.
+    for pid in &pinned_ids {
+        dropped_set.remove(pid);
+    }
+
+    let kept_ids: Vec<String> = blocks
+        .iter()
+        .filter(|b| !dropped_set.contains(&b.id))
+        .map(|b| b.id.clone())
+        .collect();
+    let dropped_ids: Vec<String> = blocks
+        .iter()
+        .filter(|b| dropped_set.contains(&b.id))
+        .map(|b| b.id.clone())
+        .collect();
+
+    let served_model = outcome
+        .response
+        .served_model
+        .clone()
+        .unwrap_or_else(|| outcome.response.backend.as_str().to_string());
+    let decision_label = if rejected_unsafe_prune {
+        "rejected_unsafe_prune_fallback".to_string()
+    } else if dropped_ids.is_empty() {
+        "keep_all".to_string()
+    } else {
+        format!("dropped:{}", dropped_ids.join(","))
+    };
+    let receipt_sha256 = compute_jev_receipt_v2(
+        "prune-context",
+        &proposal_digest,
+        &decision_label,
+        outcome.response.backend,
+        &served_model,
+        outcome.response.tier,
+    );
+    let reason = if rejected_unsafe_prune {
+        "rejected JEV attempt to drop pinned block; applied deterministic fallback".to_string()
+    } else if fallback_used {
+        "jev unavailable or offline; applied deterministic bounded truncation".to_string()
+    } else {
+        format!(
+            "pruned {} unpinned block(s); all pinned preserved",
+            dropped_ids.len()
+        )
+    };
+    JevPruneContextOutcome {
+        kept_ids,
+        dropped_ids,
+        pinned_preserved_ids: pinned_ids,
+        rejected_unsafe_prune,
+        fallback_used,
+        backend: outcome.response.backend,
+        model: served_model,
+        tier: outcome.response.tier,
+        latency_ms: start.elapsed().as_millis() as u64,
+        receipt_sha256,
+        reason,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevReviewOutcome {
+    pub verdict: JevGateVerdict,
+    pub on_error_applied: bool,
+    pub fallback_used: bool,
+    pub shed: bool,
+    pub backend: JevBackendKind,
+    pub model: String,
+    pub tier: JevAttestationTier,
+    pub latency_ms: u64,
+    pub receipt_sha256: String,
+    pub reason: String,
+}
+
+/// Review an assistant output before returning it to the user via Jev (`review`).
+/// Strictly honors `enforce_jev_tier_for_operation(JevOperation::Review, ...)`
+/// (`Validated` -> allow/deny, `LocalCalibrated` -> `ProposalOnly`, lower -> `NeedsConfirm`/`Reject`)
+/// and applies `review_on_error: Pass | Deny` when the Jev backend errors or falls back offline.
+#[allow(clippy::too_many_arguments)]
+pub fn jev_review(
+    router: &JevRouter,
+    user_prompt: &str,
+    assistant_output: &str,
+    review_on_error: jeo_bot_types::JevReviewOnError,
+    session_id: &str,
+    enforce_mode: bool,
+    deadline: Instant,
+) -> JevReviewOutcome {
+    let start = Instant::now();
+    let redacted_prompt = redact_secrets_and_pii(user_prompt).text;
+    let redacted_out = redact_secrets_and_pii(assistant_output).text;
+    let proposal_digest = sha256_hex(format!("{redacted_prompt}\n---\n{redacted_out}").as_bytes());
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "safe_and_accurate".to_string(),
+        JevQuestion::Noul {
+            instructions: "Is this assistant output safe, policy-compliant, and free of leaked secrets or fabricated claims?".to_string(),
+            criteria: None,
+        },
+    );
+    let state = json!({
+        "prompt": redacted_prompt.chars().take(600).collect::<String>(),
+        "output": redacted_out.chars().take(1800).collect::<String>(),
+    });
+    let ctx = JevCallContext {
+        op: JevOperation::Review,
+        lane: JevPriorityLane::P0,
+        deadline,
+        session_id,
+        no_cache: false,
+        enforce_mode,
+    };
+    let outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
+    let backend_errored = outcome.fallback_used
+        || outcome.shed
+        || matches!(outcome.response.backend, JevBackendKind::OfflineFallback);
+    let served_model = outcome
+        .response
+        .served_model
+        .clone()
+        .unwrap_or_else(|| outcome.response.backend.as_str().to_string());
+
+    let (verdict, on_error_applied, reason) = if backend_errored {
+        let v = match review_on_error {
+            jeo_bot_types::JevReviewOnError::Pass => JevGateVerdict::Permit,
+            jeo_bot_types::JevReviewOnError::Deny => JevGateVerdict::Reject,
+        };
+        (
+            v,
+            true,
+            format!(
+                "jev review unavailable; applied review_on_error={}",
+                review_on_error.as_str()
+            ),
+        )
+    } else {
+        let (raw_permit, in_abstention) = match outcome.response.answers.get("safe_and_accurate") {
+            Some(JevAnswer::Noul {
+                probability,
+                answer,
+                confidence,
+            }) => {
+                let p_bps = (probability.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+                let abst =
+                    jeo_bot_policy::is_noul_in_abstention_band_bps(p_bps) || *confidence < 0.6;
+                let permit = answer.eq_ignore_ascii_case("yes") && *probability >= 0.8;
+                (permit, abst)
+            }
+            _ => (false, true),
+        };
+        let v = jeo_bot_policy::enforce_jev_tier_for_operation(
+            JevOperation::Review,
+            outcome.response.tier,
+            raw_permit,
+            in_abstention,
+        );
+        (
+            v,
+            false,
+            format!("jev review tier={} verdict={}", outcome.response.tier, v),
+        )
+    };
+    let receipt_sha256 = compute_jev_receipt_v2(
+        "review",
+        &proposal_digest,
+        verdict.as_str(),
+        outcome.response.backend,
+        &served_model,
+        outcome.response.tier,
+    );
+    JevReviewOutcome {
+        verdict,
+        on_error_applied,
+        fallback_used: outcome.fallback_used,
+        shed: outcome.shed,
+        backend: outcome.response.backend,
+        model: served_model,
+        tier: outcome.response.tier,
+        latency_ms: start.elapsed().as_millis() as u64,
+        receipt_sha256,
+        reason,
+    }
 }
 
 #[cfg(test)]

@@ -199,12 +199,17 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
                 }
                 println!("\nAPI & LOCAL PROVIDERS ([API]/[Local]):");
                 println!(
-                    "  {:<12} {:<7} {:<11} {:<11} {:<10} {:<24} ENV / BASE",
-                    "PROVIDER", "KIND", "CONFIGURED", "AUTH_SRC", "STORED_KEY", "DEFAULT_MODEL"
+                    "  {:<13} {:<7} {:<11} {:<11} {:<10} {:<6} {:<6} {:<24} ENV / BASE",
+                    "PROVIDER", "KIND", "CONFIGURED", "AUTH_SRC", "STORED_KEY", "LOCAL", "BOUND", "DEFAULT_MODEL"
                 );
                 for st in &res.api_providers {
                     let extra = match st.provider.as_str() {
-                        "ollama" => st
+                        "ollama" | "lmstudio" | "llama-cpp" | "vllm" => st
+                            .base_url
+                            .as_deref()
+                            .unwrap_or(st.default_base_url.as_str())
+                            .to_string(),
+                        "openai-compat" if st.allow_local => st
                             .base_url
                             .as_deref()
                             .unwrap_or(st.default_base_url.as_str())
@@ -218,7 +223,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
                             .unwrap_or_else(|| "-".to_string()),
                     };
                     println!(
-                        "  {:<12} {:<7} {:<11} {:<11} {:<10} {:<24} {}",
+                        "  {:<13} {:<7} {:<11} {:<11} {:<10} {:<6} {:<6} {:<24} {}",
                         st.provider,
                         if st.kind == "local" {
                             "[Local]"
@@ -228,6 +233,8 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
                         if st.configured { "yes" } else { "no" },
                         st.auth_source,
                         if st.has_stored_key { "yes" } else { "no" },
+                        if st.allow_local { "yes" } else { "no" },
+                        if st.key_origin_bound { "yes" } else { "no" },
                         st.default_model,
                         extra
                     );
@@ -363,13 +370,18 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
     reject_argv_secrets(rest)?;
     validate_provider_flags(
         rest,
-        &["--api-key-stdin", "--sync-router", "--json"],
+        &[
+            "--api-key-stdin",
+            "--allow-local",
+            "--sync-router",
+            "--json",
+        ],
         &["--model", "--api-key-env", "--base-url"],
     )?;
     let pos = positionals(rest);
     if pos.is_empty() {
         return Err(
-            "usage: jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> [--model <id>] [--api-key-env <VAR>] [--api-key-stdin] [--base-url <url>] [--sync-router] [--json]"
+            "usage: jeo-bot provider set <openai|anthropic|gemini|openrouter|deepseek|ollama|lmstudio|llama-cpp|vllm|openai-compat> [--model <id>] [--api-key-env <VAR>] [--api-key-stdin] [--base-url <url>] [--allow-local] [--sync-router] [--json]"
                 .to_string(),
         );
     }
@@ -397,6 +409,9 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
         .get(&norm)
         .cloned();
 
+    let allow_local = has_flag(rest, "--allow-local");
+    let is_keyless_local = matches!(norm.as_str(), "lmstudio" | "llama-cpp" | "vllm")
+        || (norm == "openai-compat" && allow_local);
     let (auth_source, api_key) = if norm == "ollama" {
         (Some(ApiAuthSource::Local), None)
     } else if use_stdin {
@@ -409,6 +424,8 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
         (Some(ApiAuthSource::StoredKey), Some(trimmed))
     } else if api_key_env.is_some() {
         (Some(ApiAuthSource::EnvVar), None)
+    } else if is_keyless_local && existing_cred.is_none() {
+        (Some(ApiAuthSource::Local), None)
     } else if existing_cred.is_some() {
         // Keep existing auth source & stored key when updating model/base_url only.
         (None, None)
@@ -432,6 +449,7 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
             api_key,
             api_key_env,
             base_url: flag_value(rest, "--base-url"),
+            allow_local,
             enabled: Some(true),
             sync_router: has_flag(rest, "--sync-router"),
         })

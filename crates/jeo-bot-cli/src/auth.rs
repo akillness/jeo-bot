@@ -19,6 +19,87 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let rest = if args.is_empty() { args } else { &args[1..] };
 
     match sub {
+        "list" | "ls" => {
+            validate_flags(rest, &["--json", "--refresh"], &["--claude-config-dir"])?;
+            let refresh = has_flag(rest, "--refresh");
+            let claude_cfg = flag_value(rest, "--claude-config-dir");
+            let snap = orch.auth_status(refresh, claude_cfg.as_deref()).sanitized();
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&snap).unwrap());
+            } else {
+                println!(
+                    "{:<12} {:<6} {:<9} {:<9} {:<16} {:<11} CAPABILITIES",
+                    "AGENT", "ACP", "INSTALLED", "LOGGED_IN", "PROTOCOL", "AUTO_SWITCH"
+                );
+                for st in &snap.agents {
+                    let c = &st.capabilities;
+                    let mut flags = Vec::new();
+                    if c.fork != jeo_bot_types::ForkMode::Unsupported {
+                        flags.push("fork");
+                    }
+                    if c.rewind {
+                        flags.push("rewind");
+                    }
+                    if c.compact {
+                        flags.push("compact");
+                    }
+                    if c.resume {
+                        flags.push("resume");
+                    }
+                    if c.steering != jeo_bot_types::SteeringMode::Unsupported {
+                        flags.push("steer");
+                    }
+                    println!(
+                        "{:<12} {:<6} {:<9} {:<9} {:<16} {:<11} {}",
+                        st.agent.as_str(),
+                        if st.is_acp { "yes" } else { "no" },
+                        if st.installed { "yes" } else { "no" },
+                        if st.logged_in { "yes" } else { "no" },
+                        c.protocol,
+                        if st.auto_switch_eligible { "yes" } else { "no" },
+                        if flags.is_empty() {
+                            "-".to_string()
+                        } else {
+                            flags.join(",")
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        "capabilities" | "caps" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let agent_raw = first_positional(rest).ok_or_else(|| {
+                "usage: jeo-bot agents capabilities <agent> [--json]".to_string()
+            })?;
+            let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
+            let caps = agent.session_capabilities();
+            let payload = json!({
+                "agent": agent.as_str(),
+                "provider": agent.provider_name(),
+                "is_acp": agent.is_acp(),
+                "auto_switch_eligible": agent.supports_auto_switch(),
+                "capabilities": caps,
+            });
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!(
+                    "Agent={} provider={} acp={} auto_switch={} protocol={} fork={:?} rewind={} compact={} resume={} steering={:?}",
+                    agent.as_str(),
+                    agent.provider_name(),
+                    agent.is_acp(),
+                    agent.supports_auto_switch(),
+                    caps.protocol,
+                    caps.fork,
+                    caps.rewind,
+                    caps.compact,
+                    caps.resume,
+                    caps.steering
+                );
+            }
+            Ok(())
+        }
         "status" => {
             validate_flags(
                 rest,
@@ -512,8 +593,39 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
             }
             Ok(())
         }
+        "clear-cooldown" | "clear" => {
+            validate_flags(rest, &["--json"], &["--agent", "--account"])?;
+            let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
+                "usage: jeo-bot account clear-cooldown --agent <id> [--account <id>] [--json]"
+                    .to_string()
+            })?;
+            let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
+            let account = flag_value(rest, "--account");
+            let cleared = orch
+                .account_clear_cooldown(agent, account.as_deref())
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "agent": agent.as_str(),
+                        "account": account.as_deref().unwrap_or("all"),
+                        "cleared": cleared,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "Cleared cooldown for agent={} target={} count={cleared}",
+                    agent.as_str(),
+                    account.as_deref().unwrap_or("all")
+                );
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "unknown account subcommand '{other}' (expected: add, list, select, rm)"
+            "unknown account subcommand '{other}' (expected: add, list, select, clear-cooldown, rm)"
         )),
     }
 }

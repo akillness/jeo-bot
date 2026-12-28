@@ -77,6 +77,47 @@ pub struct SkillDocument {
     pub full_chars: usize,
     pub full_token_weight: usize,
     pub external: bool,
+    pub manual_only: bool,
+}
+
+fn parse_skill_manual_only(raw: &str, format: SkillFormat) -> bool {
+    let trimmed = raw.trim_start();
+    match format {
+        SkillFormat::Markdown => {
+            if let Some(rest) = trimmed.strip_prefix("---") {
+                if let Some(end) = rest.find("\n---") {
+                    let fm = &rest[..end];
+                    for line in fm.lines() {
+                        let l = line.trim();
+                        let lower = l.to_ascii_lowercase();
+                        if let Some(val) = lower
+                            .strip_prefix("manual_only:")
+                            .or_else(|| lower.strip_prefix("manualonly:"))
+                            .or_else(|| lower.strip_prefix("manual-only:"))
+                        {
+                            let v = val.trim().trim_matches(['"', '\'']);
+                            if matches!(v, "true" | "1" | "yes") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        SkillFormat::Toon => {
+            for line in trimmed.lines().take(24) {
+                let l = line.trim();
+                if let Some(val) = l.strip_prefix("M:").or_else(|| l.strip_prefix("m:")) {
+                    let v = val.trim().to_ascii_lowercase();
+                    if matches!(v.as_str(), "1" | "true" | "yes") {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -752,6 +793,83 @@ impl BotHome {
         let serialized = serde_json::to_vec_pretty(&normalized)?;
         write_private_file(&self.accounts_config_path(), &serialized)?;
         Ok(normalized)
+    }
+
+    /// Record a non-secret rate-limit / auth failure cooldown on a managed account.
+    /// Returns `Ok(Some((consecutive_failures, cooldown_secs, cooldown_until_rfc3339)))`.
+    pub fn mark_account_cooldown(
+        &self,
+        agent: CliAgentKind,
+        account_id: &str,
+        error_kind: &str,
+        retry_after_hint_secs: Option<u64>,
+    ) -> Result<Option<(u32, u64, String)>, StoreError> {
+        let mut file = self.load_accounts_file()?;
+        let Some(entry) = file
+            .accounts
+            .iter_mut()
+            .find(|a| a.agent == agent && a.id == account_id)
+        else {
+            return Ok(None);
+        };
+        let next_failures = entry.consecutive_failures.saturating_add(1);
+        let secs =
+            jeo_bot_policy::compute_account_cooldown_secs(next_failures, retry_after_hint_secs);
+        let until = (Utc::now() + chrono::Duration::seconds(secs as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let safe_kind: String = error_kind
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(48)
+            .collect();
+        entry.consecutive_failures = next_failures;
+        entry.last_error_kind = (!safe_kind.is_empty()).then_some(safe_kind);
+        entry.cooldown_until = Some(until.clone());
+        self.save_accounts_file(&file)?;
+        Ok(Some((next_failures, secs, until)))
+    }
+
+    /// Clear cooldown state for one managed account (or all managed accounts of `agent`).
+    pub fn clear_account_cooldown(
+        &self,
+        agent: CliAgentKind,
+        account_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let mut file = self.load_accounts_file()?;
+        let mut cleared = 0usize;
+        for entry in &mut file.accounts {
+            if entry.agent != agent {
+                continue;
+            }
+            if let Some(target) = account_id {
+                if entry.id != target && !entry.label.eq_ignore_ascii_case(target) {
+                    continue;
+                }
+            }
+            if entry.cooldown_until.is_some()
+                || entry.last_error_kind.is_some()
+                || entry.consecutive_failures > 0
+            {
+                entry.cooldown_until = None;
+                entry.last_error_kind = None;
+                entry.consecutive_failures = 0;
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            self.save_accounts_file(&file)?;
+        }
+        Ok(cleared)
+    }
+
+    /// Reset failure counters and cooldown after a successful turn on a managed account.
+    pub fn record_account_success(
+        &self,
+        agent: CliAgentKind,
+        account_id: &str,
+    ) -> Result<(), StoreError> {
+        let _ = self.clear_account_cooldown(agent, Some(account_id))?;
+        Ok(())
     }
 
     pub fn ensure_account_profile_dir(
@@ -1809,6 +1927,9 @@ fn scan_skills_dir_with_priority_report(
                             md_fallback_bytes.max(toon_weight),
                         )
                     };
+                    let manual_only = parse_skill_manual_only(&toon_raw, SkillFormat::Toon)
+                        || md_raw
+                            .is_some_and(|m| parse_skill_manual_only(m, SkillFormat::Markdown));
                     out.insert(
                         name.to_string(),
                         SkillDocument {
@@ -1818,6 +1939,7 @@ fn scan_skills_dir_with_priority_report(
                             full_chars,
                             full_token_weight,
                             external,
+                            manual_only,
                         },
                     );
                 }
@@ -1833,6 +1955,7 @@ fn scan_skills_dir_with_priority_report(
                         let content = redact_secrets_and_pii(&raw).text;
                         let full_chars = content.chars().count();
                         let full_token_weight = text_token_weight(&content);
+                        let manual_only = parse_skill_manual_only(&raw, SkillFormat::Markdown);
                         out.insert(
                             name.to_string(),
                             SkillDocument {
@@ -1842,6 +1965,7 @@ fn scan_skills_dir_with_priority_report(
                                 full_chars,
                                 full_token_weight,
                                 external,
+                                manual_only,
                             },
                         );
                     }
@@ -1928,6 +2052,7 @@ fn scan_skills_dir_with_priority_report(
                     .map(|d| d.full_token_weight)
                     .unwrap_or(0)
                     .max(text_token_weight(&content));
+                let manual_only = parse_skill_manual_only(&raw, SkillFormat::Toon);
                 out.insert(
                     stem.to_string(),
                     SkillDocument {
@@ -1937,6 +2062,7 @@ fn scan_skills_dir_with_priority_report(
                         full_chars,
                         full_token_weight,
                         external,
+                        manual_only,
                     },
                 );
             } else if let Some(existing) = out.get_mut(stem) {
@@ -1951,6 +2077,8 @@ fn scan_skills_dir_with_priority_report(
                 let full_chars = scrubbed.chars().count().max(content.chars().count());
                 let full_token_weight =
                     text_token_weight(&scrubbed).max(text_token_weight(&content));
+                let manual_only = parse_skill_manual_only(&toon_text, SkillFormat::Toon)
+                    || parse_skill_manual_only(&raw, SkillFormat::Markdown);
                 out.insert(
                     stem.to_string(),
                     SkillDocument {
@@ -1960,11 +2088,13 @@ fn scan_skills_dir_with_priority_report(
                         full_chars,
                         full_token_weight,
                         external,
+                        manual_only,
                     },
                 );
             } else {
                 let full_chars = scrubbed.chars().count();
                 let full_token_weight = text_token_weight(&scrubbed);
+                let manual_only = parse_skill_manual_only(&raw, SkillFormat::Markdown);
                 out.insert(
                     stem.to_string(),
                     SkillDocument {
@@ -1974,6 +2104,7 @@ fn scan_skills_dir_with_priority_report(
                         full_chars,
                         full_token_weight,
                         external,
+                        manual_only,
                     },
                 );
             }
@@ -9299,6 +9430,8 @@ mod tests {
             base_url: None,
             default_model: "gpt-4.1-mini".into(),
             enabled: true,
+            allow_local: false,
+            key_origin: None,
             updated_at: String::new(),
         };
         let saved = home.upsert_provider_credential(entry).unwrap();
@@ -9376,6 +9509,8 @@ mod tests {
                 base_url: None,
                 default_model: "gpt-4o-mini".into(),
                 enabled: true,
+                allow_local: false,
+                key_origin: None,
                 updated_at: String::new(),
             });
             assert!(save_err.is_err());
@@ -9410,6 +9545,8 @@ mod tests {
                         base_url: None,
                         default_model: jeo_bot_types::api_provider_default_model(&p).to_string(),
                         enabled: true,
+                        allow_local: false,
+                        key_origin: None,
                         updated_at: String::new(),
                     })
                     .unwrap();
@@ -9449,6 +9586,8 @@ mod tests {
             base_url: None,
             default_model: "gpt-4.1".into(),
             enabled: true,
+            allow_local: false,
+            key_origin: None,
             updated_at: String::new(),
         })
         .unwrap();

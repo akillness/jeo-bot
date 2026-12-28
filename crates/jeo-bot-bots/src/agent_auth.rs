@@ -15,10 +15,10 @@ use jeo_bot_policy::{
 use jeo_bot_store::{now_ms, random_hex};
 use jeo_bot_types::{
     mask_email_in_text, reconcile_model_for_status, redact_workspace_display, sanitize_agent_text,
-    AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult,
-    ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
-    ManagedAccountSummary, OrcaAccountSummary, RouterConfig, RouterProfile, RoutingStrategy,
-    ThinkingLevel,
+    AccountRotationTrace, AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind,
+    CodingExecutionPlan, CodingRunResult, ExecutionMode, JevAttestationTier, JevBackendKind,
+    LoginRouterSnapshot, ManagedAccountEntry, ManagedAccountSummary, OrcaAccountSummary,
+    RouterConfig, RouterProfile, RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -254,9 +254,20 @@ fn build_managed_summaries_for_agent(
         model_count: if sys_active { avail_count } else { 0 },
         applies_to_direct_cli: true,
         is_system: true,
+        cooldown_until: None,
+        in_cooldown: false,
+        last_error_kind: None,
+        consecutive_failures: 0,
+        auto_switch_eligible: agent.supports_auto_switch(),
     });
+    let now = chrono::Utc::now();
     for e in entries.iter().filter(|e| e.agent == agent) {
         let is_active = active_entry_id.as_deref() == Some(e.id.as_str());
+        let in_cooldown = e
+            .cooldown_until
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now);
         list.push(
             ManagedAccountSummary {
                 id: e.id.clone(),
@@ -276,6 +287,11 @@ fn build_managed_summaries_for_agent(
                 },
                 applies_to_direct_cli: true,
                 is_system: false,
+                cooldown_until: e.cooldown_until.clone(),
+                in_cooldown,
+                last_error_kind: e.last_error_kind.clone(),
+                consecutive_failures: e.consecutive_failures,
+                auto_switch_eligible: agent.supports_auto_switch() && e.is_auto_switch_eligible(),
             }
             .sanitized(),
         );
@@ -325,6 +341,30 @@ fn is_retryable_coding_error(err: &AiError) -> bool {
         err,
         AiError::NotInstalled { .. } | AiError::NotAuthenticated { .. }
     )
+}
+
+fn is_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
+    match err {
+        AiError::NotAuthenticated { .. } => Some("not_authenticated"),
+        AiError::HttpStatus { status: 429, .. } => Some("http_429"),
+        AiError::Cli { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("429") || lower.contains("rate limit") || lower.contains("rate_limit")
+            {
+                Some("rate_limit")
+            } else if lower.contains("quota")
+                || lower.contains("hit your limit")
+                || lower.contains("limit reached")
+            {
+                Some("quota_exceeded")
+            } else if lower.contains("not authenticated") || lower.contains("not logged in") {
+                Some("not_authenticated")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn reconcile_route_model_for_status(
@@ -564,6 +604,10 @@ impl BotOrchestrator {
             last_verified_at_ms: Some(now_ms()),
             last_logged_in: status.logged_in,
             last_model_count: model_count,
+            cooldown_until: None,
+            last_error_kind: None,
+            consecutive_failures: 0,
+            auto_switch_eligible: None,
         };
         accounts.accounts.push(entry);
         let saved = self.home.save_accounts_file(&accounts)?;
@@ -630,6 +674,11 @@ impl BotOrchestrator {
                 model_count,
                 applies_to_direct_cli: true,
                 is_system: false,
+                cooldown_until: None,
+                in_cooldown: false,
+                last_error_kind: None,
+                consecutive_failures: 0,
+                auto_switch_eligible: params.agent.supports_auto_switch(),
             });
         Ok(AccountAddResult {
             account,
@@ -830,6 +879,28 @@ impl BotOrchestrator {
             updated_routes,
             warnings,
         })
+    }
+
+    pub fn account_clear_cooldown(
+        &self,
+        agent: CliAgentKind,
+        account: Option<&str>,
+    ) -> Result<usize, BotsError> {
+        let cleared = self.home.clear_account_cooldown(agent, account)?;
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "account",
+                "clear_cooldown",
+                None,
+                None,
+                json!({
+                    "agent": agent.as_str(),
+                    "account": account.unwrap_or("all"),
+                    "cleared": cleared,
+                }),
+            );
+        }
+        Ok(cleared)
     }
 
     pub fn account_remove(
@@ -1679,6 +1750,7 @@ impl BotOrchestrator {
                 latency_ms: 0,
                 error: None,
                 warnings,
+                account_rotation: None,
             });
         }
 
@@ -1737,6 +1809,7 @@ impl BotOrchestrator {
                 latency_ms: 0,
                 error: Some(reason),
                 warnings,
+                account_rotation: None,
             });
         }
 
@@ -1750,22 +1823,65 @@ impl BotOrchestrator {
 
         for (idx, (cand_agent, cand_model)) in candidates.iter().enumerate() {
             let bot_pin = bot.as_ref().and_then(|b| b.managed_account.as_deref());
-            let (_, profile_dir) = self.resolve_managed_account_profile(
+            let is_hard_pinned = opts
+                .managed_account
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || bot_pin.is_some_and(|s| !s.trim().is_empty());
+            let (primary_acct_id, primary_profile_dir) = self.resolve_managed_account_profile(
                 *cand_agent,
                 opts.managed_account.as_deref(),
                 bot_pin,
                 None,
             )?;
-            let req = CliCodingRequest {
-                model: cand_model.clone(),
-                workspace: canonical_ws.clone(),
-                system_prompt: system_prompt.clone(),
-                user_prompt: trimmed_prompt.to_string(),
-                thinking,
-                timeout_secs,
-                claude_config_dir: opts.claude_config_dir.clone(),
-                profile_dir,
+
+            // Build ordered account attempts: skip cooling managed accounts when unpinned & auto-switch eligible.
+            let mut acct_attempts: Vec<(Option<String>, Option<PathBuf>)> = Vec::new();
+            let accounts_file = self.home.load_accounts_file().ok();
+            let accounts_root = self.home.accounts_dir();
+            let now = chrono::Utc::now();
+            let is_cooling = |id: &str| -> bool {
+                accounts_file.as_ref().is_some_and(|f| {
+                    f.accounts.iter().any(|a| {
+                        a.agent == *cand_agent
+                            && a.id == id
+                            && a.cooldown_until
+                                .as_deref()
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now)
+                    })
+                })
             };
+
+            if !is_hard_pinned && cand_agent.supports_auto_switch() {
+                if !primary_acct_id.as_deref().is_some_and(is_cooling) {
+                    acct_attempts.push((primary_acct_id.clone(), primary_profile_dir.clone()));
+                }
+                if let Some(ref af) = accounts_file {
+                    for alt in af.accounts.iter().filter(|a| {
+                        a.agent == *cand_agent
+                            && a.last_logged_in
+                            && a.is_auto_switch_eligible()
+                            && primary_acct_id.as_deref() != Some(a.id.as_str())
+                            && !is_cooling(&a.id)
+                    }) {
+                        if let Ok(p) = self.home.account_profile_dir(*cand_agent, &alt.id) {
+                            if let Ok(canon) =
+                                validate_managed_profile_dir_containment(&accounts_root, &p)
+                            {
+                                acct_attempts.push((Some(alt.id.clone()), Some(canon)));
+                            }
+                        }
+                    }
+                }
+                if acct_attempts.is_empty() {
+                    acct_attempts.push((primary_acct_id.clone(), primary_profile_dir.clone()));
+                }
+            } else {
+                acct_attempts.push((primary_acct_id.clone(), primary_profile_dir.clone()));
+            }
+
+            let mut pending_rotation: Option<AccountRotationTrace> = None;
             let cand_plan = mgr.build_coding_plan(
                 *cand_agent,
                 cand_model.as_deref(),
@@ -1774,77 +1890,150 @@ impl BotOrchestrator {
                 thinking,
                 false,
             )?;
-            match mgr.execute_coding(*cand_agent, &req) {
-                Ok(out) => {
-                    let latency_ms = overall_start.elapsed().as_millis() as u64;
-                    let safe_output = sanitize_line(&out.output);
-                    if let Ok(db) = self.home.open_db() {
-                        let _ = db.record_router_success(
-                            cand_agent.provider_name(),
-                            &out.model,
-                            out.latency_ms,
-                            idx > 0,
-                        );
-                    }
-                    if let Some(ref b) = bot {
-                        if let Ok(kg) = self.open_kg() {
-                            let _ = kg.ingest_episode(
-                                &b.slug,
-                                "coding",
-                                jeo_bot_policy::ProvenanceTier::ModelInferred,
-                                "code",
-                                "",
-                                &safe_output,
+
+            let mut agent_failed_with: Option<AiError> = None;
+            for (acct_idx, (acct_id_opt, profile_dir)) in acct_attempts.iter().enumerate() {
+                let req = CliCodingRequest {
+                    model: cand_model.clone(),
+                    workspace: canonical_ws.clone(),
+                    system_prompt: system_prompt.clone(),
+                    user_prompt: trimmed_prompt.to_string(),
+                    thinking,
+                    timeout_secs,
+                    claude_config_dir: opts.claude_config_dir.clone(),
+                    profile_dir: profile_dir.clone(),
+                };
+                match mgr.execute_coding(*cand_agent, &req) {
+                    Ok(out) => {
+                        if let Some(ref aid) = acct_id_opt {
+                            if aid != "system" {
+                                let _ = self.home.record_account_success(*cand_agent, aid);
+                            }
+                            if let Some(ref mut rot) = pending_rotation {
+                                if rot.to_account.is_empty() {
+                                    rot.to_account = aid.clone();
+                                }
+                            }
+                        }
+                        let final_rotation =
+                            pending_rotation.take().filter(|r| !r.to_account.is_empty());
+                        if let Some(ref rot) = final_rotation {
+                            if let Ok(db) = self.home.open_db() {
+                                let _ = db.append_audit_event(
+                                    "account",
+                                    "account_rotation",
+                                    bot.as_ref().map(|b| b.slug.as_str()),
+                                    None,
+                                    json!({
+                                        "agent": rot.agent.as_str(),
+                                        "from_account": rot.from_account,
+                                        "to_account": rot.to_account,
+                                        "reason": rot.reason,
+                                        "cooldown_secs": rot.cooldown_secs,
+                                    }),
+                                );
+                            }
+                        }
+                        let latency_ms = overall_start.elapsed().as_millis() as u64;
+                        let safe_output = sanitize_line(&out.output);
+                        if let Ok(db) = self.home.open_db() {
+                            let _ = db.record_router_success(
+                                cand_agent.provider_name(),
+                                &out.model,
+                                out.latency_ms,
+                                idx > 0 || acct_idx > 0,
                             );
                         }
-                    }
-                    let final_receipt = compute_jev_receipt_v2(
-                        "coding-agent",
-                        &proposal_digest,
-                        "ok",
-                        JevBackendKind::OfflineFallback,
-                        &format!("{}/{}", cand_agent.provider_name(), out.model),
-                        JevAttestationTier::OfflineFallback,
-                    );
-                    self.record_coding_audit(
-                        bot.as_ref().map(|b| b.slug.as_str()),
-                        &cand_plan,
-                        "ok",
-                        &final_receipt,
-                        false,
-                        None,
-                    );
-                    return Ok(CodingRunResult {
-                        ok: true,
-                        dry_run: false,
-                        needs_confirm: false,
-                        task_id: None,
-                        plan: cand_plan,
-                        output: safe_output,
-                        exit_code: Some(out.exit_code),
-                        fallback_used: idx > 0,
-                        receipt_sha256: Some(final_receipt),
-                        latency_ms,
-                        error: None,
-                        warnings,
-                    });
-                }
-                Err(err) => {
-                    let retryable = is_retryable_coding_error(&err);
-                    if let Ok(db) = self.home.open_db() {
-                        let _ = db.record_router_failure(
-                            cand_agent.provider_name(),
-                            cand_model.as_deref().unwrap_or("default"),
-                            "cli_error",
-                            overall_start.elapsed().as_millis() as u64,
-                            60,
-                            retryable && idx + 1 < candidates.len(),
+                        if let Some(ref b) = bot {
+                            if let Ok(kg) = self.open_kg() {
+                                let _ = kg.ingest_episode(
+                                    &b.slug,
+                                    "coding",
+                                    jeo_bot_policy::ProvenanceTier::ModelInferred,
+                                    "code",
+                                    "",
+                                    &safe_output,
+                                );
+                            }
+                        }
+                        let final_receipt = compute_jev_receipt_v2(
+                            "coding-agent",
+                            &proposal_digest,
+                            "ok",
+                            JevBackendKind::OfflineFallback,
+                            &format!("{}/{}", cand_agent.provider_name(), out.model),
+                            JevAttestationTier::OfflineFallback,
                         );
+                        self.record_coding_audit(
+                            bot.as_ref().map(|b| b.slug.as_str()),
+                            &cand_plan,
+                            "ok",
+                            &final_receipt,
+                            false,
+                            None,
+                        );
+                        return Ok(CodingRunResult {
+                            ok: true,
+                            dry_run: false,
+                            needs_confirm: false,
+                            task_id: None,
+                            plan: cand_plan,
+                            output: safe_output,
+                            exit_code: Some(out.exit_code),
+                            fallback_used: idx > 0 || final_rotation.is_some(),
+                            receipt_sha256: Some(final_receipt),
+                            latency_ms,
+                            error: None,
+                            warnings,
+                            account_rotation: final_rotation,
+                        });
                     }
-                    last_err = Some(err);
-                    if !retryable || explicit_agent.is_some() {
+                    Err(err) => {
+                        if let Some(err_kind) = is_cooldown_trigger_error(&err) {
+                            if !is_hard_pinned && cand_agent.supports_auto_switch() {
+                                if let Some(ref aid) = acct_id_opt {
+                                    if aid != "system" {
+                                        if let Ok(Some((_f, secs, until))) = self
+                                            .home
+                                            .mark_account_cooldown(*cand_agent, aid, err_kind, None)
+                                        {
+                                            pending_rotation = Some(AccountRotationTrace {
+                                                agent: *cand_agent,
+                                                from_account: aid.clone(),
+                                                to_account: String::new(),
+                                                reason: err_kind.to_string(),
+                                                cooldown_secs: secs,
+                                                cooldown_until: until,
+                                            });
+                                        }
+                                    }
+                                }
+                                if acct_idx + 1 < acct_attempts.len() {
+                                    agent_failed_with = Some(err);
+                                    continue;
+                                }
+                            }
+                        }
+                        agent_failed_with = Some(err);
                         break;
                     }
+                }
+            }
+            if let Some(err) = agent_failed_with {
+                let retryable = is_retryable_coding_error(&err);
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.record_router_failure(
+                        cand_agent.provider_name(),
+                        cand_model.as_deref().unwrap_or("default"),
+                        "cli_error",
+                        overall_start.elapsed().as_millis() as u64,
+                        60,
+                        retryable && idx + 1 < candidates.len(),
+                    );
+                }
+                last_err = Some(err);
+                if !retryable || explicit_agent.is_some() {
+                    break;
                 }
             }
         }
@@ -2207,20 +2396,11 @@ else
 fi"#,
         );
 
-        let bins = AgentBinaryOverrides::default()
+        let bins = isolated_bins(&bins_dir)
             .with_bin(CliAgentKind::Agy, &agy_bin)
             .with_bin(CliAgentKind::Claude, &claude_bin)
             .with_bin(CliAgentKind::Codex, &codex_bin)
             .with_bin(CliAgentKind::Jeo, &jeo_bin)
-            .with_bin(
-                CliAgentKind::Gemini,
-                bins_dir.join("none").to_string_lossy(),
-            )
-            .with_bin(
-                CliAgentKind::OpenCode,
-                bins_dir.join("none").to_string_lossy(),
-            )
-            .with_bin(CliAgentKind::Pi, bins_dir.join("none").to_string_lossy())
             .with_orca_bin(&orca_bin);
 
         // 1. sync-router adds logged-in agy-cli while preserving openai and skipping logged-out agents.
@@ -2429,7 +2609,7 @@ fi"#,
         assert!(coding_audit.detail.get("workspace_sha256").is_some());
 
         // 8. Zero logged-in agents returns actionable error.
-        let all_missing = AgentBinaryOverrides::default()
+        let all_missing = isolated_bins(&bins_dir)
             .with_bin(CliAgentKind::Agy, bins_dir.join("m1").to_string_lossy())
             .with_bin(CliAgentKind::Claude, bins_dir.join("m2").to_string_lossy())
             .with_bin(CliAgentKind::Codex, bins_dir.join("m3").to_string_lossy())
@@ -3671,6 +3851,7 @@ exit 1"#,
                     r#"if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{{"loggedIn":true,"authMethod":"oauth"}}'; exit 0; fi
 if [ "$1" = "--help" ]; then echo "--effort"; exit 0; fi
+if [ "$1" = "models" ]; then exit 1; fi
 echo "ran" > "{}"
 echo '{{"result":"CLAUDE_FALLBACK_OK"}}'
 exit 0"#,
@@ -4356,6 +4537,7 @@ esac"#,
         if let Ok(db) = orch.home.open_db() {
             let _ = db.reset_router_health(None);
         }
+        let _ = orch.account_clear_cooldown(CliAgentKind::Jeo, None);
         fs::write(prof_ant.join("limit.flag"), "1").unwrap();
         let fo_ant_to_oai = orch
             .ask("r4bot", "hello", &crate::AskOptions::default())

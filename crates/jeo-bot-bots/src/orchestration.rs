@@ -24,6 +24,17 @@ use std::time::Duration;
 
 const WORKER_PREVIEW_MAX_BYTES: usize = 2048;
 const WORKER_LOG_CAPTURE_MAX_BYTES: usize = 64 * 1024;
+const STALE_STARTING_TIMEOUT_SECS: i64 = 60;
+
+fn is_stale_starting(started_at: &str, max_age_secs: i64) -> bool {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(started_at) else {
+        return false;
+    };
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(parsed.with_timezone(&chrono::Utc))
+        .num_seconds();
+    age_secs >= max_age_secs
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerStartRequest {
@@ -599,7 +610,7 @@ fn finalize_worker_completion(
     };
     let fin_ts = now_iso();
     let db = home.open_db()?;
-    db.update_worker_dispatch_runtime(
+    let won = db.finalize_worker_dispatch_if_active(
         &dispatch.id,
         next_state,
         LivenessVerdict::Exited,
@@ -607,8 +618,16 @@ fn finalize_worker_completion(
         exit_code,
         stdout_prev,
         stderr_prev,
-        Some(&fin_ts),
+        &fin_ts,
     )?;
+    if !won {
+        // Another poller/reaper/stop already finalized this worker atomically.
+        // Do NOT emit duplicate mail, overwrite task status, or double-increment failures.
+        if let Ok(Some(cur)) = db.get_worker_dispatch(&dispatch.id) {
+            return Ok((cur.state, cur.finished_at.unwrap_or(fin_ts), false));
+        }
+        return Ok((next_state, fin_ts, false));
+    }
     let is_start_failure = matches!(exit_code, Some(126 | 127));
     let mut tripped = false;
     if is_start_failure {
@@ -866,7 +885,29 @@ impl BotOrchestrator {
             return Err(BotsError::InvalidArg(e.to_string()));
         }
 
-        // Ensure run exists (inherit from parent dispatch, or create one automatically).
+        // P3: resolve existing task BEFORE creating any OrchRun so `--task <id>` without
+        // `--run`/`--parent` inherits the task's own `run_id` and avoids orphan empty runs.
+        let mut existing_task = if let Some(ref tid) = req.task_id {
+            let existing = db
+                .get_orch_task(tid)?
+                .ok_or_else(|| BotsError::InvalidArg(format!("orch task '{tid}' not found")))?;
+            if existing.status == OrchTaskStatus::CircuitBroken
+                || matches!(
+                    evaluate_start_failure_circuit(existing.consecutive_start_failures),
+                    CircuitDecision::Tripped { .. }
+                )
+            {
+                return Err(BotsError::InvalidArg(format!(
+                    "circuit breaker tripped for task '{}' after {} consecutive start failures (max {MAX_CONSECUTIVE_START_FAILURES})",
+                    existing.id, existing.consecutive_start_failures
+                )));
+            }
+            Some(existing)
+        } else {
+            None
+        };
+
+        // Ensure run exists (explicit --run > parent dispatch > existing task > new run).
         let run_id = if let Some(ref rid) = req.run_id {
             if db.get_orch_run(rid)?.is_none() {
                 return Err(BotsError::InvalidArg(format!("orch run '{rid}' not found")));
@@ -874,6 +915,8 @@ impl BotOrchestrator {
             rid.clone()
         } else if let Some(rid) = inherited_run_id {
             rid
+        } else if let Some(ref existing) = existing_task {
+            existing.run_id.clone()
         } else {
             let ts = now_iso();
             let rid = format!("run_{}", &random_hex(6)?);
@@ -892,22 +935,8 @@ impl BotOrchestrator {
             rid
         };
 
-        // Ensure task exists (or create one automatically) and enforce circuit breaker.
-        let mut task = if let Some(ref tid) = req.task_id {
-            let existing = db
-                .get_orch_task(tid)?
-                .ok_or_else(|| BotsError::InvalidArg(format!("orch task '{tid}' not found")))?;
-            if existing.status == OrchTaskStatus::CircuitBroken
-                || matches!(
-                    evaluate_start_failure_circuit(existing.consecutive_start_failures),
-                    CircuitDecision::Tripped { .. }
-                )
-            {
-                return Err(BotsError::InvalidArg(format!(
-                    "circuit breaker tripped for task '{}' after {} consecutive start failures (max {MAX_CONSECUTIVE_START_FAILURES})",
-                    existing.id, existing.consecutive_start_failures
-                )));
-            }
+        // Create task automatically when `--task` was not supplied.
+        let mut task = if let Some(existing) = existing_task.take() {
             existing
         } else {
             let ts = now_iso();
@@ -1110,7 +1139,36 @@ impl BotOrchestrator {
 
         let pid = child.id();
         let proc_start_time = read_process_start_time(pid);
-        db.update_worker_dispatch_started(&dispatch_id, pid, pid, proc_start_time.as_deref())?;
+        if let Err(db_err) =
+            db.update_worker_dispatch_started(&dispatch_id, pid, pid, proc_start_time.as_deref())
+        {
+            // P1: if post-spawn DB update fails, terminate the spawned process group and
+            // atomically mark the reserved row Failed so it never lingers as `starting`.
+            let _ = signal_process_group_esrch(pid, "TERM");
+            for _ in 0..5 {
+                if probe_pgid_liveness(pid).0 == LivenessVerdict::Exited {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if probe_pgid_liveness(pid).0 != LivenessVerdict::Exited {
+                let _ = signal_process_group_esrch(pid, "KILL");
+            }
+            let _ = child.wait();
+            let ts = now_iso();
+            let scrubbed_err = redact_secrets_and_pii(&db_err.to_string()).text;
+            let _ = db.finalize_worker_dispatch_if_active(
+                &dispatch_id,
+                WorkerDispatchState::Failed,
+                LivenessVerdict::Exited,
+                Some("start_db_update_failed"),
+                None,
+                None,
+                Some(&scrubbed_err),
+                &ts,
+            );
+            return Err(db_err.into());
+        }
         dispatch.pid = Some(pid);
         dispatch.pgid = Some(pid);
         dispatch.proc_start_time = proc_start_time;
@@ -1321,6 +1379,33 @@ impl BotOrchestrator {
         let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &w.id);
 
         if w.state.is_active() {
+            // P1: treat any `starting` row with no PID older than 60s as interrupted/failed.
+            if w.state == WorkerDispatchState::Starting
+                && w.pid.is_none()
+                && is_stale_starting(&w.started_at, STALE_STARTING_TIMEOUT_SECS)
+            {
+                let stdout_prev = read_preview_file(&out_path);
+                let stderr_prev = read_preview_file(&err_path);
+                let (next_state, fin, _) = finalize_worker_completion(
+                    &self.home,
+                    &w,
+                    None,
+                    "start_interrupted",
+                    stdout_prev.as_deref(),
+                    stderr_prev.as_deref(),
+                )?;
+                w.state = next_state;
+                w.liveness = LivenessVerdict::Exited;
+                w.liveness_reason = Some("start_interrupted".to_string());
+                w.finished_at = Some(fin);
+                if stdout_prev.is_some() {
+                    w.stdout_preview = stdout_prev;
+                }
+                if stderr_prev.is_some() {
+                    w.stderr_preview = stderr_prev;
+                }
+                return Ok(w);
+            }
             let (verdict, reason) = probe_worker_liveness(&w);
             match verdict {
                 LivenessVerdict::Live => {
@@ -1512,7 +1597,7 @@ impl BotOrchestrator {
         let exit_code = w.exit_code.or_else(|| read_exit_code_sidecar(&exit_path));
         let fin = now_iso();
         let db = self.home.open_db()?;
-        db.update_worker_dispatch_runtime(
+        let won = db.finalize_worker_dispatch_if_active(
             &w.id,
             WorkerDispatchState::Stopped,
             LivenessVerdict::Exited,
@@ -1520,8 +1605,16 @@ impl BotOrchestrator {
             exit_code,
             stdout_prev.as_deref(),
             stderr_prev.as_deref(),
-            Some(&fin),
+            &fin,
         )?;
+        if !won {
+            let cur = db.get_worker_dispatch(&w.id)?.unwrap_or(w);
+            return Ok(WorkerStopResult {
+                dispatch: cur,
+                signal_sent,
+                already_exited: true,
+            });
+        }
         let _ = db.update_orch_task_status_and_failures(
             &w.task_id,
             OrchTaskStatus::Failed,
@@ -2234,6 +2327,174 @@ mod tests {
         assert_eq!(winners.len(), 1, "expected strictly 1 winner");
         assert_eq!(losers, 5, "expected strictly 5 rejected starts");
         let _ = orch.orch_worker_stop(&winners[0].id);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_d0_p1_stale_starting_p2_single_finalizer_p3_inherit_run() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-orch-w2-d0-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home_dir = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(home_dir));
+        let wt_s = ws.to_string_lossy().to_string();
+
+        // P3: --task without --run/--parent inherits task's run_id and creates no orphan run
+        let run = orch
+            .orch_run_create("p3-parent-run", Some("alpha"), None)
+            .unwrap();
+        let task = orch
+            .orch_task_create(&run.id, "p3-task", "echo ok", &[], 0, None, None)
+            .unwrap();
+        let w_p3 = orch
+            .orch_worker_start(&WorkerStartRequest {
+                run_id: None,
+                task_id: Some(task.id.clone()),
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command: "sleep 10".into(),
+                worktree_id: None,
+                worktree_path: wt_s.clone(),
+                item_id: None,
+                prompt: Some("inherit".into()),
+                wait: false,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            })
+            .unwrap();
+        assert_eq!(w_p3.run_id, run.id);
+        // Conflicting second start without --run must NOT create an orphan run either
+        let conflict = orch.orch_worker_start(&WorkerStartRequest {
+            run_id: None,
+            task_id: Some(task.id.clone()),
+            parent_dispatch_id: None,
+            bot_slug: "alpha".into(),
+            agent: None,
+            command: "sleep 10".into(),
+            worktree_id: None,
+            worktree_path: wt_s.clone(),
+            item_id: None,
+            prompt: Some("conflict".into()),
+            wait: false,
+            force_supersede: false,
+            force_spawn_fail_for_test: false,
+        });
+        assert!(matches!(conflict, Err(BotsError::Conflict(_))));
+        assert_eq!(orch.orch_run_list(20).unwrap().len(), 1);
+        let _ = orch.orch_worker_stop(&w_p3.id);
+
+        // P1: starting row with pid=None older than 60s transitions to Failed(start_interrupted)
+        let db = orch.home.open_db().unwrap();
+        let stale_ts = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        let stale_task = orch
+            .orch_task_create(&run.id, "p1-stale", "stale", &[], 0, None, None)
+            .unwrap();
+        let stale_w = WorkerDispatch {
+            id: "wrk_p1_stale".into(),
+            run_id: run.id.clone(),
+            task_id: stale_task.id.clone(),
+            parent_dispatch_id: None,
+            delegation_depth: 0,
+            bot_slug: "alpha".into(),
+            agent: None,
+            command: "echo never".into(),
+            worktree_id: None,
+            worktree_path: wt_s.clone(),
+            item_id: None,
+            pid: None,
+            pgid: None,
+            proc_start_time: None,
+            state: WorkerDispatchState::Starting,
+            liveness: LivenessVerdict::Unverifiable,
+            liveness_reason: Some("starting".into()),
+            exit_code: None,
+            stdout_preview: None,
+            stderr_preview: None,
+            started_at: stale_ts.clone(),
+            updated_at: stale_ts,
+            finished_at: None,
+        };
+        db.insert_worker_dispatch_exclusive(&stale_w, false)
+            .unwrap()
+            .unwrap();
+        drop(db);
+        let swept = orch.orch_worker_status("wrk_p1_stale").unwrap();
+        assert_eq!(swept.state, WorkerDispatchState::Failed);
+        assert_eq!(swept.liveness, LivenessVerdict::Exited);
+        assert_eq!(swept.liveness_reason.as_deref(), Some("start_interrupted"));
+
+        // P2: 6 parallel finalizers on an exited-127 dispatch produce strictly 1 mail & 1 failure increment
+        let p2_task = orch
+            .orch_task_create(&run.id, "p2-race", "race", &[], 0, None, None)
+            .unwrap();
+        let ts_now = now_iso();
+        let p2_w = WorkerDispatch {
+            id: "wrk_p2_race".into(),
+            run_id: run.id.clone(),
+            task_id: p2_task.id.clone(),
+            parent_dispatch_id: None,
+            delegation_depth: 0,
+            bot_slug: "alpha".into(),
+            agent: None,
+            command: "missing-bin".into(),
+            worktree_id: None,
+            worktree_path: wt_s,
+            item_id: None,
+            pid: None,
+            pgid: None,
+            proc_start_time: None,
+            state: WorkerDispatchState::Running,
+            liveness: LivenessVerdict::Live,
+            liveness_reason: Some("process_alive".into()),
+            exit_code: None,
+            stdout_preview: None,
+            stderr_preview: None,
+            started_at: ts_now.clone(),
+            updated_at: ts_now,
+            finished_at: None,
+        };
+        orch.home
+            .open_db()
+            .unwrap()
+            .insert_worker_dispatch_exclusive(&p2_w, false)
+            .unwrap()
+            .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let h = orch.home.clone();
+            let d = p2_w.clone();
+            handles.push(thread::spawn(move || {
+                finalize_worker_completion(&h, &d, Some(127), "process_exited", None, Some("nf"))
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let db = orch.home.open_db().unwrap();
+        let mails: Vec<_> = db
+            .list_agent_mail(Some(&run.id), None, false, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.dispatch_id.as_deref() == Some("wrk_p2_race"))
+            .collect();
+        assert_eq!(mails.len(), 1, "expected strictly 1 completion mail");
+        assert_eq!(
+            db.get_orch_task(&p2_task.id)
+                .unwrap()
+                .unwrap()
+                .consecutive_start_failures,
+            1,
+            "expected strictly 1 failure increment"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
