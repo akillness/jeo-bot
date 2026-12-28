@@ -540,13 +540,131 @@ fn sanitize_ttl_local(raw: &str) -> String {
     }
 }
 
+fn bootstrap_snapshot_payload(type_id: &str, pred_id: &str) -> OntologySnapshotPayload {
+    OntologySnapshotPayload {
+        types: vec![OntologyTypeSnap {
+            id: type_id.to_string(),
+            name: "Entity".to_string(),
+            parent_type_id: None,
+            disjoint_with: Vec::new(),
+            status: "active".to_string(),
+        }],
+        predicates: vec![OntologyPredSnap {
+            id: pred_id.to_string(),
+            name: "related_to".to_string(),
+            parent_pred_id: None,
+            domain_type_id: None,
+            range_type_id: None,
+            is_symmetric: false,
+            is_transitive: false,
+            is_functional: false,
+            is_acyclic: false,
+            max_cardinality: None,
+            status: "active".to_string(),
+        }],
+    }
+}
+
+fn ensure_bootstrap_snapshot_for_version_conn(
+    conn: &rusqlite::Connection,
+    bot_slug: &str,
+    version: i64,
+    type_id: &str,
+    pred_id: &str,
+    ts: &str,
+) -> Result<(), KgError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM ontology_snapshots WHERE version = ?1 AND bot_slug = ?2",
+            params![version, bot_slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let snap_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = ?1",
+        params![bot_slug],
+        |r| r.get(0),
+    )?;
+    if snap_count >= ONTOLOGY_SNAPSHOT_RING as i64 {
+        return Ok(());
+    }
+    let label: Option<String> = conn
+        .query_row(
+            "SELECT label FROM ontology_versions WHERE version = ?1 AND bot_slug = ?2",
+            params![version, bot_slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(label) = label else {
+        return Ok(());
+    };
+    if label.starts_with("forgotten-v") {
+        return Ok(());
+    }
+    let payload = bootstrap_snapshot_payload(type_id, pred_id);
+    let schema_hash = snapshot_hash(&payload);
+    let snap_json = serde_json::to_string(&payload)?;
+    let turtle = render_turtle(bot_slug, &payload);
+    conn.execute(
+        "UPDATE ontology_versions SET schema_hash = ?1 WHERE version = ?2 AND bot_slug = ?3",
+        params![schema_hash, version, bot_slug],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO ontology_snapshots(version, bot_slug, snapshot_json, diff_from_parent_json, turtle_projection, created_at)
+         VALUES (?1, ?2, ?3, '{}', ?4, ?5)",
+        params![version, bot_slug, snap_json, turtle, ts],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn backfill_missing_bootstrap_snapshots_conn(
+    conn: &rusqlite::Connection,
+) -> Result<(), KgError> {
+    let missing: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT v.version, v.bot_slug
+             FROM ontology_versions v
+             LEFT JOIN ontology_snapshots s ON s.version = v.version AND s.bot_slug = v.bot_slug
+             WHERE v.label = 'v1-bootstrap' AND s.version IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let ts = now_iso();
+    for (version, bot_slug) in missing {
+        let type_id = format!("type-{bot_slug}-entity");
+        let pred_id = format!("pred-{bot_slug}-related-to");
+        conn.execute(
+            "INSERT OR IGNORE INTO ontology_types(id, bot_slug, name, status, support_count, introduced_version, updated_at)
+             VALUES (?1, ?2, 'Entity', 'active', 10, ?3, ?4)",
+            params![type_id, bot_slug, version, ts],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ontology_predicates(id, bot_slug, name, status, support_count, introduced_version, updated_at)
+             VALUES (?1, ?2, 'related_to', 'active', 10, ?3, ?4)",
+            params![pred_id, bot_slug, version, ts],
+        )?;
+        ensure_bootstrap_snapshot_for_version_conn(
+            conn, &bot_slug, version, &type_id, &pred_id, &ts,
+        )?;
+    }
+    Ok(())
+}
+
 impl KgDb {
-    /// Ensure a bot has an initial ontology version, root `Entity` type, and `related_to` predicate.
+    /// Ensure a bot has an initial ontology version, root `Entity` type, `related_to` predicate,
+    /// and a hash-verified bootstrap snapshot row suitable for rollback.
     pub fn ensure_bootstrap_ontology(
         &self,
         bot_slug: &str,
     ) -> Result<(i64, String, String), KgError> {
         let ts = now_iso();
+        let type_id = format!("type-{bot_slug}-entity");
+        let pred_id = format!("pred-{bot_slug}-related-to");
+        let bootstrap_hash = snapshot_hash(&bootstrap_snapshot_payload(&type_id, &pred_id));
         self.with_immediate("sp_onto_bootstrap", |conn| {
             let ver: Option<i64> = conn
                 .query_row(
@@ -561,23 +679,24 @@ impl KgDb {
                     conn.execute(
                         "INSERT INTO ontology_versions(bot_slug, label, schema_hash, created_by, created_at)
                          VALUES (?1, 'v1-bootstrap', ?2, 'engine', ?3)",
-                        params![bot_slug, sha256_hex(b"bootstrap"), ts],
+                        params![bot_slug, bootstrap_hash, ts],
                     )?;
                     conn.last_insert_rowid()
                 }
             };
 
-            let type_id = format!("type-{bot_slug}-entity");
             conn.execute(
                 "INSERT OR IGNORE INTO ontology_types(id, bot_slug, name, status, support_count, introduced_version, updated_at)
                  VALUES (?1, ?2, 'Entity', 'active', 10, ?3, ?4)",
                 params![type_id, bot_slug, version, ts],
             )?;
-            let pred_id = format!("pred-{bot_slug}-related-to");
             conn.execute(
                 "INSERT OR IGNORE INTO ontology_predicates(id, bot_slug, name, status, support_count, introduced_version, updated_at)
                  VALUES (?1, ?2, 'related_to', 'active', 10, ?3, ?4)",
                 params![pred_id, bot_slug, version, ts],
+            )?;
+            ensure_bootstrap_snapshot_for_version_conn(
+                conn, bot_slug, version, &type_id, &pred_id, &ts,
             )?;
             Ok((version, type_id, pred_id))
         })
@@ -2005,5 +2124,101 @@ mod tests {
         assert!(ttl.contains(&format!("jb:{k1}")));
         assert!(ttl.contains(&format!("jb:{k2}")));
         assert!(ttl.contains(&format!("jb:{kw}")));
+    }
+
+    #[test]
+    fn bootstrap_ontology_creates_rollbackable_v1_snapshot() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (ver, root_id, _) = db.ensure_bootstrap_ontology("demo").unwrap();
+        assert_eq!(ver, 1);
+        let snap_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = 'demo' AND version = ?1",
+                params![ver],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(snap_cnt, 1);
+
+        let rolled = db.rollback_ontology("demo", ver).unwrap();
+        assert!(rolled.version > ver);
+        assert_eq!(rolled.created_by, "rollback");
+        assert_eq!(
+            rolled.schema_hash,
+            snapshot_hash(&db.current_ontology_snapshot("demo").unwrap())
+        );
+
+        let _extra = db
+            .add_ontology_type("demo", "TempType", Some(&root_id), &[])
+            .unwrap();
+        let rolled2 = db.rollback_ontology("demo", 1).unwrap();
+        assert_eq!(rolled2.created_by, "rollback");
+        let live = db.current_ontology_snapshot("demo").unwrap();
+        let active_names: Vec<&str> = live
+            .types
+            .iter()
+            .filter(|t| t.status == "active")
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(active_names, vec!["Entity"]);
+    }
+
+    #[test]
+    fn legacy_v1_bootstrap_without_snapshot_backfills_on_reopen_and_ensure() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-onto-backfill-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kg.db");
+
+        {
+            let db = KgDb::open(&path).unwrap();
+            let (ver, _, _) = db.ensure_bootstrap_ontology("demo").unwrap();
+            assert_eq!(ver, 1);
+            // Simulate legacy DB created before bootstrap snapshots existed.
+            db.conn
+                .execute("DELETE FROM ontology_snapshots WHERE bot_slug = 'demo'", [])
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE ontology_versions SET schema_hash = ?1 WHERE bot_slug = 'demo' AND version = ?2",
+                    params![sha256_hex(b"bootstrap"), ver],
+                )
+                .unwrap();
+        }
+
+        // Part A: Reopen and immediately rollback WITHOUT calling ensure_bootstrap_ontology first.
+        let db = KgDb::open(&path).unwrap();
+        let rolled = db.rollback_ontology("demo", 1).unwrap();
+        assert_eq!(rolled.created_by, "rollback");
+        assert_eq!(
+            rolled.schema_hash,
+            snapshot_hash(&db.current_ontology_snapshot("demo").unwrap())
+        );
+
+        // Part B: Simulate legacy bot while DB is already open and backfill via ensure_bootstrap_ontology.
+        let (ver2, _, _) = db.ensure_bootstrap_ontology("legacy2").unwrap();
+        db.conn
+            .execute(
+                "DELETE FROM ontology_snapshots WHERE bot_slug = 'legacy2'",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE ontology_versions SET schema_hash = ?1 WHERE bot_slug = 'legacy2' AND version = ?2",
+                params![sha256_hex(b"bootstrap"), ver2],
+            )
+            .unwrap();
+        let (ver2_after, _, _) = db.ensure_bootstrap_ontology("legacy2").unwrap();
+        assert_eq!(ver2_after, ver2);
+        let rolled2 = db.rollback_ontology("legacy2", ver2).unwrap();
+        assert_eq!(rolled2.created_by, "rollback");
+        assert_eq!(
+            rolled2.schema_hash,
+            snapshot_hash(&db.current_ontology_snapshot("legacy2").unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

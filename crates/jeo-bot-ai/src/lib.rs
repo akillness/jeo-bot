@@ -616,12 +616,23 @@ impl AiRouter {
             .timeout(Duration::from_secs(clamped))
             .redirects(0)
             .build();
-        let agent_bins = AgentBinaryOverrides::default().with_bin(CliAgentKind::Claude, cb.clone());
+        let agent_bins = if cb == DEFAULT_CLAUDE_BIN {
+            AgentBinaryOverrides::default()
+        } else {
+            AgentBinaryOverrides::default().with_bin(CliAgentKind::Claude, cb.clone())
+        };
         Self {
             agent,
             claude_bin: cb,
             agent_bins,
         }
+    }
+
+    fn effective_claude_bin(&self) -> String {
+        crate::cli_agents::resolve_cli_agent_binary(
+            CliAgentKind::Claude,
+            (self.claude_bin != DEFAULT_CLAUDE_BIN).then_some(self.claude_bin.as_str()),
+        )
     }
 
     pub fn with_agent_bins(mut self, bins: AgentBinaryOverrides) -> Self {
@@ -1019,9 +1030,10 @@ impl AiRouter {
                 None
             },
         );
+        let claude_bin = self.effective_claude_bin();
         let mut output = run_cli_bounded(
             "claude-cli",
-            &self.claude_bin,
+            &claude_bin,
             &first_args,
             &clean_env,
             cwd,
@@ -1098,7 +1110,7 @@ impl AiRouter {
             );
             output = run_cli_bounded(
                 "claude-cli",
-                &self.claude_bin,
+                &claude_bin,
                 &retry_args,
                 &clean_env,
                 cwd,
@@ -1859,7 +1871,8 @@ fn map_ureq_err(
 }
 
 pub fn probe_claude_cli(claude_config_dir: Option<&str>) -> ClaudeCliStatus {
-    probe_claude_cli_with_bin(DEFAULT_CLAUDE_BIN, claude_config_dir)
+    let bin = crate::cli_agents::resolve_cli_agent_binary(CliAgentKind::Claude, None);
+    probe_claude_cli_with_bin(&bin, claude_config_dir)
 }
 
 pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> ClaudeCliStatus {

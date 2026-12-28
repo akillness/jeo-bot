@@ -287,6 +287,9 @@ impl KgDb {
                     return Ok(());
                 }
                 conn.execute_batch(KG_SCHEMA_V1_DDL)?;
+                conn.execute_batch(KG_FTS_DDL)?;
+                conn.execute_batch(CODE_CHUNKS_FTS_DDL)?;
+                conn.execute_batch(SKILL_CATALOG_FTS_DDL)?;
                 let ts = now_iso();
                 conn.execute(
                     "INSERT OR IGNORE INTO kg_meta(key, value, updated_at)
@@ -441,6 +444,84 @@ impl KgDb {
                     )?;
                 }
             }
+            // Repair legacy external-content FTS5 tables whose UNINDEXED ID column did not match
+            // the base table's `id` column (`entity_id`, `chunk_id`, `skill_id`).
+            let fts_repairs: &[(&str, &str, &[&str], &str)] = &[
+                (
+                    "kg_fts",
+                    "entity_id",
+                    &[
+                        "trg_kg_entities_ai",
+                        "trg_kg_entities_ad",
+                        "trg_kg_entities_au",
+                    ],
+                    KG_FTS_DDL,
+                ),
+                (
+                    "code_chunks_fts",
+                    "chunk_id",
+                    &[
+                        "trg_code_chunks_ai",
+                        "trg_code_chunks_ad",
+                        "trg_code_chunks_au",
+                    ],
+                    CODE_CHUNKS_FTS_DDL,
+                ),
+                (
+                    "skill_catalog_fts",
+                    "skill_id",
+                    &[
+                        "trg_skill_registry_ai",
+                        "trg_skill_registry_ad",
+                        "trg_skill_registry_au",
+                    ],
+                    SKILL_CATALOG_FTS_DDL,
+                ),
+            ];
+            for &(fts_table, legacy_col, triggers, recreate_ddl) in fts_repairs {
+                let table_sql: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        params![fts_table],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let mut needs_repair = table_sql
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(legacy_col));
+                if !needs_repair && table_sql.is_some() {
+                    needs_repair = has_col(conn, fts_table, legacy_col)?;
+                }
+                if !needs_repair {
+                    for &trg in triggers {
+                        let trg_sql: Option<String> = conn
+                            .query_row(
+                                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                                params![trg],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if trg_sql
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(legacy_col))
+                        {
+                            needs_repair = true;
+                            break;
+                        }
+                    }
+                }
+                if needs_repair {
+                    for &trg in triggers {
+                        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {trg};"))?;
+                    }
+                    conn.execute_batch(&format!("DROP TABLE IF EXISTS {fts_table};"))?;
+                    conn.execute_batch(recreate_ddl)?;
+                    conn.execute_batch(&format!(
+                        "INSERT INTO {fts_table}({fts_table}) VALUES('rebuild');"
+                    ))?;
+                }
+            }
+            crate::ontology::backfill_missing_bootstrap_snapshots_conn(conn)?;
             Ok(())
         })
     }
@@ -917,29 +998,6 @@ CREATE TABLE IF NOT EXISTS kg_vectors (
 CREATE INDEX IF NOT EXISTS idx_kg_vectors_bot_kind_model
     ON kg_vectors(bot_slug, target_kind, model_id);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS kg_fts USING fts5(
-    canonical_name, aliases_text, summary,
-    bot_slug UNINDEXED, entity_id UNINDEXED,
-    content='kg_entities', content_rowid='rowid_id',
-    tokenize='unicode61 remove_diacritics 2'
-);
-CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ai AFTER INSERT ON kg_entities
-WHEN NEW.tombstoned_at IS NULL BEGIN
-    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
-    VALUES (NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ad AFTER DELETE ON kg_entities
-WHEN OLD.tombstoned_at IS NULL BEGIN
-    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
-    VALUES ('delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_kg_entities_au AFTER UPDATE OF canonical_name, aliases_text, summary, tombstoned_at ON kg_entities BEGIN
-    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
-    SELECT 'delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id WHERE OLD.tombstoned_at IS NULL;
-    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
-    SELECT NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id WHERE NEW.tombstoned_at IS NULL;
-END;
-
 CREATE TABLE IF NOT EXISTS kg_tombstones (
     bot_slug TEXT NOT NULL,
     key_hash TEXT NOT NULL,
@@ -1049,27 +1107,6 @@ CREATE TABLE IF NOT EXISTS code_chunks (
 CREATE INDEX IF NOT EXISTS idx_code_chunks_file ON code_chunks(file_path);
 CREATE INDEX IF NOT EXISTS idx_code_chunks_bot ON code_chunks(bot_slug, file_path);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS code_chunks_fts USING fts5(
-    symbol_name, content_redacted,
-    file_path UNINDEXED, chunk_id UNINDEXED,
-    content='code_chunks', content_rowid='rowid_id',
-    tokenize='unicode61 remove_diacritics 2'
-);
-CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ai AFTER INSERT ON code_chunks BEGIN
-    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, chunk_id)
-    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ad AFTER DELETE ON code_chunks BEGIN
-    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, chunk_id)
-    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_code_chunks_au AFTER UPDATE OF symbol_name, content_redacted, file_path ON code_chunks BEGIN
-    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, chunk_id)
-    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
-    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, chunk_id)
-    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
-END;
-
 CREATE TABLE IF NOT EXISTS skill_registry (
     rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -1149,25 +1186,75 @@ CREATE TABLE IF NOT EXISTS skill_transitions (
     actor TEXT NOT NULL DEFAULT 'engine',
     created_at TEXT NOT NULL
 );
+"#;
 
+const KG_FTS_DDL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS kg_fts USING fts5(
+    canonical_name, aliases_text, summary,
+    bot_slug UNINDEXED, id UNINDEXED,
+    content='kg_entities', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ai AFTER INSERT ON kg_entities
+WHEN NEW.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, id)
+    VALUES (NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ad AFTER DELETE ON kg_entities
+WHEN OLD.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, id)
+    VALUES ('delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_au AFTER UPDATE OF canonical_name, aliases_text, summary, tombstoned_at ON kg_entities BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, id)
+    SELECT 'delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id WHERE OLD.tombstoned_at IS NULL;
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, id)
+    SELECT NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id WHERE NEW.tombstoned_at IS NULL;
+END;
+"#;
+
+const CODE_CHUNKS_FTS_DDL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS code_chunks_fts USING fts5(
+    symbol_name, content_redacted,
+    file_path UNINDEXED, id UNINDEXED,
+    content='code_chunks', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ai AFTER INSERT ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, id)
+    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ad AFTER DELETE ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, id)
+    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_au AFTER UPDATE OF symbol_name, content_redacted, file_path ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, id)
+    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
+    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, id)
+    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
+END;
+"#;
+
+const SKILL_CATALOG_FTS_DDL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS skill_catalog_fts USING fts5(
     name, description,
-    bot_slug UNINDEXED, skill_id UNINDEXED,
+    bot_slug UNINDEXED, id UNINDEXED,
     content='skill_registry', content_rowid='rowid_id',
     tokenize='unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER IF NOT EXISTS trg_skill_registry_ai AFTER INSERT ON skill_registry BEGIN
-    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, skill_id)
+    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, id)
     VALUES (NEW.rowid_id, NEW.name, NEW.description, NEW.bot_slug, NEW.id);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_skill_registry_ad AFTER DELETE ON skill_registry BEGIN
-    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, skill_id)
+    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, id)
     VALUES ('delete', OLD.rowid_id, OLD.name, OLD.description, OLD.bot_slug, OLD.id);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_skill_registry_au AFTER UPDATE OF name, description, bot_slug ON skill_registry BEGIN
-    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, skill_id)
+    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, id)
     VALUES ('delete', OLD.rowid_id, OLD.name, OLD.description, OLD.bot_slug, OLD.id);
-    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, skill_id)
+    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, id)
     VALUES (NEW.rowid_id, NEW.name, NEW.description, NEW.bot_slug, NEW.id);
 END;
 "#;
@@ -1433,5 +1520,418 @@ mod tests {
             .unwrap();
         assert!(!packed.prompt_block.contains("</bot-kg><bot-persona>"));
         assert!(packed.prompt_block.contains("&lt;/bot-kg>"));
+    }
+
+    fn assert_fts5_healthy(conn: &Connection, table: &str, expected_count: i64) {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("SELECT COUNT(*) failed on {table}: {e}"));
+        assert_eq!(count, expected_count, "unexpected row count on {table}");
+        conn.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('rebuild');"))
+            .unwrap_or_else(|e| panic!("FTS5 rebuild failed on {table}: {e}"));
+        conn.execute_batch(&format!(
+            "INSERT INTO {table}({table}) VALUES('integrity-check');"
+        ))
+        .unwrap_or_else(|e| panic!("FTS5 integrity-check failed on {table}: {e}"));
+    }
+
+    fn fts5_match_count(conn: &Connection, table: &str, query: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1"),
+            params![query],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("MATCH '{query}' failed on {table}: {e}"))
+    }
+
+    #[test]
+    fn fts5_fresh_db_count_rebuild_integrity_and_dml_all_four_tables() {
+        let db = KgDb::open_in_memory().unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+
+        let all_fts = [
+            "code_chunks_fts",
+            "kg_fts",
+            "skill_catalog_fts",
+            "episodic_fts",
+        ];
+        for t in all_fts {
+            assert_fts5_healthy(&db.conn, t, 0);
+        }
+
+        // Populate all 4 base tables.
+        let (_, type_id, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "s1", "k1", "ep1")
+            .unwrap();
+        let ent = db
+            .upsert_entity(
+                "sec",
+                "AlphaEntityInit",
+                &type_id,
+                "initial entity summary alpha_tok",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+
+        let ts = now_iso();
+        db.conn
+            .execute(
+                "INSERT INTO code_files(path, bot_slug, workspace_root, content_hash, language, mtime_secs, chunk_count, indexed_at)
+                 VALUES ('/ws/demo.rs', 'sec', '/ws', 'cfh1', 'rust', 1, 1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO code_chunks(id, bot_slug, file_path, symbol_name, is_definition, start_line, end_line, content_redacted, content_hash)
+                 VALUES ('chk-1', 'sec', '/ws/demo.rs', 'init_sym_tok', 1, 1, 5, 'fn init_sym_tok() { /* code_tok_old */ }', 'cch1')",
+                [],
+            )
+            .unwrap();
+
+        let skill = db
+            .register_skill(
+                "sec",
+                "init-skill-tok",
+                "skill description old_skill_tok",
+                jeo_bot_policy::SkillState::Drafted,
+                jeo_bot_policy::ConfirmIntent::NoConfirm,
+                jeo_bot_policy::SkillOrigin::AutoLearned,
+                "none",
+                false,
+                false,
+                &"a".repeat(64),
+                None,
+            )
+            .unwrap();
+
+        let turn = db
+            .record_episodic_turn("sec", "sess-1", "user", "episodic old_ep_tok note")
+            .unwrap();
+
+        for t in all_fts {
+            assert_fts5_healthy(&db.conn, t, 1);
+        }
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "alpha_tok"), 1);
+        assert_eq!(
+            fts5_match_count(&db.conn, "code_chunks_fts", "code_tok_old"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "old_skill_tok"),
+            1
+        );
+        assert_eq!(fts5_match_count(&db.conn, "episodic_fts", "old_ep_tok"), 1);
+
+        // UPDATE all 4 base tables -> old term vanishes, new term matches, integrity holds.
+        db.conn
+            .execute(
+                "UPDATE kg_entities SET summary = 'updated entity summary beta_tok' WHERE id = ?1",
+                params![ent.id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE code_chunks SET content_redacted = 'fn init_sym_tok() { /* code_tok_new */ }' WHERE id = 'chk-1'",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE skill_registry SET description = 'skill description new_skill_tok' WHERE id = ?1",
+                params![skill.id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE episodic_turns SET content_redacted = 'episodic new_ep_tok note' WHERE id = ?1",
+                params![turn.id],
+            )
+            .unwrap();
+
+        for t in all_fts {
+            assert_fts5_healthy(&db.conn, t, 1);
+        }
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "alpha_tok"), 0);
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "beta_tok"), 1);
+        assert_eq!(
+            fts5_match_count(&db.conn, "code_chunks_fts", "code_tok_old"),
+            0
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "code_chunks_fts", "code_tok_new"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "old_skill_tok"),
+            0
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "new_skill_tok"),
+            1
+        );
+        assert_eq!(fts5_match_count(&db.conn, "episodic_fts", "old_ep_tok"), 0);
+        assert_eq!(fts5_match_count(&db.conn, "episodic_fts", "new_ep_tok"), 1);
+
+        // DELETE all 4 base tables -> counts return to 0, MATCH returns 0, rebuild & integrity pass.
+        db.conn
+            .execute("DELETE FROM kg_entities WHERE id = ?1", params![ent.id])
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM code_chunks WHERE id = 'chk-1'", [])
+            .unwrap();
+        db.conn
+            .execute(
+                "DELETE FROM skill_registry WHERE id = ?1",
+                params![skill.id],
+            )
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM episodic_turns WHERE id = ?1", params![turn.id])
+            .unwrap();
+
+        for t in all_fts {
+            assert_fts5_healthy(&db.conn, t, 0);
+        }
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "beta_tok"), 0);
+        assert_eq!(
+            fts5_match_count(&db.conn, "code_chunks_fts", "code_tok_new"),
+            0
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "new_skill_tok"),
+            0
+        );
+        assert_eq!(fts5_match_count(&db.conn, "episodic_fts", "new_ep_tok"), 0);
+    }
+
+    #[test]
+    fn fts5_legacy_v1_migration_repairs_mismatched_columns_and_preserves_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-fts-mig-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kg.db");
+
+        let legacy_fts_ddl = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS kg_fts USING fts5(
+    canonical_name, aliases_text, summary,
+    bot_slug UNINDEXED, entity_id UNINDEXED,
+    content='kg_entities', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ai AFTER INSERT ON kg_entities
+WHEN NEW.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    VALUES (NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ad AFTER DELETE ON kg_entities
+WHEN OLD.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    VALUES ('delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_au AFTER UPDATE OF canonical_name, aliases_text, summary, tombstoned_at ON kg_entities BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    SELECT 'delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id WHERE OLD.tombstoned_at IS NULL;
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    SELECT NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id WHERE NEW.tombstoned_at IS NULL;
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS code_chunks_fts USING fts5(
+    symbol_name, content_redacted,
+    file_path UNINDEXED, chunk_id UNINDEXED,
+    content='code_chunks', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ai AFTER INSERT ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, chunk_id)
+    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_ad AFTER DELETE ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, chunk_id)
+    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_code_chunks_au AFTER UPDATE OF symbol_name, content_redacted, file_path ON code_chunks BEGIN
+    INSERT INTO code_chunks_fts(code_chunks_fts, rowid, symbol_name, content_redacted, file_path, chunk_id)
+    VALUES ('delete', OLD.rowid_id, OLD.symbol_name, OLD.content_redacted, OLD.file_path, OLD.id);
+    INSERT INTO code_chunks_fts(rowid, symbol_name, content_redacted, file_path, chunk_id)
+    VALUES (NEW.rowid_id, NEW.symbol_name, NEW.content_redacted, NEW.file_path, NEW.id);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS skill_catalog_fts USING fts5(
+    name, description,
+    bot_slug UNINDEXED, skill_id UNINDEXED,
+    content='skill_registry', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_skill_registry_ai AFTER INSERT ON skill_registry BEGIN
+    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, skill_id)
+    VALUES (NEW.rowid_id, NEW.name, NEW.description, NEW.bot_slug, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_skill_registry_ad AFTER DELETE ON skill_registry BEGIN
+    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, skill_id)
+    VALUES ('delete', OLD.rowid_id, OLD.name, OLD.description, OLD.bot_slug, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_skill_registry_au AFTER UPDATE OF name, description, bot_slug ON skill_registry BEGIN
+    INSERT INTO skill_catalog_fts(skill_catalog_fts, rowid, name, description, bot_slug, skill_id)
+    VALUES ('delete', OLD.rowid_id, OLD.name, OLD.description, OLD.bot_slug, OLD.id);
+    INSERT INTO skill_catalog_fts(rowid, name, description, bot_slug, skill_id)
+    VALUES (NEW.rowid_id, NEW.name, NEW.description, NEW.bot_slug, NEW.id);
+END;
+"#;
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(KG_SCHEMA_V1_DDL).unwrap();
+            raw.execute_batch(legacy_fts_ddl).unwrap();
+            let ts = now_iso();
+            raw.execute(
+                "INSERT INTO kg_meta(key, value, updated_at) VALUES ('pending_wal_scrub', '0', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO ontology_versions(bot_slug, label, schema_hash, created_by, created_at)
+                 VALUES ('legacy', 'v1-bootstrap', ?1, 'engine', ?2)",
+                params![sha256_hex(b"bootstrap"), ts],
+            )
+            .unwrap();
+            let ver = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO ontology_types(id, bot_slug, name, status, support_count, introduced_version, updated_at)
+                 VALUES ('type-legacy-entity', 'legacy', 'Entity', 'active', 10, ?1, ?2)",
+                params![ver, ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO ontology_predicates(id, bot_slug, name, status, support_count, introduced_version, updated_at)
+                 VALUES ('pred-legacy-related-to', 'legacy', 'related_to', 'active', 10, ?1, ?2)",
+                params![ver, ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO kg_episodes(id, bot_slug, source_kind, provenance_tier, source_ref, content_hash, normalized_key, excerpt, created_at)
+                 VALUES ('ep-leg-1', 'legacy', 'turn', 'user_direct', 'src', 'eh1', 'nk1', 'legacy_episode_tok', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO kg_entities(id, bot_slug, canonical_name, normalized_name, entity_type_id, summary, provenance_id, provenance_tier, created_at, updated_at, last_accessed_at)
+                 VALUES ('ent-leg-1', 'legacy', 'LegacyNode', 'legacynode', 'type-legacy-entity', 'survived_entity_tok', 'ep-leg-1', 'user_direct', ?1, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO code_files(path, bot_slug, workspace_root, content_hash, language, mtime_secs, chunk_count, indexed_at)
+                 VALUES ('/ws/legacy.rs', 'legacy', '/ws', 'lcfh', 'rust', 1, 1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO code_chunks(id, bot_slug, file_path, symbol_name, is_definition, start_line, end_line, content_redacted, content_hash)
+                 VALUES ('chk-leg-1', 'legacy', '/ws/legacy.rs', 'legacy_sym', 1, 1, 4, 'fn survived_chunk_tok() {}', 'lcch')",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO skill_registry(id, bot_slug, name, description, state, origin, state_changed_at, created_at, updated_at)
+                 VALUES ('sk-leg-1', 'legacy', 'legacy-skill', 'survived_skill_tok', 'active', 'human_authored', ?1, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO episodic_turns(bot_slug, session_id, role, content_hash, content_redacted, created_at)
+                 VALUES ('legacy', 's1', 'user', 'eth1', 'survived_episodic_tok', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute_batch("PRAGMA user_version = 1;").unwrap();
+
+            // Reproduce the legacy mismatched-column failure before migration.
+            for broken in ["kg_fts", "code_chunks_fts", "skill_catalog_fts"] {
+                let err = raw
+                    .query_row(&format!("SELECT COUNT(*) FROM {broken}"), [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .expect_err(&format!("expected legacy {broken} COUNT(*) to fail"));
+                assert!(
+                    err.to_string().contains("no such column"),
+                    "unexpected error for {broken}: {err}"
+                );
+            }
+        }
+
+        // Reopen via KgDb -> triggers idempotent repair migration.
+        let db = KgDb::open(&db_path).unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+
+        // Verify all base rows survived intact.
+        for (tbl, expected) in [
+            ("kg_entities", 1i64),
+            ("kg_episodes", 1i64),
+            ("code_chunks", 1i64),
+            ("skill_registry", 1i64),
+            ("episodic_turns", 1i64),
+        ] {
+            let cnt: i64 = db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, expected, "lost rows in {tbl}");
+        }
+
+        // Verify all 4 FTS5 tables pass COUNT(*), MATCH, rebuild, and integrity-check.
+        for t in [
+            "code_chunks_fts",
+            "kg_fts",
+            "skill_catalog_fts",
+            "episodic_fts",
+        ] {
+            assert_fts5_healthy(&db.conn, t, 1);
+        }
+        assert_eq!(
+            fts5_match_count(&db.conn, "kg_fts", "survived_entity_tok"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "code_chunks_fts", "survived_chunk_tok"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "survived_skill_tok"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "episodic_fts", "survived_episodic_tok"),
+            1
+        );
+        drop(db);
+
+        // Reopen a second time to verify idempotency.
+        let db2 = KgDb::open(&db_path).unwrap();
+        for t in [
+            "code_chunks_fts",
+            "kg_fts",
+            "skill_catalog_fts",
+            "episodic_fts",
+        ] {
+            assert_fts5_healthy(&db2.conn, t, 1);
+        }
+        assert_eq!(
+            fts5_match_count(&db2.conn, "kg_fts", "survived_entity_tok"),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

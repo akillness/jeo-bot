@@ -78,6 +78,8 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_flags(
                 rest,
                 &[
+                    "-h",
+                    "--help",
                     "--live",
                     "--dry-run",
                     "--plain",
@@ -101,6 +103,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
+            if has_flag(rest, "-h") || has_flag(rest, "--help") {
+                print_tui_help();
+                return Ok(());
+            }
             let (default_bot, default_opts) = default_repl_target(&orch);
             let explicit_bot = flag_value(rest, "--bot");
             if let Some(ref slug) = explicit_bot {
@@ -3405,6 +3411,56 @@ COMMANDS:
     );
 }
 
+fn format_tui_help() -> String {
+    format!(
+        "jeo-bot tui v{VERSION} — Interactive 6-View Terminal UI
+
+USAGE:
+  jeo-bot tui [OPTIONS]
+
+OPTIONS:
+  --bot <slug>               Active bot persona slug (must exist if specified)
+  --live                     Use live provider / CLI agent execution
+  --dry-run                  Simulate replies without live provider calls
+  --plain, --no-tui          Fall back to the plain interactive REPL
+  --provider <provider>      Override provider (mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, router, ...)
+  --agent <kind>             Override CLI agent (agy, claude, codex, jeo, gemini, opencode, pi)
+  --role <chat|coding>       Initial prompt execution role
+  --account <label|id>       Managed account selector for CLI agents
+  --workspace <dir>          Workspace directory for chat/coding context
+  --profile <profile>        Smart router profile (default, fast, coding, reasoning, cheap, local)
+  --model <model>            Pinned model ID
+  --thinking <level>         Thinking level (auto, off, low, medium, high, max)
+  --claude-config-dir <dir>  Override CLAUDE_CONFIG_DIR for claude-cli
+  --timeout-secs <n>         Request timeout in seconds
+  --skills-dir <dir>         Additional skills directory
+  --confirm-owner            Pre-authorize owner confirmation where applicable
+  -h, --help                 Show this TUI help and exit
+
+VIEWS & KEYBINDINGS:
+  Alt+1..6 / F1..F6          Switch dashboard views (Chat, Tasks, Skills, Ontology, Agents/JEV, CUA)
+  Ctrl+B                     Cycle registered bots
+  Ctrl+M                     Open/close Model & Profile picker
+  Ctrl+T                     Open/close ThinkingLevel picker
+  Tab / Shift+Tab            Autocomplete slash commands or cycle pane focus
+  Alt+7..9                   Jump to task #7..9 in the sidebar
+  Up / Down                  Navigate tasks, confirmation choices, or scroll output
+  Enter                      Submit prompt/command, pick item, or confirm selected task
+  x                          Cancel selected non-terminal task in Sidebar
+  Esc                        Close active popup or return focus to Input
+  Ctrl+C                     Quit cleanly and restore terminal state
+
+SLASH COMMANDS:
+  /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill, /ontology,
+  /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
+  /confirm, /cancel, /followup, /new, /bot, /help, /quit"
+    )
+}
+
+fn print_tui_help() {
+    println!("{}", format_tui_help());
+}
+
 fn prompt_line_io<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -4705,5 +4761,35 @@ exit 0"#,
             resp.text
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_help_flags_succeed_and_describe_usage_and_keybindings() {
+        assert!(run(&["tui".into(), "--help".into()]).is_ok());
+        assert!(run(&["tui".into(), "-h".into()]).is_ok());
+        let err = run(&["tui".into(), "--bogus".into()]).unwrap_err();
+        assert!(err.contains("unknown option"), "{err}");
+
+        let text = format_tui_help();
+        for needle in [
+            "USAGE:",
+            "jeo-bot tui",
+            "--plain",
+            "--no-tui",
+            "--bot",
+            "Alt+1..6",
+            "Ctrl+M",
+            "Ctrl+T",
+            "Ctrl+B",
+            "Ctrl+C",
+            "/help",
+            "/quit",
+        ] {
+            assert!(
+                text.contains(needle),
+                "missing '{needle}' in tui help:\n{text}"
+            );
+        }
+        assert!(!text.contains('@'), "tui help must not contain '@' emails");
     }
 }

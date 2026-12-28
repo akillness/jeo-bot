@@ -2120,6 +2120,21 @@ mod tests {
         p.to_string_lossy().to_string()
     }
 
+    fn isolated_bins(bin_dir: &Path) -> AgentBinaryOverrides {
+        let mut bins = AgentBinaryOverrides::default()
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        for kind in CliAgentKind::ALL {
+            bins = bins.with_bin(
+                kind,
+                bin_dir
+                    .join(format!("missing-{}", kind.as_str()))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        bins
+    }
+
     fn temp_setup(tag: &str) -> (PathBuf, PathBuf, BotOrchestrator) {
         let base = std::env::temp_dir().join(format!(
             "jeo-bot-auth-bots-{tag}-{}",
@@ -3202,9 +3217,7 @@ echo "{\"result\":\"CLAUDE_ID=${ID}\",\"modelUsage\":{\"claude-${ID}\":{}}}"
 exit 0"#,
         );
 
-        let bins = AgentBinaryOverrides::default()
-            .with_bin(CliAgentKind::Claude, mock_claude)
-            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let bins = isolated_bins(&bin_dir).with_bin(CliAgentKind::Claude, mock_claude);
         let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
 
         let added = orch
@@ -3328,10 +3341,9 @@ case "$MODEL" in
   *) echo "provider mismatch: requested $MODEL on $PROV account" >&2 ; exit 1 ;;
 esac"#,
             );
-            let bins = AgentBinaryOverrides::default()
+            let bins = isolated_bins(&bin_dir)
                 .with_bin(CliAgentKind::Claude, mock_claude)
-                .with_bin(CliAgentKind::Jeo, mock_jeo)
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+                .with_bin(CliAgentKind::Jeo, mock_jeo);
             let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
 
             let c_work = orch
@@ -3583,9 +3595,7 @@ fi
 echo '{"result":"CLAUDE_ID=SYSTEM"}'
 exit 0"#,
             );
-            let bins = AgentBinaryOverrides::default()
-                .with_bin(CliAgentKind::Claude, mock_claude)
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+            let bins = isolated_bins(&bin_dir).with_bin(CliAgentKind::Claude, mock_claude);
             let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
             let added = orch
                 .account_add(AccountAddParams {
@@ -3667,10 +3677,9 @@ exit 0"#,
                     claude_flag.display()
                 ),
             );
-            let bins = AgentBinaryOverrides::default()
+            let bins = isolated_bins(&bin_dir)
                 .with_bin(CliAgentKind::Agy, mock_agy)
-                .with_bin(CliAgentKind::Claude, mock_claude)
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+                .with_bin(CliAgentKind::Claude, mock_claude);
             let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
             orch.auth_sync_router(None).unwrap();
             let mut cfg = orch.home.load_router_config().unwrap().unwrap();
@@ -3745,9 +3754,7 @@ exit 0"#,
                 ),
             );
             fs::write(outside_dir.join("outside.marker"), "1").unwrap();
-            let bins = AgentBinaryOverrides::default()
-                .with_bin(CliAgentKind::Claude, mock_claude)
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+            let bins = isolated_bins(&bin_dir).with_bin(CliAgentKind::Claude, mock_claude);
             let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
             let a1 = orch
                 .account_add(AccountAddParams {
@@ -3881,10 +3888,9 @@ if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"CODEX_OK"}}'
 exit 0"#,
             );
-            let bins = AgentBinaryOverrides::default()
+            let bins = isolated_bins(&bin_dir)
                 .with_bin(CliAgentKind::Claude, mock_claude)
-                .with_bin(CliAgentKind::Codex, mock_codex)
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+                .with_bin(CliAgentKind::Codex, mock_codex);
             let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
             orch.account_add(AccountAddParams {
                 agent: CliAgentKind::Claude,

@@ -462,6 +462,13 @@ impl SmartRouterProvider {
         self
     }
 
+    fn effective_claude_bin(&self) -> String {
+        crate::cli_agents::resolve_cli_agent_binary(
+            CliAgentKind::Claude,
+            (self.claude_bin != DEFAULT_CLAUDE_BIN).then_some(self.claude_bin.as_str()),
+        )
+    }
+
     #[cfg(any(test, feature = "test-loopback"))]
     pub fn with_test_loopback(mut self, enabled: bool) -> Self {
         self.test_loopback = enabled;
@@ -655,11 +662,13 @@ impl SmartRouterProvider {
                 };
                 let ok = if let Some(ref pd) = profile_dir {
                     let s = pd.to_string_lossy();
-                    let st = probe_claude_cli_with_bin(&self.claude_bin, Some(s.as_ref()));
+                    let claude_bin = self.effective_claude_bin();
+                    let st = probe_claude_cli_with_bin(&claude_bin, Some(s.as_ref()));
                     st.available && st.logged_in
                 } else {
                     *claude_cache.get_or_insert_with(|| {
-                        let st = probe_claude_cli_with_bin(&self.claude_bin, claude_config_dir);
+                        let claude_bin = self.effective_claude_bin();
+                        let st = probe_claude_cli_with_bin(&claude_bin, claude_config_dir);
                         st.available && st.logged_in
                     })
                 };

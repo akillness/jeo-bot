@@ -97,9 +97,133 @@ impl AgentBinaryOverrides {
             .unwrap_or_else(|| kind.as_str())
     }
 
+    pub fn resolve_bin(&self, kind: CliAgentKind) -> String {
+        resolve_cli_agent_binary(kind, self.bins.get(&kind).map(String::as_str))
+    }
+
     pub fn orca_bridge(&self) -> OrcaAccountBridge {
         OrcaAccountBridge::new(self.orca_bin.clone())
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_exec_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for ext in ["", ".exe", ".cmd", ".bat"] {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let candidate = dir.join(name);
+        is_executable_file(&candidate).then_some(candidate)
+    }
+}
+
+fn home_fallback_rel_dirs(kind: CliAgentKind) -> &'static [&'static str] {
+    match kind {
+        CliAgentKind::Agy => &[".gemini/bin", ".local/bin"],
+        CliAgentKind::Claude => &[".local/bin", ".claude/local", ".bun/bin"],
+        CliAgentKind::Codex => &[".local/bin", ".bun/bin"],
+        CliAgentKind::Jeo => &[".bun/bin", ".local/bin"],
+        CliAgentKind::Gemini => &[".gemini/bin", ".local/bin", ".bun/bin"],
+        CliAgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin"],
+        CliAgentKind::Pi => &[".local/bin", ".bun/bin"],
+    }
+}
+
+/// Resolve a CLI agent binary with deterministic precedence:
+/// 1. Explicit override (returned verbatim, never falls back).
+/// 2. `PATH` entries.
+/// 3. Agent-appropriate `$HOME` fallback dirs (e.g. `$HOME/.gemini/bin` for `agy`).
+/// 4. Safe system fallback dirs (e.g. `/opt/homebrew/bin`, `/usr/local/bin` on Unix).
+pub fn find_cli_agent_binary_in(
+    kind: CliAgentKind,
+    override_bin: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+    system_fallback_dirs: &[&Path],
+) -> Option<PathBuf> {
+    if let Some(raw) = override_bin {
+        return Some(PathBuf::from(raw));
+    }
+    let name = kind.as_str();
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(found) = find_exec_in_dir(&dir, name) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        for rel in home_fallback_rel_dirs(kind) {
+            if let Some(found) = find_exec_in_dir(&home.join(rel), name) {
+                return Some(found);
+            }
+        }
+    }
+    for sys_dir in system_fallback_dirs {
+        if let Some(found) = find_exec_in_dir(sys_dir, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn resolve_cli_agent_binary_in(
+    kind: CliAgentKind,
+    override_bin: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+    system_fallback_dirs: &[&Path],
+) -> String {
+    find_cli_agent_binary_in(kind, override_bin, path_env, home_dir, system_fallback_dirs)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| kind.as_str().to_string())
+}
+
+pub fn resolve_cli_agent_binary(kind: CliAgentKind, override_bin: Option<&str>) -> String {
+    let path_env = std::env::var_os("PATH");
+    let home_os = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    let home_path = home_os.as_deref().map(Path::new);
+    #[cfg(unix)]
+    let system_dirs: &[&Path] = &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    #[cfg(not(unix))]
+    let system_dirs: &[&Path] = &[];
+    resolve_cli_agent_binary_in(
+        kind,
+        override_bin,
+        path_env.as_deref(),
+        home_path,
+        system_dirs,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3216,7 +3340,7 @@ impl AgentLoginManager {
                     .iter()
                     .copied()
                     .map(|kind| {
-                        let bin = self.overrides.bin_for(kind).to_string();
+                        let bin = self.overrides.resolve_bin(kind);
                         let profile_dir = active_profiles.get(&kind).cloned();
                         s.spawn(move || {
                             let adapter = adapter_for(kind);
@@ -3325,11 +3449,8 @@ impl AgentLoginManager {
     ) -> AgentAuthStatus {
         let orca_snap = self.overrides.orca_bridge().list_accounts();
         let adapter = adapter_for(kind);
-        let probe = adapter.probe_with_profile(
-            self.overrides.bin_for(kind),
-            claude_config_dir,
-            profile_dir,
-        );
+        let bin = self.overrides.resolve_bin(kind);
+        let probe = adapter.probe_with_profile(&bin, claude_config_dir, profile_dir);
         merge_probe_and_orca(kind, probe, orca_snap.by_agent.get(&kind))
     }
 
@@ -3367,7 +3488,8 @@ impl AgentLoginManager {
         } else {
             Stdio::inherit()
         };
-        let status = Command::new(self.overrides.bin_for(agent))
+        let bin = self.overrides.resolve_bin(agent);
+        let status = Command::new(&bin)
             .args(&argv)
             .env_clear()
             .envs(&env)
@@ -3377,7 +3499,7 @@ impl AgentLoginManager {
             .status()
             .map_err(|e| AiError::Cli {
                 provider: agent.provider_name(),
-                message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                message: format!("failed to spawn '{bin}': {e}"),
                 retryable: false,
             })?;
         Self::invalidate_cache();
@@ -3428,7 +3550,8 @@ impl AgentLoginManager {
             } else {
                 Stdio::inherit()
             };
-            let status = Command::new(self.overrides.bin_for(agent))
+            let bin = self.overrides.resolve_bin(agent);
+            let status = Command::new(&bin)
                 .args(&argv)
                 .env_clear()
                 .envs(&env)
@@ -3438,7 +3561,7 @@ impl AgentLoginManager {
                 .status()
                 .map_err(|e| AiError::Cli {
                     provider: agent.provider_name(),
-                    message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                    message: format!("failed to spawn '{bin}': {e}"),
                     retryable: false,
                 })?;
             status.code().unwrap_or(1)
@@ -3478,7 +3601,8 @@ impl AgentLoginManager {
         } else {
             Stdio::inherit()
         };
-        let status = Command::new(self.overrides.bin_for(agent))
+        let bin = self.overrides.resolve_bin(agent);
+        let status = Command::new(&bin)
             .args(&argv)
             .env_clear()
             .envs(&env)
@@ -3488,7 +3612,7 @@ impl AgentLoginManager {
             .status()
             .map_err(|e| AiError::Cli {
                 provider: agent.provider_name(),
-                message: format!("failed to spawn '{}': {e}", self.overrides.bin_for(agent)),
+                message: format!("failed to spawn '{bin}': {e}"),
                 retryable: false,
             })?;
         Self::invalidate_cache();
@@ -3501,7 +3625,8 @@ impl AgentLoginManager {
         req: &ChatRequest,
     ) -> Result<ChatResponse, AiError> {
         let adapter = adapter_for(agent);
-        adapter.chat(self.overrides.bin_for(agent), req)
+        let bin = self.overrides.resolve_bin(agent);
+        adapter.chat(&bin, req)
     }
 
     pub fn build_coding_plan(
@@ -3553,7 +3678,8 @@ impl AgentLoginManager {
         req: &CliCodingRequest,
     ) -> Result<CliCodingOutput, AiError> {
         let adapter = adapter_for(agent);
-        adapter.coding(self.overrides.bin_for(agent), req)
+        let bin = self.overrides.resolve_bin(agent);
+        adapter.coding(&bin, req)
     }
 }
 
@@ -4231,5 +4357,141 @@ esac"#,
             "expected non-retryable coding exit-2 error, got {coding_err:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_fallback_discovers_home_gemini_bin_when_path_is_minimal() {
+        let base = make_stub_dir("agy-fallback-found");
+        let home = base.join("home");
+        let gemini_bin_dir = home.join(".gemini").join("bin");
+        fs::create_dir_all(&gemini_bin_dir).unwrap();
+        let mock_agy = write_exec(
+            &gemini_bin_dir,
+            "agy",
+            r#"case "${1:-}" in
+  --version) echo "1.6.4";;
+  login) echo "Signed in (Google OAuth).";;
+  models) printf 'gemini-4-neon-high  Gemini Neon (High)\n';;
+esac"#,
+        );
+
+        let minimal_path = std::ffi::OsStr::new("/usr/bin:/bin");
+        let found = find_cli_agent_binary_in(
+            CliAgentKind::Agy,
+            None,
+            Some(minimal_path),
+            Some(&home),
+            &[],
+        );
+        assert_eq!(found.as_deref(), Some(Path::new(&mock_agy)));
+
+        // Empty and unset PATH still discover $HOME/.gemini/bin/agy.
+        assert_eq!(
+            find_cli_agent_binary_in(
+                CliAgentKind::Agy,
+                None,
+                Some(std::ffi::OsStr::new("")),
+                Some(&home),
+                &[]
+            )
+            .as_deref(),
+            Some(Path::new(&mock_agy))
+        );
+        assert_eq!(
+            find_cli_agent_binary_in(CliAgentKind::Agy, None, None, Some(&home), &[]).as_deref(),
+            Some(Path::new(&mock_agy))
+        );
+
+        // Discovered binary probes cleanly as installed and logged in.
+        let resolved = resolve_cli_agent_binary_in(
+            CliAgentKind::Agy,
+            None,
+            Some(minimal_path),
+            Some(&home),
+            &[],
+        );
+        let probe = AgyAdapter.probe(&resolved, None);
+        assert!(probe.installed);
+        assert!(probe.cli_session_logged_in);
+        assert_eq!(probe.version.as_deref(), Some("1.6.4"));
+
+        // PATH takes precedence over $HOME/.gemini/bin.
+        let path_dir = base.join("path-bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_agy = write_exec(&path_dir, "agy", "echo 9.9.9");
+        assert_eq!(
+            find_cli_agent_binary_in(
+                CliAgentKind::Agy,
+                None,
+                Some(path_dir.as_os_str()),
+                Some(&home),
+                &[]
+            )
+            .as_deref(),
+            Some(Path::new(&path_agy))
+        );
+
+        // Explicit override wins and must NOT fall back to $HOME/.gemini/bin.
+        let explicit_missing = base.join("explicit-missing-agy");
+        let explicit_s = explicit_missing.to_string_lossy();
+        assert_eq!(
+            find_cli_agent_binary_in(
+                CliAgentKind::Agy,
+                Some(&explicit_s),
+                Some(minimal_path),
+                Some(&home),
+                &[]
+            )
+            .as_deref(),
+            Some(explicit_missing.as_path())
+        );
+
+        // Non-executable file in $HOME/.gemini/bin/agy is ignored.
+        let non_exec_home = base.join("non-exec-home");
+        let non_exec_dir = non_exec_home.join(".gemini").join("bin");
+        fs::create_dir_all(&non_exec_dir).unwrap();
+        let non_exec_agy = non_exec_dir.join("agy");
+        fs::write(&non_exec_agy, "#!/bin/sh\necho 1.0.0\n").unwrap();
+        fs::set_permissions(&non_exec_agy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(find_cli_agent_binary_in(
+            CliAgentKind::Agy,
+            None,
+            Some(std::ffi::OsStr::new("")),
+            Some(&non_exec_home),
+            &[]
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_fallback_reports_not_installed_when_absent_from_path_and_home() {
+        let base = make_stub_dir("agy-fallback-missing");
+        let empty_home = base.join("empty-home");
+        fs::create_dir_all(&empty_home).unwrap();
+
+        let found = find_cli_agent_binary_in(
+            CliAgentKind::Agy,
+            None,
+            Some(std::ffi::OsStr::new("")),
+            Some(&empty_home),
+            &[],
+        );
+        assert!(found.is_none());
+
+        let missing = empty_home.join("missing-agy");
+        let st = AgentLoginManager::new(
+            AgentBinaryOverrides::default()
+                .with_bin(CliAgentKind::Agy, missing.to_string_lossy())
+                .with_orca_bin(empty_home.join("missing-orca").to_string_lossy()),
+        )
+        .probe_single(CliAgentKind::Agy, None);
+        assert!(!st.installed);
+        assert!(!st.logged_in);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
