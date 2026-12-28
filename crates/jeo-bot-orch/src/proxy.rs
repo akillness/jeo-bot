@@ -1720,6 +1720,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -1962,6 +1963,7 @@ mod tests {
             rate_limit_per_min: 1,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let srv = thread::spawn(move || {
@@ -2031,6 +2033,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2234,6 +2237,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2382,6 +2386,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2537,6 +2542,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();
@@ -2738,6 +2744,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let mut test_env = BTreeMap::new();

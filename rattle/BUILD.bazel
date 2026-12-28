@@ -4,6 +4,7 @@ filegroup(
     name = "all_policy_crates",
     srcs = [
         "//crates/env_filter:env_filter_files",
+        "//crates/items_fsm:items_fsm_files",
         "//crates/policy_gate:policy_gate_files",
         "//crates/room_fsm:room_fsm_files",
         "//crates/scheduler_fsm:scheduler_fsm_files",

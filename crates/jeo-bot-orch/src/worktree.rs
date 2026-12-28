@@ -1,0 +1,673 @@
+//! Managed git worktree runtime with fail-closed `jeo.yaml` / `orca.yaml` repo hooks,
+//! strict `--` option terminators, scrubbed child env, and live-worker removal guard.
+
+use jeo_bot_policy::{
+    build_bot_child_env, load_repo_hook_config, should_run_repo_hook, validate_git_ref_name,
+    validate_managed_worktree_path, validate_worktree_name,
+};
+use jeo_bot_store::{now_iso, random_hex, BotHome};
+use jeo_bot_types::{
+    ManagedWorktree, WorktreeCreateResult, WorktreeHookExecResult, WorktreeListEntry,
+    WorktreePlacement, WorktreePruneReport, WorktreeRemoveResult, WorktreeSetupMode,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct WorktreeCreateRequest {
+    pub name: String,
+    pub repo_dir: PathBuf,
+    pub managed_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub placement: WorktreePlacement,
+    pub parent_worktree_id: Option<String>,
+    pub bot_slug: Option<String>,
+    pub setup_mode: WorktreeSetupMode,
+}
+
+fn scrubbed_git_env() -> BTreeMap<String, String> {
+    let base: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env = build_bot_child_env(&base, &BTreeMap::new());
+    env.insert("LC_ALL".to_string(), "C".to_string());
+    env
+}
+
+fn git_cmd(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git")
+        .env_clear()
+        .envs(scrubbed_git_env())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))
+}
+
+fn resolve_repo_root(repo_dir: &Path) -> Result<PathBuf, String> {
+    let out = git_cmd(repo_dir, &["rev-parse", "--show-toplevel"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "not a git repository '{}': {}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    fs::canonicalize(&raw).map_err(|e| format!("cannot canonicalize repo root '{raw}': {e}"))
+}
+
+fn is_worktree_dirty(wt_path: &Path) -> bool {
+    if !wt_path.is_dir() {
+        return false;
+    }
+    git_cmd(wt_path, &["status", "--porcelain", "--"])
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+struct PorcelainWorktree {
+    path: String,
+    head: Option<String>,
+    branch: Option<String>,
+    bare: bool,
+    detached: bool,
+}
+
+fn parse_worktree_porcelain(text: &str) -> Vec<PorcelainWorktree> {
+    let mut out = Vec::new();
+    let mut path: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut bare = false;
+    let mut detached = false;
+
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if let Some(p) = path.take() {
+                out.push(PorcelainWorktree {
+                    path: p,
+                    head: head.take(),
+                    branch: branch.take(),
+                    bare,
+                    detached,
+                });
+                bare = false;
+                detached = false;
+            }
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("worktree ") {
+            path = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("HEAD ") {
+            head = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("branch ") {
+            let b = v.trim();
+            branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+        } else if line == "bare" {
+            bare = true;
+        } else if line == "detached" {
+            detached = true;
+        }
+    }
+    if let Some(p) = path.take() {
+        out.push(PorcelainWorktree {
+            path: p,
+            head,
+            branch,
+            bare,
+            detached,
+        });
+    }
+    out
+}
+
+fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> WorktreeHookExecResult {
+    let env = scrubbed_git_env();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return WorktreeHookExecResult {
+                executed: false,
+                skipped_reason: Some(format!("spawn_error:{e}")),
+                command: Some(command.to_string()),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            };
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return match child.wait_with_output() {
+                    Ok(o) => WorktreeHookExecResult {
+                        executed: true,
+                        skipped_reason: None,
+                        command: Some(command.to_string()),
+                        exit_code: o.status.code(),
+                        stdout: String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                        stderr: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                        timed_out: false,
+                    },
+                    Err(e) => WorktreeHookExecResult {
+                        executed: false,
+                        skipped_reason: Some(e.to_string()),
+                        command: Some(command.to_string()),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: e.to_string(),
+                        timed_out: false,
+                    },
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let _ = jeo_bot_bots::signal_process_group_esrch(child.id(), "TERM");
+                        thread::sleep(Duration::from_millis(80));
+                        let _ = jeo_bot_bots::signal_process_group_esrch(child.id(), "KILL");
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WorktreeHookExecResult {
+                        executed: true,
+                        skipped_reason: Some("timeout".to_string()),
+                        command: Some(command.to_string()),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: format!("hook timed out after {timeout_secs}s"),
+                        timed_out: true,
+                    };
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return WorktreeHookExecResult {
+                    executed: false,
+                    skipped_reason: Some(e.to_string()),
+                    command: Some(command.to_string()),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    timed_out: false,
+                };
+            }
+        }
+    }
+}
+
+pub fn worktree_create(
+    home: &BotHome,
+    req: &WorktreeCreateRequest,
+) -> Result<WorktreeCreateResult, String> {
+    let name = validate_worktree_name(&req.name).map_err(|e| e.to_string())?;
+    let branch_raw = req.branch.clone().unwrap_or_else(|| format!("jeo/{name}"));
+    let branch = validate_git_ref_name("branch", &branch_raw).map_err(|e| e.to_string())?;
+    let base_raw = req.base_branch.as_deref().unwrap_or("HEAD");
+    let base_branch = validate_git_ref_name("base_branch", base_raw).map_err(|e| e.to_string())?;
+
+    let repo_root = resolve_repo_root(&req.repo_dir)?;
+    let verify = git_cmd(
+        &repo_root,
+        &["rev-parse", "--verify", "--end-of-options", &base_branch],
+    )?;
+    if !verify.status.success() {
+        return Err(format!(
+            "base ref '{base_branch}' does not exist in '{}'",
+            repo_root.display()
+        ));
+    }
+
+    let managed_root = req
+        .managed_root
+        .clone()
+        .unwrap_or_else(|| home.worktrees_dir());
+    fs::create_dir_all(&managed_root).map_err(|e| {
+        format!(
+            "failed to create worktree root '{}': {e}",
+            managed_root.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&managed_root, fs::Permissions::from_mode(0o700));
+    }
+
+    let bots_dir = home.bots_dir();
+    let accounts_dir = home.accounts_dir();
+    let mut forbidden: Vec<PathBuf> = vec![bots_dir, accounts_dir];
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.trim().is_empty() {
+            forbidden.push(PathBuf::from(h).join(".ssh"));
+        }
+    }
+    let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+    let candidate = managed_root.join(&name);
+    let wt_path = validate_managed_worktree_path(&managed_root, &candidate, &forbidden_refs)
+        .map_err(|e| e.to_string())?;
+    if wt_path.exists() {
+        return Err(format!(
+            "worktree path '{}' already exists",
+            wt_path.display()
+        ));
+    }
+
+    let wt_path_str = wt_path.to_string_lossy().to_string();
+    let add_out = git_cmd(
+        &repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            "--",
+            &wt_path_str,
+            &base_branch,
+        ],
+    )?;
+    if !add_out.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        ));
+    }
+
+    let hook_cfg = load_repo_hook_config(&repo_root).map_err(|e| e.to_string())?;
+    let hook_res = match hook_cfg {
+        Some(ref cfg) => match cfg.setup_command {
+            Some(ref cmd) if should_run_repo_hook(req.setup_mode) => {
+                run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs)
+            }
+            Some(ref cmd) => {
+                WorktreeHookExecResult::skipped("setup_skip_default", Some(cmd.clone()))
+            }
+            None => WorktreeHookExecResult::skipped("no_setup_hook", None),
+        },
+        None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
+    };
+
+    let ts = now_iso();
+    let id = format!("wt_{}", &random_hex(6).map_err(|e| e.to_string())?);
+    let managed = ManagedWorktree {
+        id,
+        name,
+        repo_root: repo_root.to_string_lossy().to_string(),
+        worktree_path: fs::canonicalize(&wt_path)
+            .unwrap_or(wt_path)
+            .to_string_lossy()
+            .to_string(),
+        branch,
+        base_branch,
+        placement: req.placement,
+        parent_worktree_id: req.parent_worktree_id.clone(),
+        bot_slug: req.bot_slug.clone(),
+        status: "active".to_string(),
+        setup_ran: hook_res.executed && hook_res.exit_code == Some(0),
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    db.insert_managed_worktree(&managed)
+        .map_err(|e| e.to_string())?;
+
+    Ok(WorktreeCreateResult {
+        worktree: managed,
+        hook: hook_res,
+    })
+}
+
+pub fn worktree_list(
+    home: &BotHome,
+    repo_dir: Option<&Path>,
+) -> Result<Vec<WorktreeListEntry>, String> {
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let managed_all = db
+        .list_managed_worktrees(false)
+        .map_err(|e| e.to_string())?;
+    let mut managed_by_path: BTreeMap<String, ManagedWorktree> = BTreeMap::new();
+    let mut repos: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for m in managed_all {
+        let canon = fs::canonicalize(&m.worktree_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| m.worktree_path.clone());
+        repos.insert(PathBuf::from(&m.repo_root));
+        managed_by_path.insert(canon, m);
+    }
+    if let Some(r) = repo_dir {
+        if let Ok(rr) = resolve_repo_root(r) {
+            repos.insert(rr);
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for repo in repos {
+        let Ok(out) = git_cmd(&repo, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let parsed = parse_worktree_porcelain(&String::from_utf8_lossy(&out.stdout));
+        for entry in parsed {
+            let PorcelainWorktree {
+                path: p,
+                head,
+                branch,
+                bare,
+                detached,
+            } = entry;
+            let canon = fs::canonicalize(&p)
+                .map(|c| c.to_string_lossy().to_string())
+                .unwrap_or_else(|_| p.clone());
+            if !seen_paths.insert(canon.clone()) {
+                continue;
+            }
+            let managed = managed_by_path.remove(&canon);
+            let live_workers = match managed {
+                Some(ref m) => db.list_live_workers_for_worktree(&m.id).unwrap_or_default(),
+                None => db
+                    .list_live_workers_for_worktree(&canon)
+                    .unwrap_or_default(),
+            };
+            let dirty = !bare && is_worktree_dirty(Path::new(&canon));
+            entries.push(WorktreeListEntry {
+                path: canon,
+                head_sha: head,
+                branch,
+                bare,
+                detached,
+                dirty,
+                git_present: true,
+                managed,
+                live_workers,
+            });
+        }
+    }
+
+    // Include managed DB entries whose git worktree disappeared on disk (marked git_present=false).
+    for (p, m) in managed_by_path {
+        let live_workers = db.list_live_workers_for_worktree(&m.id).unwrap_or_default();
+        entries.push(WorktreeListEntry {
+            path: p,
+            head_sha: None,
+            branch: Some(m.branch.clone()),
+            bare: false,
+            detached: false,
+            dirty: false,
+            git_present: false,
+            managed: Some(m),
+            live_workers,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn worktree_remove(
+    home: &BotHome,
+    selector: &str,
+    force: bool,
+    delete_branch: bool,
+    run_archive_hook: bool,
+) -> Result<WorktreeRemoveResult, String> {
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let wt = db
+        .get_managed_worktree(selector)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
+    let live_workers = db
+        .list_live_workers_for_worktree(&wt.id)
+        .map_err(|e| e.to_string())?;
+    if !live_workers.is_empty() && !force {
+        return Err(format!(
+            "refusing to remove worktree '{}' with {} live worker(s) ({}); pass --force to override",
+            wt.name,
+            live_workers.len(),
+            live_workers.join(", ")
+        ));
+    }
+
+    let wt_path = PathBuf::from(&wt.worktree_path);
+    let dirty = is_worktree_dirty(&wt_path);
+    if dirty && !force {
+        return Err(format!(
+            "refusing to remove dirty worktree '{}'; pass --force to override",
+            wt.name
+        ));
+    }
+
+    let repo_root = PathBuf::from(&wt.repo_root);
+    let archive_hook = if run_archive_hook && wt_path.is_dir() {
+        match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
+            Some(cfg) => match cfg.archive_command {
+                Some(ref cmd) => run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs),
+                None => WorktreeHookExecResult::skipped("no_archive_hook", None),
+            },
+            None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
+        }
+    } else {
+        WorktreeHookExecResult::skipped("archive_hook_skip_default", None)
+    };
+
+    if wt_path.exists() {
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push("--");
+        args.push(&wt.worktree_path);
+        let rm_out = git_cmd(&repo_root, &args)?;
+        if !rm_out.status.success() {
+            return Err(format!(
+                "git worktree remove failed: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ));
+        }
+    }
+
+    let mut branch_deleted = false;
+    if delete_branch {
+        let valid_branch =
+            validate_git_ref_name("branch", &wt.branch).map_err(|e| e.to_string())?;
+        let flag = if force { "-D" } else { "-d" };
+        let b_out = git_cmd(&repo_root, &["branch", flag, "--", &valid_branch])?;
+        branch_deleted = b_out.status.success();
+    }
+
+    db.set_managed_worktree_status(&wt.id, "removed")
+        .map_err(|e| e.to_string())?;
+
+    Ok(WorktreeRemoveResult {
+        id: wt.id,
+        name: wt.name,
+        path: wt.worktree_path,
+        branch_deleted,
+        archive_hook,
+    })
+}
+
+pub fn worktree_prune(
+    home: &BotHome,
+    repo_dir: Option<&Path>,
+) -> Result<WorktreePruneReport, String> {
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let managed = db
+        .list_managed_worktrees(false)
+        .map_err(|e| e.to_string())?;
+    let mut repos: BTreeSet<PathBuf> = BTreeSet::new();
+    for m in &managed {
+        repos.insert(PathBuf::from(&m.repo_root));
+    }
+    if let Some(r) = repo_dir {
+        if let Ok(rr) = resolve_repo_root(r) {
+            repos.insert(rr);
+        }
+    }
+    let mut git_pruned = false;
+    for repo in repos {
+        if repo.is_dir() {
+            if let Ok(out) = git_cmd(&repo, &["worktree", "prune"]) {
+                if out.status.success() {
+                    git_pruned = true;
+                }
+            }
+        }
+    }
+
+    let mut reconciled_ids = Vec::new();
+    let mut active_untouched = 0usize;
+    for m in managed {
+        let live_workers = db.list_live_workers_for_worktree(&m.id).unwrap_or_default();
+        if !Path::new(&m.worktree_path).exists() && live_workers.is_empty() {
+            db.set_managed_worktree_status(&m.id, "pruned")
+                .map_err(|e| e.to_string())?;
+            reconciled_ids.push(m.id);
+        } else {
+            active_untouched += 1;
+        }
+    }
+    Ok(WorktreePruneReport {
+        git_pruned,
+        reconciled_ids,
+        active_untouched,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_temp_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let status = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        status(&["init", "-b", "main"]);
+        status(&["config", "user.email", "test@example.invalid"]);
+        status(&["config", "user.name", "Wave1 Test"]);
+        fs::write(dir.join("README.md"), "# temp\n").unwrap();
+        fs::write(
+            dir.join("jeo.yaml"),
+            "setup: echo HOOK_RAN > hook_marker.txt\ntimeout_secs: 15\n",
+        )
+        .unwrap();
+        status(&["add", "."]);
+        status(&["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn real_git_worktree_create_skip_run_list_dirty_guard_force_delete_prune() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let home_dir = base.join("home");
+        init_temp_git_repo(&repo);
+        fs::create_dir_all(&home_dir).unwrap();
+        let home = BotHome::new(home_dir);
+
+        // Default setup=skip must NOT execute hook
+        let c1 = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "wt-skip".into(),
+                repo_dir: repo.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: Some("main".into()),
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: Some("alpha".into()),
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        assert!(!c1.hook.executed);
+        assert!(!Path::new(&c1.worktree.worktree_path)
+            .join("hook_marker.txt")
+            .exists());
+
+        // Explicit setup=run executes hook
+        let c2 = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "wt-run".into(),
+                repo_dir: repo.clone(),
+                managed_root: None,
+                branch: Some("jeo/wt-run".into()),
+                base_branch: Some("main".into()),
+                placement: WorktreePlacement::NewTopLevel,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Run,
+            },
+        )
+        .unwrap();
+        assert!(c2.hook.executed);
+        assert_eq!(c2.hook.exit_code, Some(0));
+        assert!(Path::new(&c2.worktree.worktree_path)
+            .join("hook_marker.txt")
+            .exists());
+
+        // List merges git porcelain + managed metadata
+        let list = worktree_list(&home, Some(&repo)).unwrap();
+        assert!(list
+            .iter()
+            .any(|e| e.managed.as_ref().is_some_and(|m| m.name == "wt-run") && e.dirty));
+
+        // Dirty guard refuses removal without --force
+        assert!(worktree_remove(&home, "wt-run", false, false, false).is_err());
+
+        // Force + delete-branch succeeds
+        let rm = worktree_remove(&home, "wt-run", true, true, false).unwrap();
+        assert!(rm.branch_deleted);
+        assert!(!Path::new(&c2.worktree.worktree_path).exists());
+
+        // Simulate stale missing worktree and prune cleanly
+        fs::remove_dir_all(&c1.worktree.worktree_path).unwrap();
+        let pruned = worktree_prune(&home, Some(&repo)).unwrap();
+        assert!(pruned.reconciled_ids.contains(&c1.worktree.id));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

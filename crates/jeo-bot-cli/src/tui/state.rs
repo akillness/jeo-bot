@@ -1,9 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
-    parse_execution_mode, AgentRole, ApiProviderStatus, CliAgentKind, ExecutionMode,
-    LoginRouterSnapshot, RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts,
-    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    parse_execution_mode, AgentMail, AgentRole, ApiProviderStatus, AutomationRule, CliAgentKind,
+    ExecutionMode, ItemDetail, ItemRecord, LoginRouterSnapshot, RouterConfig, RouterProfile,
+    TaskActivityEvent, TaskCounts, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    WorkerDispatch, WorktreeListEntry,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -140,6 +141,41 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Open Browser & CUA Gate view and refresh stats",
     },
     SlashCommandSpec {
+        name: "/items",
+        args: "",
+        summary: "Open Items Inbox & Needs-you decision cards",
+    },
+    SlashCommandSpec {
+        name: "/item",
+        args: "[list|show <id>]",
+        summary: "Inspect items or open Items Inbox",
+    },
+    SlashCommandSpec {
+        name: "/worktree",
+        args: "[list|ps]",
+        summary: "Open Worktrees & Workers view",
+    },
+    SlashCommandSpec {
+        name: "/workers",
+        args: "",
+        summary: "List workers and 3-verdict liveness badges",
+    },
+    SlashCommandSpec {
+        name: "/mail",
+        args: "[<to> <subject> | <body>]",
+        summary: "Open Agent Mail feed or send mail",
+    },
+    SlashCommandSpec {
+        name: "/auto",
+        args: "",
+        summary: "Open Automations & Waits view",
+    },
+    SlashCommandSpec {
+        name: "/watch-pr",
+        args: "<owner/repo#n>",
+        summary: "Create one-shot watch-pr wait automation",
+    },
+    SlashCommandSpec {
         name: "/help",
         args: "",
         summary: "Show keybindings and slash commands",
@@ -224,16 +260,22 @@ pub enum TuiView {
     Ontology,
     AgentsJev,
     Cua,
+    Items,
+    Orch,
+    Automations,
 }
 
 impl TuiView {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Chat,
         Self::Tasks,
         Self::Skills,
         Self::Ontology,
         Self::AgentsJev,
         Self::Cua,
+        Self::Items,
+        Self::Orch,
+        Self::Automations,
     ];
 
     pub const fn index(self) -> u8 {
@@ -244,6 +286,9 @@ impl TuiView {
             Self::Ontology => 4,
             Self::AgentsJev => 5,
             Self::Cua => 6,
+            Self::Items => 7,
+            Self::Orch => 8,
+            Self::Automations => 9,
         }
     }
 
@@ -255,12 +300,18 @@ impl TuiView {
             (Self::Ontology, TuiLang::En) => "Ontology",
             (Self::AgentsJev, TuiLang::En) => "Agents·JEV",
             (Self::Cua, TuiLang::En) => "CUA",
+            (Self::Items, TuiLang::En) => "Items",
+            (Self::Orch, TuiLang::En) => "Orch·WT",
+            (Self::Automations, TuiLang::En) => "Auto",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업·확인함",
             (Self::Skills, TuiLang::Ko) => "스킬 승인",
             (Self::Ontology, TuiLang::Ko) => "지식·온톨로지",
             (Self::AgentsJev, TuiLang::Ko) => "에이전트·계정·JEV",
             (Self::Cua, TuiLang::Ko) => "브라우저·CUA",
+            (Self::Items, TuiLang::Ko) => "아이템",
+            (Self::Orch, TuiLang::Ko) => "워크트리·워커",
+            (Self::Automations, TuiLang::Ko) => "자동화",
         }
     }
     pub const fn short_title(self, lang: TuiLang) -> &'static str {
@@ -271,12 +322,18 @@ impl TuiView {
             (Self::Ontology, TuiLang::En) => "Onto",
             (Self::AgentsJev, TuiLang::En) => "Agents",
             (Self::Cua, TuiLang::En) => "CUA",
+            (Self::Items, TuiLang::En) => "Items",
+            (Self::Orch, TuiLang::En) => "Orch",
+            (Self::Automations, TuiLang::En) => "Auto",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업",
             (Self::Skills, TuiLang::Ko) => "스킬",
             (Self::Ontology, TuiLang::Ko) => "지식",
             (Self::AgentsJev, TuiLang::Ko) => "계정",
             (Self::Cua, TuiLang::Ko) => "CUA",
+            (Self::Items, TuiLang::Ko) => "아이템",
+            (Self::Orch, TuiLang::Ko) => "워커",
+            (Self::Automations, TuiLang::Ko) => "자동",
         }
     }
 }
@@ -294,8 +351,11 @@ impl FromStr for TuiView {
                 Ok(Self::AgentsJev)
             }
             "6" | "cua" | "browser" => Ok(Self::Cua),
+            "7" | "items" | "item" => Ok(Self::Items),
+            "8" | "orch" | "worktree" | "worktrees" | "workers" | "mail" => Ok(Self::Orch),
+            "9" | "auto" | "automations" | "waits" => Ok(Self::Automations),
             _ => Err(
-                "invalid view (expected: 1..6, chat, tasks, skills, ontology, agents, cua)"
+                "invalid view (expected: 1..9, chat, tasks, skills, ontology, agents, cua, items, orch, auto)"
                     .to_string(),
             ),
         }
@@ -431,6 +491,21 @@ pub enum TuiAction {
     RollbackOntology {
         target_version: i64,
     },
+    RefreshWave1,
+    AnswerItemQuestion {
+        item_id: u64,
+        question_id: u64,
+        selected_options: Vec<u32>,
+        custom_text: Option<String>,
+    },
+    WatchPrQuick {
+        pr_ref: String,
+    },
+    MailSendQuick {
+        to: String,
+        subject: String,
+        body: String,
+    },
     SyncExternal,
     ShowStatus,
     ShowHelp,
@@ -477,6 +552,15 @@ pub struct TuiApp {
     pub spinner_frame: usize,
     pub should_quit: bool,
     pub available_bots: Vec<String>,
+    pub items: Vec<ItemRecord>,
+    pub selected_item_detail: Option<ItemDetail>,
+    pub item_cursor: usize,
+    pub item_option_cursor: usize,
+    pub item_multi_selected: Vec<u32>,
+    pub worktrees: Vec<WorktreeListEntry>,
+    pub workers: Vec<WorkerDispatch>,
+    pub agent_mail: Vec<AgentMail>,
+    pub automations: Vec<AutomationRule>,
 }
 
 impl TuiApp {
@@ -527,6 +611,15 @@ impl TuiApp {
             spinner_frame: 0,
             should_quit: false,
             available_bots: Vec::new(),
+            items: Vec::new(),
+            selected_item_detail: None,
+            item_cursor: 0,
+            item_option_cursor: 0,
+            item_multi_selected: Vec::new(),
+            worktrees: Vec::new(),
+            workers: Vec::new(),
+            agent_mail: Vec::new(),
+            automations: Vec::new(),
         }
     }
 
@@ -624,6 +717,9 @@ impl TuiApp {
                 TuiAction::RefreshEvolve,
             ],
             TuiView::Tasks => vec![TuiAction::RefreshTasks],
+            TuiView::Items | TuiView::Orch | TuiView::Automations => {
+                vec![TuiAction::RefreshWave1]
+            }
             TuiView::Chat => Vec::new(),
         }
     }
@@ -821,7 +917,7 @@ impl TuiApp {
             return vec![TuiAction::SwitchBot(Some(next))];
         }
 
-        if let KeyCode::F(n @ 1..=6) = key.code {
+        if let KeyCode::F(n @ 1..=9) = key.code {
             return self.switch_view(TuiView::ALL[(n - 1) as usize]);
         }
 
@@ -880,18 +976,9 @@ impl TuiApp {
         }
 
         if alt {
-            if let KeyCode::Char(ch @ '1'..='6') = key.code {
+            if let KeyCode::Char(ch @ '1'..='9') = key.code {
                 let idx = usize::from((ch as u8) - b'1');
                 return self.switch_view(TuiView::ALL[idx]);
-            }
-            if let KeyCode::Char(ch @ '7'..='9') = key.code {
-                let idx = usize::from((ch as u8) - b'1');
-                if idx < self.tasks.len() {
-                    self.selected_task_idx = idx;
-                    self.confirm_cursor = 0;
-                    self.body_scroll = 0;
-                }
-                return Vec::new();
             }
         }
 
@@ -977,6 +1064,13 @@ impl TuiApp {
             TuiView::Ontology => return self.handle_ontology_view_key(key),
             TuiView::AgentsJev => return self.handle_agents_view_key(key),
             TuiView::Cua => return self.handle_cua_view_key(key),
+            TuiView::Items => return self.handle_items_view_key(key),
+            TuiView::Orch | TuiView::Automations => {
+                if matches!(key.code, KeyCode::Char('r' | 'R')) {
+                    return vec![TuiAction::RefreshWave1];
+                }
+                return Vec::new();
+            }
             TuiView::Chat => {}
         }
         let confirm_target = self.selected_confirm_target();
@@ -1012,6 +1106,108 @@ impl TuiApp {
             }
             KeyCode::PageDown => {
                 self.body_scroll = self.body_scroll.saturating_add(8);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    pub fn clamp_item_cursors(&mut self) {
+        self.item_cursor = self.item_cursor.min(self.items.len().saturating_sub(1));
+        if let Some(ref detail) = self.selected_item_detail {
+            if let Some(q) = detail.questions.iter().find(|q| q.status == "open") {
+                self.item_option_cursor = self
+                    .item_option_cursor
+                    .min(q.options.len().saturating_sub(1));
+            }
+        }
+    }
+
+    fn handle_items_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let open_q = self.selected_item_detail.as_ref().and_then(|d| {
+            d.questions
+                .iter()
+                .find(|q| q.status == "open")
+                .map(|q| (d.item.id, q.id, q.options.len(), q.multi))
+        });
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some((_, _, opt_len, _)) = open_q {
+                    if opt_len > 0 {
+                        self.item_option_cursor = self.item_option_cursor.saturating_sub(1);
+                        return Vec::new();
+                    }
+                }
+                self.item_cursor = self.item_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some((_, _, opt_len, _)) = open_q {
+                    if opt_len > 0 {
+                        self.item_option_cursor = (self.item_option_cursor + 1).min(opt_len - 1);
+                        return Vec::new();
+                    }
+                }
+                if self.item_cursor + 1 < self.items.len() {
+                    self.item_cursor += 1;
+                }
+            }
+            KeyCode::Char(ch @ '1'..='8') => {
+                let idx1 = u32::from((ch as u8) - b'0');
+                if let Some((item_id, qid, opt_len, multi)) = open_q {
+                    if (idx1 as usize) <= opt_len {
+                        if multi {
+                            if let Some(pos) =
+                                self.item_multi_selected.iter().position(|x| *x == idx1)
+                            {
+                                self.item_multi_selected.remove(pos);
+                            } else {
+                                self.item_multi_selected.push(idx1);
+                                self.item_multi_selected.sort_unstable();
+                            }
+                            return Vec::new();
+                        }
+                        return vec![TuiAction::AnswerItemQuestion {
+                            item_id,
+                            question_id: qid,
+                            selected_options: vec![idx1],
+                            custom_text: None,
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some((_, _, opt_len, true)) = open_q {
+                    let idx1 = (self.item_option_cursor + 1) as u32;
+                    if (idx1 as usize) <= opt_len {
+                        if let Some(pos) = self.item_multi_selected.iter().position(|x| *x == idx1)
+                        {
+                            self.item_multi_selected.remove(pos);
+                        } else {
+                            self.item_multi_selected.push(idx1);
+                            self.item_multi_selected.sort_unstable();
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some((item_id, qid, opt_len, multi)) = open_q {
+                    if opt_len > 0 {
+                        let sel = if multi && !self.item_multi_selected.is_empty() {
+                            self.item_multi_selected.clone()
+                        } else {
+                            vec![(self.item_option_cursor + 1).min(opt_len) as u32]
+                        };
+                        return vec![TuiAction::AnswerItemQuestion {
+                            item_id,
+                            question_id: qid,
+                            selected_options: sel,
+                            custom_text: None,
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char('r' | 'R') => {
+                return vec![TuiAction::RefreshWave1];
             }
             _ => {}
         }
@@ -1762,6 +1958,34 @@ impl TuiApp {
             }
             "/sync" => vec![TuiAction::SyncRouter],
             "/cua" => self.switch_view(TuiView::Cua),
+            "/items" | "/item" => self.switch_view(TuiView::Items),
+            "/worktree" | "/workers" => self.switch_view(TuiView::Orch),
+            "/auto" => self.switch_view(TuiView::Automations),
+            "/mail" => {
+                if rest_raw.trim().is_empty() {
+                    self.switch_view(TuiView::Orch)
+                } else {
+                    let mut parts = rest_raw.splitn(2, ' ');
+                    let to = parts.next().unwrap_or("@all").to_string();
+                    let body = parts.next().unwrap_or("").to_string();
+                    vec![TuiAction::MailSendQuick {
+                        to,
+                        subject: "TUI message".to_string(),
+                        body,
+                    }]
+                }
+            }
+            "/watch-pr" => {
+                let pr = rest_raw.trim();
+                if pr.is_empty() {
+                    self.set_notice("Usage: /watch-pr <owner/repo#n>");
+                    Vec::new()
+                } else {
+                    vec![TuiAction::WatchPrQuick {
+                        pr_ref: pr.to_string(),
+                    }]
+                }
+            }
             "/help" => vec![TuiAction::ShowHelp],
             "/quit" | "/exit" => {
                 self.should_quit = true;

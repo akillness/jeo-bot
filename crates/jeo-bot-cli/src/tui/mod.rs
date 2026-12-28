@@ -1669,4 +1669,91 @@ mod tests {
             .as_deref()
             .is_some_and(|n| n.contains("jeo-bot provider set anthropic --api-key-stdin")));
     }
+
+    #[test]
+    fn wave1_tui_views_slash_commands_and_needs_you_selection() {
+        let mut app = TuiApp::new(
+            "alpha",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "default",
+        );
+        app.items.push(jeo_bot_types::ItemRecord {
+            id: 7,
+            bot_slug: "alpha".into(),
+            title: "Choose rollout".into(),
+            description: String::new(),
+            done_means: String::new(),
+            status: jeo_bot_types::ItemState::NeedsYou,
+            assignee: "owner".into(),
+            version: 2,
+            waiting_note: None,
+            waiting_since: None,
+            waiting_checkback_sent_at: None,
+            closed_reason: None,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            closed_at: None,
+        });
+        app.selected_item_detail = Some(jeo_bot_types::ItemDetail {
+            item: app.items[0].clone(),
+            events: Vec::new(),
+            links: Vec::new(),
+            questions: vec![jeo_bot_types::ItemQuestion {
+                id: 11,
+                item_id: 7,
+                batch_id: 1,
+                question_index: 0,
+                prompt: "Deploy strategy?".into(),
+                options: vec!["Canary".into(), "BlueGreen".into()],
+                recommended: Some(1),
+                multi: false,
+                status: "open".into(),
+                created_at: "2026-12-28T00:00:00Z".into(),
+            }],
+            answers: Vec::new(),
+        });
+
+        // Switch via slash commands and render both EN & KO
+        for cmd in ["/items", "/worktree", "/auto"] {
+            app.focus = state::FocusPane::Input;
+            for ch in cmd.chars() {
+                app.handle_key(key(KeyCode::Char(ch)));
+            }
+            let acts = app.handle_key(key(KeyCode::Enter));
+            assert!(acts.contains(&TuiAction::RefreshWave1), "{cmd} -> {acts:?}");
+            let en_screen = render_to_string(&app, 120, 32);
+            assert!(!en_screen.trim().is_empty());
+            app.lang = state::TuiLang::Ko;
+            let ko_screen = render_to_string(&app, 120, 32);
+            assert!(!ko_screen.trim().is_empty());
+            app.lang = state::TuiLang::En;
+        }
+
+        // /watch-pr emits WatchPrQuick
+        app.focus = state::FocusPane::Input;
+        for ch in "/watch-pr org/repo#42".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::WatchPrQuick {
+                pr_ref: "org/repo#42".into()
+            }]
+        );
+
+        // Needs you single-select option 2 inside Items view
+        app.switch_view(state::TuiView::Items);
+        let ans_acts = app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(
+            ans_acts,
+            vec![TuiAction::AnswerItemQuestion {
+                item_id: 7,
+                question_id: 11,
+                selected_options: vec![2],
+                custom_text: None,
+            }]
+        );
+    }
 }

@@ -99,6 +99,7 @@ pub struct UiServeConfig {
     pub no_executor: bool,
     pub allow_non_loopback: bool,
     pub rate_limit_per_min: u32,
+    pub scheduler_tick_secs: u64,
 }
 
 impl Default for UiServeConfig {
@@ -113,6 +114,7 @@ impl Default for UiServeConfig {
             no_executor: false,
             allow_non_loopback: false,
             rate_limit_per_min: 120,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         }
     }
 }
@@ -189,6 +191,10 @@ pub(crate) struct UiServerState {
     pub(crate) bot_reset_after: Mutex<BTreeMap<String, u64>>,
     pub(crate) bot_state_version: AtomicU64,
     pub(crate) evolve_state_version: AtomicU64,
+    pub(crate) items_version: AtomicU64,
+    pub(crate) workers_version: AtomicU64,
+    pub(crate) automations_version: AtomicU64,
+    pub(crate) mail_version: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
@@ -235,6 +241,10 @@ impl UiServerState {
             bot_reset_after: Mutex::new(BTreeMap::new()),
             bot_state_version: AtomicU64::new(0),
             evolve_state_version: AtomicU64::new(0),
+            items_version: AtomicU64::new(0),
+            workers_version: AtomicU64::new(0),
+            automations_version: AtomicU64::new(0),
+            mail_version: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
             agent_bins,
@@ -269,6 +279,7 @@ pub fn is_ui_route(path: &str) -> bool {
         path,
         "/" | "/index.html" | "/favicon.ico" | "/assets/app.css" | "/assets/app.js" | "/api/ui"
     ) || path.starts_with("/api/ui/")
+        || crate::wave1_api::is_wave1_v1_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -395,6 +406,16 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let scheduler = if cfg.no_executor {
+        None
+    } else {
+        Some(crate::DaemonScheduler::start(
+            home.clone(),
+            Duration::from_secs(cfg.scheduler_tick_secs.max(1)),
+            cfg.dry_run,
+            Arc::clone(&shutdown),
+        ))
+    };
     let serve_res = serve_ui_with_listener(
         home,
         listener,
@@ -405,8 +426,12 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
         executor.clone(),
         cfg.rate_limit_per_min,
         None,
-        shutdown,
+        Arc::clone(&shutdown),
     );
+    shutdown.store(true, Ordering::Relaxed);
+    if let Some(s) = scheduler {
+        s.shutdown_and_join();
+    }
 
     if let Some(exec) = executor {
         let own_running = exec.in_flight_count();
@@ -566,7 +591,7 @@ fn decode_query_component(raw: &str) -> Result<String, ()> {
     String::from_utf8(out).map_err(|_| ())
 }
 
-fn parse_query_params(query: &str) -> Result<BTreeMap<String, String>, ()> {
+pub(crate) fn parse_query_params(query: &str) -> Result<BTreeMap<String, String>, ()> {
     let mut out = BTreeMap::new();
     if query.is_empty() {
         return Ok(out);
@@ -1987,7 +2012,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     conn_guard: &mut ActiveConnGuard,
     ui_state: &Arc<UiServerState>,
 ) -> Result<(), std::io::Error> {
-    let is_api = path == "/api/ui" || path.starts_with("/api/ui/");
+    let is_wave1_v1 = crate::wave1_api::is_wave1_v1_route(path);
+    let is_api = path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1;
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2155,9 +2181,14 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
-    // 7c. Per-session constant-time CSRF check on EVERY mutating POST route (except /api/ui/auth)
-    if is_csrf_protected_mutation(method, path) && !extract_and_verify_csrf(headers, &expected_csrf)
-    {
+    // 7c. Per-session constant-time CSRF check on mutating POST/DELETE routes
+    let require_csrf = if is_wave1_v1 {
+        matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
+            && (matches!(auth_kind, UiAuthKind::Cookie(_)) || headers.contains_key("origin"))
+    } else {
+        is_csrf_protected_mutation(method, path)
+    };
+    if require_csrf && !extract_and_verify_csrf(headers, &expected_csrf) {
         return write_ui_json_scrub(
             stream,
             403,
@@ -2257,7 +2288,20 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
     }
 
-    // 11. REST route dispatch
+    // 11. Wave 1 /v1/* route dispatch
+    if is_wave1_v1 {
+        let (status, reason, payload) = crate::wave1_api::handle_wave1_v1_request(
+            home,
+            method,
+            path,
+            &query_params,
+            &body,
+            Some(ui_state.as_ref()),
+        );
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
+
+    // 11b. REST route dispatch
     match (method, path) {
         ("GET", "/api/ui/state") => {
             let payload = read_ui_state_payload(home, ui_state, false, None);
@@ -4398,10 +4442,15 @@ fn read_ui_state_payload(
     let thinking_levels: Vec<&str> = ThinkingLevel::ALL.iter().map(|t| t.as_str()).collect();
     let profile_names: Vec<&str> = RouterProfile::ALL.iter().map(|p| p.as_str()).collect();
 
+    let items_counts = home
+        .open_db()
+        .and_then(|db| db.item_counts())
+        .unwrap_or_default();
     let mut obj = Map::new();
     obj.insert("bots".to_string(), json!(bot_summaries));
     obj.insert("active_bot".to_string(), json!(active_bot));
     obj.insert("counts".to_string(), json!(counts));
+    obj.insert("items_counts".to_string(), json!(items_counts));
     obj.insert("router".to_string(), router_json);
     obj.insert("executor".to_string(), executor_json);
     obj.insert("thinking_levels".to_string(), json!(thinking_levels));
@@ -6261,6 +6310,12 @@ fn handle_ui_sse(
     let mut last_evolve_ver = ui_state.evolve_state_version.load(Ordering::SeqCst);
     let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
     let mut last_evolve_scan = Instant::now();
+    let mut last_items_ver = ui_state.items_version.load(Ordering::SeqCst);
+    let mut last_workers_ver = ui_state.workers_version.load(Ordering::SeqCst);
+    let mut last_autos_ver = ui_state.automations_version.load(Ordering::SeqCst);
+    let mut last_mail_ver = ui_state.mail_version.load(Ordering::SeqCst);
+    let mut last_w1_wm = home.open_db().ok().map(|db| db.wave1_watermarks());
+    let mut last_w1_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
@@ -6392,6 +6447,95 @@ fn handle_ui_sse(
             }
         }
 
+        let iv = ui_state.items_version.load(Ordering::SeqCst);
+        let wv = ui_state.workers_version.load(Ordering::SeqCst);
+        let av = ui_state.automations_version.load(Ordering::SeqCst);
+        let mv = ui_state.mail_version.load(Ordering::SeqCst);
+        let ver_changed = iv != last_items_ver
+            || wv != last_workers_ver
+            || av != last_autos_ver
+            || mv != last_mail_ver;
+        if ver_changed || last_w1_scan.elapsed() >= Duration::from_secs(1) {
+            last_w1_scan = Instant::now();
+            let cur_w1 = home.open_db().ok().map(|db| db.wave1_watermarks());
+            let prev = last_w1_wm.as_ref();
+            let items_changed = iv != last_items_ver
+                || cur_w1
+                    .as_ref()
+                    .map(|c| (c.latest_item_event_id, &c.items_updated_at))
+                    != prev.map(|p| (p.latest_item_event_id, &p.items_updated_at));
+            let workers_changed = wv != last_workers_ver
+                || cur_w1.as_ref().map(|c| &c.workers_updated_at)
+                    != prev.map(|p| &p.workers_updated_at);
+            let autos_changed = av != last_autos_ver
+                || cur_w1
+                    .as_ref()
+                    .map(|c| (c.automation_runs_count, &c.automations_updated_at))
+                    != prev.map(|p| (p.automation_runs_count, &p.automations_updated_at));
+            let mail_changed = mv != last_mail_ver
+                || cur_w1.as_ref().map(|c| c.latest_mail_id) != prev.map(|p| p.latest_mail_id);
+
+            last_items_ver = iv;
+            last_workers_ver = wv;
+            last_autos_ver = av;
+            last_mail_ver = mv;
+            last_w1_wm = cur_w1;
+
+            if items_changed {
+                let ic = home
+                    .open_db()
+                    .and_then(|d| d.item_counts())
+                    .unwrap_or_default();
+                if write_ui_sse_frame(
+                    stream,
+                    "item_updated",
+                    None,
+                    &json!({ "counts": ic }),
+                    scrub,
+                )
+                .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            if workers_changed
+                && write_ui_sse_frame(
+                    stream,
+                    "worker_updated",
+                    None,
+                    &json!({ "ts": unix_now_secs() }),
+                    scrub,
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+            if autos_changed
+                && write_ui_sse_frame(
+                    stream,
+                    "automation_fired",
+                    None,
+                    &json!({ "ts": unix_now_secs() }),
+                    scrub,
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+            if mail_changed
+                && write_ui_sse_frame(
+                    stream,
+                    "mail_received",
+                    None,
+                    &json!({ "ts": unix_now_secs() }),
+                    scrub,
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+
         if last_ping.elapsed() >= runtime.sse_ping_interval {
             if !ui_state.is_sse_auth_still_valid(&auth) {
                 let _ = stream.shutdown(Shutdown::Both);
@@ -6492,6 +6636,7 @@ mod tests {
             allow_non_loopback: false,
             rate_limit_per_min: 300,
             token_env_name: None,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, resolved_tok, generated) = bind_ui_server(home.clone(), &cfg).unwrap();
         assert!(!generated);

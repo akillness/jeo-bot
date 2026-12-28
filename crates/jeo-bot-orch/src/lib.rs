@@ -1,11 +1,18 @@
 #![forbid(unsafe_code)]
 
+pub mod daemon_scheduler;
 mod proxy;
 mod ui;
+mod wave1_api;
+pub mod worktree;
 
+pub use daemon_scheduler::{DaemonScheduler, DEFAULT_SCHEDULER_TICK_SECS};
 pub use ui::{
     bind_ui_server, serve_ui_forever, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
     MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
+};
+pub use worktree::{
+    worktree_create, worktree_list, worktree_prune, worktree_remove, WorktreeCreateRequest,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
@@ -192,6 +199,7 @@ pub struct ServeConfig {
     pub rate_limit_per_min: u32,
     pub allow_non_loopback: bool,
     pub enable_ui: bool,
+    pub scheduler_tick_secs: u64,
 }
 
 impl Default for ServeConfig {
@@ -203,6 +211,7 @@ impl Default for ServeConfig {
             rate_limit_per_min: 60,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         }
     }
 }
@@ -563,34 +572,67 @@ pub fn bind_server(
 }
 
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let tick_dur = Duration::from_secs(cfg.scheduler_tick_secs.max(1));
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(
             "jeo-bot serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
             home.token_path().display()
         );
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let executor = jeo_bot_bots::TaskExecutor::start_with_options(
+            BotOrchestrator::new(home.clone()),
+            None,
+            true,
+        )
+        .ok()
+        .map(Arc::new);
+        let scheduler = DaemonScheduler::start(home.clone(), tick_dur, true, Arc::clone(&shutdown));
         let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
             addr,
             None,
-            false,
-            None,
+            true,
+            executor.clone(),
             Arc::clone(&shutdown),
             Some(token.clone()),
         ));
         let runtime = RuntimeIngressConfig {
             ui: Some(ui_state),
-            shutdown: Some(shutdown),
+            shutdown: Some(Arc::clone(&shutdown)),
             ..Default::default()
         };
-        return serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+        let res = serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+        shutdown.store(true, Ordering::Relaxed);
+        scheduler.shutdown_and_join();
+        if let Some(exec) = executor {
+            exec.shutdown_and_join();
+        }
+        return res;
     }
     let (listener, addr, token) = bind_server(home.clone(), &cfg)?;
     eprintln!(
         "jeo-bot serve listening on http://{addr} (bearer token stored at {})",
         home.token_path().display()
     );
-    serve_with_listener(home, listener, token, cfg.rate_limit_per_min, None)
+    let executor = jeo_bot_bots::TaskExecutor::start_with_options(
+        BotOrchestrator::new(home.clone()),
+        None,
+        true,
+    )
+    .ok()
+    .map(Arc::new);
+    let scheduler = DaemonScheduler::start(home.clone(), tick_dur, true, Arc::clone(&shutdown));
+    let runtime = RuntimeIngressConfig {
+        shutdown: Some(Arc::clone(&shutdown)),
+        ..Default::default()
+    };
+    let res = serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+    shutdown.store(true, Ordering::Relaxed);
+    scheduler.shutdown_and_join();
+    if let Some(exec) = executor {
+        exec.shutdown_and_join();
+    }
+    res
 }
 
 pub fn serve_with_listener(
@@ -1364,6 +1406,18 @@ fn handle_connection(
         }
         None => BotOrchestrator::new(home.clone()),
     };
+    if wave1_api::is_wave1_v1_route(path) {
+        let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let (status, reason, payload) = wave1_api::handle_wave1_v1_request(
+            home,
+            method,
+            path,
+            &qmap,
+            &body,
+            runtime.ui.as_deref(),
+        );
+        return write_http_json(&stream, status, reason, &payload, None);
+    }
     match (method, path) {
         ("GET", "/v1/bots") => match orch.list_bots() {
             Ok(bots) => write_http_json(&stream, 200, "OK", &json!({ "bots": bots }), None),
@@ -2802,6 +2856,7 @@ mod tests {
             rate_limit_per_min: 2,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -3051,6 +3106,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -3264,6 +3320,7 @@ mod tests {
             rate_limit_per_min: 50,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let handle = thread::spawn(move || {
@@ -3372,6 +3429,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3575,6 +3633,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3814,6 +3873,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -3975,6 +4035,7 @@ mod tests {
             rate_limit_per_min: 5,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -4147,6 +4208,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -4264,6 +4326,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let server_start = Instant::now();
@@ -4443,6 +4506,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
         let runtime = RuntimeIngressConfig {
@@ -4582,6 +4646,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
 
         // (a) Immediate failure on paused bot: type:5 flushes BEFORE PATCH failure notice.

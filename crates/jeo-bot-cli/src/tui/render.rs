@@ -69,6 +69,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         TuiView::Ontology => draw_ontology_view(frame, middle, app),
         TuiView::AgentsJev => draw_agents_jev_view(frame, middle, app),
         TuiView::Cua => draw_cua_view(frame, middle, app),
+        TuiView::Items => draw_items_view(frame, middle, app),
+        TuiView::Orch => draw_orch_view(frame, middle, app),
+        TuiView::Automations => draw_automations_view(frame, middle, app),
     }
 
     let input_area = if !slash_matches.is_empty() {
@@ -1657,6 +1660,186 @@ pub fn sanitize_terminal_text(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn draw_items_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Items Inbox & Needs You Decisions (1..8 select, Enter submit, r refresh) ",
+        TuiLang::Ko => " 아이템 수신함 · 승인 결정 카드 (1..8 선택, Enter 제출, r 새로고침) ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if app.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            match app.lang {
+                TuiLang::En => "No items yet. Use `jeo-bot item add <title>`.",
+                TuiLang::Ko => "등록된 아이템이 없습니다.",
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for (idx, it) in app.items.iter().enumerate() {
+            let marker = if idx == app.item_cursor { ">" } else { " " };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{marker} #{} [{} v{}] ", it.id, it.status, it.version),
+                    Style::default().fg(if it.status == jeo_bot_types::ItemState::NeedsYou {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    }),
+                ),
+                Span::raw(sanitize_tui_text(&it.title)),
+            ]));
+        }
+        if let Some(ref detail) = app.selected_item_detail {
+            if let Some(q) = detail.questions.iter().find(|q| q.status == "open") {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("Q (#{}): {}", detail.item.id, sanitize_tui_text(&q.prompt)),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for (oi, opt) in q.options.iter().enumerate() {
+                    let n = (oi + 1) as u32;
+                    let checked = if app.item_multi_selected.contains(&n) {
+                        "[x]"
+                    } else if oi == app.item_option_cursor {
+                        "[>]"
+                    } else {
+                        "[ ]"
+                    };
+                    let rec = if q.recommended == Some(n) { " *" } else { "" };
+                    lines.push(Line::from(format!(
+                        "  {checked} {n}. {}{rec}",
+                        sanitize_tui_text(opt)
+                    )));
+                }
+            }
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_orch_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Worktrees, Workers (Live/Exited/Unverifiable) & Agent Mail ",
+        TuiLang::Ko => " 워크트리 · 워커 생존성 · Agent Mail 피드 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("Worktrees: {}", app.worktrees.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for wt in app.worktrees.iter().take(6) {
+        lines.push(Line::from(format!(
+            "  {} branch={} dirty={}",
+            wt.managed.as_ref().map(|m| m.name.as_str()).unwrap_or("-"),
+            wt.branch.as_deref().unwrap_or("-"),
+            wt.dirty
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Workers: {}", app.workers.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for w in app.workers.iter().take(8) {
+        let color = match w.liveness {
+            jeo_bot_types::LivenessVerdict::Live => Color::Green,
+            jeo_bot_types::LivenessVerdict::Unverifiable => Color::Yellow,
+            jeo_bot_types::LivenessVerdict::Exited => Color::DarkGray,
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {} [{}] ", w.id, w.liveness),
+                Style::default().fg(color),
+            ),
+            Span::raw(format!("{} d={}", w.state, w.delegation_depth)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Mail: {}", app.agent_mail.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for m in app.agent_mail.iter().take(8) {
+        lines.push(Line::from(format!(
+            "  #{} [{} / {}] {} -> {} | {}",
+            m.id,
+            m.priority,
+            m.kind,
+            m.from_addr,
+            m.to_addr,
+            sanitize_tui_text(&m.subject)
+        )));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_automations_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Automations & Waits (/watch-pr <owner/repo#n>) ",
+        TuiLang::Ko => " 자동화 및 대기 (/watch-pr <owner/repo#n>) ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if app.automations.is_empty() {
+        lines.push(Line::from(Span::styled(
+            match app.lang {
+                TuiLang::En => "No automations configured.",
+                TuiLang::Ko => "등록된 자동화가 없습니다.",
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for a in &app.automations {
+            lines.push(Line::from(format!(
+                "  {} [{} / {}] {} (runs={})",
+                a.id,
+                a.kind,
+                a.status,
+                sanitize_tui_text(&a.name),
+                a.run_count
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn slice_by_display_cols(s: &str, skip_cols: usize, max_cols: usize) -> String {

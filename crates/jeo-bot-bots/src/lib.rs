@@ -2,10 +2,16 @@
 
 pub mod agent_auth;
 pub use agent_auth::*;
+pub mod automations;
+pub use automations::*;
 pub mod channels;
 pub use channels::*;
 pub mod evolve;
 pub use evolve::*;
+pub mod items;
+pub use items::*;
+pub mod orchestration;
+pub use orchestration::*;
 pub mod providers;
 pub use providers::*;
 pub mod router;
@@ -89,6 +95,8 @@ pub enum BotsError {
     ChannelPolicy(#[from] ChannelPolicyError),
     #[error("bot '{0}' is paused")]
     BotPaused(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("invalid argument: {0}")]
     InvalidArg(String),
 }

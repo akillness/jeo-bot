@@ -4,6 +4,7 @@ mod auth;
 mod evolve;
 mod provider;
 mod tui;
+mod wave1;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -441,6 +442,9 @@ fn run(args: &[String]) -> Result<(), String> {
         "room" => handle_room(&orch, rest),
         "channel" => handle_channel(&orch, rest),
         "schedule" => handle_schedule(&orch, rest),
+        "automation" => wave1::handle_automation(&orch, rest),
+        "item" => wave1::handle_item(&orch, rest),
+        "worktree" => wave1::handle_worktree(&home, rest),
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
@@ -496,6 +500,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 no_executor: has_flag(rest, "--no-executor"),
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 rate_limit_per_min,
+                scheduler_tick_secs: jeo_bot_orch::DEFAULT_SCHEDULER_TICK_SECS,
             };
             serve_ui_forever(home, cfg).map_err(|e| e.to_string())
         }
@@ -503,7 +508,7 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_flags(
                 rest,
                 &["--allow-non-loopback", "--ui"],
-                &["--host", "--port", "--token", "--rate-limit"],
+                &["--host", "--port", "--token", "--rate-limit", "--tick-secs"],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
@@ -517,6 +522,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 })
                 .transpose()?
                 .unwrap_or(60);
+            let scheduler_tick_secs = flag_value(rest, "--tick-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --tick-secs '{s}'"))
+                })
+                .transpose()?
+                .unwrap_or(jeo_bot_orch::DEFAULT_SCHEDULER_TICK_SECS);
             let cfg = ServeConfig {
                 host,
                 port,
@@ -524,6 +536,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 rate_limit_per_min,
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 enable_ui: has_flag(rest, "--ui"),
+                scheduler_tick_secs,
             };
             serve_forever(home, cfg).map_err(|e| e.to_string())
         }
@@ -1556,6 +1569,8 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "run" | "worker-start" | "worker-list" | "worker-status" | "worker-stop" | "send"
+        | "reply" | "mail" => wave1::handle_orch_wave1(home, sub, rest),
         other => Err(format!("unknown orch subcommand '{other}'")),
     }
 }
@@ -2011,6 +2026,100 @@ fn run_tui_session(
                 last_evolve_wm = wm;
                 if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
                     app.evolve_overview = Some(ov);
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::RefreshWave1 => {
+            if let Ok((items, _)) = orch.item_list(None, None, 100) {
+                let first_detail = items
+                    .iter()
+                    .find(|it| it.status == jeo_bot_types::ItemState::NeedsYou)
+                    .and_then(|it| orch.item_show(it.id).ok());
+                app.items = items;
+                app.selected_item_detail = first_detail;
+                app.clamp_item_cursors();
+            }
+            app.worktrees = jeo_bot_orch::worktree_list(&orch.home, None).unwrap_or_default();
+            app.workers = orch.orch_worker_list(None).unwrap_or_default();
+            app.agent_mail = orch
+                .orch_mail_list(None, None, false, 50)
+                .unwrap_or_default();
+            app.automations = orch.automation_list(None, None).unwrap_or_default();
+            Ok(())
+        }
+        tui::TuiAction::AnswerItemQuestion {
+            item_id,
+            question_id,
+            selected_options,
+            custom_text,
+        } => {
+            match orch.item_answer(
+                item_id,
+                &[jeo_bot_bots::ItemAnswerInput {
+                    question_id,
+                    selected_options,
+                    custom_text,
+                }],
+                "owner",
+            ) {
+                Ok(res) => {
+                    app.notice = Some(format!(
+                        "Answered item #{item_id} -> {} (mail_emitted={})",
+                        res.item.status, res.mail_emitted
+                    ));
+                    app.item_multi_selected.clear();
+                    if let Ok((items, _)) = orch.item_list(None, None, 100) {
+                        app.selected_item_detail = orch.item_show(item_id).ok();
+                        app.items = items;
+                        app.clamp_item_cursors();
+                    }
+                    app.agent_mail = orch
+                        .orch_mail_list(None, None, false, 50)
+                        .unwrap_or_default();
+                }
+                Err(e) => {
+                    app.notice = Some(format!("Answer error: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::WatchPrQuick { pr_ref } => {
+            match orch.automation_watch_pr(&app.active_bot, &pr_ref, None, None, None, None) {
+                Ok(rule) => {
+                    app.automations = orch.automation_list(None, None).unwrap_or_default();
+                    app.notice = Some(format!("Watching PR {pr_ref} ({})", rule.id));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("watch-pr error: {e}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::MailSendQuick { to, subject, body } => {
+            match orch.orch_mail_send(&jeo_bot_bots::MailSendRequest {
+                run_id: None,
+                task_id: None,
+                dispatch_id: None,
+                item_id: None,
+                thread_id: None,
+                reply_to_id: None,
+                from_addr: "owner".to_string(),
+                to_addr: to,
+                kind: jeo_bot_types::AgentMailKind::Status,
+                priority: jeo_bot_types::MailPriority::Normal,
+                subject,
+                body,
+                payload_json: None,
+            }) {
+                Ok(m) => {
+                    app.agent_mail = orch
+                        .orch_mail_list(None, None, false, 50)
+                        .unwrap_or_default();
+                    app.notice = Some(format!("Sent mail #{}", m.id));
+                }
+                Err(e) => {
+                    app.notice = Some(format!("mail error: {e}"));
                 }
             }
             Ok(())
@@ -3610,6 +3719,10 @@ COMMANDS:
   mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
   evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
+  orch run|worker-start|worker-list|worker-status|worker-stop|send|reply|mail [--json] Structured orchestrator & Agent Mail
+  worktree create|list|ps|rm|prune [--json]  Managed git worktrees & fail-closed jeo.yaml/orca.yaml hooks
+  item add|list|show|set|comment|link|answer|done|cancel [--json] 6-state Items FSM & Needs-you decision cards
+  automation create|list|show|pause|resume|remove|trigger-options|watch-pr|watch-workflow|tick [--json] Daemon automations & waits
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)

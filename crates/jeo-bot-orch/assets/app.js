@@ -19,7 +19,7 @@
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
   const TOAST_TTL_MS = 4200;
-  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua"];
+  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua", "items", "orch", "automations"];
 
   const I18N = {
     en: {
@@ -359,7 +359,55 @@
       codingNeedsConfirmToast: "Coding run queued for confirmation #",
       codingDryRunToast: "Dry-run coding plan ready.",
       codingWorkspaceRequired: "Enter a coding workspace path first.",
-      codingDoneToast: "Coding run finished."
+      codingDoneToast: "Coding run finished.",
+      groupOrch: "Orchestration",
+      navItems: "Items Inbox",
+      navOrch: "Worktrees & Workers",
+      navAutomations: "Automations & Waits",
+      viewItemsSubtitle: "6-state Items FSM with optimistic concurrency, close guard, and multi-question Needs you cards.",
+      viewOrchSubtitle: "Managed git worktrees, 3-verdict liveness badges, delegation tree, and Agent Mail feed.",
+      viewAutomationsSubtitle: "Cron/interval prechecks, event triggers, one-shot waits, watch-pr, and watch-workflow.",
+      w1FilterAll: "All",
+      w1NeedsYou: "Needs you",
+      w1Working: "Working",
+      w1Waiting: "Waiting",
+      w1Planned: "Planned",
+      w1Done: "Done",
+      w1Canceled: "Canceled",
+      w1CreateItem: "Create Item",
+      w1ItemTitlePlaceholder: "New item title…",
+      w1Recommended: "recommended",
+      w1CustomAnswer: "Custom answer (optional)",
+      w1SubmitAnswers: "Submit answers",
+      w1MarkDone: "Done",
+      w1MarkCancel: "Cancel",
+      w1ForceClose: "Force close",
+      w1ForceReasonPlaceholder: "Reason required for force close",
+      w1VersionConflict: "Version conflict — refresh item before retrying.",
+      w1Worktrees: "Managed Worktrees",
+      w1Prune: "Prune stale",
+      w1Workers: "Workers & Delegation Tree",
+      w1StopWorker: "Stop",
+      w1Live: "Live",
+      w1Exited: "Exited",
+      w1Unverifiable: "Unverifiable",
+      w1MailFeed: "Agent Mail Feed",
+      w1SendMail: "Send",
+      w1MailToPlaceholder: "To (@all, @idle, bot:alpha)",
+      w1MailSubjectPlaceholder: "Subject",
+      w1MailBodyPlaceholder: "Body",
+      w1WatchPr: "Watch PR",
+      w1WatchPrPlaceholder: "owner/repo#42",
+      w1WatchWorkflow: "Watch Workflow",
+      w1WatchWorkflowPlaceholder: "github.com/owner/repo/actions/runs/1",
+      w1TickNow: "Tick now",
+      w1Pause: "Pause",
+      w1Resume: "Resume",
+      w1Remove: "Remove",
+      w1Empty: "No records yet.",
+      w1Dirty: "dirty",
+      w1Clean: "clean",
+      w1Depth: "depth"
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -698,7 +746,55 @@
       codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
       codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
       codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
-      codingDoneToast: "코딩 작업이 완료되었습니다."
+      codingDoneToast: "코딩 작업이 완료되었습니다.",
+      groupOrch: "오케스트레이션",
+      navItems: "아이템 수신함",
+      navOrch: "워크트리·워커",
+      navAutomations: "자동화·대기",
+      viewItemsSubtitle: "6상태 Items FSM, 낙관적 동시성, 종료 가드 및 다중 질문 승인 카드입니다.",
+      viewOrchSubtitle: "관리형 Git 워크트리, 3-판정 생존성 배지, 위임 트리 및 Agent Mail 피드입니다.",
+      viewAutomationsSubtitle: "크론/인터벌 선검사, 이벤트 트리거, 원샷 대기, PR/워크플로 감시입니다.",
+      w1FilterAll: "전체",
+      w1NeedsYou: "승인 필요",
+      w1Working: "진행 중",
+      w1Waiting: "대기 중",
+      w1Planned: "계획됨",
+      w1Done: "완료",
+      w1Canceled: "취소됨",
+      w1CreateItem: "아이템 생성",
+      w1ItemTitlePlaceholder: "새 아이템 제목…",
+      w1Recommended: "권장",
+      w1CustomAnswer: "직접 입력 답변 (선택)",
+      w1SubmitAnswers: "답변 제출",
+      w1MarkDone: "완료",
+      w1MarkCancel: "취소",
+      w1ForceClose: "강제 종료",
+      w1ForceReasonPlaceholder: "강제 종료 사유 입력 필수",
+      w1VersionConflict: "버전 충돌 — 새로고침 후 다시 시도하세요.",
+      w1Worktrees: "관리형 워크트리",
+      w1Prune: "정리(Prune)",
+      w1Workers: "워커 및 위임 트리",
+      w1StopWorker: "중지",
+      w1Live: "실행 중(Live)",
+      w1Exited: "종료됨(Exited)",
+      w1Unverifiable: "확인 불가(Unverifiable)",
+      w1MailFeed: "Agent Mail 피드",
+      w1SendMail: "전송",
+      w1MailToPlaceholder: "대상 (@all, @idle, bot:alpha)",
+      w1MailSubjectPlaceholder: "제목",
+      w1MailBodyPlaceholder: "내용",
+      w1WatchPr: "PR 감시",
+      w1WatchPrPlaceholder: "owner/repo#42",
+      w1WatchWorkflow: "워크플로 감시",
+      w1WatchWorkflowPlaceholder: "github.com/owner/repo/actions/runs/1",
+      w1TickNow: "즉시 실행",
+      w1Pause: "일시정지",
+      w1Resume: "재개",
+      w1Remove: "삭제",
+      w1Empty: "기록이 없습니다.",
+      w1Dirty: "변경됨",
+      w1Clean: "깨끗함",
+      w1Depth: "깊이"
     }
   };
 
@@ -732,8 +828,17 @@
     pendingRollbackConfirmKey: null,
     thinkingLevels: DEFAULT_THINKING.slice(),
     profiles: DEFAULT_PROFILES.slice(),
-    schemaVersion: 5,
+    schemaVersion: 6,
     latestEventId: 0,
+    items: [],
+    itemCounts: { total: 0, planned: 0, working: 0, waiting: 0, needs_you: 0, done: 0, canceled: 0 },
+    itemDetailsById: new Map(),
+    itemFilter: "all",
+    itemErrorsById: new Map(),
+    worktrees: [],
+    workers: [],
+    agentMail: [],
+    automations: [],
     activeView: "chat",
     filter: "all",
     searchQuery: "",
@@ -800,6 +905,31 @@
     navCua: document.getElementById("nav-cua"),
     navCuaLabel: document.getElementById("nav-cua-label"),
     navCuaBadge: document.getElementById("nav-cua-badge"),
+    navGroupOrchLabel: document.getElementById("nav-group-orch-label"),
+    navItems: document.getElementById("nav-items"),
+    navItemsLabel: document.getElementById("nav-items-label"),
+    navItemsBadge: document.getElementById("nav-items-badge"),
+    navOrch: document.getElementById("nav-orch"),
+    navOrchLabel: document.getElementById("nav-orch-label"),
+    navOrchBadge: document.getElementById("nav-orch-badge"),
+    navAutomations: document.getElementById("nav-automations"),
+    navAutomationsLabel: document.getElementById("nav-automations-label"),
+    navAutomationsBadge: document.getElementById("nav-automations-badge"),
+    viewItems: document.getElementById("view-items"),
+    itemsViewTitle: document.getElementById("items-view-title"),
+    itemsViewSubtitle: document.getElementById("items-view-subtitle"),
+    itemsTotalPill: document.getElementById("items-total-pill"),
+    itemsContent: document.getElementById("items-content"),
+    viewOrch: document.getElementById("view-orch"),
+    orchViewTitle: document.getElementById("orch-view-title"),
+    orchViewSubtitle: document.getElementById("orch-view-subtitle"),
+    orchLivePill: document.getElementById("orch-live-pill"),
+    orchContent: document.getElementById("orch-content"),
+    viewAutomations: document.getElementById("view-automations"),
+    automationsViewTitle: document.getElementById("automations-view-title"),
+    automationsViewSubtitle: document.getElementById("automations-view-subtitle"),
+    automationsTotalPill: document.getElementById("automations-total-pill"),
+    automationsContent: document.getElementById("automations-content"),
     sidebarBotSummary: document.getElementById("sidebar-bot-summary"),
     themeToggle: document.getElementById("theme-toggle"),
     themeToggleIcon: document.getElementById("theme-toggle-icon"),
@@ -1258,6 +1388,9 @@
     if (view === "ontology") return "navOntology";
     if (view === "jev") return "navJev";
     if (view === "cua") return "navCua";
+    if (view === "items") return "navItems";
+    if (view === "orch") return "navOrch";
+    if (view === "automations") return "navAutomations";
     return "navChat";
   }
 
@@ -1278,6 +1411,16 @@
     dom.navOntologyLabel.textContent = t("navOntology");
     dom.navJevLabel.textContent = t("navJev");
     dom.navCuaLabel.textContent = t("navCua");
+    if (dom.navGroupOrchLabel) dom.navGroupOrchLabel.textContent = t("groupOrch");
+    if (dom.navItemsLabel) dom.navItemsLabel.textContent = t("navItems");
+    if (dom.navOrchLabel) dom.navOrchLabel.textContent = t("navOrch");
+    if (dom.navAutomationsLabel) dom.navAutomationsLabel.textContent = t("navAutomations");
+    if (dom.itemsViewTitle) dom.itemsViewTitle.textContent = t("navItems");
+    if (dom.itemsViewSubtitle) dom.itemsViewSubtitle.textContent = t("viewItemsSubtitle");
+    if (dom.orchViewTitle) dom.orchViewTitle.textContent = t("navOrch");
+    if (dom.orchViewSubtitle) dom.orchViewSubtitle.textContent = t("viewOrchSubtitle");
+    if (dom.automationsViewTitle) dom.automationsViewTitle.textContent = t("navAutomations");
+    if (dom.automationsViewSubtitle) dom.automationsViewSubtitle.textContent = t("viewAutomationsSubtitle");
     dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
     dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
     dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
@@ -1600,6 +1743,9 @@
       applyCounts(payload.counts);
     } else if (Array.isArray(payload.tasks)) {
       applyCounts(null);
+    }
+    if (payload.items_counts && typeof payload.items_counts === "object") {
+      state.itemCounts = payload.items_counts;
     }
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
@@ -1978,7 +2124,10 @@
       skills: dom.viewSkills,
       ontology: dom.viewOntology,
       jev: dom.viewJev,
-      cua: dom.viewCua
+      cua: dom.viewCua,
+      items: dom.viewItems,
+      orch: dom.viewOrch,
+      automations: dom.viewAutomations
     };
     const navMap = {
       chat: dom.navChat,
@@ -1986,7 +2135,10 @@
       skills: dom.navSkills,
       ontology: dom.navOntology,
       jev: dom.navJev,
-      cua: dom.navCua
+      cua: dom.navCua,
+      items: dom.navItems,
+      orch: dom.navOrch,
+      automations: dom.navAutomations
     };
 
     for (let i = 0; i < VIEWS.length; i += 1) {
@@ -2009,6 +2161,15 @@
     }
     if (next === "jev" && state.authenticated) {
       loadProviders(false);
+    }
+    if (next === "items" && state.authenticated) {
+      loadItemsView();
+    }
+    if (next === "orch" && state.authenticated) {
+      loadOrchView();
+    }
+    if (next === "automations" && state.authenticated) {
+      loadAutomationsView();
     }
   }
 
@@ -2191,9 +2352,14 @@
     const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
       ? state.evolve.skills.pending_confirm.length
       : 0;
-    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills;
+    const pendingItems = Number(state.itemCounts && state.itemCounts.needs_you || 0);
+    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + pendingItems;
     dom.needsYouBtn.hidden = totalNeedsYou === 0;
     dom.needsYouCount.textContent = String(totalNeedsYou);
+    if (dom.navItemsBadge) {
+      dom.navItemsBadge.hidden = pendingItems === 0;
+      dom.navItemsBadge.textContent = String(pendingItems);
+    }
   }
 
   function getSortedTasks() {
@@ -5101,6 +5267,28 @@
       renderEvolveViews();
       return;
     }
+    if (eventName === "item_updated") {
+      if (payload && payload.counts) {
+        state.itemCounts = payload.counts;
+      }
+      renderTopbar();
+      if (state.activeView === "items") {
+        loadItemsView();
+      }
+      return;
+    }
+    if (eventName === "worker_updated" || eventName === "mail_received") {
+      if (state.activeView === "orch") {
+        loadOrchView();
+      }
+      return;
+    }
+    if (eventName === "automation_fired") {
+      if (state.activeView === "automations") {
+        loadAutomationsView();
+      }
+      return;
+    }
     if (eventName === "ping") {
       if (state.sseStatus !== "live") {
         updateSseBadge("live");
@@ -5166,7 +5354,7 @@
       updateSseBadge("live");
     });
 
-    ["snapshot", "task_update", "needs_confirm", "bot_update", "evolve_update", "ping"].forEach(function (evtName) {
+    ["snapshot", "task_update", "needs_confirm", "bot_update", "evolve_update", "item_updated", "worker_updated", "automation_fired", "mail_received", "ping"].forEach(function (evtName) {
       source.addEventListener(evtName, function (e) {
         if (typeof e.data === "string") {
           handleSseJson(evtName, e.data);
@@ -5228,6 +5416,9 @@
         connectSse();
         loadEvolveOverview();
         loadProviders(false);
+        loadItemsView();
+        loadOrchView();
+        loadAutomationsView();
       }
     } catch (_err) {
       updateSseBadge("disconnected");
@@ -5301,9 +5492,20 @@
     });
 
     // Navigation
-    const navButtons = [dom.navChat, dom.navTasks, dom.navSkills, dom.navOntology, dom.navJev, dom.navCua];
+    const navButtons = [
+      dom.navChat,
+      dom.navTasks,
+      dom.navSkills,
+      dom.navOntology,
+      dom.navJev,
+      dom.navCua,
+      dom.navItems,
+      dom.navOrch,
+      dom.navAutomations
+    ];
     for (let i = 0; i < navButtons.length; i += 1) {
       const btn = navButtons[i];
+      if (!btn) continue;
       btn.addEventListener("click", function () {
         setActiveView(btn.getAttribute("data-view"));
       });
@@ -5323,7 +5525,11 @@
       const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
         ? state.evolve.skills.pending_confirm.length
         : 0;
-      if (Number(state.counts.needs_confirm || 0) > 0) {
+      const pendingItems = Number(state.itemCounts && state.itemCounts.needs_you || 0);
+      if (pendingItems > 0) {
+        state.itemFilter = "needs_you";
+        setActiveView("items");
+      } else if (Number(state.counts.needs_confirm || 0) > 0) {
         state.filter = "needs_confirm";
         setActiveView("tasks");
         renderTaskList();
@@ -5347,6 +5553,9 @@
       await loadTasksInitial();
       await loadEvolveOverview();
       await loadProviders(false);
+      await loadItemsView();
+      await loadOrchView();
+      await loadAutomationsView();
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -5386,6 +5595,9 @@
       applyStaticI18n();
       renderAll(false);
       renderAgentsSection({ forceAll: true });
+      renderItemsView();
+      renderOrchView();
+      renderAutomationsView();
     });
 
     dom.themeToggle.addEventListener("click", function () {
@@ -5493,13 +5705,519 @@
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) {
         return;
       }
-      const idx = ["1", "2", "3", "4", "5", "6"].indexOf(e.key);
+      const idx = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].indexOf(e.key);
       if (idx >= 0) {
         e.preventDefault();
         setActiveView(VIEWS[idx]);
       }
     });
     syncModalInert();
+  }
+
+  // ---------------- Wave 1: Items, Worktrees & Workers, Automations ----------------
+  async function loadItemsView() {
+    const res = await apiFetch("/v1/items?limit=100");
+    if (!res.ok || !res.data) return;
+    state.items = Array.isArray(res.data.items) ? res.data.items : [];
+    if (res.data.counts) {
+      state.itemCounts = res.data.counts;
+    }
+    const details = new Map();
+    for (let i = 0; i < state.items.length; i += 1) {
+      const it = state.items[i];
+      if (it.status === "needs_you") {
+        const d = await apiFetch("/v1/items/" + it.id);
+        if (d.ok && d.data) details.set(it.id, d.data);
+      }
+    }
+    state.itemDetailsById = details;
+    renderTopbar();
+    renderItemsView();
+  }
+
+  function renderItemsView() {
+    if (!dom.itemsContent) return;
+    clearNode(dom.itemsContent);
+    if (dom.itemsTotalPill) dom.itemsTotalPill.textContent = String(state.items.length);
+
+    const topPanel = el("div", "w1-panel");
+    const filterRow = el("div", "w1-form-row");
+    const filters = [
+      ["all", t("w1FilterAll")],
+      ["needs_you", t("w1NeedsYou")],
+      ["working", t("w1Working")],
+      ["waiting", t("w1Waiting")],
+      ["planned", t("w1Planned")],
+      ["done", t("w1Done")],
+      ["canceled", t("w1Canceled")]
+    ];
+    for (let i = 0; i < filters.length; i += 1) {
+      const fk = filters[i][0];
+      const lbl = filters[i][1];
+      const btn = el("button", "btn btn-sm " + (state.itemFilter === fk ? "btn-primary" : "btn-ghost"), lbl);
+      btn.type = "button";
+      btn.setAttribute("data-item-filter", fk);
+      btn.addEventListener("click", function () {
+        state.itemFilter = fk;
+        renderItemsView();
+      });
+      filterRow.appendChild(btn);
+    }
+    topPanel.appendChild(filterRow);
+
+    const createRow = el("form", "w1-form-row");
+    const titleInp = el("input", "text-input");
+    titleInp.type = "text";
+    titleInp.placeholder = t("w1ItemTitlePlaceholder");
+    titleInp.required = true;
+    const createBtn = el("button", "btn btn-primary btn-sm", t("w1CreateItem"));
+    createBtn.type = "submit";
+    createRow.appendChild(titleInp);
+    createRow.appendChild(createBtn);
+    createRow.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      const title = titleInp.value.trim();
+      if (!title) return;
+      const res = await apiFetch("/v1/items", {
+        method: "POST",
+        body: { bot: state.selectedBot || "secretary", title: title, status: "planned" }
+      });
+      if (res.ok) {
+        titleInp.value = "";
+        await loadItemsView();
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
+    });
+    topPanel.appendChild(createRow);
+    dom.itemsContent.appendChild(topPanel);
+
+    const filtered = state.items.filter(function (it) {
+      return state.itemFilter === "all" || it.status === state.itemFilter;
+    });
+    if (filtered.length === 0) {
+      dom.itemsContent.appendChild(el("div", "empty-state", t("w1Empty")));
+      return;
+    }
+
+    for (let i = 0; i < filtered.length; i += 1) {
+      const it = filtered[i];
+      const card = el("div", "w1-card" + (it.status === "needs_you" ? " is-needs-you" : ""));
+      card.setAttribute("data-item-id", String(it.id));
+      card.setAttribute("data-item-status", it.status);
+
+      const head = el("div", "w1-card-head");
+      const left = el("div", "w1-meta-row");
+      left.appendChild(el("span", "task-id", "#" + it.id));
+      left.appendChild(el("span", "w1-badge" + (it.status === "needs_you" ? " is-unverifiable" : it.status === "working" ? " is-live" : ""), it.status));
+      left.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(it.bot_slug)));
+      left.appendChild(el("span", "w1-mono", "v" + it.version));
+      head.appendChild(left);
+
+      const right = el("div", "w1-meta-row");
+      if (it.status !== "done" && it.status !== "canceled") {
+        const doneBtn = el("button", "btn btn-ghost btn-xs", t("w1MarkDone"));
+        doneBtn.type = "button";
+        doneBtn.addEventListener("click", async function () {
+          const res = await apiFetch("/v1/items/" + it.id + "/done", {
+            method: "POST",
+            body: { expected_version: it.version }
+          });
+          if (res.ok) {
+            state.itemErrorsById.delete(it.id);
+            await loadItemsView();
+          } else {
+            const msg = (res.data && res.data.code === "version_conflict")
+              ? t("w1VersionConflict")
+              : JSON.stringify(res.data || {});
+            state.itemErrorsById.set(it.id, msg);
+            renderItemsView();
+          }
+        });
+        const cancelBtn = el("button", "btn btn-ghost btn-xs", t("w1MarkCancel"));
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", async function () {
+          const res = await apiFetch("/v1/items/" + it.id + "/cancel", {
+            method: "POST",
+            body: { expected_version: it.version }
+          });
+          if (res.ok) {
+            state.itemErrorsById.delete(it.id);
+            await loadItemsView();
+          } else {
+            state.itemErrorsById.set(it.id, JSON.stringify(res.data || {}));
+            renderItemsView();
+          }
+        });
+        right.appendChild(doneBtn);
+        right.appendChild(cancelBtn);
+      }
+      head.appendChild(right);
+      card.appendChild(head);
+      card.appendChild(el("div", "w1-question-prompt", safeStr(it.title)));
+      if (it.waiting_note) {
+        card.appendChild(el("div", "w1-meta-row", safeStr(it.waiting_note)));
+      }
+      const errMsg = state.itemErrorsById.get(it.id);
+      if (errMsg) {
+        card.appendChild(el("div", "w1-error-box", errMsg));
+      }
+
+      const detail = state.itemDetailsById.get(it.id);
+      const openQs = (detail && Array.isArray(detail.questions))
+        ? detail.questions.filter(function (q) { return q.status === "open"; })
+        : [];
+      if (it.status === "needs_you" && openQs.length > 0) {
+        const qForm = el("form", "w1-question-box");
+        qForm.setAttribute("data-decision-form", String(it.id));
+        const inputs = [];
+        for (let qi = 0; qi < openQs.length; qi += 1) {
+          const q = openQs[qi];
+          const qb = el("div", "w1-question-box");
+          qb.appendChild(el("div", "w1-question-prompt", q.prompt));
+          const optGrid = el("div", "w1-options-grid");
+          const choiceEls = [];
+          const opts = Array.isArray(q.options) ? q.options : [];
+          for (let oi = 0; oi < opts.length; oi += 1) {
+            const idx1 = oi + 1;
+            const lbl = el("label", "w1-option-label");
+            const inp = document.createElement("input");
+            inp.type = q.multi ? "checkbox" : "radio";
+            inp.name = "item_" + it.id + "_q_" + q.id;
+            inp.value = String(idx1);
+            if (q.recommended === idx1) inp.checked = true;
+            lbl.appendChild(inp);
+            lbl.appendChild(el("span", "", idx1 + ". " + opts[oi]));
+            if (q.recommended === idx1) {
+              lbl.appendChild(el("span", "w1-badge is-live", t("w1Recommended")));
+            }
+            optGrid.appendChild(lbl);
+            choiceEls.push(inp);
+          }
+          const customInp = el("input", "text-input");
+          customInp.type = "text";
+          customInp.placeholder = t("w1CustomAnswer");
+          qb.appendChild(optGrid);
+          qb.appendChild(customInp);
+          qForm.appendChild(qb);
+          inputs.push({ qid: q.id, choiceEls: choiceEls, customInp: customInp });
+        }
+        const submitBtn = el("button", "btn btn-primary btn-sm", t("w1SubmitAnswers"));
+        submitBtn.type = "submit";
+        submitBtn.setAttribute("data-submit-answer", String(it.id));
+        qForm.appendChild(submitBtn);
+        qForm.addEventListener("submit", async function (e) {
+          e.preventDefault();
+          const answers = [];
+          for (let k = 0; k < inputs.length; k += 1) {
+            const row = inputs[k];
+            const selected = [];
+            for (let m = 0; m < row.choiceEls.length; m += 1) {
+              if (row.choiceEls[m].checked) selected.push(Number(row.choiceEls[m].value));
+            }
+            const ct = row.customInp.value.trim();
+            if (selected.length > 0 || ct) {
+              answers.push({
+                question_id: row.qid,
+                selected_options: selected,
+                custom_text: ct || null
+              });
+            }
+          }
+          const res = await apiFetch("/v1/items/" + it.id + "/answer", {
+            method: "POST",
+            body: { answers: answers, actor: "owner" }
+          });
+          if (res.ok) {
+            state.itemErrorsById.delete(it.id);
+            await loadItemsView();
+          } else {
+            state.itemErrorsById.set(it.id, extractErrMsg(res.data, res.status));
+            renderItemsView();
+          }
+        });
+        card.appendChild(qForm);
+      }
+
+      dom.itemsContent.appendChild(card);
+    }
+  }
+
+  async function loadOrchView() {
+    const [wtRes, wkRes, mailRes] = await Promise.all([
+      apiFetch("/v1/worktrees"),
+      apiFetch("/v1/orchestration/workers"),
+      apiFetch("/v1/orchestration/mail?limit=50")
+    ]);
+    state.worktrees = (wtRes.ok && wtRes.data && Array.isArray(wtRes.data.worktrees)) ? wtRes.data.worktrees : [];
+    state.workers = (wkRes.ok && wkRes.data && Array.isArray(wkRes.data.workers)) ? wkRes.data.workers : [];
+    state.agentMail = (mailRes.ok && mailRes.data && Array.isArray(mailRes.data.mail)) ? mailRes.data.mail : [];
+    renderOrchView();
+  }
+
+  function livenessBadgeClass(verdict) {
+    if (verdict === "live") return "w1-badge is-live";
+    if (verdict === "unverifiable") return "w1-badge is-unverifiable";
+    return "w1-badge is-exited";
+  }
+
+  function livenessLabel(verdict) {
+    if (verdict === "live") return t("w1Live");
+    if (verdict === "unverifiable") return t("w1Unverifiable");
+    return t("w1Exited");
+  }
+
+  function renderOrchView() {
+    if (!dom.orchContent) return;
+    clearNode(dom.orchContent);
+    const liveCount = state.workers.filter(function (w) { return w.liveness === "live"; }).length;
+    if (dom.orchLivePill) dom.orchLivePill.textContent = String(liveCount);
+    if (dom.navOrchBadge) {
+      dom.navOrchBadge.hidden = liveCount === 0;
+      dom.navOrchBadge.textContent = String(liveCount);
+    }
+
+    const wtPanel = el("div", "w1-panel");
+    const wtHead = el("div", "w1-panel-head");
+    wtHead.appendChild(el("h3", "w1-panel-title", t("w1Worktrees")));
+    const pruneBtn = el("button", "btn btn-ghost btn-xs", t("w1Prune"));
+    pruneBtn.type = "button";
+    pruneBtn.addEventListener("click", async function () {
+      await apiFetch("/v1/worktrees/prune", { method: "POST", body: {} });
+      await loadOrchView();
+    });
+    wtHead.appendChild(pruneBtn);
+    wtPanel.appendChild(wtHead);
+
+    if (state.worktrees.length === 0) {
+      wtPanel.appendChild(el("div", "empty-state", t("w1Empty")));
+    } else {
+      for (let i = 0; i < state.worktrees.length; i += 1) {
+        const wt = state.worktrees[i];
+        const card = el("div", "w1-card");
+        const meta = el("div", "w1-meta-row");
+        meta.appendChild(el("strong", "", (wt.managed && wt.managed.name) || wt.path));
+        if (wt.branch) meta.appendChild(el("span", "w1-badge", wt.branch));
+        meta.appendChild(el("span", "w1-badge" + (wt.dirty ? " is-unverifiable" : " is-live"), wt.dirty ? t("w1Dirty") : t("w1Clean")));
+        if (Array.isArray(wt.live_workers) && wt.live_workers.length > 0) {
+          meta.appendChild(el("span", "w1-badge is-live", wt.live_workers.length + " live"));
+        }
+        card.appendChild(meta);
+        card.appendChild(el("div", "w1-mono", wt.path));
+        wtPanel.appendChild(card);
+      }
+    }
+    dom.orchContent.appendChild(wtPanel);
+
+    const wkPanel = el("div", "w1-panel");
+    wkPanel.appendChild(el("h3", "w1-panel-title", t("w1Workers")));
+    if (state.workers.length === 0) {
+      wkPanel.appendChild(el("div", "empty-state", t("w1Empty")));
+    } else {
+      for (let i = 0; i < state.workers.length; i += 1) {
+        const w = state.workers[i];
+        const card = el("div", "w1-card");
+        card.setAttribute("data-worker-liveness", w.liveness);
+        const head = el("div", "w1-card-head");
+        const meta = el("div", "w1-meta-row");
+        meta.appendChild(el("span", "w1-mono", w.id));
+        meta.appendChild(el("span", livenessBadgeClass(w.liveness), livenessLabel(w.liveness)));
+        meta.appendChild(el("span", "w1-badge", w.state));
+        meta.appendChild(el("span", "w1-badge", t("w1Depth") + " " + w.delegation_depth));
+        head.appendChild(meta);
+        if (w.state === "running" || w.state === "starting") {
+          const stopBtn = el("button", "btn btn-ghost btn-xs", t("w1StopWorker"));
+          stopBtn.type = "button";
+          stopBtn.addEventListener("click", async function () {
+            await apiFetch("/v1/orchestration/workers/" + w.id + "/stop", { method: "POST", body: {} });
+            await loadOrchView();
+          });
+          head.appendChild(stopBtn);
+        }
+        card.appendChild(head);
+        card.appendChild(el("div", "w1-mono", w.command + (w.liveness_reason ? " · " + w.liveness_reason : "")));
+        wkPanel.appendChild(card);
+      }
+    }
+    dom.orchContent.appendChild(wkPanel);
+
+    const mailPanel = el("div", "w1-panel");
+    mailPanel.appendChild(el("h3", "w1-panel-title", t("w1MailFeed")));
+    const mailForm = el("form", "w1-form-row");
+    const toInp = el("input", "text-input");
+    toInp.placeholder = t("w1MailToPlaceholder");
+    toInp.value = "@all";
+    const subjInp = el("input", "text-input");
+    subjInp.placeholder = t("w1MailSubjectPlaceholder");
+    const bodyInp = el("input", "text-input");
+    bodyInp.placeholder = t("w1MailBodyPlaceholder");
+    const sendBtn = el("button", "btn btn-primary btn-sm", t("w1SendMail"));
+    sendBtn.type = "submit";
+    mailForm.appendChild(toInp);
+    mailForm.appendChild(subjInp);
+    mailForm.appendChild(bodyInp);
+    mailForm.appendChild(sendBtn);
+    mailForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      if (!subjInp.value.trim()) return;
+      await apiFetch("/v1/orchestration/mail/send", {
+        method: "POST",
+        body: {
+          from: "owner",
+          to: toInp.value.trim() || "@all",
+          kind: "status",
+          priority: "normal",
+          subject: subjInp.value.trim(),
+          body: bodyInp.value.trim()
+        }
+      });
+      subjInp.value = "";
+      bodyInp.value = "";
+      await loadOrchView();
+    });
+    mailPanel.appendChild(mailForm);
+
+    if (state.agentMail.length === 0) {
+      mailPanel.appendChild(el("div", "empty-state", t("w1Empty")));
+    } else {
+      for (let i = 0; i < state.agentMail.length; i += 1) {
+        const m = state.agentMail[i];
+        const card = el("div", "w1-card");
+        const meta = el("div", "w1-meta-row");
+        meta.appendChild(el("span", "w1-badge" + (m.priority === "urgent" ? " is-urgent" : m.priority === "high" ? " is-high" : ""), m.priority));
+        meta.appendChild(el("span", "w1-badge", m.kind));
+        meta.appendChild(el("span", "w1-mono", m.from_addr + " → " + m.to_addr));
+        card.appendChild(meta);
+        card.appendChild(el("strong", "", m.subject));
+        card.appendChild(el("div", "w1-meta-row", m.body));
+        mailPanel.appendChild(card);
+      }
+    }
+    dom.orchContent.appendChild(mailPanel);
+  }
+
+  async function loadAutomationsView() {
+    const res = await apiFetch("/v1/automations");
+    state.automations = (res.ok && res.data && Array.isArray(res.data.automations)) ? res.data.automations : [];
+    renderAutomationsView();
+  }
+
+  function renderAutomationsView() {
+    if (!dom.automationsContent) return;
+    clearNode(dom.automationsContent);
+    if (dom.automationsTotalPill) dom.automationsTotalPill.textContent = String(state.automations.length);
+    if (dom.navAutomationsBadge) {
+      const act = state.automations.filter(function (a) { return a.status === "active"; }).length;
+      dom.navAutomationsBadge.hidden = act === 0;
+      dom.navAutomationsBadge.textContent = String(act);
+    }
+
+    const createPanel = el("div", "w1-panel");
+    const head = el("div", "w1-panel-head");
+    head.appendChild(el("h3", "w1-panel-title", t("navAutomations")));
+    const tickBtn = el("button", "btn btn-ghost btn-xs", t("w1TickNow"));
+    tickBtn.type = "button";
+    tickBtn.addEventListener("click", async function () {
+      await apiFetch("/v1/automations/tick", { method: "POST", body: { dry_run: true } });
+      await loadAutomationsView();
+    });
+    head.appendChild(tickBtn);
+    createPanel.appendChild(head);
+
+    const prForm = el("form", "w1-form-row");
+    const prInp = el("input", "text-input");
+    prInp.placeholder = t("w1WatchPrPlaceholder");
+    const prBtn = el("button", "btn btn-primary btn-sm", t("w1WatchPr"));
+    prBtn.type = "submit";
+    prForm.appendChild(prInp);
+    prForm.appendChild(prBtn);
+    prForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      if (!prInp.value.trim()) return;
+      const res = await apiFetch("/v1/automations/watch-pr", {
+        method: "POST",
+        body: { bot: state.selectedBot || "secretary", pr: prInp.value.trim() }
+      });
+      if (res.ok) {
+        prInp.value = "";
+        await loadAutomationsView();
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
+    });
+    createPanel.appendChild(prForm);
+
+    const wfForm = el("form", "w1-form-row");
+    const wfInp = el("input", "text-input");
+    wfInp.placeholder = t("w1WatchWorkflowPlaceholder");
+    const wfBtn = el("button", "btn btn-ghost btn-sm", t("w1WatchWorkflow"));
+    wfBtn.type = "submit";
+    wfForm.appendChild(wfInp);
+    wfForm.appendChild(wfBtn);
+    wfForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      if (!wfInp.value.trim()) return;
+      const res = await apiFetch("/v1/automations/watch-workflow", {
+        method: "POST",
+        body: { bot: state.selectedBot || "secretary", run_url: wfInp.value.trim() }
+      });
+      if (res.ok) {
+        wfInp.value = "";
+        await loadAutomationsView();
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
+    });
+    createPanel.appendChild(wfForm);
+    dom.automationsContent.appendChild(createPanel);
+
+    if (state.automations.length === 0) {
+      dom.automationsContent.appendChild(el("div", "empty-state", t("w1Empty")));
+      return;
+    }
+
+    for (let i = 0; i < state.automations.length; i += 1) {
+      const a = state.automations[i];
+      const card = el("div", "w1-card");
+      const h = el("div", "w1-card-head");
+      const meta = el("div", "w1-meta-row");
+      meta.appendChild(el("span", "w1-badge", a.kind));
+      meta.appendChild(el("span", "w1-badge" + (a.status === "active" ? " is-live" : ""), a.status));
+      if (a.once) meta.appendChild(el("span", "w1-badge is-unverifiable", "once"));
+      meta.appendChild(el("strong", "", a.name));
+      h.appendChild(meta);
+      const actions = el("div", "w1-meta-row");
+      if (a.status === "active") {
+        const pBtn = el("button", "btn btn-ghost btn-xs", t("w1Pause"));
+        pBtn.type = "button";
+        pBtn.addEventListener("click", async function () {
+          await apiFetch("/v1/automations/" + a.id + "/pause", { method: "POST", body: {} });
+          await loadAutomationsView();
+        });
+        actions.appendChild(pBtn);
+      } else if (a.status === "paused") {
+        const rBtn = el("button", "btn btn-ghost btn-xs", t("w1Resume"));
+        rBtn.type = "button";
+        rBtn.addEventListener("click", async function () {
+          await apiFetch("/v1/automations/" + a.id + "/resume", { method: "POST", body: {} });
+          await loadAutomationsView();
+        });
+        actions.appendChild(rBtn);
+      }
+      const rmBtn = el("button", "btn btn-ghost btn-xs", t("w1Remove"));
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", async function () {
+        await apiFetch("/v1/automations/" + a.id + "/remove", { method: "POST", body: {} });
+        await loadAutomationsView();
+      });
+      actions.appendChild(rmBtn);
+      h.appendChild(actions);
+      card.appendChild(h);
+      const details = [a.cron_expr, a.deadline_at ? ("by " + a.deadline_at) : null, a.precheck_cmd ? ("precheck: " + a.precheck_cmd) : null].filter(Boolean).join(" · ");
+      if (details) card.appendChild(el("div", "w1-mono", details));
+      card.appendChild(el("div", "w1-meta-row", a.prompt));
+      dom.automationsContent.appendChild(card);
+    }
   }
 
   mountStaticIcons();

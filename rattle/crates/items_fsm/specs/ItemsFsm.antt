@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot items_fsm (mirrors crates/jeo-bot-policy/src/items_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from Rattle.items_fsm.types use Allow, Canceled, Done, ItemState, ItemTransitionDecision, NeedsYou, Planned, RejectInvalidTransition, RejectTerminal, Waiting, Working
+
+abbrev pub max_item_title_chars : ℕ
+max_item_title_chars = 200
+
+abbrev pub max_item_question_chars : ℕ
+max_item_question_chars = 140
+
+abbrev pub max_item_question_options : ℕ
+max_item_question_options = 8
+
+abbrev pub waiting_checkback_secs : ℕ
+waiting_checkback_secs = 259200
+
+abbrev pub max_item_links : ℕ
+max_item_links = 1000
+
+abbrev pub is_terminal_item_state_spec : ItemState → Bool
+is_terminal_item_state_spec Planned = false
+is_terminal_item_state_spec Working = false
+is_terminal_item_state_spec Waiting = false
+is_terminal_item_state_spec NeedsYou = false
+is_terminal_item_state_spec Done = true
+is_terminal_item_state_spec Canceled = true
+
+abbrev pub can_transition_spec : ItemState → ItemState → Bool
+can_transition_spec Planned Working = true
+can_transition_spec Planned Waiting = true
+can_transition_spec Planned NeedsYou = true
+can_transition_spec Planned Canceled = true
+can_transition_spec Working Planned = true
+can_transition_spec Working Waiting = true
+can_transition_spec Working NeedsYou = true
+can_transition_spec Working Done = true
+can_transition_spec Working Canceled = true
+can_transition_spec Waiting Planned = true
+can_transition_spec Waiting Working = true
+can_transition_spec Waiting NeedsYou = true
+can_transition_spec Waiting Done = true
+can_transition_spec Waiting Canceled = true
+can_transition_spec NeedsYou Working = true
+can_transition_spec NeedsYou Waiting = true
+can_transition_spec NeedsYou Done = true
+can_transition_spec NeedsYou Canceled = true
+can_transition_spec _ _ = false
+
+abbrev pub check_item_transition_spec : ItemState → ItemState → ItemTransitionDecision
+check_item_transition_spec from to =
+  cond (is_terminal_item_state_spec from)
+    RejectTerminal
+    (cond (can_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub can_close_item_spec : ℕ → ℕ → ℕ → Bool → Bool
+can_close_item_spec active_workers pending_waits open_prs force_with_reason =
+  force_with_reason || (leb active_workers 0 && leb pending_waits 0 && leb open_prs 0)
+
+abbrev pub is_valid_option_count_spec : ℕ → Bool
+is_valid_option_count_spec option_count = leb option_count max_item_question_options
+
+abbrev pub is_valid_recommended_option_spec : ℕ → ℕ → Bool
+is_valid_recommended_option_spec recommended_1based option_count =
+  ltb 0 option_count && leb option_count max_item_question_options && leb 1 recommended_1based && leb recommended_1based option_count
+
+abbrev pub is_waiting_checkback_due_spec : ℕ → Bool → Bool
+is_waiting_checkback_due_spec waiting_elapsed_secs has_linked_wake =
+  not has_linked_wake && leb waiting_checkback_secs waiting_elapsed_secs

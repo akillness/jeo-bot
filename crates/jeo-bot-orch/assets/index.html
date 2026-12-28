@@ -124,6 +124,34 @@
               </span>
             </button>
           </div>
+
+          <div class="nav-group">
+            <div id="nav-group-orch-label" class="nav-group-label">Orchestration</div>
+            <button type="button" id="nav-items" class="nav-item" data-view="items" aria-keyshortcuts="7" title="Items Inbox (7)">
+              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
+              <span id="nav-items-label" class="nav-item-label">Items Inbox</span>
+              <span class="nav-item-right">
+                <span id="nav-items-badge" class="nav-badge is-confirm" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">7</span>
+              </span>
+            </button>
+            <button type="button" id="nav-orch" class="nav-item" data-view="orch" aria-keyshortcuts="8" title="Worktrees &amp; Workers (8)">
+              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
+              <span id="nav-orch-label" class="nav-item-label">Worktrees &amp; Workers</span>
+              <span class="nav-item-right">
+                <span id="nav-orch-badge" class="nav-badge" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">8</span>
+              </span>
+            </button>
+            <button type="button" id="nav-automations" class="nav-item" data-view="automations" aria-keyshortcuts="9" title="Automations &amp; Waits (9)">
+              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
+              <span id="nav-automations-label" class="nav-item-label">Automations &amp; Waits</span>
+              <span class="nav-item-right">
+                <span id="nav-automations-badge" class="nav-badge" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">9</span>
+              </span>
+            </button>
+          </div>
         </nav>
       </div>
 
@@ -364,6 +392,48 @@
               <span id="cua-status-badge" class="badge badge-neutral">disabled</span>
             </div>
             <div id="cua-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 7. Items Inbox & Needs You View -->
+        <section id="view-items" class="view-pane view-scroll" hidden aria-labelledby="items-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="items-view-title" class="view-title">Items Inbox</h2>
+                <p id="items-view-subtitle" class="view-subtitle">6-state Items FSM with optimistic concurrency, close guard, and multi-question Needs you cards.</p>
+              </div>
+              <span id="items-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="items-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 8. Worktrees & Workers View -->
+        <section id="view-orch" class="view-pane view-scroll" hidden aria-labelledby="orch-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="orch-view-title" class="view-title">Worktrees &amp; Workers</h2>
+                <p id="orch-view-subtitle" class="view-subtitle">Managed git worktrees, 3-verdict liveness badges, delegation tree, and Agent Mail feed.</p>
+              </div>
+              <span id="orch-live-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="orch-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 9. Automations & Waits View -->
+        <section id="view-automations" class="view-pane view-scroll" hidden aria-labelledby="automations-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="automations-view-title" class="view-title">Automations &amp; Waits</h2>
+                <p id="automations-view-subtitle" class="view-subtitle">Cron/interval prechecks, event triggers, one-shot waits, watch-pr, and watch-workflow.</p>
+              </div>
+              <span id="automations-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="automations-content" class="stack-lg"></div>
           </div>
         </section>
       </main>

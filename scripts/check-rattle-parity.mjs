@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "skill_lifecycle_fsm"];
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm"];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -143,6 +143,30 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/task_fsm.rs", "pub fn is_valid_confirm_choice(choice_index: u32, option_count: u32) -> bool", "is_valid_confirm_choice"],
   ["rattle/crates/task_fsm/src/lib.rt", "pub enum TaskState", "TaskState enum"],
   ["crates/jeo-bot-types/src/lib.rs", "pub enum TaskState", "TaskState enum"],
+  ["rattle/crates/items_fsm/src/lib.rt", "MAX_ITEM_TITLE_CHARS: u32 = 200;", "MAX_ITEM_TITLE_CHARS"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "MAX_ITEM_TITLE_CHARS: u32 = 200;", "MAX_ITEM_TITLE_CHARS"],
+  ["rattle/crates/items_fsm/src/lib.rt", "MAX_ITEM_QUESTION_CHARS: u32 = 140;", "MAX_ITEM_QUESTION_CHARS"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "MAX_ITEM_QUESTION_CHARS: u32 = 140;", "MAX_ITEM_QUESTION_CHARS"],
+  ["rattle/crates/items_fsm/src/lib.rt", "MAX_ITEM_QUESTION_OPTIONS: u32 = 8;", "MAX_ITEM_QUESTION_OPTIONS"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "MAX_ITEM_QUESTION_OPTIONS: u32 = 8;", "MAX_ITEM_QUESTION_OPTIONS"],
+  ["rattle/crates/items_fsm/src/lib.rt", "WAITING_CHECKBACK_SECS: u64 = 259200;", "WAITING_CHECKBACK_SECS"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "WAITING_CHECKBACK_SECS: u64 = 259200;", "WAITING_CHECKBACK_SECS"],
+  ["rattle/crates/items_fsm/src/lib.rt", "MAX_ITEM_LINKS: u32 = 1000;", "MAX_ITEM_LINKS"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "MAX_ITEM_LINKS: u32 = 1000;", "MAX_ITEM_LINKS"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn can_transition(from: ItemState, to: ItemState) -> bool", "items_fsm can_transition"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn can_transition(from: ItemState, to: ItemState) -> bool", "items_fsm can_transition"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn is_terminal_item_state(state: ItemState) -> bool", "is_terminal_item_state"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn is_terminal_item_state(state: ItemState) -> bool", "is_terminal_item_state"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn can_close_item(", "can_close_item"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn can_close_item(", "can_close_item"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn is_valid_option_count(option_count: u32) -> bool", "is_valid_option_count"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn is_valid_option_count(option_count: u32) -> bool", "is_valid_option_count"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn is_valid_recommended_option(recommended_1based: u32, option_count: u32) -> bool", "is_valid_recommended_option"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn is_valid_recommended_option(recommended_1based: u32, option_count: u32) -> bool", "is_valid_recommended_option"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub fn is_waiting_checkback_due(waiting_elapsed_secs: u64, has_linked_wake: bool) -> bool", "is_waiting_checkback_due"],
+  ["crates/jeo-bot-policy/src/items_fsm.rs", "pub fn is_waiting_checkback_due(waiting_elapsed_secs: u64, has_linked_wake: bool) -> bool", "is_waiting_checkback_due"],
+  ["rattle/crates/items_fsm/src/lib.rt", "pub enum ItemState", "ItemState enum"],
+  ["crates/jeo-bot-types/src/items.rs", "pub enum ItemState", "ItemState enum"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "MIN_OBSERVE_EVIDENCE: u32 = 3;", "MIN_OBSERVE_EVIDENCE"],
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "MIN_OBSERVE_EVIDENCE: u32 = 3;", "MIN_OBSERVE_EVIDENCE"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "MAX_CONCURRENT_DRAFTS: u32 = 8;", "MAX_CONCURRENT_DRAFTS"],
@@ -215,7 +239,7 @@ for (const [file, needle, label] of constantChecks) {
 }
 
 // 4. Exact `can_transition` matrix parity (all 36 `(from, to) => bool` pairs) between `.rt` and `.rs`
-function parseCanTransitionMap(relPath) {
+function parseCanTransitionMap(relPath, enumName, states) {
   const src = read(relPath);
   const fnIdx = src.indexOf("pub fn can_transition(");
   if (fnIdx < 0) {
@@ -223,9 +247,8 @@ function parseCanTransitionMap(relPath) {
     return null;
   }
   const bodySlice = src.slice(fnIdx, src.indexOf("\n}\n", fnIdx) + 3);
-  const states = ["Queued", "Running", "NeedsConfirm", "Done", "Failed", "Cancelled"];
   const map = new Map();
-  const outerRe = /TaskState::(\w+)\s*=>\s*(true|false|match\s+to\s*\{([^}]*)\})/g;
+  const outerRe = new RegExp(`${enumName}::(\\w+)\\s*=>\\s*(true|false|match\\s+to\\s*\\{([^}]*)\\})`, "g");
   let outer;
   while ((outer = outerRe.exec(bodySlice)) !== null) {
     const fromState = outer[1];
@@ -233,7 +256,7 @@ function parseCanTransitionMap(relPath) {
       const val = outer[2] === "true";
       for (const toState of states) map.set(`${fromState}->${toState}`, val);
     } else {
-      const innerRe = /TaskState::(\w+)\s*=>\s*(true|false)/g;
+      const innerRe = new RegExp(`${enumName}::(\\w+)\\s*=>\\s*(true|false)`, "g");
       let inner;
       while ((inner = innerRe.exec(outer[3])) !== null) {
         map.set(`${fromState}->${inner[1]}`, inner[2] === "true");
@@ -247,15 +270,34 @@ function parseCanTransitionMap(relPath) {
   return map;
 }
 
-const rtTransitions = parseCanTransitionMap("rattle/crates/task_fsm/src/lib.rt");
-const rsTransitions = parseCanTransitionMap("crates/jeo-bot-policy/src/task_fsm.rs");
+const transitionSpecs = [
+  {
+    name: "task_fsm",
+    rt: "rattle/crates/task_fsm/src/lib.rt",
+    rs: "crates/jeo-bot-policy/src/task_fsm.rs",
+    enumName: "TaskState",
+    states: ["Queued", "Running", "NeedsConfirm", "Done", "Failed", "Cancelled"],
+  },
+  {
+    name: "items_fsm",
+    rt: "rattle/crates/items_fsm/src/lib.rt",
+    rs: "crates/jeo-bot-policy/src/items_fsm.rs",
+    enumName: "ItemState",
+    states: ["Planned", "Working", "Waiting", "NeedsYou", "Done", "Canceled"],
+  },
+];
+
 let transitionChecks = 0;
-if (rtTransitions && rsTransitions) {
-  for (const [edge, rtVal] of rtTransitions.entries()) {
-    transitionChecks += 1;
-    const rsVal = rsTransitions.get(edge);
-    if (rsVal !== rtVal) {
-      errors.push(`task_fsm can_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVal}`);
+for (const spec of transitionSpecs) {
+  const rtTransitions = parseCanTransitionMap(spec.rt, spec.enumName, spec.states);
+  const rsTransitions = parseCanTransitionMap(spec.rs, spec.enumName, spec.states);
+  if (rtTransitions && rsTransitions) {
+    for (const [edge, rtVal] of rtTransitions.entries()) {
+      transitionChecks += 1;
+      const rsVal = rsTransitions.get(edge);
+      if (rsVal !== rtVal) {
+        errors.push(`${spec.name} can_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVal}`);
+      }
     }
   }
 }

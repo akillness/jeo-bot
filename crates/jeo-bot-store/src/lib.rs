@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod wave1;
+pub use wave1::*;
+
 use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_transition, check_transition,
@@ -33,7 +36,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -350,6 +353,14 @@ impl BotHome {
 
     pub fn token_path(&self) -> PathBuf {
         self.root.join("daemon.token")
+    }
+
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.root.join("worktrees")
+    }
+
+    pub fn workers_dir(&self) -> PathBuf {
+        self.root.join("workers")
     }
 
     pub fn router_config_path(&self) -> PathBuf {
@@ -2711,6 +2722,16 @@ impl StateDb {
                     conn.execute_batch("ALTER TABLE tasks ADD COLUMN kg_episode_id TEXT;")?;
                 }
                 conn.execute_batch("PRAGMA user_version = 5;")?;
+                Ok(())
+            })?;
+        }
+        if version < 6 {
+            self.with_savepoint("sp_migrate_v6", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 6 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave1::SCHEMA_V6_SQL)?;
                 Ok(())
             })?;
         }
@@ -7426,7 +7447,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
 
         // Existing row preserved with thinking_level = None
         let before = db.list_router_audit(10).unwrap();
@@ -7938,7 +7959,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_ver, 5);
+        assert_eq!(user_ver, SCHEMA_VERSION);
 
         let mut mocks = BTreeMap::new();
         mocks.insert(
@@ -8770,7 +8791,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let task = db.get_task(42).unwrap().expect("stage1 task preserved");
         assert_eq!(task.title, "Stage 1 Task");

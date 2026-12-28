@@ -12,6 +12,13 @@ use crate::cua_risk::{is_destructive_chord, CuaRiskEvaluator, CuaSecurityContext
 use crate::env_filter::{
     build_bot_child_env, has_ld_prefix, redact_secrets, redact_secrets_and_pii, LINKER_PREFIX_BYTES,
 };
+use crate::items_fsm::{
+    can_close_item, can_transition as can_transition_item, check_item_transition,
+    is_terminal_item_state, is_valid_option_count, is_valid_recommended_option,
+    is_waiting_checkback_due, validate_item_question_input, ItemTransitionDecision,
+    MAX_ITEM_QUESTION_CHARS, MAX_ITEM_QUESTION_OPTIONS, MAX_ITEM_TITLE_CHARS,
+    WAITING_CHECKBACK_SECS,
+};
 use crate::jev_policy::{
     compute_jev_receipt_v2, enforce_jev_tier_for_op, is_calibration_valid_bps,
     is_noul_in_abstention_band_bps, validate_jev_backend_url,
@@ -56,8 +63,8 @@ use crate::task_fsm::{
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
-    AccessMode, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind, TaskKind,
-    TaskState,
+    AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind,
+    TaskKind, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -440,6 +447,35 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         passed: compress_ok,
         detail: "compression bypass flags/env, do-not-distort commands, structured/hash detection"
             .to_string(),
+    });
+
+    // 13. items_fsm
+    let items_fsm_ok = MAX_ITEM_TITLE_CHARS == 200
+        && MAX_ITEM_QUESTION_CHARS == 140
+        && MAX_ITEM_QUESTION_OPTIONS == 8
+        && WAITING_CHECKBACK_SECS == 259_200
+        && is_terminal_item_state(ItemState::Done)
+        && is_terminal_item_state(ItemState::Canceled)
+        && !is_terminal_item_state(ItemState::NeedsYou)
+        && can_transition_item(ItemState::NeedsYou, ItemState::Working)
+        && !can_transition_item(ItemState::Planned, ItemState::Done)
+        && check_item_transition(ItemState::Done, ItemState::Working)
+            == ItemTransitionDecision::RejectTerminal
+        && !can_close_item(1, 0, 0, false)
+        && can_close_item(1, 1, 1, true)
+        && is_valid_option_count(8)
+        && !is_valid_option_count(9)
+        && is_valid_recommended_option(1, 2)
+        && !is_valid_recommended_option(3, 2)
+        && is_waiting_checkback_due(WAITING_CHECKBACK_SECS, false)
+        && !is_waiting_checkback_due(WAITING_CHECKBACK_SECS, true)
+        && validate_item_question_input("Ship?", &["Yes".into()], Some(1), false).is_ok();
+    checks.push(PolicyCheckResult {
+        crate_name: "items_fsm".to_string(),
+        passed: items_fsm_ok,
+        detail:
+            "6-state Items FSM, close guard, multi-question validation, 3-day waiting check-back"
+                .to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

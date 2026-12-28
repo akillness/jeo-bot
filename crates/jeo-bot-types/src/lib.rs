@@ -7,10 +7,18 @@ use std::str::FromStr;
 
 pub mod agent_login;
 pub use agent_login::*;
+pub mod automation;
+pub use automation::*;
 pub mod credentials;
 pub use credentials::*;
+pub mod items;
+pub use items::*;
 pub mod jev;
 pub use jev::*;
+pub mod orchestration;
+pub use orchestration::*;
+pub mod worktree;
+pub use worktree::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
