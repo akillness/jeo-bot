@@ -5,7 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Also run macOS verification job"
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -15,13 +22,68 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-ubuntu:
+    name: verify (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@1.87.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        env:
+          CLAUDE_CONFIG_DIR: /tmp/nonexistent-claude-dir
+          CODEX_HOME: /tmp/nonexistent-codex-dir
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin jeo-bot
+
+      - name: Check Rattle parity
+        run: node scripts/check-rattle-parity.mjs
+
+      - name: Check npm package payload
+        run: node scripts/check-package.mjs
+
+      - name: Check package payload under Bun
+        run: bun scripts/check-package.mjs
+
+      - name: E2E npm CLI test (isolated standalone HOME)
+        run: node --test test/npm-cli.test.mjs
+
+      - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
+        run: node --test test/bun-cli.test.mjs
+
+      - name: Dry-run npm publish
+        run: npm publish --dry-run
+
+  verify-macos:
+    name: verify (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_macos) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7

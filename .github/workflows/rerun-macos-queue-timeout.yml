@@ -1,0 +1,77 @@
+name: Retry unacquired macOS release runner
+
+on:
+  workflow_run:
+    workflows: ["Publish npm package"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry-if-unacquired:
+    name: Retry failed jobs if runner was never acquired
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: ${{ github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3 }}
+    steps:
+      - name: Check for unacquired runner cancellation and retry failed jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const { execFileSync } = require("node:child_process");
+
+          const repo = process.env.REPO;
+          const runId = process.env.RUN_ID;
+          if (!repo || !runId || !/^\d+$/.test(runId)) {
+            throw new Error("Missing or invalid REPO/RUN_ID environment variables");
+          }
+
+          const raw = execFileSync(
+            "gh",
+            ["api", `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`],
+            { encoding: "utf8" }
+          );
+          const data = JSON.parse(raw);
+          const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+
+          const unacquired = jobs.filter(
+            (j) => j.conclusion === "cancelled" && (j.steps || []).length === 0
+          );
+          const realFailures = jobs.filter(
+            (j) =>
+              j.conclusion === "failure" ||
+              j.conclusion === "timed_out" ||
+              (j.conclusion === "cancelled" && (j.steps || []).length > 0)
+          );
+
+          if (unacquired.length === 0 || realFailures.length > 0) {
+            console.log(
+              JSON.stringify({
+                action: "skip",
+                runId,
+                totalJobs: jobs.length,
+                unacquiredCount: unacquired.length,
+                realFailureCount: realFailures.length,
+              })
+            );
+            process.exit(0);
+          }
+
+          execFileSync(
+            "gh",
+            ["api", "-X", "POST", `repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`],
+            { stdio: "inherit" }
+          );
+          console.log(
+            JSON.stringify({
+              action: "rerun-failed-jobs",
+              runId,
+              unacquiredJobs: unacquired.map((j) => j.name),
+            })
+          );
+          NODE

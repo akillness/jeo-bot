@@ -29,3 +29,8 @@ Because npm Trusted Publishers can only be bound to an existing package, complet
    - One consolidated `macos-15` job (`build-macos-binaries`) builds both `darwin-arm64` and `darwin-x64` release binaries with `--locked`, while `build-binaries` builds `linux-x64` (`ubuntu-24.04`) and `win32-x64` (`windows-latest`).
    - A decoupled `attach-release-binaries` job (`permissions.contents: write`) verifies the release tag matches `package.json`, asserts all 4 artifacts exist and are non-empty, and uploads them via `gh release upload --clobber`.
    - The `publish` job verifies tests/parity with `--locked`, uses OIDC Trusted Publishing (`--provenance`) when `NPM_TOKEN` is unset, and automatically falls back to `NODE_AUTH_TOKEN` (without `--provenance`) if an optional `NPM_TOKEN` secret is configured. (Manual `workflow_dispatch` builds artifacts and runs dry-run or publish without attaching to a GitHub Release.)
+
+## CI Runner Resilience
+
+- `.github/workflows/ci.yml` always runs `verify (ubuntu-24.04)` on `push` and `pull_request`, while `verify (macos-15)` runs on the weekly Monday off-peak schedule (`0 3 * * 1`) and manual `workflow_dispatch` (`run_macos`), so hosted macOS arm64 capacity dropouts do not block push/PR CI.
+- `.github/workflows/rerun-macos-queue-timeout.yml` watches `Publish npm package` completions (bounded to `run_attempt < 3`) and triggers `rerun-failed-jobs` **only** when at least one job was cancelled with zero steps (`steps.length === 0`) and zero jobs failed, timed out, or were cancelled mid-run.
