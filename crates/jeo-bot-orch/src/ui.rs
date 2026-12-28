@@ -2296,7 +2296,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             path,
             &query_params,
             &body,
-            Some(ui_state.as_ref()),
+            Some(ui_state),
+            ui_state.dry_run,
         );
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
     }

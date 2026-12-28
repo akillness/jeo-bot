@@ -553,6 +553,7 @@ pub struct TuiApp {
     pub should_quit: bool,
     pub available_bots: Vec<String>,
     pub items: Vec<ItemRecord>,
+    pub item_details_by_id: BTreeMap<u64, ItemDetail>,
     pub selected_item_detail: Option<ItemDetail>,
     pub item_cursor: usize,
     pub item_option_cursor: usize,
@@ -612,6 +613,7 @@ impl TuiApp {
             should_quit: false,
             available_bots: Vec::new(),
             items: Vec::new(),
+            item_details_by_id: BTreeMap::new(),
             selected_item_detail: None,
             item_cursor: 0,
             item_option_cursor: 0,
@@ -1112,25 +1114,57 @@ impl TuiApp {
         Vec::new()
     }
 
+    pub fn active_item_detail(&self) -> Option<&ItemDetail> {
+        if let Some(cur) = self.items.get(self.item_cursor) {
+            if let Some(d) = self.item_details_by_id.get(&cur.id) {
+                return Some(d);
+            }
+        }
+        self.selected_item_detail.as_ref()
+    }
+
     pub fn clamp_item_cursors(&mut self) {
         self.item_cursor = self.item_cursor.min(self.items.len().saturating_sub(1));
-        if let Some(ref detail) = self.selected_item_detail {
-            if let Some(q) = detail.questions.iter().find(|q| q.status == "open") {
-                self.item_option_cursor = self
-                    .item_option_cursor
-                    .min(q.options.len().saturating_sub(1));
-            }
+        let opt_len = self
+            .active_item_detail()
+            .and_then(|d| d.questions.iter().find(|q| q.status == "open"))
+            .map(|q| q.options.len())
+            .unwrap_or(0);
+        if opt_len > 0 {
+            self.item_option_cursor = self.item_option_cursor.min(opt_len.saturating_sub(1));
+        } else {
+            self.item_option_cursor = 0;
         }
     }
 
     fn handle_items_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
-        let open_q = self.selected_item_detail.as_ref().and_then(|d| {
+        let open_q = self.active_item_detail().and_then(|d| {
             d.questions
                 .iter()
                 .find(|q| q.status == "open")
                 .map(|q| (d.item.id, q.id, q.options.len(), q.multi))
         });
         match key.code {
+            KeyCode::Tab | KeyCode::Char('n' | 'N') => {
+                if self.items.len() > 1 {
+                    self.item_cursor = (self.item_cursor + 1) % self.items.len();
+                    self.item_option_cursor = 0;
+                    self.item_multi_selected.clear();
+                    self.clamp_item_cursors();
+                }
+            }
+            KeyCode::BackTab | KeyCode::Char('p' | 'P') => {
+                if self.items.len() > 1 {
+                    self.item_cursor = if self.item_cursor == 0 {
+                        self.items.len() - 1
+                    } else {
+                        self.item_cursor - 1
+                    };
+                    self.item_option_cursor = 0;
+                    self.item_multi_selected.clear();
+                    self.clamp_item_cursors();
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some((_, _, opt_len, _)) = open_q {
                     if opt_len > 0 {
@@ -1139,6 +1173,8 @@ impl TuiApp {
                     }
                 }
                 self.item_cursor = self.item_cursor.saturating_sub(1);
+                self.item_option_cursor = 0;
+                self.item_multi_selected.clear();
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if let Some((_, _, opt_len, _)) = open_q {
@@ -1149,6 +1185,8 @@ impl TuiApp {
                 }
                 if self.item_cursor + 1 < self.items.len() {
                     self.item_cursor += 1;
+                    self.item_option_cursor = 0;
+                    self.item_multi_selected.clear();
                 }
             }
             KeyCode::Char(ch @ '1'..='8') => {

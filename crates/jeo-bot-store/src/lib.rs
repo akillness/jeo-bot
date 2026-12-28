@@ -2735,6 +2735,7 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        self.ensure_v6_enhancements()?;
         Ok(())
     }
 

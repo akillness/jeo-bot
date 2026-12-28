@@ -835,9 +835,11 @@
     itemDetailsById: new Map(),
     itemFilter: "all",
     itemErrorsById: new Map(),
+    itemBlockedCloseById: new Map(),
     worktrees: [],
     workers: [],
     agentMail: [],
+    mailDraft: { to: "@all", subject: "", body: "" },
     automations: [],
     activeView: "chat",
     filter: "all",
@@ -5818,6 +5820,7 @@
       if (it.status !== "done" && it.status !== "canceled") {
         const doneBtn = el("button", "btn btn-ghost btn-xs", t("w1MarkDone"));
         doneBtn.type = "button";
+        doneBtn.setAttribute("data-item-done", String(it.id));
         doneBtn.addEventListener("click", async function () {
           const res = await apiFetch("/v1/items/" + it.id + "/done", {
             method: "POST",
@@ -5825,7 +5828,17 @@
           });
           if (res.ok) {
             state.itemErrorsById.delete(it.id);
+            state.itemBlockedCloseById.delete(it.id);
             await loadItemsView();
+          } else if (res.data && res.data.code === "close_blocked") {
+            state.itemBlockedCloseById.set(it.id, "done");
+            state.itemErrorsById.set(
+              it.id,
+              "Blocked: workers=" + (res.data.active_workers || 0) +
+                ", waits=" + (res.data.pending_waits || 0) +
+                ", open_prs=" + (res.data.open_prs || 0)
+            );
+            renderItemsView();
           } else {
             const msg = (res.data && res.data.code === "version_conflict")
               ? t("w1VersionConflict")
@@ -5836,6 +5849,7 @@
         });
         const cancelBtn = el("button", "btn btn-ghost btn-xs", t("w1MarkCancel"));
         cancelBtn.type = "button";
+        cancelBtn.setAttribute("data-item-cancel", String(it.id));
         cancelBtn.addEventListener("click", async function () {
           const res = await apiFetch("/v1/items/" + it.id + "/cancel", {
             method: "POST",
@@ -5843,7 +5857,17 @@
           });
           if (res.ok) {
             state.itemErrorsById.delete(it.id);
+            state.itemBlockedCloseById.delete(it.id);
             await loadItemsView();
+          } else if (res.data && res.data.code === "close_blocked") {
+            state.itemBlockedCloseById.set(it.id, "cancel");
+            state.itemErrorsById.set(
+              it.id,
+              "Blocked: workers=" + (res.data.active_workers || 0) +
+                ", waits=" + (res.data.pending_waits || 0) +
+                ", open_prs=" + (res.data.open_prs || 0)
+            );
+            renderItemsView();
           } else {
             state.itemErrorsById.set(it.id, JSON.stringify(res.data || {}));
             renderItemsView();
@@ -5861,6 +5885,39 @@
       const errMsg = state.itemErrorsById.get(it.id);
       if (errMsg) {
         card.appendChild(el("div", "w1-error-box", errMsg));
+      }
+      const blockedAction = state.itemBlockedCloseById.get(it.id);
+      if (blockedAction && it.status !== "done" && it.status !== "canceled") {
+        const fcForm = el("form", "w1-form-row");
+        fcForm.setAttribute("data-force-close-form", String(it.id));
+        const fcReason = el("input", "text-input");
+        fcReason.type = "text";
+        fcReason.placeholder = t("w1ForceReasonPlaceholder");
+        fcReason.setAttribute("data-force-reason", String(it.id));
+        fcReason.required = true;
+        const fcBtn = el("button", "btn btn-primary btn-sm", t("w1ForceClose"));
+        fcBtn.type = "submit";
+        fcBtn.setAttribute("data-force-close-btn", String(it.id));
+        fcForm.appendChild(fcReason);
+        fcForm.appendChild(fcBtn);
+        fcForm.addEventListener("submit", async function (e) {
+          e.preventDefault();
+          const reason = fcReason.value.trim();
+          if (!reason) return;
+          const res = await apiFetch("/v1/items/" + it.id + "/" + blockedAction, {
+            method: "POST",
+            body: { expected_version: it.version, force: true, reason: reason }
+          });
+          if (res.ok) {
+            state.itemErrorsById.delete(it.id);
+            state.itemBlockedCloseById.delete(it.id);
+            await loadItemsView();
+          } else {
+            state.itemErrorsById.set(it.id, extractErrMsg(res.data, res.status));
+            renderItemsView();
+          }
+        });
+        card.appendChild(fcForm);
       }
 
       const detail = state.itemDetailsById.get(it.id);
@@ -5969,6 +6026,18 @@
 
   function renderOrchView() {
     if (!dom.orchContent) return;
+    // M14: capture active mail form focus & caret so SSE re-renders never wipe drafts.
+    const activeEl = document.activeElement;
+    const activeMailField = (activeEl && activeEl.getAttribute)
+      ? activeEl.getAttribute("data-mail-field")
+      : null;
+    const activeSelStart = (activeMailField && typeof activeEl.selectionStart === "number")
+      ? activeEl.selectionStart
+      : null;
+    const activeSelEnd = (activeMailField && typeof activeEl.selectionEnd === "number")
+      ? activeEl.selectionEnd
+      : null;
+
     clearNode(dom.orchContent);
     const liveCount = state.workers.filter(function (w) { return w.liveness === "live"; }).length;
     if (dom.orchLivePill) dom.orchLivePill.textContent = String(liveCount);
@@ -6046,11 +6115,25 @@
     const mailForm = el("form", "w1-form-row");
     const toInp = el("input", "text-input");
     toInp.placeholder = t("w1MailToPlaceholder");
-    toInp.value = "@all";
+    toInp.setAttribute("data-mail-field", "to");
+    toInp.value = state.mailDraft.to;
+    toInp.addEventListener("input", function () {
+      state.mailDraft.to = toInp.value;
+    });
     const subjInp = el("input", "text-input");
     subjInp.placeholder = t("w1MailSubjectPlaceholder");
+    subjInp.setAttribute("data-mail-field", "subject");
+    subjInp.value = state.mailDraft.subject;
+    subjInp.addEventListener("input", function () {
+      state.mailDraft.subject = subjInp.value;
+    });
     const bodyInp = el("input", "text-input");
     bodyInp.placeholder = t("w1MailBodyPlaceholder");
+    bodyInp.setAttribute("data-mail-field", "body");
+    bodyInp.value = state.mailDraft.body;
+    bodyInp.addEventListener("input", function () {
+      state.mailDraft.body = bodyInp.value;
+    });
     const sendBtn = el("button", "btn btn-primary btn-sm", t("w1SendMail"));
     sendBtn.type = "submit";
     mailForm.appendChild(toInp);
@@ -6059,23 +6142,41 @@
     mailForm.appendChild(sendBtn);
     mailForm.addEventListener("submit", async function (e) {
       e.preventDefault();
-      if (!subjInp.value.trim()) return;
-      await apiFetch("/v1/orchestration/mail/send", {
+      if (!state.mailDraft.subject.trim()) return;
+      const res = await apiFetch("/v1/orchestration/mail/send", {
         method: "POST",
         body: {
           from: "owner",
-          to: toInp.value.trim() || "@all",
+          to: state.mailDraft.to.trim() || "@all",
           kind: "status",
           priority: "normal",
-          subject: subjInp.value.trim(),
-          body: bodyInp.value.trim()
+          subject: state.mailDraft.subject.trim(),
+          body: state.mailDraft.body.trim()
         }
       });
-      subjInp.value = "";
-      bodyInp.value = "";
-      await loadOrchView();
+      if (res.ok) {
+        state.mailDraft = { to: "@all", subject: "", body: "" };
+        await loadOrchView();
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
     });
     mailPanel.appendChild(mailForm);
+    if (activeMailField) {
+      const target = activeMailField === "to"
+        ? toInp
+        : activeMailField === "subject"
+          ? subjInp
+          : bodyInp;
+      target.focus();
+      if (activeSelStart !== null && activeSelEnd !== null) {
+        try {
+          target.setSelectionRange(activeSelStart, activeSelEnd);
+        } catch (_err) {
+          // ignore unsupported selectionRange
+        }
+      }
+    }
 
     if (state.agentMail.length === 0) {
       mailPanel.appendChild(el("div", "empty-state", t("w1Empty")));
@@ -6118,7 +6219,7 @@
     const tickBtn = el("button", "btn btn-ghost btn-xs", t("w1TickNow"));
     tickBtn.type = "button";
     tickBtn.addEventListener("click", async function () {
-      await apiFetch("/v1/automations/tick", { method: "POST", body: { dry_run: true } });
+      await apiFetch("/v1/automations/tick", { method: "POST", body: {} });
       await loadAutomationsView();
     });
     head.appendChild(tickBtn);

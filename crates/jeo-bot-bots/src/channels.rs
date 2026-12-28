@@ -2159,6 +2159,7 @@ mod tests {
         )
         .unwrap();
 
+        // C1: dry-run schedule_tick is strictly non-mutating and does not deliver externally.
         let report = orch
             .schedule_tick(
                 &AskOptions {
@@ -2169,7 +2170,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.ran, 2);
-        assert!(report.runs.iter().all(|r| r.delivered));
+        assert!(report
+            .runs
+            .iter()
+            .all(|r| !r.delivered && r.delivery_status.as_deref() == Some("dry_run")));
+        assert!(orch
+            .schedule_list(Some("ops"))
+            .unwrap()
+            .iter()
+            .all(|r| r.last_run_at.is_none()));
+        assert!(orch
+            .deliver_scheduled_channel(
+                ChannelKind::Discord,
+                "sched-disc",
+                "dry disc",
+                true,
+                &ChannelTransport::production(),
+            )
+            .is_ok());
+        assert!(orch
+            .deliver_scheduled_channel(
+                ChannelKind::Slack,
+                "TEST_SCHED_SLACK_HOOK",
+                "dry slack",
+                true,
+                &ChannelTransport::production(),
+            )
+            .is_ok());
 
         // Live mock delivery via channel helper
         let (mock_url, mock_reqs, mock_handle) = spawn_mock_server(vec![

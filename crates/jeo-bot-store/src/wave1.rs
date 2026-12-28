@@ -20,7 +20,7 @@ use std::str::FromStr;
 pub(crate) const SCHEMA_V6_SQL: &str = "
 CREATE TABLE IF NOT EXISTS managed_worktrees (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
     repo_root TEXT NOT NULL,
     worktree_path TEXT NOT NULL,
     branch TEXT NOT NULL,
@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS managed_worktrees (
 );
 CREATE INDEX IF NOT EXISTS idx_managed_worktrees_status
     ON managed_worktrees(status, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_worktrees_active_name
+    ON managed_worktrees(name) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS orch_runs (
     id TEXT PRIMARY KEY,
@@ -80,6 +82,7 @@ CREATE TABLE IF NOT EXISTS worker_dispatches (
     item_id INTEGER,
     pid INTEGER,
     pgid INTEGER,
+    proc_start_time TEXT,
     state TEXT NOT NULL DEFAULT 'starting',
     liveness TEXT NOT NULL DEFAULT 'unverifiable',
     liveness_reason TEXT,
@@ -167,6 +170,8 @@ CREATE TABLE IF NOT EXISTS item_links (
 );
 CREATE INDEX IF NOT EXISTS idx_item_links_item_id
     ON item_links(item_id, id ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_item_links_unique
+    ON item_links(item_id, kind, target);
 
 CREATE TABLE IF NOT EXISTS item_questions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,6 +244,9 @@ CREATE TABLE IF NOT EXISTS automation_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_runs_auto_started
     ON automation_runs(automation_id, started_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_runs_auto_event_unique
+    ON automation_runs(automation_id, event_id)
+    WHERE event_id IS NOT NULL AND event_id != '';
 
 PRAGMA user_version = 6;
 ";
@@ -354,6 +362,7 @@ fn map_worker_dispatch(row: &Row<'_>) -> rusqlite::Result<WorkerDispatch> {
         item_id: item_id_i.filter(|v| *v >= 0).map(|v| v as u64),
         pid: pid_i.filter(|v| *v > 0).map(|v| v as u32),
         pgid: pgid_i.filter(|v| *v > 0).map(|v| v as u32),
+        proc_start_time: row.get(22)?,
         state: WorkerDispatchState::from_str(&st).unwrap_or(WorkerDispatchState::Starting),
         liveness: LivenessVerdict::from_str(&lv).unwrap_or(LivenessVerdict::Unverifiable),
         liveness_reason: row.get(15)?,
@@ -522,6 +531,90 @@ fn map_automation_run(row: &Row<'_>) -> rusqlite::Result<AutomationRun> {
 }
 
 impl StateDb {
+    /// Idempotent upgrade for existing v6 DBs created before Pass 2 schema refinements
+    /// (H5 partial unique index, H7 `proc_start_time`, M1 link upsert index, L2 event dedupe index).
+    pub(crate) fn ensure_v6_enhancements(&self) -> Result<(), StoreError> {
+        self.with_savepoint("sp_ensure_v6_enhancements", |conn| {
+            // H5: replace table-level UNIQUE on managed_worktrees.name with partial unique index.
+            let wt_sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'managed_worktrees'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(sql) = wt_sql {
+                if sql.contains("name TEXT NOT NULL UNIQUE") {
+                    conn.execute_batch(
+                        "CREATE TABLE managed_worktrees_new (
+                            id TEXT PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            repo_root TEXT NOT NULL,
+                            worktree_path TEXT NOT NULL,
+                            branch TEXT NOT NULL,
+                            base_branch TEXT NOT NULL,
+                            placement TEXT NOT NULL,
+                            parent_worktree_id TEXT,
+                            bot_slug TEXT,
+                            status TEXT NOT NULL DEFAULT 'active',
+                            setup_ran INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        );
+                        INSERT INTO managed_worktrees_new(
+                            id, name, repo_root, worktree_path, branch, base_branch, placement,
+                            parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                        )
+                        SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
+                               parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                        FROM managed_worktrees;
+                        DROP TABLE managed_worktrees;
+                        ALTER TABLE managed_worktrees_new RENAME TO managed_worktrees;
+                        CREATE INDEX IF NOT EXISTS idx_managed_worktrees_status
+                            ON managed_worktrees(status, updated_at DESC);",
+                    )?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_worktrees_active_name
+                 ON managed_worktrees(name) WHERE status = 'active';",
+            )?;
+
+            // H7: add proc_start_time column to worker_dispatches if missing.
+            if !crate::table_has_column(conn, "worker_dispatches", "proc_start_time")? {
+                conn.execute_batch(
+                    "ALTER TABLE worker_dispatches ADD COLUMN proc_start_time TEXT;",
+                )?;
+            }
+
+            // M1: deduplicate existing duplicate (item_id, kind, target) rows, keeping latest id,
+            // then enforce uniqueness for upsert behavior.
+            conn.execute_batch(
+                "DELETE FROM item_links
+                 WHERE id NOT IN (
+                     SELECT MAX(id) FROM item_links GROUP BY item_id, kind, target
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_item_links_unique
+                     ON item_links(item_id, kind, target);",
+            )?;
+
+            // L2: deduplicate non-once event runs per (automation_id, event_id), keeping earliest row.
+            conn.execute_batch(
+                "DELETE FROM automation_runs
+                 WHERE event_id IS NOT NULL AND event_id != ''
+                   AND rowid NOT IN (
+                       SELECT MIN(rowid) FROM automation_runs
+                       WHERE event_id IS NOT NULL AND event_id != ''
+                       GROUP BY automation_id, event_id
+                   );
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_runs_auto_event_unique
+                     ON automation_runs(automation_id, event_id)
+                     WHERE event_id IS NOT NULL AND event_id != '';",
+            )?;
+            Ok(())
+        })
+    }
+
     // ------------------------------------------------------------------
     // Managed Worktrees
     // ------------------------------------------------------------------
@@ -567,6 +660,24 @@ impl StateDb {
                  ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
                  LIMIT 1",
                 params![selector],
+                map_managed_worktree,
+            )
+            .optional()?)
+    }
+
+    pub fn get_active_managed_worktree_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<ManagedWorktree>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
+                        parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                 FROM managed_worktrees
+                 WHERE name = ?1 AND status = 'active'
+                 LIMIT 1",
+                params![name],
                 map_managed_worktree,
             )
             .optional()?)
@@ -752,10 +863,10 @@ impl StateDb {
             conn.execute(
                 "INSERT INTO worker_dispatches(
                     id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
-                    command, worktree_id, worktree_path, item_id, pid, pgid, state, liveness,
-                    liveness_reason, exit_code, stdout_preview, stderr_preview,
+                    command, worktree_id, worktree_path, item_id, pid, pgid, proc_start_time, state,
+                    liveness, liveness_reason, exit_code, stdout_preview, stderr_preview,
                     started_at, updated_at, finished_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     w.id,
                     w.run_id,
@@ -770,6 +881,7 @@ impl StateDb {
                     w.item_id.map(|v| v as i64),
                     w.pid.map(|v| v as i64),
                     w.pgid.map(|v| v as i64),
+                    w.proc_start_time,
                     w.state.as_str(),
                     w.liveness.as_str(),
                     w.liveness_reason,
@@ -792,7 +904,7 @@ impl StateDb {
                 "SELECT id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
                         command, worktree_id, worktree_path, item_id, pid, pgid, state, liveness,
                         liveness_reason, exit_code, stdout_preview, stderr_preview,
-                        started_at, updated_at, finished_at
+                        started_at, updated_at, finished_at, proc_start_time
                  FROM worker_dispatches WHERE id = ?1",
                 params![id],
                 map_worker_dispatch,
@@ -809,7 +921,7 @@ impl StateDb {
                 "SELECT id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
                         command, worktree_id, worktree_path, item_id, pid, pgid, state, liveness,
                         liveness_reason, exit_code, stdout_preview, stderr_preview,
-                        started_at, updated_at, finished_at
+                        started_at, updated_at, finished_at, proc_start_time
                  FROM worker_dispatches WHERE run_id = ?1 ORDER BY started_at DESC",
             )?;
             let rows = stmt
@@ -821,7 +933,7 @@ impl StateDb {
                 "SELECT id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
                         command, worktree_id, worktree_path, item_id, pid, pgid, state, liveness,
                         liveness_reason, exit_code, stdout_preview, stderr_preview,
-                        started_at, updated_at, finished_at
+                        started_at, updated_at, finished_at, proc_start_time
                  FROM worker_dispatches ORDER BY started_at DESC LIMIT 200",
             )?;
             let rows = stmt
@@ -829,6 +941,25 @@ impl StateDb {
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
+        Ok(rows)
+    }
+
+    pub fn list_active_workers_for_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<WorkerDispatch>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
+                    command, worktree_id, worktree_path, item_id, pid, pgid, state, liveness,
+                    liveness_reason, exit_code, stdout_preview, stderr_preview,
+                    started_at, updated_at, finished_at, proc_start_time
+             FROM worker_dispatches
+             WHERE task_id = ?1 AND state IN ('starting', 'running')
+             ORDER BY started_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id], map_worker_dispatch)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -844,6 +975,26 @@ impl StateDb {
         )?;
         let rows = stmt
             .query_map(params![wt_id_or_path], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_live_workers_for_worktree_id_and_path(
+        &self,
+        wt_id: Option<&str>,
+        wt_path: Option<&str>,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM worker_dispatches
+             WHERE state IN ('starting', 'running')
+               AND (
+                   (?1 IS NOT NULL AND worktree_id = ?1)
+                   OR (?2 IS NOT NULL AND worktree_path = ?2)
+               )
+             ORDER BY started_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![wt_id, wt_path], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1260,21 +1411,56 @@ impl StateDb {
     ) -> Result<ItemLink, StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_item_link", |conn| {
-            conn.execute(
-                "INSERT INTO item_links(item_id, kind, target, label, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![item_id as i64, kind, target, label, state, ts],
-            )?;
-            let id = conn.last_insert_rowid() as u64;
+            let existing: Option<(i64, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT id, label, created_at FROM item_links
+                     WHERE item_id = ?1 AND kind = ?2 AND target = ?3",
+                    params![item_id as i64, kind, target],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let (id, final_label, created_at, action_msg) =
+                if let Some((eid, old_label, cat)) = existing {
+                    let merged_label = label.map(str::to_string).or(old_label);
+                    conn.execute(
+                        "UPDATE item_links SET state = ?1, label = ?2 WHERE id = ?3",
+                        params![state, merged_label, eid],
+                    )?;
+                    (
+                        eid as u64,
+                        merged_label,
+                        cat,
+                        format!("Updated link {kind}: {target} ({state})"),
+                    )
+                } else {
+                    let cur_count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM item_links WHERE item_id = ?1",
+                        params![item_id as i64],
+                        |r| r.get(0),
+                    )?;
+                    if cur_count >= jeo_bot_policy::MAX_ITEM_LINKS as i64 {
+                        return Err(StoreError::InvalidArg(format!(
+                            "item #{item_id} reached MAX_ITEM_LINKS ({})",
+                            jeo_bot_policy::MAX_ITEM_LINKS
+                        )));
+                    }
+                    conn.execute(
+                        "INSERT INTO item_links(item_id, kind, target, label, state, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![item_id as i64, kind, target, label, state, ts],
+                    )?;
+                    (
+                        conn.last_insert_rowid() as u64,
+                        label.map(str::to_string),
+                        ts.clone(),
+                        format!("Linked {kind}: {target} ({state})"),
+                    )
+                };
             conn.execute(
                 "INSERT INTO item_events(item_id, kind, actor, message, created_at)
                  VALUES (?1, 'linked', ?2, ?3, ?4)",
-                params![
-                    item_id as i64,
-                    actor,
-                    format!("Linked {kind}: {target} ({state})"),
-                    ts
-                ],
+                params![item_id as i64, actor, action_msg, ts],
             )?;
             conn.execute(
                 "UPDATE items SET updated_at = ?1 WHERE id = ?2",
@@ -1285,9 +1471,9 @@ impl StateDb {
                 item_id,
                 kind: kind.to_string(),
                 target: target.to_string(),
-                label: label.map(str::to_string),
+                label: final_label,
                 state: state.to_string(),
-                created_at: ts,
+                created_at,
             })
         })
     }
@@ -1356,6 +1542,34 @@ impl StateDb {
         actor: &str,
         questions_batch: Option<&[NewQuestionInput]>,
     ) -> Result<ItemRecord, ItemPolicyErrorOrStore> {
+        self.update_item_atomic_guarded(
+            item_id,
+            expected_version,
+            new_status,
+            waiting_note,
+            waiting_since_override,
+            false,
+            closed_reason,
+            comment,
+            actor,
+            questions_batch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_item_atomic_guarded(
+        &self,
+        item_id: u64,
+        expected_version: Option<i64>,
+        new_status: Option<ItemState>,
+        waiting_note: Option<&str>,
+        waiting_since_override: Option<Option<&str>>,
+        force_close: bool,
+        closed_reason: Option<&str>,
+        comment: Option<&str>,
+        actor: &str,
+        questions_batch: Option<&[NewQuestionInput]>,
+    ) -> Result<ItemRecord, ItemPolicyErrorOrStore> {
         let ts = now_iso();
         let res = self.with_savepoint("sp_update_item", |conn| {
             let cur = conn
@@ -1399,6 +1613,52 @@ impl StateDb {
                             "invalid item transition {} -> {}",
                             cur.status, target_status
                         )));
+                    }
+                }
+                // H1 + M10: enforce close guard INSIDE the same BEGIN IMMEDIATE transaction.
+                if target_status.is_terminal() {
+                    let active_workers: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM worker_dispatches
+                         WHERE item_id = ?1 AND state IN ('starting', 'running')",
+                        params![item_id as i64],
+                        |r| r.get(0),
+                    )?;
+                    let pending_waits: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM automations
+                         WHERE item_id = ?1 AND status = 'active' AND (kind = 'wait' OR once = 1)",
+                        params![item_id as i64],
+                        |r| r.get(0),
+                    )?;
+                    let open_prs: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM item_links
+                         WHERE item_id = ?1 AND kind = 'pr' AND lower(state) IN ('open', 'draft')",
+                        params![item_id as i64],
+                        |r| r.get(0),
+                    )?;
+                    if let Err(pe) = jeo_bot_policy::validate_close_guard(
+                        active_workers.max(0) as u32,
+                        pending_waits.max(0) as u32,
+                        open_prs.max(0) as u32,
+                        force_close,
+                        closed_reason,
+                    ) {
+                        return Err(match pe {
+                            ItemPolicyError::CloseBlocked {
+                                active_workers,
+                                pending_waits,
+                                open_prs,
+                            } => StoreError::Conflict(
+                                serde_json::json!({
+                                    "code": "close_blocked",
+                                    "active_workers": active_workers,
+                                    "pending_waits": pending_waits,
+                                    "open_prs": open_prs,
+                                    "message": "pass --force --reason '...' to override",
+                                })
+                                .to_string(),
+                            ),
+                            other => StoreError::InvalidArg(other.to_string()),
+                        });
                     }
                 }
             }
@@ -1549,93 +1809,127 @@ impl StateDb {
         custom_text: Option<&str>,
         actor: &str,
     ) -> Result<(ItemRecord, bool), StoreError> {
+        self.record_item_question_answers_batch(
+            item_id,
+            &[(question_id, selected_options, custom_text)],
+            actor,
+        )
+    }
+
+    /// M11: validate and commit an entire multi-question answer batch inside a single
+    /// immediate transaction so any invalid answer rolls back the whole batch cleanly.
+    pub fn record_item_question_answers_batch(
+        &self,
+        item_id: u64,
+        answers: &[(u64, &[u32], Option<&str>)],
+        actor: &str,
+    ) -> Result<(ItemRecord, bool), StoreError> {
+        if answers.is_empty() {
+            return Err(StoreError::InvalidArg(
+                "at least one answer is required".to_string(),
+            ));
+        }
         let ts = now_iso();
-        self.with_savepoint("sp_answer_item_q", |conn| {
-            let q = conn
-                .query_row(
-                    "SELECT id, item_id, batch_id, question_index, prompt, options_json,
-                            recommended, multi, status, created_at
-                     FROM item_questions WHERE id = ?1 AND item_id = ?2",
-                    params![question_id as i64, item_id as i64],
-                    map_item_question,
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    StoreError::InvalidArg(format!(
-                        "question #{question_id} not found on item #{item_id}"
-                    ))
-                })?;
-            if q.status != "open" {
-                return Err(StoreError::InvalidArg(format!(
-                    "question #{question_id} is not open (status={})",
-                    q.status
-                )));
-            }
-            if !q.multi && selected_options.len() > 1 {
-                return Err(StoreError::InvalidArg(
-                    "single-select question accepts at most one option".to_string(),
-                ));
-            }
-            for &opt_idx in selected_options {
-                if opt_idx == 0 || (opt_idx as usize) > q.options.len() {
+        self.with_savepoint("sp_answer_item_batch", |conn| {
+            let mut seen_qids = std::collections::BTreeSet::new();
+            let mut validated = Vec::with_capacity(answers.len());
+            for &(question_id, selected_options, custom_text) in answers {
+                if !seen_qids.insert(question_id) {
                     return Err(StoreError::InvalidArg(format!(
-                        "option index {opt_idx} out of range 1..={}",
-                        q.options.len()
+                        "duplicate answer for question #{question_id} in batch"
                     )));
                 }
-            }
-            let has_text = custom_text.is_some_and(|t| !t.trim().is_empty());
-            if selected_options.is_empty() && !has_text {
-                return Err(StoreError::InvalidArg(
-                    "provide at least one --option or --text answer".to_string(),
-                ));
-            }
-            let sel_json = serde_json::to_string(selected_options).unwrap_or_else(|_| "[]".into());
-            conn.execute(
-                "INSERT INTO item_question_answers(question_id, item_id, selected_options_json, custom_text, actor, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![question_id as i64, item_id as i64, sel_json, custom_text, actor, ts],
-            )?;
-            conn.execute(
-                "UPDATE item_questions SET status = 'answered' WHERE id = ?1",
-                params![question_id as i64],
-            )?;
-            let summary = if selected_options.is_empty() {
-                custom_text.unwrap_or("").trim().to_string()
-            } else {
-                let labels: Vec<String> = selected_options
-                    .iter()
-                    .filter_map(|i| q.options.get((*i - 1) as usize).cloned())
-                    .collect();
-                match custom_text.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(ct) => format!("{} ({ct})", labels.join(", ")),
-                    None => labels.join(", "),
+                let q = conn
+                    .query_row(
+                        "SELECT id, item_id, batch_id, question_index, prompt, options_json,
+                                recommended, multi, status, created_at
+                         FROM item_questions WHERE id = ?1 AND item_id = ?2",
+                        params![question_id as i64, item_id as i64],
+                        map_item_question,
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        StoreError::InvalidArg(format!(
+                            "question #{question_id} not found on item #{item_id}"
+                        ))
+                    })?;
+                if q.status != "open" {
+                    return Err(StoreError::InvalidArg(format!(
+                        "question #{question_id} is not open (status={})",
+                        q.status
+                    )));
                 }
-            };
-            conn.execute(
-                "INSERT INTO item_events(item_id, kind, actor, message, created_at)
-                 VALUES (?1, 'answered', ?2, ?3, ?4)",
-                params![
-                    item_id as i64,
-                    actor,
-                    format!("Q: {} -> A: {summary}", q.prompt),
-                    ts
-                ],
-            )?;
+                if !q.multi && selected_options.len() > 1 {
+                    return Err(StoreError::InvalidArg(
+                        "single-select question accepts at most one option".to_string(),
+                    ));
+                }
+                for &opt_idx in selected_options {
+                    if opt_idx == 0 || (opt_idx as usize) > q.options.len() {
+                        return Err(StoreError::InvalidArg(format!(
+                            "option index {opt_idx} out of range 1..={}",
+                            q.options.len()
+                        )));
+                    }
+                }
+                let has_text = custom_text.is_some_and(|t| !t.trim().is_empty());
+                if selected_options.is_empty() && !has_text {
+                    return Err(StoreError::InvalidArg(
+                        "provide at least one --option or --text answer".to_string(),
+                    ));
+                }
+                validated.push((q, selected_options, custom_text));
+            }
+
+            for (q, selected_options, custom_text) in validated {
+                let sel_json =
+                    serde_json::to_string(selected_options).unwrap_or_else(|_| "[]".into());
+                conn.execute(
+                    "INSERT INTO item_question_answers(question_id, item_id, selected_options_json, custom_text, actor, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![q.id as i64, item_id as i64, sel_json, custom_text, actor, ts],
+                )?;
+                conn.execute(
+                    "UPDATE item_questions SET status = 'answered' WHERE id = ?1",
+                    params![q.id as i64],
+                )?;
+                let summary = if selected_options.is_empty() {
+                    custom_text.unwrap_or("").trim().to_string()
+                } else {
+                    let labels: Vec<String> = selected_options
+                        .iter()
+                        .filter_map(|i| q.options.get((*i - 1) as usize).cloned())
+                        .collect();
+                    match custom_text.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(ct) => format!("{} ({ct})", labels.join(", ")),
+                        None => labels.join(", "),
+                    }
+                };
+                conn.execute(
+                    "INSERT INTO item_events(item_id, kind, actor, message, created_at)
+                     VALUES (?1, 'answered', ?2, ?3, ?4)",
+                    params![
+                        item_id as i64,
+                        actor,
+                        format!("Q: {} -> A: {summary}", q.prompt),
+                        ts
+                    ],
+                )?;
+            }
+
             let remaining_open: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM item_questions WHERE item_id = ?1 AND status = 'open'",
                 params![item_id as i64],
                 |r| r.get(0),
             )?;
-            let mut cur = conn
-                .query_row(
-                    "SELECT id, bot_slug, title, description, done_means, status, assignee, version,
-                            waiting_note, waiting_since, waiting_checkback_sent_at, closed_reason,
-                            created_at, updated_at, closed_at
-                     FROM items WHERE id = ?1",
-                    params![item_id as i64],
-                    map_item,
-                )?;
+            let mut cur = conn.query_row(
+                "SELECT id, bot_slug, title, description, done_means, status, assignee, version,
+                        waiting_note, waiting_since, waiting_checkback_sent_at, closed_reason,
+                        created_at, updated_at, closed_at
+                 FROM items WHERE id = ?1",
+                params![item_id as i64],
+                map_item,
+            )?;
             let all_answered = remaining_open == 0;
             if all_answered && cur.status == ItemState::NeedsYou {
                 cur.status = ItemState::Working;
@@ -1829,6 +2123,128 @@ impl StateDb {
                 params![final_status.as_str(), reason, ts, id],
             )?;
             Ok(changed == 1)
+        })
+    }
+
+    /// M6: atomically claims a due `Schedule` automation via CAS on `last_run_at`
+    /// so concurrent processes fire each due bucket strictly once.
+    pub fn try_claim_schedule_automation(
+        &self,
+        id: &str,
+        expected_last_run_at: Option<&str>,
+        claim_ts: &str,
+    ) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_claim_sched_auto", |conn| {
+            let changed = match expected_last_run_at {
+                Some(prev) => conn.execute(
+                    "UPDATE automations
+                     SET last_run_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND status = 'active' AND last_run_at = ?3",
+                    params![claim_ts, id, prev],
+                )?,
+                None => conn.execute(
+                    "UPDATE automations
+                     SET last_run_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND status = 'active' AND last_run_at IS NULL",
+                    params![claim_ts, id],
+                )?,
+            };
+            Ok(changed == 1)
+        })
+    }
+
+    /// L2: checks whether `(automation_id, event_id)` was already recorded.
+    pub fn has_automation_seen_event(
+        &self,
+        automation_id: &str,
+        event_id: &str,
+    ) -> Result<bool, StoreError> {
+        if event_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM automation_runs
+             WHERE automation_id = ?1 AND event_id = ?2",
+            params![automation_id, event_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists > 0)
+    }
+
+    /// L2: atomically reserves an event-run row keyed by `(automation_id, event_id)`
+    /// so concurrent replayed ingests fire strictly once.
+    pub fn try_reserve_automation_event_run(
+        &self,
+        run: &AutomationRun,
+    ) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_reserve_auto_ev", |conn| {
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO automation_runs(
+                    id, automation_id, bot_slug, trigger_kind, status, precheck_exit_code,
+                    event_id, output, error, started_at, finished_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    run.id,
+                    run.automation_id,
+                    run.bot_slug,
+                    run.trigger_kind,
+                    run.status,
+                    run.precheck_exit_code.map(|v| v as i64),
+                    run.event_id,
+                    run.output,
+                    run.error,
+                    run.started_at,
+                    run.finished_at,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn finalize_reserved_automation_run(
+        &self,
+        run: &AutomationRun,
+        mark_last_run: bool,
+        failure: bool,
+    ) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_fin_auto_run", |conn| {
+            conn.execute(
+                "UPDATE automation_runs
+                 SET status = ?1, precheck_exit_code = ?2, output = ?3, error = ?4, finished_at = ?5
+                 WHERE id = ?6",
+                params![
+                    run.status,
+                    run.precheck_exit_code.map(|v| v as i64),
+                    run.output,
+                    run.error,
+                    run.finished_at,
+                    run.id,
+                ],
+            )?;
+            if mark_last_run {
+                if failure {
+                    conn.execute(
+                        "UPDATE automations
+                         SET last_run_at = ?1, run_count = run_count + 1,
+                             consecutive_failures = consecutive_failures + 1,
+                             status = CASE WHEN status = 'active' AND consecutive_failures + 1 >= max_failures THEN 'paused' ELSE status END,
+                             pause_reason = CASE WHEN status = 'active' AND consecutive_failures + 1 >= max_failures THEN 'failure_streak' ELSE pause_reason END,
+                             updated_at = ?1
+                         WHERE id = ?2",
+                        params![ts, run.automation_id],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE automations
+                         SET last_run_at = ?1, run_count = run_count + 1,
+                             consecutive_failures = 0, updated_at = ?1
+                         WHERE id = ?2",
+                        params![ts, run.automation_id],
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2069,6 +2485,239 @@ mod tests {
             .unwrap();
         assert_eq!(ver2, 6);
         assert_eq!(db2.list_items(None, None, 10).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_real_v5_schema_to_v6_preserves_all_tables_and_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-store-real-v5-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                CREATE TABLE bot_rooms (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                    stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                    max_hops INTEGER NOT NULL DEFAULT 4,
+                    max_turns INTEGER NOT NULL DEFAULT 12,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE bot_room_members (
+                    room_id TEXT NOT NULL, slug TEXT NOT NULL,
+                    stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                    joined_at TEXT NOT NULL,
+                    PRIMARY KEY (room_id, slug),
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_room_messages (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL,
+                    root_human_seq INTEGER, hop_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_room_handoffs (
+                    id TEXT PRIMARY KEY, room_id TEXT NOT NULL, source_seq INTEGER NOT NULL,
+                    to_bot TEXT NOT NULL, root_human_seq INTEGER NOT NULL,
+                    hop_count INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE (room_id, source_seq, to_bot),
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_automations (
+                    id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL,
+                    schedule_kind TEXT NOT NULL, cron_expr TEXT, every_ms INTEGER,
+                    once_at TEXT, prompt TEXT NOT NULL,
+                    delivery_mode TEXT NOT NULL DEFAULT 'on_change',
+                    delivery_target TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+                    pause_reason TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    max_failures INTEGER NOT NULL DEFAULT 5,
+                    last_run_at TEXT, last_output_hash TEXT,
+                    pending_due_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE bot_automation_runs (
+                    id TEXT PRIMARY KEY, rule_id TEXT NOT NULL, slug TEXT NOT NULL,
+                    status TEXT NOT NULL, output TEXT, output_hash TEXT,
+                    delivered INTEGER NOT NULL DEFAULT 0, delivery_status TEXT,
+                    error TEXT, matched_due_at TEXT NOT NULL,
+                    started_at TEXT NOT NULL, finished_at TEXT,
+                    FOREIGN KEY (rule_id) REFERENCES bot_automations(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_memories (
+                    id TEXT PRIMARY KEY, bot_slug TEXT NOT NULL, source TEXT NOT NULL,
+                    content TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]',
+                    normalized_key TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE bot_memories_fts USING fts5(
+                    id UNINDEXED, bot_slug UNINDEXED, content, tags
+                );
+                CREATE TABLE bot_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL,
+                    action TEXT NOT NULL, bot_slug TEXT, room_id TEXT,
+                    detail_json TEXT NOT NULL DEFAULT '{}', task_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE bot_leases (
+                    lease_key TEXT PRIMARY KEY, owner_pid INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL, lease_epoch INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE channels (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (kind IN ('discord', 'slack')),
+                    bot_slug TEXT NOT NULL, room_id TEXT, webhook_env TEXT,
+                    token_env TEXT, signing_secret_env TEXT, public_key_env TEXT,
+                    channel_id TEXT, allowed_channels_json TEXT NOT NULL DEFAULT '[]',
+                    allowed_users_json TEXT NOT NULL DEFAULT '[]',
+                    require_mention INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE channel_events (
+                    channel_name TEXT NOT NULL, event_id TEXT NOT NULL, created_at TEXT NOT NULL,
+                    PRIMARY KEY (channel_name, event_id),
+                    FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                );
+                CREATE TABLE channel_cursors (
+                    channel_name TEXT PRIMARY KEY, cursor TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                );
+                CREATE TABLE router_health (
+                    provider TEXT NOT NULL, model TEXT NOT NULL,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0, cooldown_until TEXT,
+                    last_error_code TEXT, last_latency_ms INTEGER,
+                    total_requests INTEGER NOT NULL DEFAULT 0, total_fallbacks INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL, PRIMARY KEY (provider, model)
+                );
+                CREATE TABLE router_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+                    profile TEXT NOT NULL, selected_provider TEXT NOT NULL,
+                    selected_model TEXT NOT NULL, fallback_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0,
+                    thinking_level TEXT
+                );
+                CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, bot_slug TEXT NOT NULL,
+                    title TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL,
+                    mode TEXT NOT NULL, provider TEXT, model TEXT,
+                    requested_thinking TEXT NOT NULL DEFAULT 'auto',
+                    effective_thinking TEXT, thinking_note TEXT,
+                    stage TEXT NOT NULL DEFAULT 'queued', route_summary TEXT,
+                    fallback_count INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER,
+                    result_text TEXT, error_text TEXT, confirm_question TEXT,
+                    confirm_options_json TEXT NOT NULL DEFAULT '[]',
+                    confirm_choice_index INTEGER, confirm_choice_label TEXT,
+                    parent_task_id INTEGER, owner_pid INTEGER, options_json TEXT,
+                    kg_episode_id TEXT, created_at TEXT NOT NULL, started_at TEXT,
+                    updated_at TEXT NOT NULL, finished_at TEXT
+                );
+                CREATE TABLE task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    event_kind TEXT NOT NULL, stage TEXT, message TEXT NOT NULL,
+                    payload_json TEXT, created_at TEXT NOT NULL
+                );
+                CREATE TABLE state_meta (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO bot_rooms(id, name, created_at) VALUES ('r_v5', 'RealV5Room', '2026-12-01T00:00:00Z');
+                INSERT INTO bot_room_members(room_id, slug, joined_at) VALUES ('r_v5', 'alpha', '2026-12-01T00:00:00Z');
+                INSERT INTO bot_automations(id, slug, name, schedule_kind, every_ms, prompt, created_at, updated_at)
+                VALUES ('sch_v5', 'alpha', 'legacy', 'interval', 60000, 'ping', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO tasks(bot_slug, title, prompt, state, mode, created_at, updated_at)
+                VALUES ('alpha', 'v5 task', 'hello', 'done', 'auto', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO state_meta(key, value, updated_at) VALUES ('pending_wal_scrub', '0', '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&db_path).unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 6);
+        let integrity: String = db
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_errs: i64 = {
+            let mut stmt = db.conn.prepare("PRAGMA foreign_key_check;").unwrap();
+            stmt.query_map([], |_| Ok(())).unwrap().count() as i64
+        };
+        assert_eq!(fk_errs, 0);
+        assert_eq!(db.list_rooms().unwrap().len(), 1);
+        assert_eq!(db.list_tasks(None, None, 10).unwrap().len(), 1);
+        assert_eq!(db.list_schedule_rules(None).unwrap().len(), 1);
+
+        // H5: verify worktree name reuse after status='removed'
+        let ts = now_iso();
+        let mk_wt = |id: &str| ManagedWorktree {
+            id: id.into(),
+            name: "reuse-me".into(),
+            repo_root: "/tmp/r".into(),
+            worktree_path: format!("/tmp/w/{id}"),
+            branch: format!("jeo/{id}"),
+            base_branch: "main".into(),
+            placement: WorktreePlacement::NewChild,
+            parent_worktree_id: None,
+            bot_slug: None,
+            status: "active".into(),
+            setup_ran: false,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+        db.insert_managed_worktree(&mk_wt("wt1")).unwrap();
+        assert!(db.insert_managed_worktree(&mk_wt("wt2")).is_err());
+        db.set_managed_worktree_status("wt1", "removed").unwrap();
+        db.insert_managed_worktree(&mk_wt("wt2")).unwrap();
+
+        // M1: verify item link upsert
+        let item = db
+            .create_item("alpha", "PR item", ItemState::Working, "", "", "bot")
+            .unwrap();
+        let l1 = db
+            .add_item_link(item.id, "pr", "org/repo#1", None, "open", "owner")
+            .unwrap();
+        let l2 = db
+            .add_item_link(item.id, "pr", "org/repo#1", None, "merged", "owner")
+            .unwrap();
+        assert_eq!(l1.id, l2.id);
+        assert_eq!(l2.state, "merged");
+        assert_eq!(db.count_item_close_blockers(item.id).unwrap().2, 0);
+
+        // L6: verify MAX_ITEM_LINKS enforcement
+        for i in 1..jeo_bot_policy::MAX_ITEM_LINKS {
+            db.add_item_link(
+                item.id,
+                "url",
+                &format!("https://example.invalid/{i}"),
+                None,
+                "open",
+                "owner",
+            )
+            .unwrap();
+        }
+        assert!(db
+            .add_item_link(
+                item.id,
+                "url",
+                "https://example.invalid/overflow",
+                None,
+                "open",
+                "owner"
+            )
+            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

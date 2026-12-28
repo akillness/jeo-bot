@@ -41,6 +41,8 @@ pub const ALLOWED_STATIC_ENV_KEYS: &[&str] = &[
     "JEO_CONFIG_DIR",
     "JEO_BOT_HOME",
     "JEO_BOTS_HOME",
+    "JEO_BOT_RUN_ID",
+    "JEO_BOT_DISPATCH_ID",
     "JEO_SESSION_DIR",
     "JEO_WIKI_ROOT",
     "JEO_BOT_TURN_SLUG",
@@ -167,6 +169,56 @@ pub fn build_bot_child_env(
                 let k_upper = k.to_ascii_uppercase();
                 out.retain(|ek, _| ek.to_ascii_uppercase() != k_upper);
             }
+        }
+    }
+    out
+}
+
+/// Minimal OS-only allowlist for untrusted repo hooks, automation `--precheck` commands,
+/// and `git` subprocesses. Excludes all AI provider keys, tokens, base URLs, and bot dirs.
+pub const MINIMAL_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TERMINFO",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "COLORTERM",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+pub fn is_minimal_subprocess_env_key(key: &str) -> bool {
+    if key.is_empty() || is_forbidden_env_key(key) {
+        return false;
+    }
+    if MINIMAL_SUBPROCESS_ENV_KEYS.contains(&key) {
+        return true;
+    }
+    key.starts_with("LC_") || key.starts_with("XDG_")
+}
+
+/// Build an OS-only minimal subprocess environment with zero AI provider keys or secrets.
+pub fn build_minimal_subprocess_env(
+    base_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in base_env {
+        if is_minimal_subprocess_env_key(k) {
+            out.insert(k.clone(), v.clone());
         }
     }
     out
@@ -2151,6 +2203,67 @@ https://example.com/cb#access_token=xyz
         assert_eq!(
             strip_url_credentials_and_query("http://user:pw@localhost:18018/?token=abc"),
             "http://localhost:18018/"
+        );
+    }
+
+    #[test]
+    fn minimal_subprocess_env_strips_provider_keys_and_secrets() {
+        let mut base = BTreeMap::new();
+        for (k, v) in [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/tmp/home"),
+            ("LC_ALL", "C"),
+            ("XDG_RUNTIME_DIR", "/tmp/xdg"),
+            ("OPENAI_API_KEY", "sk-openai-test"),
+            ("ANTHROPIC_API_KEY", "sk-ant-test"),
+            ("GEMINI_API_KEY", "gem-test"),
+            ("OPENROUTER_API_KEY", "or-test"),
+            ("GITHUB_TOKEN", "ghp-test"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-test"),
+            ("JEO_PROVIDER_CUSTOM", "prov-test"),
+            ("JEO_BOT_RUN_ID", "run_1"),
+            ("JEO_BOT_DISPATCH_ID", "wrk_1"),
+            ("CLAUDE_CONFIG_DIR", "/tmp/claude"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+        ] {
+            base.insert(k.to_string(), v.to_string());
+        }
+        let minimal = build_minimal_subprocess_env(&base);
+        assert_eq!(
+            minimal.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(minimal.get("HOME").map(String::as_str), Some("/tmp/home"));
+        assert_eq!(minimal.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(
+            minimal.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some("/tmp/xdg")
+        );
+        for banned in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "JEO_PROVIDER_CUSTOM",
+            "JEO_BOT_RUN_ID",
+            "JEO_BOT_DISPATCH_ID",
+            "CLAUDE_CONFIG_DIR",
+            "LD_PRELOAD",
+        ] {
+            assert!(!minimal.contains_key(banned), "minimal env leaked {banned}");
+        }
+
+        // build_bot_child_env must allow JEO_BOT_RUN_ID and JEO_BOT_DISPATCH_ID (M2)
+        let bot_env = build_bot_child_env(&base, &BTreeMap::new());
+        assert_eq!(
+            bot_env.get("JEO_BOT_RUN_ID").map(String::as_str),
+            Some("run_1")
+        );
+        assert_eq!(
+            bot_env.get("JEO_BOT_DISPATCH_ID").map(String::as_str),
+            Some("wrk_1")
         );
     }
 }

@@ -1755,5 +1755,68 @@ mod tests {
                 custom_text: None,
             }]
         );
+
+        // L4: KO headings localized on Orch view & multi-NeedsYou cycling works
+        app.lang = state::TuiLang::Ko;
+        app.switch_view(state::TuiView::Orch);
+        let ko_orch = render_to_string(&app, 120, 32);
+        assert!(ko_orch.contains("워크트리:"), "{ko_orch}");
+        assert!(ko_orch.contains("워커:"), "{ko_orch}");
+        assert!(ko_orch.contains("메일:"), "{ko_orch}");
+
+        let item2 = jeo_bot_types::ItemRecord {
+            id: 8,
+            bot_slug: "alpha".into(),
+            title: "Second decision".into(),
+            description: "".into(),
+            done_means: "".into(),
+            status: jeo_bot_types::ItemState::NeedsYou,
+            assignee: "owner".into(),
+            version: 1,
+            waiting_note: None,
+            waiting_since: None,
+            waiting_checkback_sent_at: None,
+            closed_reason: None,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            closed_at: None,
+        };
+        app.item_details_by_id
+            .insert(7, app.selected_item_detail.clone().unwrap());
+        app.item_details_by_id.insert(
+            8,
+            jeo_bot_types::ItemDetail {
+                item: item2.clone(),
+                events: Vec::new(),
+                links: Vec::new(),
+                questions: vec![jeo_bot_types::ItemQuestion {
+                    id: 22,
+                    item_id: 8,
+                    batch_id: 1,
+                    question_index: 0,
+                    prompt: "Proceed with #8?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    recommended: Some(1),
+                    multi: false,
+                    status: "open".into(),
+                    created_at: "2026-12-28T00:00:00Z".into(),
+                }],
+                answers: Vec::new(),
+            },
+        );
+        app.items.push(item2);
+        app.switch_view(state::TuiView::Items);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.active_item_detail().map(|d| d.item.id), Some(8));
+        let ans2 = app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(
+            ans2,
+            vec![TuiAction::AnswerItemQuestion {
+                item_id: 8,
+                question_id: 22,
+                selected_options: vec![1],
+                custom_text: None,
+            }]
+        );
     }
 }

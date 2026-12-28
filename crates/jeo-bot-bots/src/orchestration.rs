@@ -5,8 +5,8 @@
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_policy::{
     build_bot_child_env, classify_liveness, evaluate_start_failure_circuit, parse_mail_target,
-    redact_secrets, validate_delegation_depth, CircuitDecision, ProbeOutcome,
-    MAX_CONSECUTIVE_START_FAILURES, MAX_DELEGATION_DEPTH,
+    redact_secrets, redact_secrets_and_pii, validate_delegation_depth, CircuitDecision,
+    ProbeOutcome, MAX_CONSECUTIVE_START_FAILURES, MAX_DELEGATION_DEPTH,
 };
 use jeo_bot_store::{now_iso, random_hex, NewAgentMailInput};
 use jeo_bot_types::{
@@ -16,13 +16,14 @@ use jeo_bot_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 const WORKER_PREVIEW_MAX_BYTES: usize = 2048;
+const WORKER_LOG_CAPTURE_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct WorkerStartRequest {
@@ -37,6 +38,7 @@ pub struct WorkerStartRequest {
     pub item_id: Option<u64>,
     pub prompt: Option<String>,
     pub wait: bool,
+    pub force_supersede: bool,
     pub force_spawn_fail_for_test: bool,
 }
 
@@ -86,12 +88,147 @@ fn resolve_kill_bin() -> &'static str {
     }
 }
 
+fn resolve_ps_bin() -> &'static str {
+    if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else if Path::new("/usr/bin/ps").is_file() {
+        "/usr/bin/ps"
+    } else {
+        "ps"
+    }
+}
+
+/// Safe zero-`unsafe` lookup of the caller's own POSIX process group ID.
+#[cfg(unix)]
+pub fn current_process_pgid() -> Option<u32> {
+    let pid_s = std::process::id().to_string();
+    let out = Command::new(resolve_ps_bin())
+        .env("LC_ALL", "C")
+        .args(["-o", "pgid=", "-p", &pid_s])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&p| p > 0)
+}
+
+#[cfg(not(unix))]
+pub fn current_process_pgid() -> Option<u32> {
+    None
+}
+
+/// Safe zero-`unsafe` lookup of a process start-time signature (`ps -o lstart= -p <pid>`)
+/// to detect PID reuse before sending signals.
+#[cfg(unix)]
+pub fn read_process_start_time(pid: u32) -> Option<String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let pid_s = pid.to_string();
+    let out = Command::new(resolve_ps_bin())
+        .env("LC_ALL", "C")
+        .args(["-o", "lstart=", "-p", &pid_s])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sig = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sig.is_empty()).then_some(sig)
+}
+
+#[cfg(not(unix))]
+pub fn read_process_start_time(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Safe zero-`unsafe` check whether a PID is currently in zombie (`Z`) state.
+#[cfg(unix)]
+fn is_pid_zombie(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let pid_s = pid.to_string();
+    let Ok(out) = Command::new(resolve_ps_bin())
+        .env("LC_ALL", "C")
+        .args(["-o", "stat=", "-p", &pid_s])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+}
+
+#[cfg(not(unix))]
+fn is_pid_zombie(_pid: u32) -> bool {
+    false
+}
+
+/// Safe zero-`unsafe` check whether every remaining member of `pgid` is a zombie (or none remain).
+/// On macOS, signalling a PGID containing only unreaped zombies returns `EPERM` instead of `ESRCH`.
+#[cfg(unix)]
+fn pgid_has_only_zombies_or_none(pgid: u32) -> Option<bool> {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return None;
+    }
+    let out = Command::new(resolve_ps_bin())
+        .env("LC_ALL", "C")
+        .args(["-ax", "-o", "pgid=,stat="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut only_zombies = true;
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(pg_s), Some(stat_s)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        if pg_s.parse::<u32>() == Ok(pgid) && !stat_s.starts_with('Z') {
+            only_zombies = false;
+            break;
+        }
+    }
+    Some(only_zombies)
+}
+
+#[cfg(not(unix))]
+fn pgid_has_only_zombies_or_none(_pgid: u32) -> Option<bool> {
+    None
+}
+
 /// Safe zero-`unsafe` POSIX process-group signal helper (`kill -s <SIG> -- -<pgid>`).
+/// Refuses invalid PGIDs (`<= 1`, `> i32::MAX`) and the caller's own process group (H2).
 /// Returns `Ok(true)` when the signal was delivered or the group already exited (ESRCH),
-/// `Ok(false)` when invalid PGID, and `Err` on permission or spawn error.
+/// `Ok(false)` when refused as unsafe/invalid, and `Err` on permission or spawn error.
 #[cfg(unix)]
 pub fn signal_process_group_esrch(pgid: u32, signal: &str) -> Result<bool, String> {
-    if pgid == 0 {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return Ok(false);
+    }
+    let self_pid = std::process::id();
+    let self_pgid =
+        current_process_pgid().ok_or_else(|| "cannot_verify_caller_pgid".to_string())?;
+    if pgid == self_pgid || pgid == self_pid {
         return Ok(false);
     }
     let kill_bin = resolve_kill_bin();
@@ -120,6 +257,9 @@ pub fn signal_process_group_esrch(pgid: u32, signal: &str) -> Result<bool, Strin
         return Ok(true);
     }
     if is_eperm_stderr(&output2.stderr) {
+        if pgid_has_only_zombies_or_none(pgid) == Some(true) {
+            return Ok(true);
+        }
         return Err("permission_denied".to_string());
     }
     Err(String::from_utf8_lossy(&output2.stderr).trim().to_string())
@@ -128,6 +268,130 @@ pub fn signal_process_group_esrch(pgid: u32, signal: &str) -> Result<bool, Strin
 #[cfg(not(unix))]
 pub fn signal_process_group_esrch(_pgid: u32, _signal: &str) -> Result<bool, String> {
     Err("process_group_signal_unsupported".to_string())
+}
+
+/// 3-verdict liveness probe over an entire POSIX process group (`kill -s 0 -- -<pgid>`).
+#[cfg(unix)]
+pub fn probe_pgid_liveness(pgid: u32) -> (LivenessVerdict, String) {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        let (v, r) = classify_liveness(&ProbeOutcome::ProbeError("invalid_pgid".to_string()));
+        return (v, format!("{r}:invalid_pgid"));
+    }
+    let kill_bin = resolve_kill_bin();
+    let neg_pgid = format!("-{pgid}");
+    let run_probe = |with_sep: bool| {
+        let mut cmd = Command::new(kill_bin);
+        cmd.env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if with_sep {
+            cmd.args(["-s", "0", "--", &neg_pgid]);
+        } else {
+            cmd.args(["-s", "0", &neg_pgid]);
+        }
+        cmd.output()
+    };
+    let output = match run_probe(true) {
+        Ok(out) => out,
+        Err(e) => {
+            let (v, r) = classify_liveness(&ProbeOutcome::ProbeError(e.to_string()));
+            return (v, format!("{r}:{e}"));
+        }
+    };
+    if output.status.success() {
+        return (LivenessVerdict::Live, "pgid_alive".to_string());
+    }
+    if is_esrch_stderr(&output.stderr) {
+        return (LivenessVerdict::Exited, "process_esrch".to_string());
+    }
+    if is_eperm_stderr(&output.stderr) {
+        if pgid_has_only_zombies_or_none(pgid) == Some(true) {
+            return (LivenessVerdict::Exited, "process_zombie_exited".to_string());
+        }
+        return (
+            LivenessVerdict::Unverifiable,
+            "permission_denied".to_string(),
+        );
+    }
+    match run_probe(false) {
+        Ok(out2) if out2.status.success() => (LivenessVerdict::Live, "pgid_alive".to_string()),
+        Ok(out2) if is_esrch_stderr(&out2.stderr) => {
+            (LivenessVerdict::Exited, "process_esrch".to_string())
+        }
+        Ok(out2) if is_eperm_stderr(&out2.stderr) => {
+            if pgid_has_only_zombies_or_none(pgid) == Some(true) {
+                (LivenessVerdict::Exited, "process_zombie_exited".to_string())
+            } else {
+                (
+                    LivenessVerdict::Unverifiable,
+                    "permission_denied".to_string(),
+                )
+            }
+        }
+        Ok(out2) => {
+            let msg = String::from_utf8_lossy(&out2.stderr).trim().to_string();
+            let (v, r) = classify_liveness(&ProbeOutcome::ProbeError(msg.clone()));
+            (
+                v,
+                if msg.is_empty() {
+                    r.to_string()
+                } else {
+                    format!("{r}:{msg}")
+                },
+            )
+        }
+        Err(e) => {
+            let (v, r) = classify_liveness(&ProbeOutcome::ProbeError(e.to_string()));
+            (v, format!("{r}:{e}"))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn probe_pgid_liveness(_pgid: u32) -> (LivenessVerdict, String) {
+    (
+        LivenessVerdict::Unverifiable,
+        "probe_error:non_unix".to_string(),
+    )
+}
+
+/// 3-verdict liveness probe for a `WorkerDispatch`: probes the entire process group
+/// AND validates `proc_start_time` against PID reuse when the leader is alive (H7).
+pub fn probe_worker_liveness(w: &WorkerDispatch) -> (LivenessVerdict, String) {
+    let leader_pid = w.pid.filter(|&p| p > 0);
+    let pgid = w.pgid.or(leader_pid);
+    let Some(pgid_val) = pgid.filter(|&p| p > 0) else {
+        let (v, r) = classify_liveness(&ProbeOutcome::ProbeError("missing_pid".to_string()));
+        return (v, format!("{r}:missing_pid"));
+    };
+    let (leader_verdict, leader_reason) = probe_pid_liveness(leader_pid, false);
+    if leader_verdict == LivenessVerdict::Unverifiable {
+        return (leader_verdict, leader_reason);
+    }
+    if leader_verdict == LivenessVerdict::Live && !leader_pid.is_some_and(is_pid_zombie) {
+        if let (Some(pid), Some(recorded)) = (leader_pid, w.proc_start_time.as_ref()) {
+            match read_process_start_time(pid) {
+                Some(ref current) if current == recorded => {}
+                Some(_) => {
+                    return (
+                        LivenessVerdict::Unverifiable,
+                        "pid_reused_lstart_mismatch".to_string(),
+                    );
+                }
+                None => {
+                    // Process may have just exited between kill -0 and ps; re-check PGID below.
+                }
+            }
+        }
+        return (LivenessVerdict::Live, "process_alive".to_string());
+    }
+    // Leader exited (ESRCH): probe the full PGID so surviving descendants keep worker Live (H7).
+    let (pg_verdict, pg_reason) = probe_pgid_liveness(pgid_val);
+    match pg_verdict {
+        LivenessVerdict::Live => (LivenessVerdict::Live, "pgid_descendants_alive".to_string()),
+        other => (other, pg_reason),
+    }
 }
 
 /// 3-verdict liveness probe (`Live | Exited | Unverifiable`).
@@ -198,18 +462,237 @@ fn read_preview_file(path: &Path) -> Option<String> {
     }
     buf.truncate(n);
     let raw = String::from_utf8_lossy(&buf);
-    Some(redact_secrets(&raw).text)
+    Some(redact_secrets_and_pii(&raw).text)
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.exists();
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !existed {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        } else if let Ok(meta) = fs::metadata(dir) {
+            // Ensure JEO_BOT_HOME/workers is never world- or group-readable (L5).
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_private_log_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(f)
+}
+
+fn write_private_redacted_log(path: &Path, raw: &[u8]) -> Option<String> {
+    let txt = String::from_utf8_lossy(raw);
+    let scrubbed = redact_secrets_and_pii(&txt).text;
+    if let Ok(mut f) = open_private_log_file(path) {
+        let _ = f.write_all(scrubbed.as_bytes());
+    }
+    if scrubbed.trim().is_empty() {
+        None
+    } else {
+        Some(scrubbed.chars().take(WORKER_PREVIEW_MAX_BYTES).collect())
+    }
+}
+
+fn scrub_log_file_in_place(path: &Path) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let scrubbed = redact_secrets_and_pii(&raw).text;
+    if scrubbed != raw {
+        let _ = write_private_redacted_log(path, scrubbed.as_bytes());
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if kept.len() < WORKER_LOG_CAPTURE_MAX_BYTES {
+                        let take = n.min(WORKER_LOG_CAPTURE_MAX_BYTES - kept.len());
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        kept
+    })
 }
 
 fn worker_log_paths(
     home: &jeo_bot_store::BotHome,
     dispatch_id: &str,
-) -> (std::path::PathBuf, std::path::PathBuf) {
+) -> (PathBuf, PathBuf, PathBuf) {
     let dir = home.workers_dir();
     (
         dir.join(format!("{dispatch_id}.out")),
         dir.join(format!("{dispatch_id}.err")),
+        dir.join(format!("{dispatch_id}.exit")),
     )
+}
+
+fn read_exit_code_sidecar(path: &Path) -> Option<i32> {
+    let raw = fs::read_to_string(path).ok()?;
+    raw.trim().parse::<i32>().ok()
+}
+
+fn finalize_worker_completion(
+    home: &jeo_bot_store::BotHome,
+    dispatch: &WorkerDispatch,
+    exit_code: Option<i32>,
+    reason: &str,
+    stdout_prev: Option<&str>,
+    stderr_prev: Option<&str>,
+) -> Result<(WorkerDispatchState, String, bool), BotsError> {
+    let succeeded = exit_code == Some(0);
+    let next_state = if succeeded {
+        WorkerDispatchState::Succeeded
+    } else {
+        WorkerDispatchState::Failed
+    };
+    let fin_ts = now_iso();
+    let db = home.open_db()?;
+    db.update_worker_dispatch_runtime(
+        &dispatch.id,
+        next_state,
+        LivenessVerdict::Exited,
+        Some(reason),
+        exit_code,
+        stdout_prev,
+        stderr_prev,
+        Some(&fin_ts),
+    )?;
+    let is_start_failure = matches!(exit_code, Some(126 | 127));
+    let mut tripped = false;
+    if is_start_failure {
+        let prev_failures = db
+            .get_orch_task(&dispatch.task_id)?
+            .map(|t| t.consecutive_start_failures)
+            .unwrap_or(0);
+        let next_failures = prev_failures.saturating_add(1);
+        tripped = matches!(
+            evaluate_start_failure_circuit(next_failures),
+            CircuitDecision::Tripped { .. }
+        );
+        let task_status = if tripped {
+            OrchTaskStatus::CircuitBroken
+        } else {
+            OrchTaskStatus::Failed
+        };
+        let _ = db.update_orch_task_status_and_failures(
+            &dispatch.task_id,
+            task_status,
+            next_failures,
+            stderr_prev.or(stdout_prev).or(Some(reason)),
+        );
+        if tripped {
+            let _ = db.insert_agent_mail(&NewAgentMailInput {
+                run_id: Some(dispatch.run_id.clone()),
+                task_id: Some(dispatch.task_id.clone()),
+                dispatch_id: Some(dispatch.id.clone()),
+                item_id: dispatch.item_id,
+                thread_id: Some(format!("task:{}", dispatch.task_id)),
+                reply_to_id: None,
+                from_addr: "system:orchestrator".to_string(),
+                to_addr: format!("bot:{}", dispatch.bot_slug),
+                resolved_targets: vec![format!("bot:{}", dispatch.bot_slug)],
+                kind: AgentMailKind::Escalation,
+                priority: MailPriority::High,
+                subject: format!(
+                    "Circuit breaker tripped for task {} ({next_failures} start failures)",
+                    dispatch.task_id
+                ),
+                body: format!(
+                    "Worker {} failed to launch (exit={exit_code:?}, consecutive_failures={next_failures}). Automatic retries halted.",
+                    dispatch.id
+                ),
+                payload_json: None,
+            });
+        }
+    } else {
+        let _ = db.update_orch_task_status_and_failures(
+            &dispatch.task_id,
+            if succeeded {
+                OrchTaskStatus::Completed
+            } else {
+                OrchTaskStatus::Failed
+            },
+            0,
+            stdout_prev.or(stderr_prev).or(Some(reason)),
+        );
+    }
+
+    let subject = if succeeded {
+        format!("Worker {} succeeded", dispatch.id)
+    } else if exit_code.is_none() {
+        format!("Worker {} exited with unknown status", dispatch.id)
+    } else {
+        format!(
+            "Worker {} failed (exit {})",
+            dispatch.id,
+            exit_code.unwrap_or(-1)
+        )
+    };
+    let body = stdout_prev
+        .map(str::to_string)
+        .or_else(|| stderr_prev.map(str::to_string))
+        .unwrap_or_else(|| format!("exit_code={exit_code:?} ({reason})"));
+    let _ = db.insert_agent_mail(&NewAgentMailInput {
+        run_id: Some(dispatch.run_id.clone()),
+        task_id: Some(dispatch.task_id.clone()),
+        dispatch_id: Some(dispatch.id.clone()),
+        item_id: dispatch.item_id,
+        thread_id: Some(format!("dispatch:{}", dispatch.id)),
+        reply_to_id: None,
+        from_addr: format!("worker:{}", dispatch.id),
+        to_addr: format!("bot:{}", dispatch.bot_slug),
+        resolved_targets: vec![format!("bot:{}", dispatch.bot_slug)],
+        kind: if succeeded {
+            AgentMailKind::WorkerDone
+        } else {
+            AgentMailKind::Escalation
+        },
+        priority: if succeeded {
+            MailPriority::Normal
+        } else {
+            MailPriority::High
+        },
+        subject,
+        body,
+        payload_json: None,
+    });
+    Ok((next_state, fin_ts, tripped))
 }
 
 impl BotOrchestrator {
@@ -291,6 +774,15 @@ impl BotOrchestrator {
     }
 
     pub fn orch_worker_start(&self, req: &WorkerStartRequest) -> Result<WorkerDispatch, BotsError> {
+        self.orch_worker_start_with_reaper(req, false, None)
+    }
+
+    pub fn orch_worker_start_with_reaper(
+        &self,
+        req: &WorkerStartRequest,
+        spawn_reaper: bool,
+        on_finish: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<WorkerDispatch, BotsError> {
         if req.command.trim().is_empty() {
             return Err(BotsError::InvalidArg(
                 "worker command must not be empty".into(),
@@ -303,14 +795,53 @@ impl BotOrchestrator {
                 req.worktree_path
             )));
         }
+        let canon_wt_path = fs::canonicalize(wt_path)
+            .unwrap_or_else(|_| wt_path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+
+        // M2: default `--parent` to propagated `JEO_BOT_DISPATCH_ID` when omitted so nested
+        // spawns enforce MAX_DELEGATION_DEPTH = 4 automatically.
+        let effective_parent_id = req.parent_dispatch_id.clone().or_else(|| {
+            std::env::var("JEO_BOT_DISPATCH_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        // L9: refresh any active workers on the target task before checking exclusivity.
+        if let Some(ref tid) = req.task_id {
+            let active_for_task = {
+                let db = self.home.open_db()?;
+                db.list_active_workers_for_task(tid)?
+            };
+            let mut still_active = Vec::new();
+            for existing_w in active_for_task {
+                match self.orch_worker_status(&existing_w.id) {
+                    Ok(refreshed) if refreshed.state.is_active() => {
+                        still_active.push(refreshed.id);
+                    }
+                    Ok(_) => {}
+                    Err(_) => still_active.push(existing_w.id),
+                }
+            }
+            if !still_active.is_empty() && !req.force_supersede {
+                return Err(BotsError::Conflict(format!(
+                    "task '{tid}' already has active worker(s): {}; stop them or pass --force to supersede",
+                    still_active.join(", ")
+                )));
+            }
+        }
 
         let db = self.home.open_db()?;
 
-        // Enforce MAX_DELEGATION_DEPTH = 4 using parent dispatch depth if provided.
-        let delegation_depth = if let Some(ref parent_id) = req.parent_dispatch_id {
+        // Enforce MAX_DELEGATION_DEPTH = 4 using effective parent dispatch depth.
+        let mut inherited_run_id: Option<String> = None;
+        let delegation_depth = if let Some(ref parent_id) = effective_parent_id {
             let parent = db.get_worker_dispatch(parent_id)?.ok_or_else(|| {
                 BotsError::InvalidArg(format!("parent dispatch '{parent_id}' not found"))
             })?;
+            inherited_run_id = Some(parent.run_id);
             parent.delegation_depth.saturating_add(1)
         } else {
             0
@@ -319,12 +850,14 @@ impl BotOrchestrator {
             return Err(BotsError::InvalidArg(e.to_string()));
         }
 
-        // Ensure run exists (or create one automatically).
+        // Ensure run exists (inherit from parent dispatch, or create one automatically).
         let run_id = if let Some(ref rid) = req.run_id {
             if db.get_orch_run(rid)?.is_none() {
                 return Err(BotsError::InvalidArg(format!("orch run '{rid}' not found")));
             }
             rid.clone()
+        } else if let Some(rid) = inherited_run_id {
+            rid
         } else {
             let ts = now_iso();
             let rid = format!("run_{}", &random_hex(6)?);
@@ -390,37 +923,55 @@ impl BotOrchestrator {
 
         let dispatch_id = format!("wrk_{}", &random_hex(6)?);
         let workers_dir = self.home.workers_dir();
-        fs::create_dir_all(&workers_dir)?;
-        let (out_path, err_path) = worker_log_paths(&self.home, &dispatch_id);
+        ensure_private_dir(&workers_dir)?;
+        let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &dispatch_id);
+        let _ = fs::remove_file(&exit_path);
 
-        // Prepare scrubbed child env.
+        // Prepare scrubbed child env propagating BOTH JEO_BOT_RUN_ID and JEO_BOT_DISPATCH_ID (M2).
         let base_env: BTreeMap<String, String> = std::env::vars().collect();
         let mut extra = BTreeMap::new();
         extra.insert("JEO_BOT_RUN_ID".to_string(), Some(run_id.clone()));
+        extra.insert("JEO_BOT_DISPATCH_ID".to_string(), Some(dispatch_id.clone()));
         let child_env = build_bot_child_env(&base_env, &extra);
 
+        let capture_pipes = req.wait || spawn_reaper;
         let spawn_result: Result<std::process::Child, String> = if req.force_spawn_fail_for_test {
             Err("forced_spawn_failure_for_test".to_string())
-        } else {
-            let out_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&out_path)?;
-            let err_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&err_path)?;
-
+        } else if capture_pipes {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", &req.command])
-                .current_dir(wt_path)
+                .current_dir(&canon_wt_path)
                 .env_clear()
                 .envs(&child_env)
                 .stdin(Stdio::null())
-                .stdout(Stdio::from(out_file))
-                .stderr(Stdio::from(err_file));
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
+        } else {
+            // H3 + L5: detached worker wrapper records exact exit code to a 0600 sidecar file
+            // and enforces umask 077 for log files.
+            let out_file = open_private_log_file(&out_path)?;
+            let err_file = open_private_log_file(&err_path)?;
+            let exit_path_s = exit_path.to_string_lossy().to_string();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "umask 077; /bin/sh -c \"$1\"; ec=$?; tmp=\"$2.tmp\"; printf '%d\\n' \"$ec\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"; exit \"$ec\"",
+                "jeo-worker-wrap",
+                &req.command,
+                &exit_path_s,
+            ])
+            .current_dir(&canon_wt_path)
+            .env_clear()
+            .envs(&child_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -454,22 +1005,23 @@ impl BotOrchestrator {
                     id: dispatch_id.clone(),
                     run_id: run_id.clone(),
                     task_id: task.id.clone(),
-                    parent_dispatch_id: req.parent_dispatch_id.clone(),
+                    parent_dispatch_id: effective_parent_id.clone(),
                     delegation_depth,
                     bot_slug: req.bot_slug.clone(),
                     agent: req.agent.clone(),
-                    command: redact_secrets(&req.command).text,
+                    command: redact_secrets_and_pii(&req.command).text,
                     worktree_id: req.worktree_id.clone(),
-                    worktree_path: req.worktree_path.clone(),
+                    worktree_path: canon_wt_path.clone(),
                     item_id: req.item_id,
                     pid: None,
                     pgid: None,
+                    proc_start_time: None,
                     state: WorkerDispatchState::Failed,
                     liveness: LivenessVerdict::Exited,
                     liveness_reason: Some(format!("spawn_failed:{spawn_err}")),
                     exit_code: None,
                     stdout_preview: None,
-                    stderr_preview: Some(redact_secrets(&spawn_err).text),
+                    stderr_preview: Some(redact_secrets_and_pii(&spawn_err).text),
                     started_at: ts.clone(),
                     updated_at: ts.clone(),
                     finished_at: Some(ts),
@@ -506,21 +1058,23 @@ impl BotOrchestrator {
         };
 
         let pid = child.id();
+        let proc_start_time = read_process_start_time(pid);
         let ts = now_iso();
         let mut dispatch = WorkerDispatch {
             id: dispatch_id.clone(),
             run_id: run_id.clone(),
             task_id: task.id.clone(),
-            parent_dispatch_id: req.parent_dispatch_id.clone(),
+            parent_dispatch_id: effective_parent_id,
             delegation_depth,
             bot_slug: req.bot_slug.clone(),
             agent: req.agent.clone(),
-            command: redact_secrets(&req.command).text,
+            command: redact_secrets_and_pii(&req.command).text,
             worktree_id: req.worktree_id.clone(),
-            worktree_path: req.worktree_path.clone(),
+            worktree_path: canon_wt_path,
             item_id: req.item_id,
             pid: Some(pid),
             pgid: Some(pid),
+            proc_start_time,
             state: WorkerDispatchState::Running,
             liveness: LivenessVerdict::Live,
             liveness_reason: Some("process_alive".to_string()),
@@ -532,7 +1086,12 @@ impl BotOrchestrator {
             finished_at: None,
         };
         db.insert_worker_dispatch(&dispatch)?;
-        db.update_orch_task_status_and_failures(&task.id, OrchTaskStatus::Dispatched, 0, None)?;
+        db.update_orch_task_status_and_failures(
+            &task.id,
+            OrchTaskStatus::Dispatched,
+            task.consecutive_start_failures,
+            None,
+        )?;
 
         // Auto-link to Item and move Item to Working unless NeedsYou with open questions.
         if let Some(item_id) = req.item_id {
@@ -567,77 +1126,152 @@ impl BotOrchestrator {
                 }
             }
         }
+        drop(db);
 
         if req.wait {
+            let out_h = child.stdout.take().map(spawn_bounded_reader);
+            let err_h = child.stderr.take().map(spawn_bounded_reader);
             let status = child.wait()?;
             let code = status.code();
-            let succeeded = status.success();
-            let stdout_prev = read_preview_file(&out_path);
-            let stderr_prev = read_preview_file(&err_path);
-            let fin_ts = now_iso();
-            let next_state = if succeeded {
-                WorkerDispatchState::Succeeded
+            let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            let stdout_prev = write_private_redacted_log(&out_path, &out_bytes);
+            let stderr_prev = write_private_redacted_log(&err_path, &err_bytes);
+            let reason = if code.is_some() {
+                "process_exited"
             } else {
-                WorkerDispatchState::Failed
+                "process_exited_unknown_status"
             };
-            db.update_worker_dispatch_runtime(
-                &dispatch.id,
-                next_state,
-                LivenessVerdict::Exited,
-                Some("process_exited"),
+            let (next_state, fin_ts, _) = finalize_worker_completion(
+                &self.home,
+                &dispatch,
                 code,
+                reason,
                 stdout_prev.as_deref(),
                 stderr_prev.as_deref(),
-                Some(&fin_ts),
             )?;
-            db.update_orch_task_status_and_failures(
-                &task.id,
-                if succeeded {
-                    OrchTaskStatus::Completed
-                } else {
-                    OrchTaskStatus::Failed
-                },
-                0,
-                stdout_prev.as_deref().or(stderr_prev.as_deref()),
-            )?;
-            let _ = db.insert_agent_mail(&NewAgentMailInput {
-                run_id: Some(run_id),
-                task_id: Some(task.id),
-                dispatch_id: Some(dispatch.id.clone()),
-                item_id: req.item_id,
-                thread_id: Some(format!("dispatch:{}", dispatch.id)),
-                reply_to_id: None,
-                from_addr: format!("worker:{}", dispatch.id),
-                to_addr: format!("bot:{}", req.bot_slug),
-                resolved_targets: vec![format!("bot:{}", req.bot_slug)],
-                kind: if succeeded {
-                    AgentMailKind::WorkerDone
-                } else {
-                    AgentMailKind::Escalation
-                },
-                priority: if succeeded {
-                    MailPriority::Normal
-                } else {
-                    MailPriority::High
-                },
-                subject: format!(
-                    "Worker {} {}",
-                    dispatch.id,
-                    if succeeded { "succeeded" } else { "failed" }
-                ),
-                body: stdout_prev
-                    .clone()
-                    .or_else(|| stderr_prev.clone())
-                    .unwrap_or_else(|| format!("exit_code={code:?}")),
-                payload_json: None,
-            });
             dispatch.state = next_state;
             dispatch.liveness = LivenessVerdict::Exited;
-            dispatch.liveness_reason = Some("process_exited".to_string());
+            dispatch.liveness_reason = Some(reason.to_string());
             dispatch.exit_code = code;
             dispatch.stdout_preview = stdout_prev;
             dispatch.stderr_preview = stderr_prev;
             dispatch.finished_at = Some(fin_ts);
+        } else if spawn_reaper {
+            // H4: daemon reaper thread owns `Child`, calls `wait()` (preventing `<defunct>`
+            // zombies), drains & redacts logs to 0600 files, persists exit code, and notifies SSE.
+            let home_c = self.home.clone();
+            let dispatch_c = dispatch.clone();
+            let out_h = child.stdout.take().map(spawn_bounded_reader);
+            let err_h = child.stderr.take().map(spawn_bounded_reader);
+            let _ = thread::Builder::new()
+                .name(format!("jeo-reaper-{}", dispatch.id))
+                .spawn(move || {
+                    let code = child.wait().ok().and_then(|s| s.code());
+                    // Wait briefly for descendants in the same PGID to finish if any remain.
+                    if let Some(pgid) = dispatch_c.pgid {
+                        loop {
+                            let still_stopped = home_c
+                                .open_db()
+                                .ok()
+                                .and_then(|d| d.get_worker_dispatch(&dispatch_c.id).ok().flatten())
+                                .is_some_and(|cur| !cur.state.is_active());
+                            if still_stopped {
+                                break;
+                            }
+                            let (pv, _) = probe_pgid_liveness(pgid);
+                            if pv != LivenessVerdict::Live {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                    let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                    let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+                    let stdout_prev = write_private_redacted_log(&out_path, &out_bytes);
+                    let stderr_prev = write_private_redacted_log(&err_path, &err_bytes);
+                    let already_terminal = home_c
+                        .open_db()
+                        .ok()
+                        .and_then(|d| d.get_worker_dispatch(&dispatch_c.id).ok().flatten())
+                        .is_some_and(|cur| !cur.state.is_active());
+                    if !already_terminal {
+                        let reason = if code.is_some() {
+                            "process_exited"
+                        } else {
+                            "process_exited_unknown_status"
+                        };
+                        let _ = finalize_worker_completion(
+                            &home_c,
+                            &dispatch_c,
+                            code,
+                            reason,
+                            stdout_prev.as_deref(),
+                            stderr_prev.as_deref(),
+                        );
+                    }
+                    if let Some(cb) = on_finish {
+                        cb();
+                    }
+                });
+        } else {
+            // M3: catch immediate exit 126/127 startup failures on detached CLI spawns so the
+            // 3-failure circuit breaker trips cleanly for nonexistent or non-executable binaries.
+            let mut reaped = false;
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        reaped = true;
+                        // H7: if surviving descendants remain in the PGID, keep the worker Live.
+                        if probe_pgid_liveness(pid).0 == LivenessVerdict::Live {
+                            dispatch.liveness_reason = Some("pgid_descendants_alive".to_string());
+                            break;
+                        }
+                        let code = status.code().or_else(|| read_exit_code_sidecar(&exit_path));
+                        scrub_log_file_in_place(&out_path);
+                        scrub_log_file_in_place(&err_path);
+                        let stdout_prev = read_preview_file(&out_path);
+                        let stderr_prev = read_preview_file(&err_path);
+                        let reason = if code.is_some() {
+                            "process_exited"
+                        } else {
+                            "process_exited_unknown_status"
+                        };
+                        let (next_state, fin_ts, tripped) = finalize_worker_completion(
+                            &self.home,
+                            &dispatch,
+                            code,
+                            reason,
+                            stdout_prev.as_deref(),
+                            stderr_prev.as_deref(),
+                        )?;
+                        dispatch.state = next_state;
+                        dispatch.liveness = LivenessVerdict::Exited;
+                        dispatch.liveness_reason = Some(reason.to_string());
+                        dispatch.exit_code = code;
+                        dispatch.stdout_preview = stdout_prev;
+                        dispatch.stderr_preview = stderr_prev;
+                        dispatch.finished_at = Some(fin_ts);
+                        if matches!(code, Some(126 | 127)) && tripped {
+                            return Err(BotsError::InvalidArg(format!(
+                                "worker start failed (exit={code:?}, circuit_broken=true)"
+                            )));
+                        }
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(15)),
+                    Err(_) => break,
+                }
+            }
+            if !reaped {
+                // Reap the direct child in long-lived callers/tests to avoid `<defunct>` zombies
+                // without interfering with detached CLI exit-sidecar persistence when the CLI exits.
+                let _ = thread::Builder::new()
+                    .name(format!("jeo-reap-{}", dispatch.id))
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
         }
 
         Ok(dispatch)
@@ -653,75 +1287,81 @@ impl BotOrchestrator {
         let mut w = db.get_worker_dispatch(dispatch_id)?.ok_or_else(|| {
             BotsError::InvalidArg(format!("worker dispatch '{dispatch_id}' not found"))
         })?;
-        let (out_path, err_path) = worker_log_paths(&self.home, &w.id);
+        drop(db);
+        let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &w.id);
+        scrub_log_file_in_place(&out_path);
+        scrub_log_file_in_place(&err_path);
         let stdout_prev = read_preview_file(&out_path);
         let stderr_prev = read_preview_file(&err_path);
 
         if w.state.is_active() {
-            let (verdict, reason) = probe_pid_liveness(w.pid, false);
+            let (verdict, reason) = probe_worker_liveness(&w);
             match verdict {
                 LivenessVerdict::Live => {
-                    db.update_worker_dispatch_runtime(
-                        &w.id,
-                        WorkerDispatchState::Running,
-                        LivenessVerdict::Live,
-                        Some(&reason),
-                        None,
-                        stdout_prev.as_deref(),
-                        stderr_prev.as_deref(),
-                        None,
-                    )?;
+                    // M14: only write SQLite (which bumps updated_at / SSE) when something changed.
+                    let changed = w.state != WorkerDispatchState::Running
+                        || w.liveness != LivenessVerdict::Live
+                        || w.liveness_reason.as_deref() != Some(reason.as_str())
+                        || (stdout_prev.is_some() && stdout_prev != w.stdout_preview)
+                        || (stderr_prev.is_some() && stderr_prev != w.stderr_preview);
+                    if changed {
+                        let db = self.home.open_db()?;
+                        db.update_worker_dispatch_runtime(
+                            &w.id,
+                            WorkerDispatchState::Running,
+                            LivenessVerdict::Live,
+                            Some(&reason),
+                            None,
+                            stdout_prev.as_deref(),
+                            stderr_prev.as_deref(),
+                            None,
+                        )?;
+                    }
                     w.state = WorkerDispatchState::Running;
                     w.liveness = LivenessVerdict::Live;
                     w.liveness_reason = Some(reason);
                 }
                 LivenessVerdict::Exited => {
-                    let fin = now_iso();
-                    db.update_worker_dispatch_runtime(
-                        &w.id,
-                        WorkerDispatchState::Succeeded,
-                        LivenessVerdict::Exited,
-                        Some(&reason),
-                        w.exit_code,
+                    // H3: read exact exit code from sidecar; missing code is NEVER treated as Succeeded.
+                    let exit_code = w.exit_code.or_else(|| read_exit_code_sidecar(&exit_path));
+                    let fin_reason = if exit_code.is_some() {
+                        reason.as_str()
+                    } else {
+                        "process_exited_unknown_status"
+                    };
+                    let (next_state, fin, _) = finalize_worker_completion(
+                        &self.home,
+                        &w,
+                        exit_code,
+                        fin_reason,
                         stdout_prev.as_deref(),
                         stderr_prev.as_deref(),
-                        Some(&fin),
                     )?;
-                    let _ = db.insert_agent_mail(&NewAgentMailInput {
-                        run_id: Some(w.run_id.clone()),
-                        task_id: Some(w.task_id.clone()),
-                        dispatch_id: Some(w.id.clone()),
-                        item_id: w.item_id,
-                        thread_id: Some(format!("dispatch:{}", w.id)),
-                        reply_to_id: None,
-                        from_addr: format!("worker:{}", w.id),
-                        to_addr: format!("bot:{}", w.bot_slug),
-                        resolved_targets: vec![format!("bot:{}", w.bot_slug)],
-                        kind: AgentMailKind::WorkerDone,
-                        priority: MailPriority::Normal,
-                        subject: format!("Worker {} exited", w.id),
-                        body: stdout_prev
-                            .clone()
-                            .unwrap_or_else(|| "Process exited (verified via ESRCH).".to_string()),
-                        payload_json: None,
-                    });
-                    w.state = WorkerDispatchState::Succeeded;
+                    w.state = next_state;
                     w.liveness = LivenessVerdict::Exited;
-                    w.liveness_reason = Some(reason);
+                    w.liveness_reason = Some(fin_reason.to_string());
+                    w.exit_code = exit_code;
                     w.finished_at = Some(fin);
                 }
                 LivenessVerdict::Unverifiable => {
                     // Never transition to Exited or auto-respawn on Unverifiable!
-                    db.update_worker_dispatch_runtime(
-                        &w.id,
-                        w.state,
-                        LivenessVerdict::Unverifiable,
-                        Some(&reason),
-                        None,
-                        stdout_prev.as_deref(),
-                        stderr_prev.as_deref(),
-                        None,
-                    )?;
+                    let changed = w.liveness != LivenessVerdict::Unverifiable
+                        || w.liveness_reason.as_deref() != Some(reason.as_str())
+                        || (stdout_prev.is_some() && stdout_prev != w.stdout_preview)
+                        || (stderr_prev.is_some() && stderr_prev != w.stderr_preview);
+                    if changed {
+                        let db = self.home.open_db()?;
+                        db.update_worker_dispatch_runtime(
+                            &w.id,
+                            w.state,
+                            LivenessVerdict::Unverifiable,
+                            Some(&reason),
+                            None,
+                            stdout_prev.as_deref(),
+                            stderr_prev.as_deref(),
+                            None,
+                        )?;
+                    }
                     w.liveness = LivenessVerdict::Unverifiable;
                     w.liveness_reason = Some(reason);
                 }
@@ -741,6 +1381,7 @@ impl BotOrchestrator {
         let mut w = db.get_worker_dispatch(dispatch_id)?.ok_or_else(|| {
             BotsError::InvalidArg(format!("worker dispatch '{dispatch_id}' not found"))
         })?;
+        drop(db);
         if !w.state.is_active() {
             return Ok(WorkerStopResult {
                 dispatch: w,
@@ -753,40 +1394,92 @@ impl BotOrchestrator {
                 "worker '{dispatch_id}' has no recorded PGID/PID; cannot safely stop"
             )));
         };
-        let (before_verdict, _) = probe_pid_liveness(Some(pgid), false);
+        if pgid <= 1 || pgid > i32::MAX as u32 {
+            return Err(BotsError::InvalidArg(format!(
+                "refusing to signal unsafe PGID {pgid}"
+            )));
+        }
+        let (before_verdict, before_reason) = probe_worker_liveness(&w);
+        if before_verdict == LivenessVerdict::Unverifiable {
+            return Err(BotsError::InvalidArg(format!(
+                "refusing to stop worker '{dispatch_id}': liveness is unverifiable ({before_reason})"
+            )));
+        }
         let already_exited = before_verdict == LivenessVerdict::Exited;
         let mut signal_sent = false;
         if !already_exited {
-            signal_process_group_esrch(pgid, "TERM")
-                .map_err(|e| BotsError::InvalidArg(format!("SIGTERM failed: {e}")))?;
-            signal_sent = true;
+            match signal_process_group_esrch(pgid, "TERM") {
+                Ok(true) => signal_sent = true,
+                Ok(false) => {
+                    return Err(BotsError::InvalidArg(format!(
+                        "refusing to signal invalid or caller process group {pgid}"
+                    )));
+                }
+                Err(e) => return Err(BotsError::InvalidArg(format!("SIGTERM failed: {e}"))),
+            }
             for _ in 0..10 {
-                let (v, _) = probe_pid_liveness(Some(pgid), false);
+                let (v, _) = probe_pgid_liveness(pgid);
                 if v == LivenessVerdict::Exited {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            let (mid_v, _) = probe_pid_liveness(Some(pgid), false);
+            let (mid_v, _) = probe_pgid_liveness(pgid);
             if mid_v != LivenessVerdict::Exited {
-                let _ = signal_process_group_esrch(pgid, "KILL");
-                thread::sleep(Duration::from_millis(80));
+                match signal_process_group_esrch(pgid, "KILL") {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(BotsError::InvalidArg(format!(
+                            "refusing to SIGKILL invalid or caller process group {pgid}"
+                        )));
+                    }
+                    Err(e) => return Err(BotsError::InvalidArg(format!("SIGKILL failed: {e}"))),
+                }
+                for _ in 0..15 {
+                    let (v, _) = probe_pgid_liveness(pgid);
+                    if v == LivenessVerdict::Exited {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let (post_v, _) = probe_pgid_liveness(pgid);
+                if post_v == LivenessVerdict::Live {
+                    let _ = signal_process_group_esrch(pgid, "KILL");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            // H7: confirm the ENTIRE process group exited before writing Stopped/Exited.
+            let (final_v, final_r) = probe_pgid_liveness(pgid);
+            if final_v != LivenessVerdict::Exited {
+                return Err(BotsError::InvalidArg(format!(
+                    "worker '{dispatch_id}' process group -{pgid} did not exit after TERM/KILL ({final_v}: {final_r})"
+                )));
             }
         }
-        let (out_path, err_path) = worker_log_paths(&self.home, &w.id);
+        let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &w.id);
+        scrub_log_file_in_place(&out_path);
+        scrub_log_file_in_place(&err_path);
         let stdout_prev = read_preview_file(&out_path);
         let stderr_prev = read_preview_file(&err_path);
+        let exit_code = w.exit_code.or_else(|| read_exit_code_sidecar(&exit_path));
         let fin = now_iso();
+        let db = self.home.open_db()?;
         db.update_worker_dispatch_runtime(
             &w.id,
             WorkerDispatchState::Stopped,
             LivenessVerdict::Exited,
             Some("stopped_by_pgid_signal"),
-            None,
+            exit_code,
             stdout_prev.as_deref(),
             stderr_prev.as_deref(),
             Some(&fin),
         )?;
+        let _ = db.update_orch_task_status_and_failures(
+            &w.task_id,
+            OrchTaskStatus::Failed,
+            0,
+            Some("stopped"),
+        );
         let _ = db.insert_agent_mail(&NewAgentMailInput {
             run_id: Some(w.run_id.clone()),
             task_id: Some(w.task_id.clone()),
@@ -806,6 +1499,7 @@ impl BotOrchestrator {
         w.state = WorkerDispatchState::Stopped;
         w.liveness = LivenessVerdict::Exited;
         w.liveness_reason = Some("stopped_by_pgid_signal".to_string());
+        w.exit_code = exit_code;
         w.finished_at = Some(fin);
         Ok(WorkerStopResult {
             dispatch: w,
@@ -818,8 +1512,15 @@ impl BotOrchestrator {
         let workers = self.orch_worker_list(None)?;
         let mut refreshed = 0usize;
         for w in workers {
-            if w.state.is_active() && self.orch_worker_status(&w.id).is_ok() {
-                refreshed += 1;
+            if w.state.is_active() {
+                if let Ok(updated) = self.orch_worker_status(&w.id) {
+                    if updated.state != w.state
+                        || updated.liveness != w.liveness
+                        || updated.liveness_reason != w.liveness_reason
+                    {
+                        refreshed += 1;
+                    }
+                }
             }
         }
         Ok(refreshed)
@@ -1003,6 +1704,7 @@ mod tests {
                     item_id: None,
                     prompt: Some(format!("depth {depth}")),
                     wait: true,
+                    force_supersede: false,
                     force_spawn_fail_for_test: false,
                 })
                 .unwrap();
@@ -1023,6 +1725,7 @@ mod tests {
                 item_id: None,
                 prompt: Some("depth 5".into()),
                 wait: true,
+                force_supersede: false,
                 force_spawn_fail_for_test: false,
             })
             .unwrap_err();
@@ -1045,6 +1748,7 @@ mod tests {
                 item_id: None,
                 prompt: Some(format!("attempt {i}")),
                 wait: false,
+                force_supersede: false,
                 force_spawn_fail_for_test: true,
             });
             assert!(res.is_err());
@@ -1066,9 +1770,36 @@ mod tests {
             item_id: None,
             prompt: Some("attempt 4".into()),
             wait: false,
+            force_supersede: false,
             force_spawn_fail_for_test: false,
         });
         assert!(blocked.unwrap_err().to_string().contains("circuit breaker"));
+
+        // M3: real nonexistent binary (exit 127) trips circuit breaker after 3 failures
+        let task127 = orch
+            .orch_task_create(&run.id, "missing-bin", "run missing", &[], 0, None, None)
+            .unwrap();
+        for _ in 0..3 {
+            let _ = orch.orch_worker_start(&WorkerStartRequest {
+                run_id: Some(run.id.clone()),
+                task_id: Some(task127.id.clone()),
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command: "/no/such/jeo_bot_binary_xyz".into(),
+                worktree_id: None,
+                worktree_path: wt.to_string_lossy().to_string(),
+                item_id: None,
+                prompt: Some("missing".into()),
+                wait: true,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            });
+        }
+        let db = orch.home.open_db().unwrap();
+        let t127_after = db.get_orch_task(&task127.id).unwrap().unwrap();
+        assert_eq!(t127_after.status, OrchTaskStatus::CircuitBroken);
+        assert_eq!(t127_after.consecutive_start_failures, 3);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1077,6 +1808,47 @@ mod tests {
     #[test]
     fn pgid_stop_and_three_verdict_liveness_and_mail_kinds() {
         let (base, orch, wt) = temp_orch();
+        // H2: safe PGID guard refuses 0, 1, u32::MAX, and caller PGID without signalling.
+        assert_eq!(signal_process_group_esrch(0, "TERM"), Ok(false));
+        assert_eq!(signal_process_group_esrch(1, "TERM"), Ok(false));
+        assert_eq!(signal_process_group_esrch(u32::MAX, "TERM"), Ok(false));
+        let my_pgid = current_process_pgid().expect("caller pgid");
+        assert_eq!(signal_process_group_esrch(my_pgid, "TERM"), Ok(false));
+        let bad_run = orch
+            .orch_run_create("bad-pgid", Some("alpha"), None)
+            .unwrap();
+        let bad_task = orch
+            .orch_task_create(&bad_run.id, "bad", "bad", &[], 0, None, None)
+            .unwrap();
+        let ts = now_iso();
+        orch.seed_worker_dispatch_for_test(&WorkerDispatch {
+            id: "wrk_bad_pgid_1".into(),
+            run_id: bad_run.id.clone(),
+            task_id: bad_task.id,
+            parent_dispatch_id: None,
+            delegation_depth: 0,
+            bot_slug: "alpha".into(),
+            agent: None,
+            command: "nop".into(),
+            worktree_id: None,
+            worktree_path: wt.to_string_lossy().to_string(),
+            item_id: None,
+            pid: Some(1),
+            pgid: Some(1),
+            proc_start_time: None,
+            state: WorkerDispatchState::Running,
+            liveness: LivenessVerdict::Unverifiable,
+            liveness_reason: Some("permission_denied".into()),
+            exit_code: None,
+            stdout_preview: None,
+            stderr_preview: None,
+            started_at: ts.clone(),
+            updated_at: ts,
+            finished_at: None,
+        })
+        .unwrap();
+        assert!(orch.orch_worker_stop("wrk_bad_pgid_1").is_err());
+
         // Liveness verdicts
         let (v_missing, _) = probe_pid_liveness(None, false);
         assert_eq!(v_missing, LivenessVerdict::Unverifiable);
@@ -1099,6 +1871,7 @@ mod tests {
                 item_id: None,
                 prompt: Some("sleeper".into()),
                 wait: false,
+                force_supersede: false,
                 force_spawn_fail_for_test: false,
             })
             .unwrap();
@@ -1106,10 +1879,75 @@ mod tests {
         let live_check = orch.orch_worker_status(&w.id).unwrap();
         assert_eq!(live_check.liveness, LivenessVerdict::Live);
 
+        // L9: second live worker on the same task is refused unless forced
+        let dup_err = orch
+            .orch_worker_start(&WorkerStartRequest {
+                run_id: Some(w.run_id.clone()),
+                task_id: Some(w.task_id.clone()),
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command: "echo second".into(),
+                worktree_id: Some("wt-test".into()),
+                worktree_path: wt.to_string_lossy().to_string(),
+                item_id: None,
+                prompt: Some("second".into()),
+                wait: false,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            })
+            .unwrap_err();
+        assert!(dup_err.to_string().contains("already has active worker"));
+
         let stopped = orch.orch_worker_stop(&w.id).unwrap();
         assert!(stopped.signal_sent);
         assert_eq!(stopped.dispatch.state, WorkerDispatchState::Stopped);
         assert_eq!(stopped.dispatch.liveness, LivenessVerdict::Exited);
+
+        // H3 + L5: detached worker exit 7 records Failed (never Succeeded) and 0600 redacted log
+        let w7 = orch
+            .orch_worker_start(&WorkerStartRequest {
+                run_id: None,
+                task_id: None,
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command: "echo api_key=supersecretvalue999; echo boom >&2; exit 7".into(),
+                worktree_id: None,
+                worktree_path: wt.to_string_lossy().to_string(),
+                item_id: None,
+                prompt: Some("fail7".into()),
+                wait: false,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            })
+            .unwrap();
+        let mut final_w7 = w7.clone();
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(80));
+            final_w7 = orch.orch_worker_status(&w7.id).unwrap();
+            if !final_w7.state.is_active() {
+                break;
+            }
+        }
+        assert_eq!(final_w7.state, WorkerDispatchState::Failed);
+        assert_eq!(final_w7.exit_code, Some(7));
+        let (out7, _, _) = worker_log_paths(&orch.home, &w7.id);
+        let out_txt = fs::read_to_string(&out7).unwrap();
+        assert!(!out_txt.contains("supersecretvalue999"), "{out_txt}");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out7).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(orch.home.workers_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
 
         // Test all 9 mail kinds + group targets
         for kind in AgentMailKind::ALL {

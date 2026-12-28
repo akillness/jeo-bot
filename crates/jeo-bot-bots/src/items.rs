@@ -4,8 +4,8 @@
 use crate::{BotOrchestrator, BotsError, MailSendRequest};
 use chrono::{DateTime, Utc};
 use jeo_bot_policy::{
-    clamp_item_title, is_waiting_checkback_due, redact_secrets, validate_close_guard,
-    validate_item_question_input, ItemPolicyError, WAITING_CHECKBACK_SECS,
+    clamp_item_title, is_waiting_checkback_due, redact_secrets, validate_item_question_input,
+    ItemPolicyError, WAITING_CHECKBACK_SECS,
 };
 use jeo_bot_store::{NewQuestionInput, StoreError};
 use jeo_bot_types::{
@@ -27,6 +27,8 @@ pub struct ItemSetRequest {
     pub status: Option<ItemState>,
     pub comment: Option<String>,
     pub waiting_note: Option<String>,
+    pub force: bool,
+    pub reason: Option<String>,
     pub actor: String,
     pub questions: Vec<ItemQuestionDraft>,
 }
@@ -138,14 +140,16 @@ impl BotOrchestrator {
             req.status
         };
         let db = self.home.open_db()?;
+        // H1 + M10: route terminal status targets through the same atomic close guard inside the DB txn.
         let updated = db
-            .update_item_atomic(
+            .update_item_atomic_guarded(
                 req.item_id,
                 req.expected_version,
                 effective_status,
                 req.waiting_note.as_deref(),
                 None,
-                None,
+                req.force,
+                req.reason.as_deref(),
                 req.comment.as_deref(),
                 if req.actor.trim().is_empty() {
                     "owner"
@@ -221,21 +225,17 @@ impl BotOrchestrator {
             ));
         }
         let db = self.home.open_db()?;
-        let mut last_item = None;
-        let mut all_answered = false;
-        for ans in answers {
-            let (item, done) = db.record_item_question_answer(
-                item_id,
-                ans.question_id,
-                &ans.selected_options,
-                ans.custom_text.as_deref(),
-                actor,
-            )?;
-            last_item = Some(item);
-            all_answered = done;
-        }
-        let item =
-            last_item.ok_or_else(|| BotsError::InvalidArg(format!("item #{item_id} not found")))?;
+        let batch: Vec<(u64, &[u32], Option<&str>)> = answers
+            .iter()
+            .map(|a| {
+                (
+                    a.question_id,
+                    a.selected_options.as_slice(),
+                    a.custom_text.as_deref(),
+                )
+            })
+            .collect();
+        let (item, all_answered) = db.record_item_question_answers_batch(item_id, &batch, actor)?;
         drop(db);
 
         let mut mail_emitted = false;
@@ -282,16 +282,15 @@ impl BotOrchestrator {
             ));
         }
         let db = self.home.open_db()?;
-        let (active_workers, pending_waits, open_prs) = db.count_item_close_blockers(item_id)?;
-        validate_close_guard(active_workers, pending_waits, open_prs, force, reason)
-            .map_err(map_item_policy_err)?;
+        // M10: blocker check executes inside the same BEGIN IMMEDIATE savepoint as the update.
         let updated = db
-            .update_item_atomic(
+            .update_item_atomic_guarded(
                 item_id,
                 expected_version,
                 Some(target_state),
                 None,
                 None,
+                force,
                 reason,
                 None,
                 actor,
@@ -474,23 +473,101 @@ mod tests {
         let mail = orch.orch_mail_list(None, None, false, 10).unwrap();
         assert!(mail.iter().any(|m| m.kind == AgentMailKind::Decision));
 
-        // Open PR blocks Done unless --force --reason
+        // Open PR blocks Done unless --force --reason (including via item_set — H1)
         orch.item_link(item.id, "pr", "org/repo#9", None, "open", "bot:alpha")
             .unwrap();
+        let set_blocked = orch.item_set(&ItemSetRequest {
+            item_id: item.id,
+            status: Some(ItemState::Done),
+            actor: "owner".into(),
+            ..Default::default()
+        });
+        assert!(set_blocked
+            .unwrap_err()
+            .to_string()
+            .contains("close_blocked"));
         assert!(orch
             .item_close(item.id, ItemState::Done, None, false, None, "owner")
             .is_err());
+
+        // M1: upsert PR link to merged clears close guard
+        let l1 = orch
+            .item_link(item.id, "pr", "org/repo#9", None, "merged", "bot:alpha")
+            .unwrap();
+        assert_eq!(l1.state, "merged");
         let closed = orch
-            .item_close(
-                item.id,
-                ItemState::Done,
-                None,
-                true,
-                Some("hotfix landed"),
-                "owner",
-            )
+            .item_close(item.id, ItemState::Done, None, false, None, "owner")
             .unwrap();
         assert_eq!(closed.status, ItemState::Done);
+
+        // M11: partial invalid answer batch rolls back atomically
+        let b_item = orch
+            .item_add(
+                "alpha",
+                "Batch atomicity",
+                ItemState::Planned,
+                "",
+                "",
+                "bot",
+            )
+            .unwrap();
+        orch.item_set(&ItemSetRequest {
+            item_id: b_item.id,
+            status: Some(ItemState::NeedsYou),
+            actor: "bot:alpha".into(),
+            questions: vec![
+                ItemQuestionDraft {
+                    prompt: "First question?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    recommended: Some(1),
+                    multi: false,
+                },
+                ItemQuestionDraft {
+                    prompt: "Second question?".into(),
+                    options: vec!["A".into(), "B".into()],
+                    recommended: Some(1),
+                    multi: false,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let bq: Vec<_> = orch
+            .item_show(b_item.id)
+            .unwrap()
+            .questions
+            .into_iter()
+            .filter(|q| q.status == "open")
+            .collect();
+        assert_eq!(bq.len(), 2);
+        assert!(orch
+            .item_answer(
+                b_item.id,
+                &[
+                    ItemAnswerInput {
+                        question_id: bq[0].id,
+                        selected_options: vec![1],
+                        custom_text: None,
+                    },
+                    ItemAnswerInput {
+                        question_id: bq[1].id,
+                        selected_options: vec![99],
+                        custom_text: None,
+                    },
+                ],
+                "owner",
+            )
+            .is_err());
+        let after_fail = orch.item_show(b_item.id).unwrap();
+        assert!(after_fail.answers.is_empty());
+        assert_eq!(
+            after_fail
+                .questions
+                .iter()
+                .filter(|q| q.status == "open")
+                .count(),
+            2
+        );
 
         // 3-day Waiting check-back
         let w_item = orch

@@ -1691,7 +1691,7 @@ fn draw_items_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Span::raw(sanitize_tui_text(&it.title)),
             ]));
         }
-        if let Some(ref detail) = app.selected_item_detail {
+        if let Some(detail) = app.active_item_detail() {
             if let Some(q) = detail.questions.iter().find(|q| q.status == "open") {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
@@ -1738,7 +1738,10 @@ fn draw_orch_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let mut lines: Vec<Line<'_>> = Vec::new();
     lines.push(Line::from(Span::styled(
-        format!("Worktrees: {}", app.worktrees.len()),
+        match app.lang {
+            TuiLang::En => format!("Worktrees: {}", app.worktrees.len()),
+            TuiLang::Ko => format!("워크트리: {}", app.worktrees.len()),
+        },
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -1753,7 +1756,10 @@ fn draw_orch_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("Workers: {}", app.workers.len()),
+        match app.lang {
+            TuiLang::En => format!("Workers: {}", app.workers.len()),
+            TuiLang::Ko => format!("워커: {}", app.workers.len()),
+        },
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -1774,7 +1780,10 @@ fn draw_orch_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("Mail: {}", app.agent_mail.len()),
+        match app.lang {
+            TuiLang::En => format!("Mail: {}", app.agent_mail.len()),
+            TuiLang::Ko => format!("메일: {}", app.agent_mail.len()),
+        },
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),

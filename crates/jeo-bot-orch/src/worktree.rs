@@ -2,8 +2,8 @@
 //! strict `--` option terminators, scrubbed child env, and live-worker removal guard.
 
 use jeo_bot_policy::{
-    build_bot_child_env, load_repo_hook_config, should_run_repo_hook, validate_git_ref_name,
-    validate_managed_worktree_path, validate_worktree_name,
+    build_minimal_subprocess_env, load_repo_hook_config, should_run_repo_hook,
+    validate_git_ref_name, validate_managed_worktree_path, validate_worktree_name,
 };
 use jeo_bot_store::{now_iso, random_hex, BotHome};
 use jeo_bot_types::{
@@ -12,10 +12,33 @@ use jeo_bot_types::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const HOOK_MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
+fn spawn_drain_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if kept.len() < HOOK_MAX_CAPTURE_BYTES {
+                        let take = n.min(HOOK_MAX_CAPTURE_BYTES - kept.len());
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        kept
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct WorktreeCreateRequest {
@@ -32,7 +55,7 @@ pub struct WorktreeCreateRequest {
 
 fn scrubbed_git_env() -> BTreeMap<String, String> {
     let base: BTreeMap<String, String> = std::env::vars().collect();
-    let mut env = build_bot_child_env(&base, &BTreeMap::new());
+    let mut env = build_minimal_subprocess_env(&base);
     env.insert("LC_ALL".to_string(), "C".to_string());
     env
 }
@@ -157,54 +180,47 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
             };
         }
     };
+    let pgid = child.id();
+    let out_h = child.stdout.take().map(spawn_drain_reader);
+    let err_h = child.stderr.take().map(spawn_drain_reader);
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
+    let mut timed_out = false;
+    let mut exit_code: Option<i32> = None;
+
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return match child.wait_with_output() {
-                    Ok(o) => WorktreeHookExecResult {
-                        executed: true,
-                        skipped_reason: None,
-                        command: Some(command.to_string()),
-                        exit_code: o.status.code(),
-                        stdout: String::from_utf8_lossy(&o.stdout).trim().to_string(),
-                        stderr: String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                        timed_out: false,
-                    },
-                    Err(e) => WorktreeHookExecResult {
-                        executed: false,
-                        skipped_reason: Some(e.to_string()),
-                        command: Some(command.to_string()),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: e.to_string(),
-                        timed_out: false,
-                    },
-                };
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    timed_out = true;
                     #[cfg(unix)]
                     {
-                        let _ = jeo_bot_bots::signal_process_group_esrch(child.id(), "TERM");
+                        let _ = jeo_bot_bots::signal_process_group_esrch(pgid, "TERM");
                         thread::sleep(Duration::from_millis(80));
-                        let _ = jeo_bot_bots::signal_process_group_esrch(child.id(), "KILL");
+                        let _ = jeo_bot_bots::signal_process_group_esrch(pgid, "KILL");
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    return WorktreeHookExecResult {
-                        executed: true,
-                        skipped_reason: Some("timeout".to_string()),
-                        command: Some(command.to_string()),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: format!("hook timed out after {timeout_secs}s"),
-                        timed_out: true,
-                    };
+                    break;
                 }
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                #[cfg(unix)]
+                {
+                    let _ = jeo_bot_bots::signal_process_group_esrch(pgid, "KILL");
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_h {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_h {
+                    let _ = h.join();
+                }
                 return WorktreeHookExecResult {
                     executed: false,
                     skipped_reason: Some(e.to_string()),
@@ -217,6 +233,64 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
             }
         }
     }
+
+    if !timed_out {
+        while Instant::now() < deadline {
+            let out_done = out_h.as_ref().is_none_or(thread::JoinHandle::is_finished);
+            let err_done = err_h.as_ref().is_none_or(thread::JoinHandle::is_finished);
+            if out_done && err_done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let still_open = out_h.as_ref().is_some_and(|h| !h.is_finished())
+            || err_h.as_ref().is_some_and(|h| !h.is_finished());
+        if still_open {
+            timed_out = true;
+            #[cfg(unix)]
+            {
+                let _ = jeo_bot_bots::signal_process_group_esrch(pgid, "TERM");
+                thread::sleep(Duration::from_millis(80));
+                let _ = jeo_bot_bots::signal_process_group_esrch(pgid, "KILL");
+            }
+        }
+    }
+
+    let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if timed_out {
+        return WorktreeHookExecResult {
+            executed: true,
+            skipped_reason: Some("timeout".to_string()),
+            command: Some(command.to_string()),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: format!("hook timed out after {timeout_secs}s"),
+            timed_out: true,
+        };
+    }
+    WorktreeHookExecResult {
+        executed: true,
+        skipped_reason: None,
+        command: Some(command.to_string()),
+        exit_code,
+        stdout: String::from_utf8_lossy(&out_bytes).trim().to_string(),
+        stderr: String::from_utf8_lossy(&err_bytes).trim().to_string(),
+        timed_out: false,
+    }
+}
+
+fn rollback_new_worktree(repo_root: &Path, wt_path_str: &str, branch: &str) {
+    let _ = git_cmd(
+        repo_root,
+        &["worktree", "remove", "--force", "--", wt_path_str],
+    );
+    let wt_path = Path::new(wt_path_str);
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(wt_path);
+    }
+    let _ = git_cmd(repo_root, &["worktree", "prune"]);
+    let _ = git_cmd(repo_root, &["branch", "-D", "--", branch]);
 }
 
 pub fn worktree_create(
@@ -241,10 +315,37 @@ pub fn worktree_create(
         ));
     }
 
+    // H5: pre-check active name collision BEFORE creating any git worktree or branch.
+    {
+        let db = home.open_db().map_err(|e| e.to_string())?;
+        if let Some(existing) = db
+            .get_active_managed_worktree_by_name(&name)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "active managed worktree '{}' already exists ({})",
+                name, existing.id
+            ));
+        }
+    }
+
+    // H6: load & parse jeo.yaml/orca.yaml BEFORE running `git worktree add`.
+    // Under `--setup skip`, parse errors are non-fatal skipped reasons (zero orphans).
+    let hook_cfg_res = load_repo_hook_config(&repo_root);
+    let (hook_cfg, hook_parse_err) = match hook_cfg_res {
+        Ok(cfg) => (cfg, None),
+        Err(e) if should_run_repo_hook(req.setup_mode) => {
+            return Err(e.to_string());
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+
     let managed_root = req
         .managed_root
         .clone()
         .unwrap_or_else(|| home.worktrees_dir());
+    // M13: chmod 0700 ONLY when creating a brand-new directory; never alter pre-existing dirs.
+    let root_existed = managed_root.exists();
     fs::create_dir_all(&managed_root).map_err(|e| {
         format!(
             "failed to create worktree root '{}': {e}",
@@ -252,7 +353,7 @@ pub fn worktree_create(
         )
     })?;
     #[cfg(unix)]
-    {
+    if !root_existed {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&managed_root, fs::Permissions::from_mode(0o700));
     }
@@ -296,22 +397,31 @@ pub fn worktree_create(
         ));
     }
 
-    let hook_cfg = load_repo_hook_config(&repo_root).map_err(|e| e.to_string())?;
-    let hook_res = match hook_cfg {
-        Some(ref cfg) => match cfg.setup_command {
-            Some(ref cmd) if should_run_repo_hook(req.setup_mode) => {
-                run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs)
-            }
-            Some(ref cmd) => {
-                WorktreeHookExecResult::skipped("setup_skip_default", Some(cmd.clone()))
-            }
-            None => WorktreeHookExecResult::skipped("no_setup_hook", None),
-        },
-        None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
+    let hook_res = if let Some(ref parse_err) = hook_parse_err {
+        WorktreeHookExecResult::skipped(format!("hook_parse_skipped:{parse_err}"), None)
+    } else {
+        match hook_cfg {
+            Some(ref cfg) => match cfg.setup_command {
+                Some(ref cmd) if should_run_repo_hook(req.setup_mode) => {
+                    run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs)
+                }
+                Some(ref cmd) => {
+                    WorktreeHookExecResult::skipped("setup_skip_default", Some(cmd.clone()))
+                }
+                None => WorktreeHookExecResult::skipped("no_setup_hook", None),
+            },
+            None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
+        }
     };
 
     let ts = now_iso();
-    let id = format!("wt_{}", &random_hex(6).map_err(|e| e.to_string())?);
+    let id = match random_hex(6) {
+        Ok(hex) => format!("wt_{hex}"),
+        Err(e) => {
+            rollback_new_worktree(&repo_root, &wt_path_str, &branch);
+            return Err(e.to_string());
+        }
+    };
     let managed = ManagedWorktree {
         id,
         name,
@@ -320,7 +430,7 @@ pub fn worktree_create(
             .unwrap_or(wt_path)
             .to_string_lossy()
             .to_string(),
-        branch,
+        branch: branch.clone(),
         base_branch,
         placement: req.placement,
         parent_worktree_id: req.parent_worktree_id.clone(),
@@ -331,9 +441,18 @@ pub fn worktree_create(
         updated_at: ts,
     };
 
-    let db = home.open_db().map_err(|e| e.to_string())?;
-    db.insert_managed_worktree(&managed)
-        .map_err(|e| e.to_string())?;
+    let db = match home.open_db() {
+        Ok(d) => d,
+        Err(e) => {
+            rollback_new_worktree(&repo_root, &wt_path_str, &branch);
+            return Err(e.to_string());
+        }
+    };
+    if let Err(e) = db.insert_managed_worktree(&managed) {
+        // H5: roll back newly created git worktree and branch on DB insert failure.
+        rollback_new_worktree(&repo_root, &wt_path_str, &branch);
+        return Err(e.to_string());
+    }
 
     Ok(WorktreeCreateResult {
         worktree: managed,
@@ -391,9 +510,11 @@ pub fn worktree_list(
             }
             let managed = managed_by_path.remove(&canon);
             let live_workers = match managed {
-                Some(ref m) => db.list_live_workers_for_worktree(&m.id).unwrap_or_default(),
+                Some(ref m) => db
+                    .list_live_workers_for_worktree_id_and_path(Some(&m.id), Some(&canon))
+                    .unwrap_or_default(),
                 None => db
-                    .list_live_workers_for_worktree(&canon)
+                    .list_live_workers_for_worktree_id_and_path(None, Some(&canon))
                     .unwrap_or_default(),
             };
             let dirty = !bare && is_worktree_dirty(Path::new(&canon));
@@ -441,8 +562,12 @@ pub fn worktree_remove(
         .get_managed_worktree(selector)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
+    let wt_path = PathBuf::from(&wt.worktree_path);
+    let canon_wt = fs::canonicalize(&wt_path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| wt.worktree_path.clone());
     let live_workers = db
-        .list_live_workers_for_worktree(&wt.id)
+        .list_live_workers_for_worktree_id_and_path(Some(&wt.id), Some(&canon_wt))
         .map_err(|e| e.to_string())?;
     if !live_workers.is_empty() && !force {
         return Err(format!(
@@ -452,8 +577,6 @@ pub fn worktree_remove(
             live_workers.join(", ")
         ));
     }
-
-    let wt_path = PathBuf::from(&wt.worktree_path);
     let dirty = is_worktree_dirty(&wt_path);
     if dirty && !force {
         return Err(format!(
@@ -543,7 +666,12 @@ pub fn worktree_prune(
     let mut reconciled_ids = Vec::new();
     let mut active_untouched = 0usize;
     for m in managed {
-        let live_workers = db.list_live_workers_for_worktree(&m.id).unwrap_or_default();
+        let canon = fs::canonicalize(&m.worktree_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| m.worktree_path.clone());
+        let live_workers = db
+            .list_live_workers_for_worktree_id_and_path(Some(&m.id), Some(&canon))
+            .unwrap_or_default();
         if !Path::new(&m.worktree_path).exists() && live_workers.is_empty() {
             db.set_managed_worktree_status(&m.id, "pruned")
                 .map_err(|e| e.to_string())?;

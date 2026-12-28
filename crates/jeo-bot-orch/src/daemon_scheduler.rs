@@ -91,9 +91,34 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&base).unwrap();
-        let home = BotHome::new(base.clone());
+        let home_dir = base.join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let home = BotHome::new(home_dir);
         let orch = BotOrchestrator::new(home.clone());
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
         let rule = orch
             .automation_create(&AutomationCreateRequest {
                 bot_slug: "alpha".into(),
@@ -112,15 +137,24 @@ mod tests {
             })
             .unwrap();
 
+        // C1: dry-run scheduler must NOT mutate run_count or record runs
+        let dry_stop = Arc::new(AtomicBool::new(false));
+        let dry_sched =
+            DaemonScheduler::start(home.clone(), Duration::from_millis(120), true, dry_stop);
+        thread::sleep(Duration::from_millis(260));
+        dry_sched.shutdown_and_join();
+        assert_eq!(orch.automation_show(&rule.id).unwrap().0.run_count, 0);
+
+        // Live scheduler fires and records runs, then joins cleanly on shutdown
         let ext_stop = Arc::new(AtomicBool::new(false));
-        let sched = DaemonScheduler::start(home, Duration::from_millis(120), true, ext_stop);
+        let sched = DaemonScheduler::start(home, Duration::from_millis(120), false, ext_stop);
         thread::sleep(Duration::from_millis(320));
         sched.shutdown_and_join();
 
         let (after, runs) = orch.automation_show(&rule.id).unwrap();
         assert!(
             after.run_count >= 1,
-            "expected scheduler to fire rule at least once"
+            "expected live scheduler to fire rule at least once"
         );
         assert!(!runs.is_empty());
 

@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 pub(crate) fn is_wave1_v1_route(path: &str) -> bool {
     path == "/v1/items"
@@ -71,7 +72,8 @@ pub(crate) fn handle_wave1_v1_request(
     path: &str,
     query: &BTreeMap<String, String>,
     body: &[u8],
-    ui_state: Option<&UiServerState>,
+    ui_state: Option<&Arc<UiServerState>>,
+    default_dry_run: bool,
 ) -> (u16, &'static str, Value) {
     let orch = BotOrchestrator::new(home.clone());
 
@@ -198,6 +200,8 @@ pub(crate) fn handle_wave1_v1_request(
                             .get("waiting_note")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+                        reason: v.get("reason").and_then(Value::as_str).map(str::to_string),
                         actor: v
                             .get("actor")
                             .and_then(Value::as_str)
@@ -357,10 +361,18 @@ pub(crate) fn handle_wave1_v1_request(
                     .and_then(Value::as_str)
                     .and_then(|s| WorktreeSetupMode::from_str(s).ok())
                     .unwrap_or(WorktreeSetupMode::Skip);
+                // M13: HTTP callers may NOT override the server's configured managed worktree root.
+                if v.get("root").is_some_and(|x| !x.is_null()) {
+                    return (
+                        400,
+                        "Bad Request",
+                        json!({ "error": "custom worktree root override is not permitted over HTTP" }),
+                    );
+                }
                 let req = WorktreeCreateRequest {
                     name: v["name"].as_str().unwrap_or("").to_string(),
                     repo_dir: PathBuf::from(v["repo"].as_str().unwrap_or(".")),
-                    managed_root: v.get("root").and_then(Value::as_str).map(PathBuf::from),
+                    managed_root: None,
                     branch: v.get("branch").and_then(Value::as_str).map(str::to_string),
                     base_branch: v
                         .get("base_branch")
@@ -503,6 +515,63 @@ pub(crate) fn handle_wave1_v1_request(
                     Ok(v) => v,
                     Err(r) => return r,
                 };
+                // M12: tie worktree_id and worktree_path together strictly; never fall back to daemon cwd.
+                let wt_id_req = v
+                    .get("worktree_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let wt_path_req = v
+                    .get("worktree_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let (resolved_wt_id, resolved_wt_path) = if let Some(ref wid) = wt_id_req {
+                    let db = match home.open_db() {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return (
+                                500,
+                                "Internal Server Error",
+                                json!({ "error": e.to_string() }),
+                            )
+                        }
+                    };
+                    let managed = match db.get_managed_worktree(wid) {
+                        Ok(Some(m)) if m.status == "active" => m,
+                        Ok(_) => {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": format!("unknown or inactive worktree_id '{wid}'") }),
+                            );
+                        }
+                        Err(e) => return (400, "Bad Request", json!({ "error": e.to_string() })),
+                    };
+                    if let Some(ref supplied_path) = wt_path_req {
+                        let c_sup = std::fs::canonicalize(supplied_path).ok();
+                        let c_man = std::fs::canonicalize(&managed.worktree_path).ok();
+                        if c_sup != c_man {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": "worktree_path does not match worktree_id" }),
+                            );
+                        }
+                    }
+                    (Some(managed.id), managed.worktree_path)
+                } else if let Some(p) = wt_path_req {
+                    (None, p)
+                } else {
+                    return (
+                        400,
+                        "Bad Request",
+                        json!({ "error": "worktree_id or explicit worktree_path is required" }),
+                    );
+                };
+                let wait = v.get("wait").and_then(Value::as_bool).unwrap_or(false);
                 let req = WorkerStartRequest {
                     run_id: v.get("run_id").and_then(Value::as_str).map(str::to_string),
                     task_id: v.get("task_id").and_then(Value::as_str).map(str::to_string),
@@ -521,21 +590,23 @@ pub(crate) fn handle_wave1_v1_request(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    worktree_id: v
-                        .get("worktree_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    worktree_path: v
-                        .get("worktree_path")
-                        .and_then(Value::as_str)
-                        .unwrap_or(".")
-                        .to_string(),
+                    worktree_id: resolved_wt_id,
+                    worktree_path: resolved_wt_path,
                     item_id: v.get("item_id").and_then(Value::as_u64),
                     prompt: v.get("prompt").and_then(Value::as_str).map(str::to_string),
-                    wait: v.get("wait").and_then(Value::as_bool).unwrap_or(false),
+                    wait,
+                    force_supersede: v.get("force").and_then(Value::as_bool).unwrap_or(false),
                     force_spawn_fail_for_test: false,
                 };
-                match orch.orch_worker_start(&req) {
+                // H4: daemon-started workers always run with a reaper thread owning `Child`.
+                let on_finish: Option<Box<dyn FnOnce() + Send>> = ui_state.map(|ui_arc| {
+                    let ui_c = Arc::clone(ui_arc);
+                    Box::new(move || {
+                        ui_c.workers_version.fetch_add(1, Ordering::SeqCst);
+                        ui_c.mail_version.fetch_add(1, Ordering::SeqCst);
+                    }) as Box<dyn FnOnce() + Send>
+                });
+                match orch.orch_worker_start_with_reaper(&req, !wait, on_finish) {
                     Ok(w) => {
                         if let Some(ui) = ui_state {
                             ui.workers_version.fetch_add(1, Ordering::SeqCst);
@@ -766,7 +837,10 @@ pub(crate) fn handle_wave1_v1_request(
             Ok(v) => v,
             Err(r) => return r,
         };
-        let dry_run = v.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+        let dry_run = v
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_dry_run);
         return match orch.automation_tick(
             &AskOptions {
                 dry_run,
@@ -958,7 +1032,10 @@ pub(crate) fn handle_wave1_v1_request(
                 json!({ "error": "source and event are required" }),
             );
         }
-        let dry_run = v.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+        let dry_run = v
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_dry_run);
         return match orch.automation_ingest_event(
             &ev,
             &AskOptions {
@@ -1000,8 +1077,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&base).unwrap();
-        let home = BotHome::new(base.clone());
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home = BotHome::new(home_dir.clone());
         let token = "WAVE1_TEST_TOKEN_0123456789ABCDEF0123".to_string();
         let cfg = ServeConfig {
             host: "127.0.0.1".into(),
@@ -1010,14 +1088,39 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, tok) = bind_server(home.clone(), &cfg).unwrap();
         let srv = thread::spawn(move || {
-            let _ = serve_with_listener(home, listener, tok, 100, Some(3));
+            let _ = serve_with_listener(home, listener, tok, 100, Some(4));
         });
 
-        let orch = BotOrchestrator::new(BotHome::new(base.clone()));
+        let orch = BotOrchestrator::new(BotHome::new(home_dir));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
         orch.automation_watch_pr("alpha", "org/repo#12", None, None, None, None)
             .unwrap();
 
@@ -1037,16 +1140,22 @@ mod tests {
             resp
         };
 
-        let body = r#"{"event_id":"ev1","source":"github","event":"ci_finished","subject":"org/repo#12","from_owner":false,"dry_run":true}"#;
-        let r_unauth = post(None, body);
+        let body_dry = r#"{"event_id":"ev1","source":"github","event":"ci_finished","subject":"org/repo#12","from_owner":false,"dry_run":true}"#;
+        let body_live = r#"{"event_id":"ev1","source":"github","event":"ci_finished","subject":"org/repo#12","from_owner":false,"dry_run":false}"#;
+        let r_unauth = post(None, body_live);
         assert!(r_unauth.starts_with("HTTP/1.1 401"), "{r_unauth}");
 
-        let r_ok = post(Some(&token), body);
+        // C1: dry_run:true simulates match without consuming once-wait
+        let r_dry = post(Some(&token), body_dry);
+        assert!(r_dry.starts_with("HTTP/1.1 200"), "{r_dry}");
+        assert!(r_dry.contains("\"fired_count\":1"), "{r_dry}");
+
+        let r_ok = post(Some(&token), body_live);
         assert!(r_ok.starts_with("HTTP/1.1 200"), "{r_ok}");
         assert!(r_ok.contains("\"fired_count\":1"), "{r_ok}");
 
         // Second identical event must not re-fire once wait
-        let r_dup = post(Some(&token), body);
+        let r_dup = post(Some(&token), body_live);
         assert!(r_dup.starts_with("HTTP/1.1 200"), "{r_dup}");
         assert!(r_dup.contains("\"fired_count\":0"), "{r_dup}");
 

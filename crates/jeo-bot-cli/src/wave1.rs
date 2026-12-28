@@ -217,7 +217,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
         "worker-start" => {
             validate_flags(
                 rest,
-                &["--wait", "--json"],
+                &["--wait", "--force", "--json"],
                 &[
                     "--run",
                     "--task",
@@ -237,9 +237,19 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
             let (wt_id, wt_path) = if let Some(sel) = wt_arg {
                 let db = home.open_db().map_err(|e| e.to_string())?;
                 if let Ok(Some(m)) = db.get_managed_worktree(&sel) {
+                    if m.status != "active" {
+                        return Err(format!(
+                            "managed worktree '{sel}' is not active (status={})",
+                            m.status
+                        ));
+                    }
                     (Some(m.id), m.worktree_path)
-                } else {
+                } else if std::path::Path::new(&sel).is_dir() {
                     (None, sel)
+                } else {
+                    return Err(format!(
+                        "worktree '{sel}' not found and is not an existing directory"
+                    ));
                 }
             } else {
                 (
@@ -269,6 +279,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     item_id,
                     prompt: flag_value(rest, "--prompt"),
                     wait: has_flag(rest, "--wait"),
+                    force_supersede: has_flag(rest, "--force"),
                     force_spawn_fail_for_test: false,
                 })
                 .map_err(|e| e.to_string())?;
@@ -532,12 +543,17 @@ fn parse_item_set_questions(args: &[String]) -> Result<Vec<ItemQuestionDraft>, S
             flag if flag.starts_with("--")
                 && matches!(
                     flag,
-                    "--status" | "--expected-version" | "--comment" | "--waiting-note" | "--actor"
+                    "--status"
+                        | "--expected-version"
+                        | "--comment"
+                        | "--waiting-note"
+                        | "--actor"
+                        | "--reason"
                 ) =>
             {
                 i += 2;
             }
-            "--json" => {
+            "--json" | "--force" => {
                 i += 1;
             }
             other => return Err(format!("unknown option '{other}' for item set")),
@@ -684,6 +700,8 @@ pub(crate) fn handle_item(orch: &BotOrchestrator, args: &[String]) -> Result<(),
                     status,
                     comment: flag_value(flags, "--comment"),
                     waiting_note: flag_value(flags, "--waiting-note"),
+                    force: has_flag(flags, "--force"),
+                    reason: flag_value(flags, "--reason"),
                     actor: flag_value(flags, "--actor").unwrap_or_else(|| "owner".to_string()),
                     questions,
                 })

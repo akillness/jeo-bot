@@ -239,6 +239,8 @@ pub struct WorkerDispatch {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_start_time: Option<String>,
     pub state: WorkerDispatchState,
     pub liveness: LivenessVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]

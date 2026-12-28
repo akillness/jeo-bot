@@ -507,7 +507,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "serve" => {
             validate_flags(
                 rest,
-                &["--allow-non-loopback", "--ui"],
+                &["--allow-non-loopback", "--ui", "--dry-run"],
                 &["--host", "--port", "--token", "--rate-limit", "--tick-secs"],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
@@ -536,6 +536,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 rate_limit_per_min,
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 enable_ui: has_flag(rest, "--ui"),
+                dry_run: has_flag(rest, "--dry-run"),
                 scheduler_tick_secs,
             };
             serve_forever(home, cfg).map_err(|e| e.to_string())
@@ -2032,11 +2033,20 @@ fn run_tui_session(
         }
         tui::TuiAction::RefreshWave1 => {
             if let Ok((items, _)) = orch.item_list(None, None, 100) {
+                let mut details = std::collections::BTreeMap::new();
+                for it in &items {
+                    if it.status == jeo_bot_types::ItemState::NeedsYou {
+                        if let Ok(d) = orch.item_show(it.id) {
+                            details.insert(it.id, d);
+                        }
+                    }
+                }
                 let first_detail = items
                     .iter()
                     .find(|it| it.status == jeo_bot_types::ItemState::NeedsYou)
-                    .and_then(|it| orch.item_show(it.id).ok());
+                    .and_then(|it| details.get(&it.id).cloned());
                 app.items = items;
+                app.item_details_by_id = details;
                 app.selected_item_detail = first_detail;
                 app.clamp_item_cursors();
             }
@@ -2070,7 +2080,16 @@ fn run_tui_session(
                     ));
                     app.item_multi_selected.clear();
                     if let Ok((items, _)) = orch.item_list(None, None, 100) {
+                        let mut details = std::collections::BTreeMap::new();
+                        for it in &items {
+                            if it.status == jeo_bot_types::ItemState::NeedsYou {
+                                if let Ok(d) = orch.item_show(it.id) {
+                                    details.insert(it.id, d);
+                                }
+                            }
+                        }
                         app.selected_item_detail = orch.item_show(item_id).ok();
+                        app.item_details_by_id = details;
                         app.items = items;
                         app.clamp_item_cursors();
                     }
@@ -3724,7 +3743,7 @@ COMMANDS:
   item add|list|show|set|comment|link|answer|done|cancel [--json] 6-state Items FSM & Needs-you decision cards
   automation create|list|show|pause|resume|remove|trigger-options|watch-pr|watch-workflow|tick [--json] Daemon automations & waits
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
-  serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  serve [--host 127.0.0.1] [--port 7878] [--ui] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"

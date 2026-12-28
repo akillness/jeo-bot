@@ -199,6 +199,7 @@ pub struct ServeConfig {
     pub rate_limit_per_min: u32,
     pub allow_non_loopback: bool,
     pub enable_ui: bool,
+    pub dry_run: bool,
     pub scheduler_tick_secs: u64,
 }
 
@@ -211,6 +212,7 @@ impl Default for ServeConfig {
             rate_limit_per_min: 60,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         }
     }
@@ -442,6 +444,7 @@ struct RuntimeIngressConfig {
     max_sse_conns: usize,
     sse_poll_interval: Duration,
     sse_ping_interval: Duration,
+    dry_run: bool,
     ui: Option<Arc<ui::UiServerState>>,
     shutdown: Option<Arc<AtomicBool>>,
     #[cfg(test)]
@@ -474,6 +477,7 @@ impl Default for RuntimeIngressConfig {
             max_sse_conns: MAX_SSE_CONNS,
             sse_poll_interval: Duration::from_millis(200),
             sse_ping_interval: Duration::from_secs(15),
+            dry_run: false,
             ui: None,
             shutdown: None,
             #[cfg(test)]
@@ -571,32 +575,42 @@ pub fn bind_server(
     Ok((listener, addr, token))
 }
 
+/// Starts the HTTP/JSON-RPC daemon (with optional embedded Web UI), `TaskExecutor`, and
+/// `DaemonScheduler`.
+///
+/// NOTE (L3): Under `#![forbid(unsafe_code)]` with zero external signal crates, pure Rust `std`
+/// cannot register a POSIX `SIGTERM` handler directly (the OS default action terminates the
+/// process). Callers driving the server in-process may flip the shared `shutdown` `AtomicBool`
+/// to drain connections and join `DaemonScheduler` + `TaskExecutor` gracefully.
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let tick_dur = Duration::from_secs(cfg.scheduler_tick_secs.max(1));
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(
-            "jeo-bot serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
+            "jeo-bot serve listening on http://{addr} with embedded Web UI enabled (mode={}, bearer token stored at {})",
+            if cfg.dry_run { "dry-run" } else { "live" },
             home.token_path().display()
         );
         let executor = jeo_bot_bots::TaskExecutor::start_with_options(
             BotOrchestrator::new(home.clone()),
             None,
-            true,
+            cfg.dry_run,
         )
         .ok()
         .map(Arc::new);
-        let scheduler = DaemonScheduler::start(home.clone(), tick_dur, true, Arc::clone(&shutdown));
+        let scheduler =
+            DaemonScheduler::start(home.clone(), tick_dur, cfg.dry_run, Arc::clone(&shutdown));
         let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
             addr,
             None,
-            true,
+            cfg.dry_run,
             executor.clone(),
             Arc::clone(&shutdown),
             Some(token.clone()),
         ));
         let runtime = RuntimeIngressConfig {
+            dry_run: cfg.dry_run,
             ui: Some(ui_state),
             shutdown: Some(Arc::clone(&shutdown)),
             ..Default::default()
@@ -611,18 +625,21 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     }
     let (listener, addr, token) = bind_server(home.clone(), &cfg)?;
     eprintln!(
-        "jeo-bot serve listening on http://{addr} (bearer token stored at {})",
+        "jeo-bot serve listening on http://{addr} (mode={}, bearer token stored at {})",
+        if cfg.dry_run { "dry-run" } else { "live" },
         home.token_path().display()
     );
     let executor = jeo_bot_bots::TaskExecutor::start_with_options(
         BotOrchestrator::new(home.clone()),
         None,
-        true,
+        cfg.dry_run,
     )
     .ok()
     .map(Arc::new);
-    let scheduler = DaemonScheduler::start(home.clone(), tick_dur, true, Arc::clone(&shutdown));
+    let scheduler =
+        DaemonScheduler::start(home.clone(), tick_dur, cfg.dry_run, Arc::clone(&shutdown));
     let runtime = RuntimeIngressConfig {
+        dry_run: cfg.dry_run,
         shutdown: Some(Arc::clone(&shutdown)),
         ..Default::default()
     };
@@ -1414,7 +1431,8 @@ fn handle_connection(
             path,
             &qmap,
             &body,
-            runtime.ui.as_deref(),
+            runtime.ui.as_ref(),
+            runtime.dry_run,
         );
         return write_http_json(&stream, status, reason, &payload, None);
     }
@@ -2856,6 +2874,7 @@ mod tests {
             rate_limit_per_min: 2,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -3106,6 +3125,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -3320,6 +3340,7 @@ mod tests {
             rate_limit_per_min: 50,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -3429,6 +3450,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -3633,6 +3655,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -3873,6 +3896,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -4035,6 +4059,7 @@ mod tests {
             rate_limit_per_min: 5,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -4208,6 +4233,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -4326,6 +4352,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -4506,6 +4533,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
         let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
@@ -4646,6 +4674,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             enable_ui: false,
+            dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
         };
 

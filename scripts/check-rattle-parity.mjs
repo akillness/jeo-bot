@@ -302,6 +302,113 @@ for (const spec of transitionSpecs) {
   }
 }
 
+// 4b. L1: Cross-check `items_fsm` `.antt` spec transitions and body logic against `.rt` and `.rs`
+function parseItemsAnttTransitions(relPath, states) {
+  const src = read(relPath);
+  const map = new Map();
+  for (const from of states) {
+    for (const to of states) map.set(`${from}->${to}`, false);
+  }
+  const lineRe = /^can_transition_spec\s+(\w+)\s+(\w+)\s*=\s*(true|false)\s*$/gm;
+  let m;
+  let explicitEdges = 0;
+  while ((m = lineRe.exec(src)) !== null) {
+    if (m[1] === "_" && m[2] === "_") continue;
+    const key = `${m[1]}->${m[2]}`;
+    if (!map.has(key)) {
+      errors.push(`${relPath}: unknown state pair in can_transition_spec: ${key}`);
+      continue;
+    }
+    map.set(key, m[3] === "true");
+    explicitEdges += 1;
+  }
+  if (explicitEdges === 0) {
+    errors.push(`${relPath}: failed to parse any can_transition_spec clauses`);
+    return null;
+  }
+  return map;
+}
+
+const itemsStates = ["Planned", "Working", "Waiting", "NeedsYou", "Done", "Canceled"];
+const anttItemsMap = parseItemsAnttTransitions("rattle/crates/items_fsm/specs/ItemsFsm.antt", itemsStates);
+const rtItemsMap = parseCanTransitionMap("rattle/crates/items_fsm/src/lib.rt", "ItemState", itemsStates);
+const rsItemsMap = parseCanTransitionMap("crates/jeo-bot-policy/src/items_fsm.rs", "ItemState", itemsStates);
+if (anttItemsMap && rtItemsMap && rsItemsMap) {
+  for (const [edge, anttVal] of anttItemsMap.entries()) {
+    const rtVal = rtItemsMap.get(edge);
+    const rsVal = rsItemsMap.get(edge);
+    if (anttVal !== rtVal || anttVal !== rsVal) {
+      errors.push(`items_fsm .antt parity mismatch on ${edge}: .antt=${anttVal} .rt=${rtVal} .rs=${rsVal}`);
+    }
+  }
+}
+
+function normalizeWs(s) {
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function extractFnBody(relPath, sigPrefix) {
+  const src = read(relPath);
+  const start = src.indexOf(sigPrefix);
+  if (start < 0) {
+    errors.push(`${relPath}: missing function starting with ${JSON.stringify(sigPrefix)}`);
+    return null;
+  }
+  const parenEnd = src.indexOf(")", start);
+  // Skip Rattle `ensures { ... }` block if present before the function body `{`.
+  let searchFrom = parenEnd;
+  const ensuresIdx = src.indexOf("ensures {", parenEnd);
+  const firstBrace = src.indexOf("{\n", parenEnd);
+  if (ensuresIdx >= 0 && ensuresIdx < firstBrace) {
+    let eDepth = 0;
+    for (let i = src.indexOf("{", ensuresIdx); i < src.length; i += 1) {
+      if (src[i] === "{") eDepth += 1;
+      else if (src[i] === "}") {
+        eDepth -= 1;
+        if (eDepth === 0) {
+          searchFrom = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const bodyStart = src.indexOf("{", searchFrom);
+  if (bodyStart < 0) {
+    errors.push(`${relPath}: missing function body for ${sigPrefix}`);
+    return null;
+  }
+  let depth = 0;
+  for (let i = bodyStart; i < src.length; i += 1) {
+    if (src[i] === "{") depth += 1;
+    else if (src[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return normalizeWs(src.slice(bodyStart + 1, i));
+    }
+  }
+  errors.push(`${relPath}: unterminated body for ${sigPrefix}`);
+  return null;
+}
+
+const bodyParityChecks = [
+  ["can_close_item", "pub fn can_close_item("],
+  ["is_terminal_item_state", "pub fn is_terminal_item_state("],
+  ["is_valid_option_count", "pub fn is_valid_option_count("],
+  ["is_valid_recommended_option", "pub fn is_valid_recommended_option("],
+  ["is_waiting_checkback_due", "pub fn is_waiting_checkback_due("],
+];
+for (const [label, sig] of bodyParityChecks) {
+  const rtBody = extractFnBody("rattle/crates/items_fsm/src/lib.rt", sig);
+  const rsBody = extractFnBody("crates/jeo-bot-policy/src/items_fsm.rs", sig);
+  if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
+    errors.push(`items_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
+  }
+}
+
+const anttCloseSrc = read("rattle/crates/items_fsm/specs/ItemsFsm.antt");
+if (!/can_close_item_spec\s+active_workers\s+pending_waits\s+open_prs\s+force_with_reason\s*=\s*\n\s*force_with_reason\s*\|\|\s*\(leb\s+active_workers\s+0\s*&&\s*leb\s+pending_waits\s+0\s*&&\s*leb\s+open_prs\s+0\)/.test(anttCloseSrc)) {
+  errors.push("rattle/crates/items_fsm/specs/ItemsFsm.antt: can_close_item_spec body mismatch");
+}
+
 // 5. Zero unsafe across all Rust crates (especially policy and bots)
 for (const entry of fs.readdirSync(path.join(root, "crates"), { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;

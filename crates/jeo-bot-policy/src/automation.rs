@@ -136,6 +136,25 @@ pub fn parse_event_trigger_spec(raw: &str) -> Result<EventTriggerSpec, Automatio
     })
 }
 
+/// Extracts a numeric GitHub Actions workflow run ID from either a bare digit string
+/// or a URL containing `/actions/runs/<digits>`.
+pub fn extract_workflow_run_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed);
+    }
+    if let Some((_, after)) = trimmed.split_once("/actions/runs/") {
+        let seg = after.split(['/', '?', '#']).next().unwrap_or("");
+        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(seg);
+        }
+    }
+    None
+}
+
 /// Checks whether `event` matches `spec`, enforcing the own-event loop guard:
 /// owner-originated events are ignored except `github.pr_opened`.
 pub fn matches_ingested_event(spec: &EventTriggerSpec, event: &IngestedEvent) -> bool {
@@ -176,8 +195,16 @@ pub fn matches_ingested_event(spec: &EventTriggerSpec, event: &IngestedEvent) ->
         }
     }
     if let Some(ref want_run) = spec.run {
-        let got = event.run.as_deref().unwrap_or("");
-        if !got.eq_ignore_ascii_case(want_run) && !got.contains(want_run) {
+        let got = event.run.as_deref().unwrap_or("").trim();
+        let exact = got.eq_ignore_ascii_case(want_run.trim());
+        let id_match = match (
+            extract_workflow_run_id(want_run),
+            extract_workflow_run_id(got),
+        ) {
+            (Some(w_id), Some(g_id)) => w_id == g_id,
+            _ => false,
+        };
+        if !exact && !id_match {
             return false;
         }
     }
@@ -489,5 +516,42 @@ mod tests {
         assert_eq!(wf_spec.repo.as_deref(), Some("123456"));
         assert_eq!(wf_spec.contains.as_deref(), Some("failure"));
         assert_eq!(wf_deadline, "2027-01-04T12:00:00Z");
+
+        // M9: exact workflow run ID match (42 must NOT match 421 or 142)
+        let (wf42, _) = build_watch_workflow_spec(
+            "https://github.com/org/app/actions/runs/42",
+            None,
+            None,
+            now,
+            None,
+        )
+        .unwrap();
+        let mk_ev = |run_val: &str| IngestedEvent {
+            event_id: Some("ev".into()),
+            source: "github".into(),
+            event: "workflow_finished".into(),
+            subject: None,
+            from: None,
+            repo: None,
+            run: Some(run_val.into()),
+            text: None,
+            from_owner: false,
+            payload: json!({}),
+        };
+        assert!(matches_ingested_event(&wf42, &mk_ev("42")));
+        assert!(matches_ingested_event(
+            &wf42,
+            &mk_ev("https://github.com/org/app/actions/runs/42")
+        ));
+        assert!(matches_ingested_event(
+            &wf42,
+            &mk_ev("https://github.com/org/app/actions/runs/42?attempt=1")
+        ));
+        assert!(!matches_ingested_event(&wf42, &mk_ev("421")));
+        assert!(!matches_ingested_event(&wf42, &mk_ev("142")));
+        assert!(!matches_ingested_event(
+            &wf42,
+            &mk_ev("https://github.com/org/app/actions/runs/421")
+        ));
     }
 }

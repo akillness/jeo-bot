@@ -287,34 +287,189 @@ pub const fn should_run_repo_hook(mode: WorktreeSetupMode) -> bool {
     matches!(mode, WorktreeSetupMode::Run)
 }
 
+fn is_block_scalar_indicator(val: &str) -> Option<(bool, char)> {
+    let before_comment = match val.find(" #") {
+        Some(idx) => val[..idx].trim_end(),
+        None => val.trim(),
+    };
+    let (folded, chomp) = match before_comment {
+        "|" => (false, 'c'),
+        "|-" => (false, '-'),
+        "|+" => (false, '+'),
+        ">" => (true, 'c'),
+        ">-" => (true, '-'),
+        ">+" => (true, '+'),
+        _ => return None,
+    };
+    Some((folded, chomp))
+}
+
 fn unquote_yaml_scalar(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest
-            .strip_suffix('"')
-            .ok_or_else(|| "unterminated double-quoted string".to_string())?;
-        Ok(end.replace("\\\"", "\"").replace("\\\\", "\\"))
-    } else if let Some(rest) = trimmed.strip_prefix('\'') {
-        let end = rest
-            .strip_suffix('\'')
-            .ok_or_else(|| "unterminated single-quoted string".to_string())?;
-        Ok(end.replace("''", "'"))
-    } else {
-        // Strip inline `# comment` only when preceded by whitespace.
-        let mut out = trimmed;
-        if let Some(idx) = trimmed.find(" #") {
-            out = trimmed[..idx].trim_end();
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return Err("unterminated escape in double-quoted string".to_string()),
+                }
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                out.push(ch);
+            }
         }
-        Ok(out.to_string())
+        if !closed {
+            return Err("unterminated double-quoted string".to_string());
+        }
+        let trailing: String = chars.collect();
+        let trailing_trimmed = trailing.trim_start();
+        if !trailing_trimmed.is_empty() && !trailing_trimmed.starts_with('#') {
+            return Err("unexpected trailing characters after double-quoted string".to_string());
+        }
+        return Ok(out);
     }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if !closed {
+            return Err("unterminated single-quoted string".to_string());
+        }
+        let trailing: String = chars.collect();
+        let trailing_trimmed = trailing.trim_start();
+        if !trailing_trimmed.is_empty() && !trailing_trimmed.starts_with('#') {
+            return Err("unexpected trailing characters after single-quoted string".to_string());
+        }
+        return Ok(out);
+    }
+    // Strip inline `# comment` only when preceded by whitespace.
+    let mut out = trimmed;
+    if let Some(idx) = trimmed.find(" #") {
+        out = trimmed[..idx].trim_end();
+    }
+    if is_block_scalar_indicator(out).is_some() {
+        return Err("block scalar indicator requires indented body lines".to_string());
+    }
+    Ok(out.to_string())
+}
+
+fn consume_yaml_block_scalar(
+    lines: &[&str],
+    start_idx: usize,
+    key_indent: usize,
+    folded: bool,
+    chomp: char,
+    source_file: &str,
+    line_no: usize,
+) -> Result<(String, usize), WorktreePolicyError> {
+    let mut idx = start_idx;
+    let mut raw_body: Vec<String> = Vec::new();
+    let mut base_indent: Option<usize> = None;
+
+    while idx < lines.len() {
+        let line = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
+        if line.starts_with('\t') {
+            return Err(WorktreePolicyError::InvalidHookConfig {
+                source_file: source_file.to_string(),
+                reason: format!("line {}: tabs are not supported in block scalar", idx + 1),
+            });
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            raw_body.push(String::new());
+            idx += 1;
+            continue;
+        }
+        let line_indent = line.bytes().take_while(|b| *b == b' ').count();
+        if line_indent <= key_indent {
+            break;
+        }
+        let bi = *base_indent.get_or_insert(line_indent);
+        let strip_n = bi.min(line.len());
+        raw_body.push(line[strip_n..].to_string());
+        idx += 1;
+    }
+
+    // Trim trailing blank lines unless keep chomp (`+`)
+    let mut end_len = raw_body.len();
+    if chomp != '+' {
+        while end_len > 0 && raw_body[end_len - 1].is_empty() {
+            end_len -= 1;
+        }
+    }
+    let body = &raw_body[..end_len];
+    if body.iter().all(|l| l.trim().is_empty()) {
+        return Err(WorktreePolicyError::InvalidHookConfig {
+            source_file: source_file.to_string(),
+            reason: format!("line {line_no}: empty block scalar"),
+        });
+    }
+
+    let rendered = if folded {
+        let mut out = String::new();
+        let mut prev_blank = false;
+        for (i, l) in body.iter().enumerate() {
+            if l.is_empty() {
+                out.push('\n');
+                prev_blank = true;
+            } else {
+                if i > 0 && !prev_blank {
+                    out.push(' ');
+                }
+                out.push_str(l.trim_end());
+                prev_blank = false;
+            }
+        }
+        out
+    } else {
+        body.join("\n")
+    };
+    let final_val = if chomp == '-' {
+        rendered.trim_end_matches('\n').to_string()
+    } else {
+        rendered
+    };
+    if final_val.trim().is_empty() {
+        return Err(WorktreePolicyError::InvalidHookConfig {
+            source_file: source_file.to_string(),
+            reason: format!("line {line_no}: empty block scalar"),
+        });
+    }
+    Ok((final_val, idx))
 }
 
 /// Lightweight deterministic parser (zero external YAML crate) for `jeo.yaml` / `orca.yaml`.
-/// Supports both top-level `setup` / `archive` / `timeout_secs` / `timeout` and Orca-style
-/// nested `scripts: { setup, archive }`. Duplicate keys or NUL bytes fail closed.
+/// Supports top-level `setup` / `archive` / `timeout_secs` / `timeout`, Orca-style nested
+/// `scripts: { setup, archive }`, YAML block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`),
+/// and quoted scalars with trailing `#` comments. Duplicate keys or NUL bytes fail closed.
 pub fn parse_repo_hook_yaml(
     content: &str,
     source_file: &str,
@@ -332,11 +487,14 @@ pub fn parse_repo_hook_yaml(
     let mut current_section: Option<String> = None;
     let mut section_indent: usize = 0;
 
-    for (idx, raw_line) in content.lines().enumerate() {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
         let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            idx += 1;
             continue;
         }
         let indent = line.bytes().take_while(|b| *b == b' ').count();
@@ -364,6 +522,8 @@ pub fn parse_repo_hook_yaml(
             });
         }
         let val_trimmed = v_raw.trim();
+        idx += 1;
+
         if indent == 0 {
             if !seen_keys.insert(key.to_string()) {
                 return Err(WorktreePolicyError::InvalidHookConfig {
@@ -376,12 +536,26 @@ pub fn parse_repo_hook_yaml(
                 section_indent = indent;
                 continue;
             }
-            let val = unquote_yaml_scalar(val_trimmed).map_err(|reason| {
-                WorktreePolicyError::InvalidHookConfig {
-                    source_file: source_file.to_string(),
-                    reason: format!("line {line_no}: {reason}"),
-                }
-            })?;
+            let val = if let Some((folded, chomp)) = is_block_scalar_indicator(val_trimmed) {
+                let (block_val, next_idx) = consume_yaml_block_scalar(
+                    &lines,
+                    idx,
+                    indent,
+                    folded,
+                    chomp,
+                    source_file,
+                    line_no,
+                )?;
+                idx = next_idx;
+                block_val
+            } else {
+                unquote_yaml_scalar(val_trimmed).map_err(|reason| {
+                    WorktreePolicyError::InvalidHookConfig {
+                        source_file: source_file.to_string(),
+                        reason: format!("line {line_no}: {reason}"),
+                    }
+                })?
+            };
             match key {
                 "setup" => {
                     if !val.is_empty() {
@@ -415,13 +589,31 @@ pub fn parse_repo_hook_yaml(
                     reason: format!("line {line_no}: duplicate key '{full_key}'"),
                 });
             }
-            if section == "scripts" {
-                let val = unquote_yaml_scalar(val_trimmed).map_err(|reason| {
+            let maybe_block = is_block_scalar_indicator(val_trimmed);
+            let val = if let Some((folded, chomp)) = maybe_block {
+                let (block_val, next_idx) = consume_yaml_block_scalar(
+                    &lines,
+                    idx,
+                    indent,
+                    folded,
+                    chomp,
+                    source_file,
+                    line_no,
+                )?;
+                idx = next_idx;
+                Some(block_val)
+            } else if section == "scripts" {
+                Some(unquote_yaml_scalar(val_trimmed).map_err(|reason| {
                     WorktreePolicyError::InvalidHookConfig {
                         source_file: source_file.to_string(),
                         reason: format!("line {line_no}: {reason}"),
                     }
-                })?;
+                })?)
+            } else {
+                None
+            };
+            if section == "scripts" {
+                let val = val.unwrap_or_default();
                 match key {
                     "setup" => {
                         if setup_command.is_some() && !val.is_empty() {
@@ -589,6 +781,38 @@ mod tests {
         assert!(parse_repo_hook_yaml("setup: a\nsetup: b\n", "jeo.yaml").is_err());
         assert!(!should_run_repo_hook(WorktreeSetupMode::Skip));
         assert!(should_run_repo_hook(WorktreeSetupMode::Run));
+
+        // Block scalars and quoted trailing comments (H6)
+        let block = parse_repo_hook_yaml(
+            "setup: |\n  npm ci\n  echo ok\narchive: >-\n  echo line1\n  line2\ntimeout_secs: 30\n",
+            "jeo.yaml",
+        )
+        .unwrap();
+        assert_eq!(block.setup_command.as_deref(), Some("npm ci\necho ok"));
+        assert_eq!(block.archive_command.as_deref(), Some("echo line1 line2"));
+
+        let nested_block = parse_repo_hook_yaml(
+            "scripts:\n  setup: |-\n    echo hi: world\n  archive: 'echo bye' # trailing\n",
+            "orca.yaml",
+        )
+        .unwrap();
+        assert_eq!(
+            nested_block.setup_command.as_deref(),
+            Some("echo hi: world")
+        );
+        assert_eq!(nested_block.archive_command.as_deref(), Some("echo bye"));
+
+        let quoted_comment = parse_repo_hook_yaml(
+            "setup: \"echo hi\" # inline comment\narchive: 'echo ok' # single comment\n",
+            "jeo.yaml",
+        )
+        .unwrap();
+        assert_eq!(quoted_comment.setup_command.as_deref(), Some("echo hi"));
+        assert_eq!(quoted_comment.archive_command.as_deref(), Some("echo ok"));
+
+        assert!(parse_repo_hook_yaml("setup: |\n", "jeo.yaml").is_err());
+        assert!(parse_repo_hook_yaml("setup: |\nkey: val\n", "jeo.yaml").is_err());
+        assert!(parse_repo_hook_yaml("setup: \"bad\" trailing\n", "jeo.yaml").is_err());
 
         let dir = std::env::temp_dir().join(format!(
             "jeo-yaml-fb-{}",

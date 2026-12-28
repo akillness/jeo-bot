@@ -1764,12 +1764,14 @@ impl BotOrchestrator {
         }
 
         let plan = plan_tick_batch(eligible, DEFAULT_SCHEDULER_MAX_CONCURRENT, 0);
-        for deferred in &plan.defer {
-            let due_iso = Utc
-                .timestamp_millis_opt(deferred.due_ms as i64)
-                .single()
-                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-            let _ = db.set_pending_due_at(&deferred.id, due_iso.as_deref());
+        if !opts.dry_run {
+            for deferred in &plan.defer {
+                let due_iso = Utc
+                    .timestamp_millis_opt(deferred.due_ms as i64)
+                    .single()
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                let _ = db.set_pending_due_at(&deferred.id, due_iso.as_deref());
+            }
         }
 
         let mut runs = Vec::new();
@@ -1789,6 +1791,46 @@ impl BotOrchestrator {
                 skipped_leased += 1;
                 continue;
             }
+            let matched_due_at = Utc
+                .timestamp_millis_opt(job.due_ms as i64)
+                .single()
+                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_else(now_iso);
+
+            // C1: dry-run ticks MUST be strictly non-mutating (never claim, expire, disable, or record).
+            if opts.dry_run {
+                let res = self.ask(&candidate_rule.slug, &candidate_rule.prompt, opts);
+                let ts = now_iso();
+                let (status, output, error) = match res {
+                    Ok(resp) => (
+                        if is_quiet_reply(&resp.text) {
+                            "quiet"
+                        } else {
+                            "ok"
+                        },
+                        Some(resp.text),
+                        None,
+                    ),
+                    Err(err) => ("error", None, Some(err.to_string())),
+                };
+                runs.push(ScheduleRun {
+                    id: format!("dry_{}", job.id),
+                    rule_id: candidate_rule.id.clone(),
+                    slug: candidate_rule.slug.clone(),
+                    status: status.to_string(),
+                    output,
+                    output_hash: None,
+                    error,
+                    delivered: false,
+                    delivery_status: Some("dry_run".to_string()),
+                    matched_due_at,
+                    started_at: ts.clone(),
+                    finished_at: Some(ts),
+                    router_trace: None,
+                });
+                continue;
+            }
+
             // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
             let Some(rule) =
                 db.claim_schedule_rule_for_tick(&job.id, now_ms_u as i64, 10 * 60 * 1_000)?
@@ -1804,11 +1846,6 @@ impl BotOrchestrator {
                 skipped_leased += 1;
                 continue;
             }
-            let matched_due_at = Utc
-                .timestamp_millis_opt(job.due_ms as i64)
-                .single()
-                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                .unwrap_or_else(now_iso);
 
             let res = self.ask(&rule.slug, &rule.prompt, opts);
             match res {
@@ -3024,11 +3061,17 @@ mod tests {
 
         let home1 = orch.home.clone();
         let home2 = orch.home.clone();
+        let mut mock1 = BTreeMap::new();
+        mock1.insert("sched".into(), "ok".into());
+        let mut mock2 = BTreeMap::new();
+        mock2.insert("sched".into(), "ok".into());
         let t1 = std::thread::spawn(move || {
             BotOrchestrator::new(home1)
                 .schedule_tick(
                     &AskOptions {
-                        dry_run: true,
+                        dry_run: false,
+                        provider: Some(ProviderKind::Mock),
+                        mock_replies: mock1,
                         ..Default::default()
                     },
                     None,
@@ -3039,7 +3082,9 @@ mod tests {
             BotOrchestrator::new(home2)
                 .schedule_tick(
                     &AskOptions {
-                        dry_run: true,
+                        dry_run: false,
+                        provider: Some(ProviderKind::Mock),
+                        mock_replies: mock2,
                         ..Default::default()
                     },
                     None,
