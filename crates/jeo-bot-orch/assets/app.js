@@ -6162,21 +6162,6 @@
       }
     });
     mailPanel.appendChild(mailForm);
-    if (activeMailField) {
-      const target = activeMailField === "to"
-        ? toInp
-        : activeMailField === "subject"
-          ? subjInp
-          : bodyInp;
-      target.focus();
-      if (activeSelStart !== null && activeSelEnd !== null) {
-        try {
-          target.setSelectionRange(activeSelStart, activeSelEnd);
-        } catch (_err) {
-          // ignore unsupported selectionRange
-        }
-      }
-    }
 
     if (state.agentMail.length === 0) {
       mailPanel.appendChild(el("div", "empty-state", t("w1Empty")));
@@ -6195,6 +6180,22 @@
       }
     }
     dom.orchContent.appendChild(mailPanel);
+    // N8: restore focus and caret ONLY after mailPanel is attached to the live DOM.
+    if (activeMailField) {
+      const target = activeMailField === "to"
+        ? toInp
+        : activeMailField === "subject"
+          ? subjInp
+          : bodyInp;
+      target.focus();
+      if (activeSelStart !== null && activeSelEnd !== null) {
+        try {
+          target.setSelectionRange(activeSelStart, activeSelEnd);
+        } catch (_err) {
+          // ignore unsupported selectionRange
+        }
+      }
+    }
   }
 
   async function loadAutomationsView() {

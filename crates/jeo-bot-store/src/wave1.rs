@@ -533,8 +533,42 @@ fn map_automation_run(row: &Row<'_>) -> rusqlite::Result<AutomationRun> {
 impl StateDb {
     /// Idempotent upgrade for existing v6 DBs created before Pass 2 schema refinements
     /// (H5 partial unique index, H7 `proc_start_time`, M1 link upsert index, L2 event dedupe index).
+    /// N11: gated behind persistent `state_meta` marker `'wave1_v6_enhancements_v1' = '1'` so
+    /// subsequent DB opens do a single read-only PK lookup with zero write transactions.
     pub(crate) fn ensure_v6_enhancements(&self) -> Result<(), StoreError> {
+        let already_done = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'wave1_v6_enhancements_v1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if already_done {
+            return Ok(());
+        }
         self.with_savepoint("sp_ensure_v6_enhancements", |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS state_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )?;
+            let inner_done = conn
+                .query_row(
+                    "SELECT value FROM state_meta WHERE key = 'wave1_v6_enhancements_v1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v == "1");
+            if inner_done {
+                return Ok(());
+            }
             // H5: replace table-level UNIQUE on managed_worktrees.name with partial unique index.
             let wt_sql: Option<String> = conn
                 .query_row(
@@ -610,6 +644,13 @@ impl StateDb {
                  CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_runs_auto_event_unique
                      ON automation_runs(automation_id, event_id)
                      WHERE event_id IS NOT NULL AND event_id != '';",
+            )?;
+            let ts = now_iso();
+            conn.execute(
+                "INSERT INTO state_meta(key, value, updated_at)
+                 VALUES ('wave1_v6_enhancements_v1', '1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                params![ts],
             )?;
             Ok(())
         })
@@ -892,6 +933,85 @@ impl StateDb {
                     w.updated_at,
                     w.finished_at,
                 ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// N5: atomically checks active-worker exclusivity on `w.task_id` and inserts `w`
+    /// inside the same `BEGIN IMMEDIATE` transaction (unless `force_supersede` is true).
+    pub fn insert_worker_dispatch_exclusive(
+        &self,
+        w: &WorkerDispatch,
+        force_supersede: bool,
+    ) -> Result<Result<(), Vec<String>>, StoreError> {
+        self.with_savepoint("sp_insert_worker_excl", |conn| {
+            if !force_supersede {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM worker_dispatches
+                     WHERE task_id = ?1 AND state IN ('starting', 'running')
+                     ORDER BY started_at ASC",
+                )?;
+                let active_ids = stmt
+                    .query_map(params![w.task_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !active_ids.is_empty() {
+                    return Ok(Err(active_ids));
+                }
+            }
+            conn.execute(
+                "INSERT INTO worker_dispatches(
+                    id, run_id, task_id, parent_dispatch_id, delegation_depth, bot_slug, agent,
+                    command, worktree_id, worktree_path, item_id, pid, pgid, proc_start_time, state,
+                    liveness, liveness_reason, exit_code, stdout_preview, stderr_preview,
+                    started_at, updated_at, finished_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                params![
+                    w.id,
+                    w.run_id,
+                    w.task_id,
+                    w.parent_dispatch_id,
+                    w.delegation_depth as i64,
+                    w.bot_slug,
+                    w.agent,
+                    w.command,
+                    w.worktree_id,
+                    w.worktree_path,
+                    w.item_id.map(|v| v as i64),
+                    w.pid.map(|v| v as i64),
+                    w.pgid.map(|v| v as i64),
+                    w.proc_start_time,
+                    w.state.as_str(),
+                    w.liveness.as_str(),
+                    w.liveness_reason,
+                    w.exit_code.map(|v| v as i64),
+                    w.stdout_preview,
+                    w.stderr_preview,
+                    w.started_at,
+                    w.updated_at,
+                    w.finished_at,
+                ],
+            )?;
+            Ok(Ok(()))
+        })
+    }
+
+    pub fn update_worker_dispatch_started(
+        &self,
+        id: &str,
+        pid: u32,
+        pgid: u32,
+        proc_start_time: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_upd_worker_started", |conn| {
+            conn.execute(
+                "UPDATE worker_dispatches
+                 SET pid = ?1, pgid = ?2, proc_start_time = ?3,
+                     state = 'running', liveness = 'live', liveness_reason = 'process_alive',
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![pid as i64, pgid as i64, proc_start_time, ts, id],
             )?;
             Ok(())
         })
@@ -2718,6 +2838,42 @@ mod tests {
                 "owner"
             )
             .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n11_ensure_v6_enhancements_runs_once_behind_state_meta_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-v6-marker-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let db = StateDb::open(&db_path).unwrap();
+            let marker: String = db
+                .conn
+                .query_row(
+                    "SELECT value FROM state_meta WHERE key = 'wave1_v6_enhancements_v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(marker, "1");
+        }
+
+        // Second open must perform 0 writes and MUST NOT block behind an active write lock.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let db2 = StateDb::open(&db_path).unwrap();
+        assert_eq!(db2.conn.total_changes(), 0);
+        drop(db2);
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
 
         let _ = fs::remove_dir_all(&dir);
     }

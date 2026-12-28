@@ -305,26 +305,41 @@ for (const spec of transitionSpecs) {
 // 4b. L1: Cross-check `items_fsm` `.antt` spec transitions and body logic against `.rt` and `.rs`
 function parseItemsAnttTransitions(relPath, states) {
   const src = read(relPath);
-  const map = new Map();
-  for (const from of states) {
-    for (const to of states) map.set(`${from}->${to}`, false);
-  }
+  const explicit = new Map();
   const lineRe = /^can_transition_spec\s+(\w+)\s+(\w+)\s*=\s*(true|false)\s*$/gm;
   let m;
   let explicitEdges = 0;
+  let wildcardCount = 0;
+  let wildcardVal = null;
   while ((m = lineRe.exec(src)) !== null) {
-    if (m[1] === "_" && m[2] === "_") continue;
+    if (m[1] === "_" && m[2] === "_") {
+      wildcardCount += 1;
+      wildcardVal = m[3] === "true";
+      continue;
+    }
     const key = `${m[1]}->${m[2]}`;
-    if (!map.has(key)) {
+    if (!states.includes(m[1]) || !states.includes(m[2])) {
       errors.push(`${relPath}: unknown state pair in can_transition_spec: ${key}`);
       continue;
     }
-    map.set(key, m[3] === "true");
+    explicit.set(key, m[3] === "true");
     explicitEdges += 1;
   }
   if (explicitEdges === 0) {
     errors.push(`${relPath}: failed to parse any can_transition_spec clauses`);
     return null;
+  }
+  if (wildcardCount !== 1 || wildcardVal !== false) {
+    errors.push(
+      `${relPath}: can_transition_spec wildcard '_ _' must appear exactly once and evaluate to false (count=${wildcardCount}, value=${wildcardVal})`
+    );
+  }
+  const map = new Map();
+  for (const from of states) {
+    for (const to of states) {
+      const key = `${from}->${to}`;
+      map.set(key, explicit.has(key) ? explicit.get(key) : wildcardVal === true);
+    }
   }
   return map;
 }

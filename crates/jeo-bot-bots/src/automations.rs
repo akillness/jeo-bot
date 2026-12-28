@@ -21,30 +21,81 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const PRECHECK_MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const PRECHECK_READER_TIMEOUT_GRACE: Duration = Duration::from_millis(150);
 
-fn spawn_drain_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if kept.len() < PRECHECK_MAX_CAPTURE_BYTES {
-                        let rem = PRECHECK_MAX_CAPTURE_BYTES - kept.len();
-                        let take = n.min(rem);
-                        kept.extend_from_slice(&chunk[..take]);
+/// N3: bounded pipe reader backed by a shared buffer + condvar so a `setsid` descendant
+/// keeping stdout/stderr open never stalls `run_precheck_command` on an unbounded `join()`.
+struct BoundedPipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl BoundedPipeReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let buf_c = Arc::clone(&buf);
+        let done_c = Arc::clone(&done);
+        let _ = thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf_c.lock() {
+                            if guard.len() < PRECHECK_MAX_CAPTURE_BYTES {
+                                let rem = PRECHECK_MAX_CAPTURE_BYTES - guard.len();
+                                let take = n.min(rem);
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
+            }
+            let (lock, cvar) = &*done_c;
+            if let Ok(mut finished) = lock.lock() {
+                *finished = true;
+                cvar.notify_all();
+            }
+        });
+        Self { buf, done }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.done.0.lock().is_ok_and(|g| *g)
+    }
+
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.done;
+        let Ok(mut finished) = lock.lock() else {
+            return false;
+        };
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let Ok((next, timeout_res)) = cvar.wait_timeout(finished, wait_dur) else {
+                return false;
+            };
+            finished = next;
+            if timeout_res.timed_out() && !*finished {
+                return false;
             }
         }
-        kept
-    })
+        true
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.buf.lock().map(|g| g.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,8 +155,8 @@ pub fn run_precheck_command(cmd: &str, timeout_secs: u64) -> (Option<i32>, Strin
         Err(e) => return (None, format!("precheck spawn error: {e}"), false),
     };
     let pgid = child.id();
-    let out_handle = child.stdout.take().map(spawn_drain_reader);
-    let err_handle = child.stderr.take().map(spawn_drain_reader);
+    let out_reader = child.stdout.take().map(BoundedPipeReader::spawn);
+    let err_reader = child.stderr.take().map(BoundedPipeReader::spawn);
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
     let mut timed_out = false;
     let mut exit_code: Option<i32> = None;
@@ -138,34 +189,27 @@ pub fn run_precheck_command(cmd: &str, timeout_secs: u64) -> (Option<i32>, Strin
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = out_handle {
-                    let _ = h.join();
+                let grace = Instant::now() + PRECHECK_READER_TIMEOUT_GRACE;
+                if let Some(ref r) = out_reader {
+                    let _ = r.wait_until(grace);
                 }
-                if let Some(h) = err_handle {
-                    let _ = h.join();
+                if let Some(ref r) = err_reader {
+                    let _ = r.wait_until(grace);
                 }
                 return (None, e.to_string(), false);
             }
         }
     }
 
-    // M5: even after the leader exited, wait up to remaining deadline for descendants holding
-    // stdout/stderr open; kill the process group if they outlive the deadline.
+    // M5 + N3: even after the leader exited, wait up to remaining deadline for descendants holding
+    // stdout/stderr open; kill the process group and use bounded grace so `setsid` never stalls.
     if !timed_out {
-        while Instant::now() < deadline {
-            let out_done = out_handle
-                .as_ref()
-                .is_none_or(thread::JoinHandle::is_finished);
-            let err_done = err_handle
-                .as_ref()
-                .is_none_or(thread::JoinHandle::is_finished);
-            if out_done && err_done {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let still_open = out_handle.as_ref().is_some_and(|h| !h.is_finished())
-            || err_handle.as_ref().is_some_and(|h| !h.is_finished());
+        let out_done = out_reader.as_ref().is_none_or(|r| r.wait_until(deadline));
+        let err_done = err_reader.as_ref().is_none_or(|r| r.wait_until(deadline));
+        let still_open = !out_done
+            || !err_done
+            || out_reader.as_ref().is_some_and(|r| !r.is_finished())
+            || err_reader.as_ref().is_some_and(|r| !r.is_finished());
         if still_open {
             timed_out = true;
             #[cfg(unix)]
@@ -177,11 +221,18 @@ pub fn run_precheck_command(cmd: &str, timeout_secs: u64) -> (Option<i32>, Strin
         }
     }
 
-    let out_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let err_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let grace = Instant::now() + PRECHECK_READER_TIMEOUT_GRACE;
+    if let Some(ref r) = out_reader {
+        let _ = r.wait_until(grace);
+    }
+    if let Some(ref r) = err_reader {
+        let _ = r.wait_until(grace);
+    }
     if timed_out {
         return (None, "precheck timed out".to_string(), true);
     }
+    let out_bytes = out_reader.map(|r| r.snapshot()).unwrap_or_default();
+    let err_bytes = err_reader.map(|r| r.snapshot()).unwrap_or_default();
     let txt = format!(
         "{}{}",
         String::from_utf8_lossy(&out_bytes),
@@ -615,31 +666,32 @@ impl BotOrchestrator {
                             continue;
                         }
                     }
-                    if let Some(ref precheck) = rule.precheck_cmd {
-                        let (exit_code, msg, timed_out) =
-                            run_precheck_command(precheck, rule.precheck_timeout_secs);
-                        if exit_code != Some(0) {
-                            let ts = now_iso();
-                            let run = AutomationRun {
-                                id: format!("arun_{}", &random_hex(6)?),
-                                automation_id: rule.id.clone(),
-                                bot_slug: rule.bot_slug.clone(),
-                                trigger_kind: "schedule".to_string(),
-                                status: "skipped_precheck".to_string(),
-                                precheck_exit_code: exit_code,
-                                event_id: None,
-                                output: (!msg.is_empty()).then_some(msg),
-                                error: timed_out.then(|| "precheck_timeout".to_string()),
-                                started_at: ts.clone(),
-                                finished_at: Some(ts),
-                            };
-                            if !ask_opts.dry_run {
+                    // N9: skip external prechecks during dry-run ticks so serve --dry-run is side-effect-free.
+                    if !ask_opts.dry_run {
+                        if let Some(ref precheck) = rule.precheck_cmd {
+                            let (exit_code, msg, timed_out) =
+                                run_precheck_command(precheck, rule.precheck_timeout_secs);
+                            if exit_code != Some(0) {
+                                let ts = now_iso();
+                                let run = AutomationRun {
+                                    id: format!("arun_{}", &random_hex(6)?),
+                                    automation_id: rule.id.clone(),
+                                    bot_slug: rule.bot_slug.clone(),
+                                    trigger_kind: "schedule".to_string(),
+                                    status: "skipped_precheck".to_string(),
+                                    precheck_exit_code: exit_code,
+                                    event_id: None,
+                                    output: (!msg.is_empty()).then_some(msg),
+                                    error: timed_out.then(|| "precheck_timeout".to_string()),
+                                    started_at: ts.clone(),
+                                    finished_at: Some(ts),
+                                };
                                 let db = self.home.open_db()?;
                                 db.record_automation_run(&run, false, false)?;
+                                report.skipped_precheck += 1;
+                                report.runs.push(run);
+                                continue;
                             }
-                            report.skipped_precheck += 1;
-                            report.runs.push(run);
-                            continue;
                         }
                     }
                     let started = now_iso();
@@ -680,32 +732,32 @@ impl BotOrchestrator {
                     if now < dl.with_timezone(&Utc) {
                         continue;
                     }
-                    // M8: check precheck before claiming or expiring Wait rules.
-                    if let Some(ref precheck) = rule.precheck_cmd {
-                        let (exit_code, msg, timed_out) =
-                            run_precheck_command(precheck, rule.precheck_timeout_secs);
-                        if exit_code != Some(0) {
-                            let ts = now_iso();
-                            let run = AutomationRun {
-                                id: format!("arun_{}", &random_hex(6)?),
-                                automation_id: rule.id.clone(),
-                                bot_slug: rule.bot_slug.clone(),
-                                trigger_kind: "deadline".to_string(),
-                                status: "skipped_precheck".to_string(),
-                                precheck_exit_code: exit_code,
-                                event_id: None,
-                                output: (!msg.is_empty()).then_some(msg),
-                                error: timed_out.then(|| "precheck_timeout".to_string()),
-                                started_at: ts.clone(),
-                                finished_at: Some(ts),
-                            };
-                            if !ask_opts.dry_run {
+                    // M8 + N9: check precheck before claiming/expiring Wait rules, skipping in dry-run.
+                    if !ask_opts.dry_run {
+                        if let Some(ref precheck) = rule.precheck_cmd {
+                            let (exit_code, msg, timed_out) =
+                                run_precheck_command(precheck, rule.precheck_timeout_secs);
+                            if exit_code != Some(0) {
+                                let ts = now_iso();
+                                let run = AutomationRun {
+                                    id: format!("arun_{}", &random_hex(6)?),
+                                    automation_id: rule.id.clone(),
+                                    bot_slug: rule.bot_slug.clone(),
+                                    trigger_kind: "deadline".to_string(),
+                                    status: "skipped_precheck".to_string(),
+                                    precheck_exit_code: exit_code,
+                                    event_id: None,
+                                    output: (!msg.is_empty()).then_some(msg),
+                                    error: timed_out.then(|| "precheck_timeout".to_string()),
+                                    started_at: ts.clone(),
+                                    finished_at: Some(ts),
+                                };
                                 let db = self.home.open_db()?;
                                 db.record_automation_run(&run, false, false)?;
+                                report.skipped_precheck += 1;
+                                report.runs.push(run);
+                                continue;
                             }
-                            report.skipped_precheck += 1;
-                            report.runs.push(run);
-                            continue;
                         }
                     }
                     if !ask_opts.dry_run {
@@ -788,31 +840,31 @@ impl BotOrchestrator {
             report.matched_count += 1;
             let trigger_detail = format!("{}.{}", event.source, event.event);
 
-            // M8: run --precheck consistently on Event and Wait rules too.
-            if let Some(ref precheck) = rule.precheck_cmd {
-                let (exit_code, msg, timed_out) =
-                    run_precheck_command(precheck, rule.precheck_timeout_secs);
-                if exit_code != Some(0) {
-                    let ts = now_iso();
-                    let run = AutomationRun {
-                        id: format!("arun_{}", &random_hex(6)?),
-                        automation_id: rule.id.clone(),
-                        bot_slug: rule.bot_slug.clone(),
-                        trigger_kind: trigger_detail,
-                        status: "skipped_precheck".to_string(),
-                        precheck_exit_code: exit_code,
-                        event_id: event.event_id.clone(),
-                        output: (!msg.is_empty()).then_some(msg),
-                        error: timed_out.then(|| "precheck_timeout".to_string()),
-                        started_at: ts.clone(),
-                        finished_at: Some(ts),
-                    };
-                    if !ask_opts.dry_run {
+            // M8 + N9: run --precheck consistently on Event/Wait rules, skipping in dry-run.
+            if !ask_opts.dry_run {
+                if let Some(ref precheck) = rule.precheck_cmd {
+                    let (exit_code, msg, timed_out) =
+                        run_precheck_command(precheck, rule.precheck_timeout_secs);
+                    if exit_code != Some(0) {
+                        let ts = now_iso();
+                        let run = AutomationRun {
+                            id: format!("arun_{}", &random_hex(6)?),
+                            automation_id: rule.id.clone(),
+                            bot_slug: rule.bot_slug.clone(),
+                            trigger_kind: trigger_detail,
+                            status: "skipped_precheck".to_string(),
+                            precheck_exit_code: exit_code,
+                            event_id: event.event_id.clone(),
+                            output: (!msg.is_empty()).then_some(msg),
+                            error: timed_out.then(|| "precheck_timeout".to_string()),
+                            started_at: ts.clone(),
+                            finished_at: Some(ts),
+                        };
                         let db = self.home.open_db()?;
                         let _ = db.try_reserve_automation_event_run(&run);
+                        report.runs.push(run);
+                        continue;
                     }
-                    report.runs.push(run);
-                    continue;
                 }
             }
 
@@ -840,6 +892,21 @@ impl BotOrchestrator {
                 }
                 report.runs.push(run);
                 continue;
+            }
+
+            // N6: claim `--once` rules BEFORE inserting any `automation_runs` placeholder row
+            // so racing distinct events leave zero rows stuck in `running`.
+            if rule.once {
+                let db = self.home.open_db()?;
+                let claimed = db.try_claim_once_automation(
+                    &rule.id,
+                    AutomationStatus::Completed,
+                    "event_fired_once",
+                )?;
+                drop(db);
+                if !claimed {
+                    continue;
+                }
             }
 
             // L2: reserve `(automation_id, event_id)` atomically when present.
@@ -873,18 +940,6 @@ impl BotOrchestrator {
                 reserved_ev = true;
             }
 
-            if rule.once {
-                let db = self.home.open_db()?;
-                let claimed = db.try_claim_once_automation(
-                    &rule.id,
-                    AutomationStatus::Completed,
-                    "event_fired_once",
-                )?;
-                drop(db);
-                if !claimed {
-                    continue;
-                }
-            }
             let (ok, out, err) = self.execute_automation_prompt(&rule, ask_opts, &trigger_detail);
             let finished = now_iso();
             let run = AutomationRun {
@@ -1011,10 +1066,10 @@ mod tests {
                 worktree_id: None,
             })
             .unwrap();
-        // C1: dry-run tick must NOT record runs or consume rules
+        // C1 + N9: dry-run tick must NOT record runs, consume rules, or execute prechecks
         let dry_rep = orch.automation_tick(&dry, None).unwrap();
-        assert_eq!(dry_rep.skipped_precheck, 1);
-        assert_eq!(dry_rep.fired, 1);
+        assert_eq!(dry_rep.skipped_precheck, 0);
+        assert_eq!(dry_rep.fired, 2);
         assert!(orch.automation_show(&skipped_rule.id).unwrap().1.is_empty());
         assert!(orch.automation_show(&pass_rule.id).unwrap().1.is_empty());
 
@@ -1288,6 +1343,149 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wf.event_trigger.unwrap().event, "workflow_finished");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n3_n6_n9_setsid_precheck_once_race_and_dry_run_skips_precheck() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-auto-p3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home_dir = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(home_dir));
+        orch.create_bot(crate::CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // N3: setsid child holding stdout open returns near timeout without stalling
+        let pid_file = base.join("precheck_setsid.pid");
+        let pre_cmd = format!(
+            "python3 -c 'import os,sys,time; pid=os.fork(); \
+             (os.setsid(), open(sys.argv[1],\"w\").write(str(os.getpid())), time.sleep(14)) if pid==0 else None' '{}'",
+            pid_file.display()
+        );
+        let t0 = Instant::now();
+        let (_ec, _msg, timed_out) = run_precheck_command(&pre_cmd, 1);
+        let elapsed = t0.elapsed();
+        assert!(timed_out);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "stalled for {elapsed:?}"
+        );
+        if let Ok(pid_s) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                let _ = crate::signal_process_group_esrch(pid, "KILL");
+            }
+        }
+
+        // N9: dry-run tick never executes precheck command across multiple ticks
+        let marker = base.join("dry_precheck_ran.txt");
+        let _r_dry = orch
+            .automation_create(&AutomationCreateRequest {
+                bot_slug: "alpha".into(),
+                name: "n9-dry".into(),
+                prompt: "noop".into(),
+                cron_expr: None,
+                every_ms: Some(1_000),
+                precheck_cmd: Some(format!("echo ran >> '{}'", marker.display())),
+                precheck_timeout_secs: Some(5),
+                on_spec: None,
+                once: false,
+                by_iso: None,
+                for_dur: None,
+                item_id: None,
+                worktree_id: None,
+            })
+            .unwrap();
+        let dry = AskOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let _ = orch.automation_tick(&dry, None).unwrap();
+        let _ = orch.automation_tick(&dry, None).unwrap();
+        assert!(!marker.exists(), "dry-run must never run precheck");
+
+        // N6: 6 distinct events racing on one --once rule leave 0 rows stuck in 'running'
+        let once_rule = orch
+            .automation_create(&AutomationCreateRequest {
+                bot_slug: "alpha".into(),
+                name: "n6-once".into(),
+                prompt: "go".into(),
+                cron_expr: None,
+                every_ms: None,
+                precheck_cmd: None,
+                precheck_timeout_secs: None,
+                on_spec: Some("github.release".into()),
+                once: true,
+                by_iso: None,
+                for_dur: None,
+                item_id: None,
+                worktree_id: None,
+            })
+            .unwrap();
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let h = orch.home.clone();
+            handles.push(thread::spawn(move || {
+                let mut mock = BTreeMap::new();
+                mock.insert("alpha".into(), "ok".into());
+                let live = AskOptions {
+                    dry_run: false,
+                    provider: Some(jeo_bot_ai::ProviderKind::Mock),
+                    mock_replies: mock,
+                    ..Default::default()
+                };
+                let ev = IngestedEvent {
+                    event_id: Some(format!("ev-race-{i}")),
+                    source: "github".into(),
+                    event: "release".into(),
+                    subject: None,
+                    from: Some("ci".into()),
+                    repo: Some("org/repo".into()),
+                    run: None,
+                    text: None,
+                    from_owner: false,
+                    payload: json!({}),
+                };
+                BotOrchestrator::new(h)
+                    .automation_ingest_event(&ev, &live)
+                    .unwrap()
+                    .fired_count
+            }));
+        }
+        let fired_sum: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(fired_sum, 1);
+        let (rule_after, runs_after) = orch.automation_show(&once_rule.id).unwrap();
+        assert_eq!(rule_after.status, AutomationStatus::Completed);
+        assert_eq!(runs_after.len(), 1);
+        assert!(runs_after.iter().all(|r| r.status != "running"));
 
         let _ = fs::remove_dir_all(&base);
     }

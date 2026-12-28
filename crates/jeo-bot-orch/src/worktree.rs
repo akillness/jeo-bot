@@ -15,29 +15,80 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HOOK_MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const HOOK_READER_TIMEOUT_GRACE: Duration = Duration::from_millis(150);
 
-fn spawn_drain_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if kept.len() < HOOK_MAX_CAPTURE_BYTES {
-                        let take = n.min(HOOK_MAX_CAPTURE_BYTES - kept.len());
-                        kept.extend_from_slice(&chunk[..take]);
+/// N3: bounded pipe reader backed by a shared buffer + condvar so a `setsid` descendant
+/// holding stdout/stderr open never stalls `run_repo_hook_command` on an unbounded `join()`.
+struct BoundedPipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl BoundedPipeReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let buf_c = Arc::clone(&buf);
+        let done_c = Arc::clone(&done);
+        let _ = thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf_c.lock() {
+                            if guard.len() < HOOK_MAX_CAPTURE_BYTES {
+                                let take = n.min(HOOK_MAX_CAPTURE_BYTES - guard.len());
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
+            }
+            let (lock, cvar) = &*done_c;
+            if let Ok(mut finished) = lock.lock() {
+                *finished = true;
+                cvar.notify_all();
+            }
+        });
+        Self { buf, done }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.done.0.lock().is_ok_and(|g| *g)
+    }
+
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.done;
+        let Ok(mut finished) = lock.lock() else {
+            return false;
+        };
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let Ok((next, timeout_res)) = cvar.wait_timeout(finished, wait_dur) else {
+                return false;
+            };
+            finished = next;
+            if timeout_res.timed_out() && !*finished {
+                return false;
             }
         }
-        kept
-    })
+        true
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.buf.lock().map(|g| g.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,8 +232,8 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
         }
     };
     let pgid = child.id();
-    let out_h = child.stdout.take().map(spawn_drain_reader);
-    let err_h = child.stderr.take().map(spawn_drain_reader);
+    let out_reader = child.stdout.take().map(BoundedPipeReader::spawn);
+    let err_reader = child.stderr.take().map(BoundedPipeReader::spawn);
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
     let mut timed_out = false;
     let mut exit_code: Option<i32> = None;
@@ -215,11 +266,12 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = out_h {
-                    let _ = h.join();
+                let grace = Instant::now() + HOOK_READER_TIMEOUT_GRACE;
+                if let Some(ref r) = out_reader {
+                    let _ = r.wait_until(grace);
                 }
-                if let Some(h) = err_h {
-                    let _ = h.join();
+                if let Some(ref r) = err_reader {
+                    let _ = r.wait_until(grace);
                 }
                 return WorktreeHookExecResult {
                     executed: false,
@@ -235,16 +287,12 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
     }
 
     if !timed_out {
-        while Instant::now() < deadline {
-            let out_done = out_h.as_ref().is_none_or(thread::JoinHandle::is_finished);
-            let err_done = err_h.as_ref().is_none_or(thread::JoinHandle::is_finished);
-            if out_done && err_done {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let still_open = out_h.as_ref().is_some_and(|h| !h.is_finished())
-            || err_h.as_ref().is_some_and(|h| !h.is_finished());
+        let out_done = out_reader.as_ref().is_none_or(|r| r.wait_until(deadline));
+        let err_done = err_reader.as_ref().is_none_or(|r| r.wait_until(deadline));
+        let still_open = !out_done
+            || !err_done
+            || out_reader.as_ref().is_some_and(|r| !r.is_finished())
+            || err_reader.as_ref().is_some_and(|r| !r.is_finished());
         if still_open {
             timed_out = true;
             #[cfg(unix)]
@@ -256,8 +304,14 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
         }
     }
 
-    let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    // N3: bound wait after timeout kill so `setsid` descendants keeping pipes open never stall.
+    let grace = Instant::now() + HOOK_READER_TIMEOUT_GRACE;
+    if let Some(ref r) = out_reader {
+        let _ = r.wait_until(grace);
+    }
+    if let Some(ref r) = err_reader {
+        let _ = r.wait_until(grace);
+    }
     if timed_out {
         return WorktreeHookExecResult {
             executed: true,
@@ -269,6 +323,8 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
             timed_out: true,
         };
     }
+    let out_bytes = out_reader.map(|r| r.snapshot()).unwrap_or_default();
+    let err_bytes = err_reader.map(|r| r.snapshot()).unwrap_or_default();
     WorktreeHookExecResult {
         executed: true,
         skipped_reason: None,
@@ -293,13 +349,25 @@ fn rollback_new_worktree(repo_root: &Path, wt_path_str: &str, branch: &str) {
     let _ = git_cmd(repo_root, &["branch", "-D", "--", branch]);
 }
 
+fn local_branch_exists(repo_root: &Path, branch: &str) -> Result<bool, String> {
+    let ref_name = format!("refs/heads/{branch}");
+    let out = git_cmd(
+        repo_root,
+        &["show-ref", "--verify", "--quiet", "--", &ref_name],
+    )?;
+    Ok(out.status.success())
+}
+
 pub fn worktree_create(
     home: &BotHome,
     req: &WorktreeCreateRequest,
 ) -> Result<WorktreeCreateResult, String> {
     let name = validate_worktree_name(&req.name).map_err(|e| e.to_string())?;
-    let branch_raw = req.branch.clone().unwrap_or_else(|| format!("jeo/{name}"));
-    let branch = validate_git_ref_name("branch", &branch_raw).map_err(|e| e.to_string())?;
+    let explicit_branch = req
+        .branch
+        .as_deref()
+        .map(|b| validate_git_ref_name("branch", b).map_err(|e| e.to_string()))
+        .transpose()?;
     let base_raw = req.base_branch.as_deref().unwrap_or("HEAD");
     let base_branch = validate_git_ref_name("base_branch", base_raw).map_err(|e| e.to_string())?;
 
@@ -314,6 +382,38 @@ pub fn worktree_create(
             repo_root.display()
         ));
     }
+
+    // N2: when --branch is explicit and already exists, fail clearly before `git worktree add`.
+    // When --branch is omitted and default `jeo/<name>` exists, pick next unused suffix (`-2`, ...).
+    let branch = if let Some(b) = explicit_branch {
+        if local_branch_exists(&repo_root, &b)? {
+            return Err(format!(
+                "branch '{b}' already exists; pass a different --branch <name> or remove the previous worktree with `jeo-bot worktree rm --delete-branch`"
+            ));
+        }
+        b
+    } else {
+        let base_default =
+            validate_git_ref_name("branch", &format!("jeo/{name}")).map_err(|e| e.to_string())?;
+        if !local_branch_exists(&repo_root, &base_default)? {
+            base_default
+        } else {
+            let mut chosen: Option<String> = None;
+            for suffix in 2..=9999u32 {
+                let candidate = validate_git_ref_name("branch", &format!("jeo/{name}-{suffix}"))
+                    .map_err(|e| e.to_string())?;
+                if !local_branch_exists(&repo_root, &candidate)? {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| {
+                format!(
+                    "no free default branch suffix available for 'jeo/{name}'; pass --branch <name> or remove old branches with `jeo-bot worktree rm --delete-branch`"
+                )
+            })?
+        }
+    };
 
     // H5: pre-check active name collision BEFORE creating any git worktree or branch.
     {
@@ -796,6 +896,97 @@ mod tests {
         let pruned = worktree_prune(&home, Some(&repo)).unwrap();
         assert!(pruned.reconciled_ids.contains(&c1.worktree.id));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n2_default_branch_suffix_reuse_and_explicit_branch_error() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-n2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let home = BotHome::new(base.join("home"));
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@invalid")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?} {:?}", args, out);
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "seed\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+
+        let mk_req = |branch: Option<String>| WorktreeCreateRequest {
+            name: "one".into(),
+            repo_dir: repo.clone(),
+            managed_root: None,
+            branch,
+            base_branch: Some("main".into()),
+            placement: WorktreePlacement::NewChild,
+            parent_worktree_id: None,
+            bot_slug: None,
+            setup_mode: WorktreeSetupMode::Skip,
+        };
+        let c1 = worktree_create(&home, &mk_req(None)).unwrap();
+        assert_eq!(c1.worktree.branch, "jeo/one");
+        // rm keeps branch by default
+        let rm1 = worktree_remove(&home, &c1.worktree.id, false, false, false).unwrap();
+        assert!(!rm1.branch_deleted);
+        // default reuse picks jeo/one-2 seamlessly
+        let c2 = worktree_create(&home, &mk_req(None)).unwrap();
+        assert_eq!(c2.worktree.branch, "jeo/one-2");
+        let _ = worktree_remove(&home, &c2.worktree.id, true, true, false).unwrap();
+        // explicit existing branch fails cleanly naming --branch and --delete-branch
+        let err = worktree_create(&home, &mk_req(Some("jeo/one".into()))).unwrap_err();
+        assert!(err.contains("--branch"), "{err}");
+        assert!(err.contains("--delete-branch"), "{err}");
+        assert!(!home.worktrees_dir().join("one").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n3_hook_setsid_descendant_returns_at_bounded_timeout() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-n3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("setsid.pid");
+        let cmd = format!(
+            "python3 -c 'import os,sys,time; pid=os.fork(); \
+             (os.setsid(), open(sys.argv[1],\"w\").write(str(os.getpid())), time.sleep(14)) if pid==0 else None' '{}'",
+            pid_file.display()
+        );
+        let t0 = Instant::now();
+        let res = run_repo_hook_command(&base, &cmd, 1);
+        let elapsed = t0.elapsed();
+        assert!(res.timed_out, "{res:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "setsid hook stalled for {elapsed:?}"
+        );
+        if let Ok(pid_s) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                let _ = jeo_bot_bots::signal_process_group_esrch(pid, "KILL");
+            }
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

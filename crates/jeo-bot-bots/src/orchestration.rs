@@ -513,6 +513,7 @@ fn write_private_redacted_log(path: &Path, raw: &[u8]) -> Option<String> {
     }
 }
 
+/// N4: atomic post-exit log scrub via sibling 0600 temp file + rename (never truncates in place).
 fn scrub_log_file_in_place(path: &Path) {
     let Ok(bytes) = fs::read(path) else {
         return;
@@ -520,7 +521,22 @@ fn scrub_log_file_in_place(path: &Path) {
     let raw = String::from_utf8_lossy(&bytes);
     let scrubbed = redact_secrets_and_pii(&raw).text;
     if scrubbed != raw {
-        let _ = write_private_redacted_log(path, scrubbed.as_bytes());
+        let tmp_path = path.with_extension(format!(
+            "{}.scrub.{}",
+            path.extension().and_then(|e| e.to_str()).unwrap_or("log"),
+            std::process::id()
+        ));
+        let wrote = open_private_log_file(&tmp_path).and_then(|mut f| {
+            f.write_all(scrubbed.as_bytes())?;
+            f.sync_all()
+        });
+        if wrote.is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
     } else {
         #[cfg(unix)]
         {
@@ -927,6 +943,44 @@ impl BotOrchestrator {
         let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &dispatch_id);
         let _ = fs::remove_file(&exit_path);
 
+        // N5: atomically reserve the worker row inside BEGIN IMMEDIATE BEFORE spawning so
+        // concurrent starts on the same task allow strictly 1 active worker (unless forced).
+        let reserve_ts = now_iso();
+        let mut dispatch = WorkerDispatch {
+            id: dispatch_id.clone(),
+            run_id: run_id.clone(),
+            task_id: task.id.clone(),
+            parent_dispatch_id: effective_parent_id.clone(),
+            delegation_depth,
+            bot_slug: req.bot_slug.clone(),
+            agent: req.agent.clone(),
+            command: redact_secrets_and_pii(&req.command).text,
+            worktree_id: req.worktree_id.clone(),
+            worktree_path: canon_wt_path.clone(),
+            item_id: req.item_id,
+            pid: None,
+            pgid: None,
+            proc_start_time: None,
+            state: WorkerDispatchState::Starting,
+            liveness: LivenessVerdict::Unverifiable,
+            liveness_reason: Some("starting".to_string()),
+            exit_code: None,
+            stdout_preview: None,
+            stderr_preview: None,
+            started_at: reserve_ts.clone(),
+            updated_at: reserve_ts,
+            finished_at: None,
+        };
+        if let Err(active_ids) =
+            db.insert_worker_dispatch_exclusive(&dispatch, req.force_supersede)?
+        {
+            return Err(BotsError::Conflict(format!(
+                "task '{}' already has active worker(s): {}; stop them or pass --force to supersede",
+                task.id,
+                active_ids.join(", ")
+            )));
+        }
+
         // Prepare scrubbed child env propagating BOTH JEO_BOT_RUN_ID and JEO_BOT_DISPATCH_ID (M2).
         let base_env: BTreeMap<String, String> = std::env::vars().collect();
         let mut extra = BTreeMap::new();
@@ -934,7 +988,10 @@ impl BotOrchestrator {
         extra.insert("JEO_BOT_DISPATCH_ID".to_string(), Some(dispatch_id.clone()));
         let child_env = build_bot_child_env(&base_env, &extra);
 
-        let capture_pipes = req.wait || spawn_reaper;
+        // N1: daemon workers (`spawn_reaper == true`) MUST use the exact same 0600 file logs
+        // and `.exit` sidecar wrapper as detached CLI workers so SIGTERM to the daemon never
+        // causes SIGPIPE or loses the exit code. Only synchronous `--wait` captures pipes.
+        let capture_pipes = req.wait;
         let spawn_result: Result<std::process::Child, String> = if req.force_spawn_fail_for_test {
             Err("forced_spawn_failure_for_test".to_string())
         } else if capture_pipes {
@@ -953,31 +1010,40 @@ impl BotOrchestrator {
             }
             cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
         } else {
-            // H3 + L5: detached worker wrapper records exact exit code to a 0600 sidecar file
-            // and enforces umask 077 for log files.
-            let out_file = open_private_log_file(&out_path)?;
-            let err_file = open_private_log_file(&err_path)?;
-            let exit_path_s = exit_path.to_string_lossy().to_string();
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args([
-                "-c",
-                "umask 077; /bin/sh -c \"$1\"; ec=$?; tmp=\"$2.tmp\"; printf '%d\\n' \"$ec\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"; exit \"$ec\"",
-                "jeo-worker-wrap",
-                &req.command,
-                &exit_path_s,
-            ])
-            .current_dir(&canon_wt_path)
-            .env_clear()
-            .envs(&child_env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(out_file))
-            .stderr(Stdio::from(err_file));
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
+            // H3 + L5 + N1 + N7: wrapper preserves caller umask for the inner command,
+            // applying `umask 077` strictly when writing the `.exit` sidecar file.
+            let files = (|| -> std::io::Result<(fs::File, fs::File)> {
+                Ok((
+                    open_private_log_file(&out_path)?,
+                    open_private_log_file(&err_path)?,
+                ))
+            })();
+            match files {
+                Err(e) => Err(format!("log open failed: {e}")),
+                Ok((out_file, err_file)) => {
+                    let exit_path_s = exit_path.to_string_lossy().to_string();
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "_jb_u=$(umask); /bin/sh -c \"$1\"; ec=$?; umask 077; tmp=\"$2.tmp\"; printf '%d\\n' \"$ec\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"; umask \"$_jb_u\"; exit \"$ec\"",
+                        "jeo-worker-wrap",
+                        &req.command,
+                        &exit_path_s,
+                    ])
+                    .current_dir(&canon_wt_path)
+                    .env_clear()
+                    .envs(&child_env)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(out_file))
+                    .stderr(Stdio::from(err_file));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.process_group(0);
+                    }
+                    cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
+                }
             }
-            cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
         };
 
         let mut child = match spawn_result {
@@ -1001,32 +1067,17 @@ impl BotOrchestrator {
                     next_failures,
                     Some(&spawn_err),
                 )?;
-                let failed_dispatch = WorkerDispatch {
-                    id: dispatch_id.clone(),
-                    run_id: run_id.clone(),
-                    task_id: task.id.clone(),
-                    parent_dispatch_id: effective_parent_id.clone(),
-                    delegation_depth,
-                    bot_slug: req.bot_slug.clone(),
-                    agent: req.agent.clone(),
-                    command: redact_secrets_and_pii(&req.command).text,
-                    worktree_id: req.worktree_id.clone(),
-                    worktree_path: canon_wt_path.clone(),
-                    item_id: req.item_id,
-                    pid: None,
-                    pgid: None,
-                    proc_start_time: None,
-                    state: WorkerDispatchState::Failed,
-                    liveness: LivenessVerdict::Exited,
-                    liveness_reason: Some(format!("spawn_failed:{spawn_err}")),
-                    exit_code: None,
-                    stdout_preview: None,
-                    stderr_preview: Some(redact_secrets_and_pii(&spawn_err).text),
-                    started_at: ts.clone(),
-                    updated_at: ts.clone(),
-                    finished_at: Some(ts),
-                };
-                db.insert_worker_dispatch(&failed_dispatch)?;
+                let scrubbed_err = redact_secrets_and_pii(&spawn_err).text;
+                db.update_worker_dispatch_runtime(
+                    &dispatch_id,
+                    WorkerDispatchState::Failed,
+                    LivenessVerdict::Exited,
+                    Some(&format!("spawn_failed:{spawn_err}")),
+                    None,
+                    None,
+                    Some(&scrubbed_err),
+                    Some(&ts),
+                )?;
 
                 if tripped {
                     let _ = db.insert_agent_mail(&NewAgentMailInput {
@@ -1059,33 +1110,13 @@ impl BotOrchestrator {
 
         let pid = child.id();
         let proc_start_time = read_process_start_time(pid);
-        let ts = now_iso();
-        let mut dispatch = WorkerDispatch {
-            id: dispatch_id.clone(),
-            run_id: run_id.clone(),
-            task_id: task.id.clone(),
-            parent_dispatch_id: effective_parent_id,
-            delegation_depth,
-            bot_slug: req.bot_slug.clone(),
-            agent: req.agent.clone(),
-            command: redact_secrets_and_pii(&req.command).text,
-            worktree_id: req.worktree_id.clone(),
-            worktree_path: canon_wt_path,
-            item_id: req.item_id,
-            pid: Some(pid),
-            pgid: Some(pid),
-            proc_start_time,
-            state: WorkerDispatchState::Running,
-            liveness: LivenessVerdict::Live,
-            liveness_reason: Some("process_alive".to_string()),
-            exit_code: None,
-            stdout_preview: None,
-            stderr_preview: None,
-            started_at: ts.clone(),
-            updated_at: ts,
-            finished_at: None,
-        };
-        db.insert_worker_dispatch(&dispatch)?;
+        db.update_worker_dispatch_started(&dispatch_id, pid, pid, proc_start_time.as_deref())?;
+        dispatch.pid = Some(pid);
+        dispatch.pgid = Some(pid);
+        dispatch.proc_start_time = proc_start_time;
+        dispatch.state = WorkerDispatchState::Running;
+        dispatch.liveness = LivenessVerdict::Live;
+        dispatch.liveness_reason = Some("process_alive".to_string());
         db.update_orch_task_status_and_failures(
             &task.id,
             OrchTaskStatus::Dispatched,
@@ -1158,17 +1189,15 @@ impl BotOrchestrator {
             dispatch.stderr_preview = stderr_prev;
             dispatch.finished_at = Some(fin_ts);
         } else if spawn_reaper {
-            // H4: daemon reaper thread owns `Child`, calls `wait()` (preventing `<defunct>`
-            // zombies), drains & redacts logs to 0600 files, persists exit code, and notifies SSE.
+            // H4 + N1: daemon reaper thread owns `Child`, calls `wait()` (preventing `<defunct>`
+            // zombies), and finalizes from the `.exit` sidecar + 0600 file logs (never pipes!).
             let home_c = self.home.clone();
             let dispatch_c = dispatch.clone();
-            let out_h = child.stdout.take().map(spawn_bounded_reader);
-            let err_h = child.stderr.take().map(spawn_bounded_reader);
             let _ = thread::Builder::new()
                 .name(format!("jeo-reaper-{}", dispatch.id))
                 .spawn(move || {
-                    let code = child.wait().ok().and_then(|s| s.code());
-                    // Wait briefly for descendants in the same PGID to finish if any remain.
+                    let wait_code = child.wait().ok().and_then(|s| s.code());
+                    // Wait for descendants in the same PGID to finish if any remain.
                     if let Some(pgid) = dispatch_c.pgid {
                         loop {
                             let still_stopped = home_c
@@ -1186,16 +1215,17 @@ impl BotOrchestrator {
                             thread::sleep(Duration::from_millis(200));
                         }
                     }
-                    let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                    let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                    let stdout_prev = write_private_redacted_log(&out_path, &out_bytes);
-                    let stderr_prev = write_private_redacted_log(&err_path, &err_bytes);
                     let already_terminal = home_c
                         .open_db()
                         .ok()
                         .and_then(|d| d.get_worker_dispatch(&dispatch_c.id).ok().flatten())
                         .is_some_and(|cur| !cur.state.is_active());
                     if !already_terminal {
+                        let code = read_exit_code_sidecar(&exit_path).or(wait_code);
+                        scrub_log_file_in_place(&out_path);
+                        scrub_log_file_in_place(&err_path);
+                        let stdout_prev = read_preview_file(&out_path);
+                        let stderr_prev = read_preview_file(&err_path);
                         let reason = if code.is_some() {
                             "process_exited"
                         } else {
@@ -1289,15 +1319,14 @@ impl BotOrchestrator {
         })?;
         drop(db);
         let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &w.id);
-        scrub_log_file_in_place(&out_path);
-        scrub_log_file_in_place(&err_path);
-        let stdout_prev = read_preview_file(&out_path);
-        let stderr_prev = read_preview_file(&err_path);
 
         if w.state.is_active() {
             let (verdict, reason) = probe_worker_liveness(&w);
             match verdict {
                 LivenessVerdict::Live => {
+                    // N4: read-only preview redaction while live (never truncate/rewrite active log).
+                    let stdout_prev = read_preview_file(&out_path);
+                    let stderr_prev = read_preview_file(&err_path);
                     // M14: only write SQLite (which bumps updated_at / SSE) when something changed.
                     let changed = w.state != WorkerDispatchState::Running
                         || w.liveness != LivenessVerdict::Live
@@ -1320,8 +1349,19 @@ impl BotOrchestrator {
                     w.state = WorkerDispatchState::Running;
                     w.liveness = LivenessVerdict::Live;
                     w.liveness_reason = Some(reason);
+                    if stdout_prev.is_some() {
+                        w.stdout_preview = stdout_prev;
+                    }
+                    if stderr_prev.is_some() {
+                        w.stderr_preview = stderr_prev;
+                    }
                 }
                 LivenessVerdict::Exited => {
+                    // N4: atomically scrub log files strictly after the worker has exited.
+                    scrub_log_file_in_place(&out_path);
+                    scrub_log_file_in_place(&err_path);
+                    let stdout_prev = read_preview_file(&out_path);
+                    let stderr_prev = read_preview_file(&err_path);
                     // H3: read exact exit code from sidecar; missing code is NEVER treated as Succeeded.
                     let exit_code = w.exit_code.or_else(|| read_exit_code_sidecar(&exit_path));
                     let fin_reason = if exit_code.is_some() {
@@ -1342,9 +1382,17 @@ impl BotOrchestrator {
                     w.liveness_reason = Some(fin_reason.to_string());
                     w.exit_code = exit_code;
                     w.finished_at = Some(fin);
+                    if stdout_prev.is_some() {
+                        w.stdout_preview = stdout_prev;
+                    }
+                    if stderr_prev.is_some() {
+                        w.stderr_preview = stderr_prev;
+                    }
                 }
                 LivenessVerdict::Unverifiable => {
-                    // Never transition to Exited or auto-respawn on Unverifiable!
+                    // N4: read-only preview redaction; never transition to Exited on Unverifiable!
+                    let stdout_prev = read_preview_file(&out_path);
+                    let stderr_prev = read_preview_file(&err_path);
                     let changed = w.liveness != LivenessVerdict::Unverifiable
                         || w.liveness_reason.as_deref() != Some(reason.as_str())
                         || (stdout_prev.is_some() && stdout_prev != w.stdout_preview)
@@ -1364,13 +1412,13 @@ impl BotOrchestrator {
                     }
                     w.liveness = LivenessVerdict::Unverifiable;
                     w.liveness_reason = Some(reason);
+                    if stdout_prev.is_some() {
+                        w.stdout_preview = stdout_prev;
+                    }
+                    if stderr_prev.is_some() {
+                        w.stderr_preview = stderr_prev;
+                    }
                 }
-            }
-            if stdout_prev.is_some() {
-                w.stdout_preview = stdout_prev;
-            }
-            if stderr_prev.is_some() {
-                w.stderr_preview = stderr_prev;
             }
         }
         Ok(w)
@@ -1976,6 +2024,216 @@ mod tests {
                 .unwrap();
             assert_eq!(m.kind, kind);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n1_n4_n5_n7_daemon_file_logs_no_nul_exclusive_insert_and_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "jeo-orch-p3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home_dir = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(home_dir));
+        let wt_s = ws.to_string_lossy().to_string();
+
+        // N1: daemon worker writes live file logs + .exit sidecar immediately while running
+        let wd = orch
+            .orch_worker_start_with_reaper(
+                &WorkerStartRequest {
+                    run_id: None,
+                    task_id: None,
+                    parent_dispatch_id: None,
+                    bot_slug: "alpha".into(),
+                    agent: None,
+                    command: "echo tick-live-1; sleep 0.5; touch daemon_f.txt".into(),
+                    worktree_id: None,
+                    worktree_path: wt_s.clone(),
+                    item_id: None,
+                    prompt: Some("daemon-log".into()),
+                    wait: false,
+                    force_supersede: false,
+                    force_spawn_fail_for_test: false,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        let mut saw_live_preview = false;
+        for _ in 0..10 {
+            let st = orch.orch_worker_status(&wd.id).unwrap();
+            if st
+                .stdout_preview
+                .as_deref()
+                .is_some_and(|p| p.contains("tick-live-1"))
+            {
+                saw_live_preview = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            saw_live_preview,
+            "daemon worker must expose live file preview while running"
+        );
+        let mut wd_fin = wd.clone();
+        for _ in 0..30 {
+            wd_fin = orch.orch_worker_status(&wd.id).unwrap();
+            if !wd_fin.state.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        assert_eq!(wd_fin.state, WorkerDispatchState::Succeeded);
+        assert_eq!(wd_fin.exit_code, Some(0));
+        let (_, _, exit_d) = worker_log_paths(&orch.home, &wd.id);
+        assert_eq!(read_exit_code_sidecar(&exit_d), Some(0));
+        assert_eq!(
+            fs::metadata(&exit_d).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // N7: detached worker preserves caller umask for user-created files
+        let wdet = orch
+            .orch_worker_start(&WorkerStartRequest {
+                run_id: None,
+                task_id: None,
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command: "touch detached_f.txt".into(),
+                worktree_id: None,
+                worktree_path: wt_s.clone(),
+                item_id: None,
+                prompt: Some("umask".into()),
+                wait: false,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            })
+            .unwrap();
+        for _ in 0..25 {
+            if !orch.orch_worker_status(&wdet.id).unwrap().state.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let d_mode = fs::metadata(ws.join("daemon_f.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let det_mode = fs::metadata(ws.join("detached_f.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(d_mode, det_mode);
+
+        // N4: live polling leaves 0 NUL bytes and redacts email strictly post-exit
+        let w_nul = orch
+            .orch_worker_start(&WorkerStartRequest {
+                run_id: None,
+                task_id: None,
+                parent_dispatch_id: None,
+                bot_slug: "alpha".into(),
+                agent: None,
+                command:
+                    "for i in 1 2 3 4 5 6; do echo line-$i alice@example.invalid; sleep 0.1; done"
+                        .into(),
+                worktree_id: None,
+                worktree_path: wt_s.clone(),
+                item_id: None,
+                prompt: Some("n4".into()),
+                wait: false,
+                force_supersede: false,
+                force_spawn_fail_for_test: false,
+            })
+            .unwrap();
+        for _ in 0..30 {
+            let st = orch.orch_worker_status(&w_nul.id).unwrap();
+            if let Some(ref p) = st.stdout_preview {
+                assert!(!p.contains("alice@example.invalid"));
+            }
+            if !st.state.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(70));
+        }
+        let (out_nul, _, _) = worker_log_paths(&orch.home, &w_nul.id);
+        let raw_nul = fs::read(&out_nul).unwrap();
+        assert!(!raw_nul.contains(&0u8), "log must contain zero NUL bytes");
+        let txt_nul = String::from_utf8_lossy(&raw_nul);
+        assert!(!txt_nul.contains("alice@example.invalid"));
+        for i in 1..=6 {
+            assert!(txt_nul.contains(&format!("line-{i}")));
+        }
+
+        // N5: 6 concurrent starts on one task allow strictly 1 worker
+        let run = orch
+            .orch_run_create("n5-race", Some("alpha"), None)
+            .unwrap();
+        let ts = now_iso();
+        orch.home
+            .open_db()
+            .unwrap()
+            .insert_orch_task(&OrchTask {
+                id: "task_n5_race".into(),
+                run_id: run.id.clone(),
+                title: "n5".into(),
+                prompt: "sleep".into(),
+                deps: vec![],
+                status: OrchTaskStatus::Ready,
+                delegation_depth: 0,
+                consecutive_start_failures: 0,
+                item_id: None,
+                worktree_id: None,
+                result_summary: None,
+                created_at: ts.clone(),
+                updated_at: ts,
+            })
+            .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let h = orch.home.clone();
+            let rid = run.id.clone();
+            let wtp = wt_s.clone();
+            handles.push(thread::spawn(move || {
+                BotOrchestrator::new(h).orch_worker_start(&WorkerStartRequest {
+                    run_id: Some(rid),
+                    task_id: Some("task_n5_race".into()),
+                    parent_dispatch_id: None,
+                    bot_slug: "alpha".into(),
+                    agent: None,
+                    command: "sleep 10".into(),
+                    worktree_id: None,
+                    worktree_path: wtp,
+                    item_id: None,
+                    prompt: Some("race".into()),
+                    wait: false,
+                    force_supersede: false,
+                    force_spawn_fail_for_test: false,
+                })
+            }));
+        }
+        let mut winners = Vec::new();
+        let mut losers = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(w) => winners.push(w),
+                Err(_) => losers += 1,
+            }
+        }
+        assert_eq!(winners.len(), 1, "expected strictly 1 winner");
+        assert_eq!(losers, 5, "expected strictly 5 rejected starts");
+        let _ = orch.orch_worker_stop(&winners[0].id);
 
         let _ = fs::remove_dir_all(&base);
     }

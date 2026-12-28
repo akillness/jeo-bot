@@ -2677,14 +2677,16 @@ impl StateDb {
             })?;
         }
         // Keep v4 backward-compatible: ensure `options_json` exists idempotently
-        // on existing v4 DBs before migrating to v5.
-        self.with_savepoint("sp_ensure_v4_task_options", |conn| {
-            let has_options_col = table_has_column(conn, "tasks", "options_json")?;
-            if !has_options_col {
-                conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
-            }
-            Ok(())
-        })?;
+        // on existing v4 DBs before migrating to v5, skipping write tx when already present.
+        if !table_has_column(&self.conn, "tasks", "options_json")? {
+            self.with_savepoint("sp_ensure_v4_task_options", |conn| {
+                let has_options_col = table_has_column(conn, "tasks", "options_json")?;
+                if !has_options_col {
+                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
+                }
+                Ok(())
+            })?;
+        }
         if version < 5 {
             self.with_savepoint("sp_migrate_v5", |conn| {
                 let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
