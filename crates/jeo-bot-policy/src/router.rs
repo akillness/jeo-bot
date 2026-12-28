@@ -93,6 +93,19 @@ pub fn validate_router_model_name(model: &str) -> Result<(), RouterPolicyError> 
     {
         return Err(RouterPolicyError::InvalidModel);
     }
+    let lower = trimmed.to_ascii_lowercase();
+    const SECRET_PREFIXES_CI: &[&str] = &[
+        "sk-", "ghp_", "gho_", "ghu_", "xoxb-", "xoxp-", "xoxa-", "xapp-", "xoxs-", "xoxe-",
+    ];
+    if SECRET_PREFIXES_CI.iter().any(|p| lower.starts_with(p))
+        || trimmed.starts_with("AIza")
+        || trimmed.starts_with("AKIA")
+    {
+        return Err(RouterPolicyError::Secret(PolicyGateError::RawSecretValue {
+            path: "$.model".to_string(),
+        }));
+    }
+    assert_no_raw_bot_secrets(&serde_json::json!({ "model": trimmed }))?;
     Ok(())
 }
 
@@ -152,6 +165,13 @@ pub fn validate_provider_credential_entry(
     if let Some(ref base_url) = entry.base_url {
         validate_provider_base_url(&norm, base_url)?;
     }
+    let non_secret_meta = serde_json::json!({
+        "provider": &norm,
+        "default_model": &entry.default_model,
+        "api_key_env": &entry.api_key_env,
+        "base_url": &entry.base_url,
+    });
+    assert_no_raw_bot_secrets(&non_secret_meta)?;
     if norm == "ollama" {
         if entry.auth_source != ApiAuthSource::Local {
             return Err(RouterPolicyError::InvalidConfig(
@@ -731,5 +751,41 @@ mod tests {
         let mut bad_ollama_url = valid_ollama;
         bad_ollama_url.base_url = Some("http://169.254.169.254:11434".into());
         assert!(validate_provider_credential_entry(&bad_ollama_url).is_err());
+
+        // M2: reject raw secret pasted into default_model, base_url, or api_key_env without echoing it.
+        let pasted_secret = "sk-proj-MODELFIELDSECRET1234567890";
+        let mut bad_model = valid_stored.clone();
+        bad_model.default_model = pasted_secret.into();
+        let err_m = validate_provider_credential_entry(&bad_model)
+            .unwrap_err()
+            .to_string();
+        assert!(!err_m.contains(pasted_secret), "{err_m}");
+        assert!(!err_m.contains("MODELFIELDSECRET"), "{err_m}");
+
+        let err_direct_model = validate_router_model_name(pasted_secret)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_direct_model.contains("MODELFIELDSECRET"),
+            "{err_direct_model}"
+        );
+
+        let mut bad_env = valid_env;
+        bad_env.api_key_env = Some(pasted_secret.into());
+        let err_e = validate_provider_credential_entry(&bad_env)
+            .unwrap_err()
+            .to_string();
+        assert!(!err_e.contains("MODELFIELDSECRET"), "{err_e}");
+
+        let mut bad_url = valid_stored;
+        bad_url.base_url = Some(format!("https://api.openai.com/v1/{pasted_secret}"));
+        let err_u = validate_provider_credential_entry(&bad_url)
+            .unwrap_err()
+            .to_string();
+        assert!(!err_u.contains("MODELFIELDSECRET"), "{err_u}");
+
+        // Valid custom model IDs remain accepted.
+        assert!(validate_router_model_name("my/custom-model:1").is_ok());
+        assert!(validate_router_model_name("gpt-4.1").is_ok());
     }
 }

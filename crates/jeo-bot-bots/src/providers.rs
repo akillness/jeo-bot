@@ -13,7 +13,7 @@ use jeo_bot_policy::{
 use jeo_bot_store::now_iso;
 use jeo_bot_types::{
     api_provider_default_base_url, api_provider_default_model, api_provider_display_name,
-    curated_models_for_api_provider, ApiAuthSource, ApiProviderStatus, CliAgentKind,
+    curated_models_for_api_provider, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
     LoginRouterSnapshot, ProviderCredentialEntry, RouterConfig, RouterProfile, RoutingStrategy,
     ThinkingLevel, API_PROVIDER_NAMES,
 };
@@ -154,6 +154,13 @@ fn api_provider_env_ready(provider: &str, custom_env: Option<&str>) -> (Option<S
     (None, false)
 }
 
+fn is_non_default_api_key_env(provider: &str, env_opt: Option<&str>) -> bool {
+    env_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| default_api_key_env_for_provider(provider) != Some(v))
+}
+
 fn collect_api_models(
     provider: &str,
     default_model: &str,
@@ -182,8 +189,11 @@ fn collect_api_models(
 }
 
 impl BotOrchestrator {
-    pub fn list_api_providers(&self, probe_ollama: bool) -> Vec<ApiProviderStatus> {
-        let creds = self.home.load_provider_credentials().unwrap_or_default();
+    pub fn try_list_api_providers(
+        &self,
+        probe_ollama: bool,
+    ) -> Result<Vec<ApiProviderStatus>, BotsError> {
+        let creds = self.home.load_provider_credentials()?;
         let router_cfg = self.home.load_router_config().ok().flatten();
         let mut out = Vec::with_capacity(API_PROVIDER_NAMES.len());
 
@@ -323,7 +333,12 @@ impl BotOrchestrator {
                     .filter(|s| !s.is_empty()),
             });
         }
-        out
+        Ok(out)
+    }
+
+    pub fn list_api_providers(&self, probe_ollama: bool) -> Vec<ApiProviderStatus> {
+        self.try_list_api_providers(probe_ollama)
+            .unwrap_or_default()
     }
 
     pub fn provider_list(
@@ -331,11 +346,11 @@ impl BotOrchestrator {
         refresh_oauth: bool,
         probe_ollama: bool,
         claude_config_dir: Option<&str>,
-    ) -> ProviderListResult {
+    ) -> Result<ProviderListResult, BotsError> {
         let oauth_providers = self
             .auth_status(refresh_oauth, claude_config_dir)
             .sanitized();
-        let api_providers = self.list_api_providers(probe_ollama);
+        let api_providers = self.try_list_api_providers(probe_ollama)?;
         let router_cfg = self.home.load_router_config().ok().flatten();
         let primary_route = router_cfg.as_ref().and_then(|c| {
             c.routes
@@ -346,7 +361,7 @@ impl BotOrchestrator {
         let ready_oauth_count = oauth_providers.logged_in_agents.len();
         let ready_api_count = api_providers.iter().filter(|p| p.available).count();
 
-        ProviderListResult {
+        Ok(ProviderListResult {
             oauth_providers,
             api_providers,
             router_configured: router_cfg.is_some(),
@@ -354,76 +369,59 @@ impl BotOrchestrator {
             primary_model: primary_route.map(|r| r.model.clone()),
             ready_oauth_count,
             ready_api_count,
-        }
+        })
     }
 
     pub fn provider_set(&self, params: ProviderSetParams) -> Result<ProviderSetResult, BotsError> {
         let norm = validate_api_vault_provider_name(&params.provider)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let existing_file = self.home.load_provider_credentials()?;
-        let prev = existing_file.providers.get(&norm);
 
-        let default_model = match params
+        // Validate explicit inputs before taking leases or touching disk (M2).
+        let explicit_model = params
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(m) => {
+            .map(|m| {
                 validate_router_model_name(m).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                m.to_string()
-            }
-            None => prev
-                .map(|e| e.default_model.clone())
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| api_provider_default_model(&norm).to_string()),
-        };
-
-        let base_url = match params.base_url {
+                Ok::<String, BotsError>(m.to_string())
+            })
+            .transpose()?;
+        let explicit_base_url_opt = match params.base_url.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    None
+                    Some(None)
                 } else {
                     validate_provider_base_url(&norm, trimmed)
                         .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                    Some(trimmed.to_string())
+                    Some(Some(trimmed.to_string()))
                 }
             }
-            None => prev.and_then(|e| e.base_url.clone()),
+            None => None,
         };
-
-        let enabled = params
-            .enabled
-            .unwrap_or_else(|| prev.is_none_or(|e| e.enabled));
-
-        let entry = if norm == "ollama" {
+        let explicit_key = if norm == "ollama" {
             if params.api_key.is_some() || params.api_key_env.is_some() {
                 return Err(BotsError::InvalidArg(
                     "ollama is a local provider and does not accept api_key or api_key_env"
                         .to_string(),
                 ));
             }
-            ProviderCredentialEntry {
-                provider: norm.clone(),
-                auth_source: ApiAuthSource::Local,
-                api_key: None,
-                api_key_env: None,
-                base_url,
-                default_model,
-                enabled,
-                updated_at: now_iso(),
-            }
+            None
         } else {
-            let explicit_key = params
+            params
                 .api_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(validate_api_key_secret_format)
                 .transpose()
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            let explicit_env = params
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+        };
+        let explicit_env = if norm == "ollama" {
+            None
+        } else {
+            params
                 .api_key_env
                 .as_deref()
                 .map(str::trim)
@@ -432,106 +430,172 @@ impl BotOrchestrator {
                     validate_env_var_name("api_key_env", v)?;
                     Ok::<String, BotsError>(v.to_string())
                 })
-                .transpose()?;
-
-            let desired_source = match params.auth_source {
-                Some(src) => src,
-                None if explicit_key.is_some() => ApiAuthSource::StoredKey,
-                None if explicit_env.is_some() => ApiAuthSource::EnvVar,
-                None => prev.map(|e| e.auth_source).unwrap_or(ApiAuthSource::EnvVar),
-            };
-
-            match desired_source {
-                ApiAuthSource::Local => {
-                    return Err(BotsError::InvalidArg(
-                        "cloud API providers cannot use auth_source 'local'".to_string(),
-                    ));
-                }
-                ApiAuthSource::StoredKey => {
-                    let key_to_store = explicit_key
-                        .or_else(|| prev.and_then(|e| e.api_key.clone()))
-                        .ok_or_else(|| {
-                            BotsError::InvalidArg(
-                                "stored_key requires an API key (via --api-key-stdin, TTY prompt, or Web UI password field)"
-                                    .to_string(),
-                            )
-                        })?;
-                    ProviderCredentialEntry {
-                        provider: norm.clone(),
-                        auth_source: ApiAuthSource::StoredKey,
-                        api_key: Some(key_to_store),
-                        api_key_env: None,
-                        base_url,
-                        default_model,
-                        enabled,
-                        updated_at: now_iso(),
-                    }
-                }
-                ApiAuthSource::EnvVar => {
-                    let env_name = explicit_env
-                        .or_else(|| prev.and_then(|e| e.api_key_env.clone()))
-                        .or_else(|| default_api_key_env_for_provider(&norm).map(str::to_string));
-                    ProviderCredentialEntry {
-                        provider: norm.clone(),
-                        auth_source: ApiAuthSource::EnvVar,
-                        api_key: None,
-                        api_key_env: env_name,
-                        base_url,
-                        default_model,
-                        enabled,
-                        updated_at: now_iso(),
-                    }
-                }
-            }
+                .transpose()?
         };
 
-        self.home.upsert_provider_credential(entry.clone())?;
+        let has_explicit_base_url = explicit_base_url_opt.is_some();
+        let has_explicit_api_key_env = explicit_env.is_some();
 
-        let mut total_routes = self
-            .home
-            .load_router_config()?
-            .map_or(0, |c| c.routes.len());
-        let mut synced_router = false;
-        if params.sync_router {
-            let norm_c = norm.clone();
-            let entry_c = entry.clone();
-            total_routes = self.with_router_config_lease(|| {
+        let run_inner = || -> Result<(bool, usize), jeo_bot_store::StoreError> {
+            let mut file = self.home.load_provider_credentials()?;
+            let prev = file.providers.get(&norm);
+            let default_model = explicit_model.clone().unwrap_or_else(|| {
+                prev.map(|e| e.default_model.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| api_provider_default_model(&norm).to_string())
+            });
+            let base_url = match explicit_base_url_opt.clone() {
+                Some(b) => b,
+                None => prev.and_then(|e| e.base_url.clone()),
+            };
+            let enabled = params
+                .enabled
+                .unwrap_or_else(|| prev.is_none_or(|e| e.enabled));
+
+            let entry = if norm == "ollama" {
+                ProviderCredentialEntry {
+                    provider: norm.clone(),
+                    auth_source: ApiAuthSource::Local,
+                    api_key: None,
+                    api_key_env: None,
+                    base_url,
+                    default_model,
+                    enabled,
+                    updated_at: now_iso(),
+                }
+            } else {
+                let desired_source = match params.auth_source {
+                    Some(src) => src,
+                    None if explicit_key.is_some() => ApiAuthSource::StoredKey,
+                    None if explicit_env.is_some() => ApiAuthSource::EnvVar,
+                    None => prev.map(|e| e.auth_source).unwrap_or(ApiAuthSource::EnvVar),
+                };
+                match desired_source {
+                    ApiAuthSource::Local => {
+                        return Err(jeo_bot_store::StoreError::InvalidArg(
+                            "cloud API providers cannot use auth_source 'local'".to_string(),
+                        ));
+                    }
+                    ApiAuthSource::StoredKey => {
+                        let key_to_store = explicit_key
+                            .clone()
+                            .or_else(|| prev.and_then(|e| e.api_key.clone()))
+                            .ok_or_else(|| {
+                                jeo_bot_store::StoreError::InvalidArg(
+                                    "stored_key requires an API key (via --api-key-stdin, TTY prompt, or Web UI password field)"
+                                        .to_string(),
+                                )
+                            })?;
+                        ProviderCredentialEntry {
+                            provider: norm.clone(),
+                            auth_source: ApiAuthSource::StoredKey,
+                            api_key: Some(key_to_store),
+                            api_key_env: None,
+                            base_url,
+                            default_model,
+                            enabled,
+                            updated_at: now_iso(),
+                        }
+                    }
+                    ApiAuthSource::EnvVar => {
+                        let env_name = explicit_env
+                            .clone()
+                            .or_else(|| prev.and_then(|e| e.api_key_env.clone()))
+                            .or_else(|| {
+                                default_api_key_env_for_provider(&norm).map(str::to_string)
+                            });
+                        ProviderCredentialEntry {
+                            provider: norm.clone(),
+                            auth_source: ApiAuthSource::EnvVar,
+                            api_key: None,
+                            api_key_env: env_name,
+                            base_url,
+                            default_model,
+                            enabled,
+                            updated_at: now_iso(),
+                        }
+                    }
+                }
+            };
+
+            // Validate full entry (including raw-secret checks on default_model, base_url, api_key_env) before any write (M2).
+            jeo_bot_policy::validate_provider_credential_entry(&entry)?;
+
+            // Pre-build and pre-validate router.json BEFORE committing credentials.json (M2 atomic validation, H1 exact (provider, model) match).
+            let planned_router = if params.sync_router {
                 let mut cfg = self
                     .home
                     .load_router_config()?
                     .unwrap_or_else(RouterConfig::default);
-                if let Some(existing_route) = cfg.routes.iter_mut().find(|r| r.provider == norm_c) {
-                    existing_route.model = entry_c.default_model.clone();
-                    existing_route.base_url = entry_c.base_url.clone();
-                    existing_route.enabled = entry_c.enabled;
-                    // Stored key must leave route.api_key_env unset so credentials.json
-                    // takes precedence over ambient default env vars while keeping explicit overrides possible.
-                    existing_route.api_key_env = if entry_c.auth_source == ApiAuthSource::StoredKey
-                    {
+                if let Some(existing_route) = cfg
+                    .routes
+                    .iter_mut()
+                    .find(|r| r.provider == norm && r.model == entry.default_model)
+                {
+                    existing_route.enabled = entry.enabled;
+                    if has_explicit_base_url || existing_route.base_url.is_none() {
+                        existing_route.base_url = entry.base_url.clone();
+                    }
+                    if has_explicit_api_key_env {
+                        existing_route.api_key_env = entry.api_key_env.clone();
+                    } else if !is_non_default_api_key_env(
+                        &norm,
+                        existing_route.api_key_env.as_deref(),
+                    ) {
+                        existing_route.api_key_env =
+                            if entry.auth_source == ApiAuthSource::StoredKey {
+                                None
+                            } else {
+                                entry.api_key_env.clone()
+                            };
+                    }
+                } else if let Some(mut route) = default_route_for_provider(&norm) {
+                    route.model = entry.default_model.clone();
+                    route.base_url = entry.base_url.clone();
+                    route.enabled = entry.enabled;
+                    route.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
                         None
                     } else {
-                        entry_c.api_key_env.clone()
-                    };
-                } else if let Some(mut route) = default_route_for_provider(&norm_c) {
-                    route.model = entry_c.default_model.clone();
-                    route.base_url = entry_c.base_url.clone();
-                    route.enabled = entry_c.enabled;
-                    route.api_key_env = if entry_c.auth_source == ApiAuthSource::StoredKey {
-                        None
-                    } else {
-                        entry_c.api_key_env.clone()
+                        entry.api_key_env.clone()
                     };
                     cfg.routes.push(route);
                 }
-                validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                validate_router_config(&cfg)?;
+                Some(cfg)
+            } else {
+                None
+            };
+
+            file.providers.insert(norm.clone(), entry);
+            self.home.save_provider_credentials(&file)?;
+
+            if let Some(cfg) = planned_router {
                 let saved = self.home.save_router_config(&cfg)?;
-                Ok(saved.routes.len())
-            })?;
-            synced_router = true;
-        }
+                Ok((true, saved.routes.len()))
+            } else {
+                let count = self
+                    .home
+                    .load_router_config()?
+                    .map_or(0, |c| c.routes.len());
+                Ok((false, count))
+            }
+        };
+
+        // Strict deadlock-free lease order: router-config lease (outer) -> credentials.lock (inner) (M1).
+        let (synced_router, total_routes) = if params.sync_router {
+            self.with_router_config_lease(|| {
+                self.home
+                    .with_provider_credentials_lease(run_inner)
+                    .map_err(BotsError::from)
+            })?
+        } else {
+            self.home
+                .with_provider_credentials_lease(run_inner)
+                .map_err(BotsError::from)?
+        };
 
         let status = self
-            .list_api_providers(false)
+            .try_list_api_providers(false)?
             .into_iter()
             .find(|p| p.provider == norm)
             .ok_or_else(|| {
@@ -601,11 +665,26 @@ impl BotOrchestrator {
             })
             .transpose()?;
 
+        // M4: Reject selecting a non-CLI API provider for a coding-role bot before touching router.json.
+        if let Some(ref slug) = params.bot_slug {
+            let bot = self.home.load_bot(slug)?;
+            if bot.role == Some(AgentRole::Coding)
+                && CliAgentKind::from_provider_name(&norm).is_none()
+            {
+                return Err(BotsError::InvalidArg(format!(
+                    "bot '@{slug}' has role 'coding' and requires a logged-in coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi); API provider '{norm}' cannot run coding tasks — select a coding CLI agent or switch the bot role to 'chat' (`jeo-bot edit {slug} --role chat`)"
+                )));
+            }
+        }
+
         let existing_router = self.home.load_router_config()?;
-        let existing_route_model = existing_router
-            .as_ref()
-            .and_then(|c| c.routes.iter().find(|r| r.provider == norm))
-            .map(|r| r.model.clone());
+        let existing_route_model = existing_router.as_ref().and_then(|c| {
+            c.routes
+                .iter()
+                .filter(|r| r.provider == norm)
+                .min_by_key(|r| r.priority)
+                .map(|r| r.model.clone())
+        });
 
         let (kind, chosen_model, api_cred_entry) = if let Some(agent) =
             CliAgentKind::from_provider_name(&norm)
@@ -627,7 +706,7 @@ impl BotOrchestrator {
         } else {
             let creds = self.home.load_provider_credentials()?;
             let cred_entry = creds.providers.get(&norm).cloned();
-            let statuses = self.list_api_providers(false);
+            let statuses = self.try_list_api_providers(false)?;
             let st = statuses.iter().find(|p| p.provider == norm);
             if !st.is_some_and(|s| s.available) {
                 let hint = if norm == "ollama" {
@@ -682,27 +761,38 @@ impl BotOrchestrator {
                         default_thinking: ThinkingLevel::Auto,
                         ..Default::default()
                     });
-                let mut found = false;
-                for r in &mut cfg.routes {
-                    if r.provider == norm_c {
-                        r.model = model_c.clone();
-                        r.enabled = true;
-                        r.priority = 1;
-                        if !r.profiles.contains(&RouterProfile::Default) {
-                            r.profiles.push(RouterProfile::Default);
-                        }
-                        if let Some(ref entry) = cred_c {
+                // H1: Match strictly by (provider, model) so sibling routes of the same provider stay intact.
+                let match_idx = cfg
+                    .routes
+                    .iter()
+                    .position(|r| r.provider == norm_c && r.model == model_c);
+                let mut indexed: Vec<(usize, jeo_bot_types::ProviderRouteEntry)> =
+                    cfg.routes.into_iter().enumerate().collect();
+                let mut selected = if let Some(idx) = match_idx {
+                    let pos = indexed
+                        .iter()
+                        .position(|(orig_idx, _)| *orig_idx == idx)
+                        .expect("match index exists");
+                    let (_, mut r) = indexed.remove(pos);
+                    r.enabled = true;
+                    r.priority = 1;
+                    if !r.profiles.contains(&RouterProfile::Default) {
+                        r.profiles.push(RouterProfile::Default);
+                    }
+                    if let Some(ref entry) = cred_c {
+                        if r.base_url.is_none() {
                             r.base_url = entry.base_url.clone();
+                        }
+                        if !is_non_default_api_key_env(&norm_c, r.api_key_env.as_deref()) {
                             r.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
                                 None
                             } else {
                                 entry.api_key_env.clone()
                             };
                         }
-                        found = true;
                     }
-                }
-                if !found {
+                    r
+                } else {
                     let mut route = default_route_for_provider(&norm_c).ok_or_else(|| {
                         BotsError::InvalidArg(format!("unsupported router provider '{norm_c}'"))
                     })?;
@@ -720,17 +810,19 @@ impl BotOrchestrator {
                             entry.api_key_env.clone()
                         };
                     }
-                    cfg.routes.insert(0, route);
+                    route
+                };
+                selected.priority = 1;
+                // Sort ALL remaining routes (siblings + other providers) by (current_priority, original_index)
+                // before renumbering so higher-priority routes always stay ahead of lower-priority ones.
+                indexed.sort_by_key(|(orig_idx, r)| (r.priority, *orig_idx));
+                let mut reordered = Vec::with_capacity(indexed.len() + 1);
+                reordered.push(selected);
+                for (pos, (_, mut r)) in indexed.into_iter().enumerate() {
+                    r.priority = ((pos + 1) as u32).saturating_mul(10);
+                    reordered.push(r);
                 }
-                // Shift all other routes deterministically after priority 1.
-                let mut next_prio = 10u32;
-                for r in &mut cfg.routes {
-                    if r.provider != norm_c {
-                        r.priority = next_prio;
-                        next_prio = next_prio.saturating_add(10);
-                    }
-                }
-                cfg.routes.sort_by_key(|r| (r.priority, r.provider.clone()));
+                cfg.routes = reordered;
                 validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
                 self.home.save_router_config(&cfg)?;
                 Ok(())
@@ -767,7 +859,7 @@ impl BotOrchestrator {
         let oauth_snap = self
             .auth_status(refresh_oauth, claude_config_dir)
             .sanitized();
-        let api_statuses = self.list_api_providers(probe_ollama);
+        let api_statuses = self.try_list_api_providers(probe_ollama)?;
         let mut models = Vec::new();
         let mut seen = BTreeSet::new();
 
@@ -938,7 +1030,7 @@ mod tests {
         assert!(!serde_json::to_string(&models).unwrap().contains(secret));
 
         // provider_list never leaks secret
-        let listed = orch.provider_list(false, false, None);
+        let listed = orch.provider_list(false, false, None).unwrap();
         assert!(listed.ready_api_count >= 1);
         assert!(!serde_json::to_string(&listed).unwrap().contains(secret));
 
@@ -971,5 +1063,445 @@ mod tests {
         let dbg = format!("{p:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("DEBUGSECRET"));
+    }
+
+    #[test]
+    fn h1_multi_route_set_and_select_preserve_sibling_routes_env_and_priority_order() {
+        use jeo_bot_types::{CostTier, ProviderRouteEntry};
+        let dir = std::env::temp_dir().join(format!("jeo-bot-prov-h1-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        let initial_routes = vec![
+            ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "gpt-fast".into(),
+                api_key_env: Some("WORK_KEY".into()),
+                base_url: None,
+                cost_tier: CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 50,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Fast],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            },
+            ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "gpt-reason".into(),
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                base_url: None,
+                cost_tier: CostTier::High,
+                max_context_tokens: 128_000,
+                priority: 60,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Reasoning],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            },
+            ProviderRouteEntry {
+                provider: "gemini".into(),
+                model: "gemini-2.5-pro".into(),
+                api_key_env: Some("GEMINI_API_KEY".into()),
+                base_url: None,
+                cost_tier: CostTier::Medium,
+                max_context_tokens: 1_000_000,
+                priority: 40,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            },
+            ProviderRouteEntry {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                api_key_env: Some("ANTHROPIC_API_KEY".into()),
+                base_url: None,
+                cost_tier: CostTier::Medium,
+                max_context_tokens: 200_000,
+                priority: 5,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            },
+        ];
+        home.save_router_config(&RouterConfig {
+            routes: initial_routes,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. provider set openai --model my-model --sync-router inserts a new route without touching siblings.
+        orch.provider_set(ProviderSetParams {
+            provider: "openai".into(),
+            model: Some("my-model".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some("sk-proj-H1STOREDKEY123456".into()),
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: true,
+        })
+        .unwrap();
+        let cfg1 = home.load_router_config().unwrap().unwrap();
+        assert_eq!(cfg1.routes.len(), 5);
+        let fast1 = cfg1
+            .routes
+            .iter()
+            .find(|r| r.provider == "openai" && r.model == "gpt-fast")
+            .unwrap();
+        assert_eq!(fast1.api_key_env.as_deref(), Some("WORK_KEY"));
+        assert_eq!(fast1.priority, 50);
+        assert_eq!(fast1.profiles, vec![RouterProfile::Fast]);
+        let reason1 = cfg1
+            .routes
+            .iter()
+            .find(|r| r.provider == "openai" && r.model == "gpt-reason")
+            .unwrap();
+        assert_eq!(reason1.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(reason1.priority, 60);
+        assert_eq!(reason1.profiles, vec![RouterProfile::Reasoning]);
+        let added1 = cfg1
+            .routes
+            .iter()
+            .find(|r| r.provider == "openai" && r.model == "my-model")
+            .unwrap();
+        assert_eq!(added1.api_key_env, None);
+
+        // 2. provider set openai --model gpt-fast --sync-router preserves WORK_KEY and [fast].
+        orch.provider_set(ProviderSetParams {
+            provider: "openai".into(),
+            model: Some("gpt-fast".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: None,
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: true,
+        })
+        .unwrap();
+        let cfg2 = home.load_router_config().unwrap().unwrap();
+        assert_eq!(cfg2.routes.len(), 5);
+        let fast2 = cfg2
+            .routes
+            .iter()
+            .find(|r| r.provider == "openai" && r.model == "gpt-fast")
+            .unwrap();
+        assert_eq!(fast2.api_key_env.as_deref(), Some("WORK_KEY"));
+        assert_eq!(fast2.profiles, vec![RouterProfile::Fast]);
+
+        // 3. provider select openai (new model 'brand-new') keeps siblings untouched and preserves relative order.
+        orch.provider_select(ProviderSelectParams {
+            provider: "openai".into(),
+            model: Some("brand-new".into()),
+            bot_slug: None,
+            sync_router: true,
+            claude_config_dir: None,
+        })
+        .unwrap();
+        let cfg3 = home.load_router_config().unwrap().unwrap();
+        assert_eq!(cfg3.routes.len(), 6);
+        assert_eq!(cfg3.routes[0].provider, "openai");
+        assert_eq!(cfg3.routes[0].model, "brand-new");
+        assert_eq!(cfg3.routes[0].priority, 1);
+        let order3: Vec<(&str, &str, u32)> = cfg3
+            .routes
+            .iter()
+            .map(|r| (r.provider.as_str(), r.model.as_str(), r.priority))
+            .collect();
+        assert_eq!(
+            order3[1],
+            ("anthropic", "claude-sonnet-4-6", 10),
+            "{order3:?}"
+        );
+        let gem_pos = order3
+            .iter()
+            .position(|x| x.0 == "gemini" && x.1 == "gemini-2.5-pro")
+            .unwrap();
+        let fast_pos = order3
+            .iter()
+            .position(|x| x.0 == "openai" && x.1 == "gpt-fast")
+            .unwrap();
+        let reason_pos = order3
+            .iter()
+            .position(|x| x.0 == "openai" && x.1 == "gpt-reason")
+            .unwrap();
+        assert!(
+            1 < gem_pos && gem_pos < fast_pos && fast_pos < reason_pos,
+            "{order3:?}"
+        );
+        assert_eq!(
+            cfg3.routes[fast_pos].api_key_env.as_deref(),
+            Some("WORK_KEY")
+        );
+
+        // 4. provider select openai --model gpt-fast promotes ONLY gpt-fast, preserves WORK_KEY + [fast, default].
+        orch.provider_select(ProviderSelectParams {
+            provider: "openai".into(),
+            model: Some("gpt-fast".into()),
+            bot_slug: None,
+            sync_router: true,
+            claude_config_dir: None,
+        })
+        .unwrap();
+        let cfg4 = home.load_router_config().unwrap().unwrap();
+        assert_eq!(cfg4.routes.len(), 6);
+        assert_eq!(cfg4.routes[0].provider, "openai");
+        assert_eq!(cfg4.routes[0].model, "gpt-fast");
+        assert_eq!(cfg4.routes[0].priority, 1);
+        assert_eq!(cfg4.routes[0].api_key_env.as_deref(), Some("WORK_KEY"));
+        assert!(cfg4.routes[0].profiles.contains(&RouterProfile::Fast));
+        assert!(cfg4.routes[0].profiles.contains(&RouterProfile::Default));
+        let anth_pos = cfg4
+            .routes
+            .iter()
+            .position(|r| r.provider == "anthropic")
+            .unwrap();
+        let gem_pos4 = cfg4
+            .routes
+            .iter()
+            .position(|r| r.provider == "gemini")
+            .unwrap();
+        assert!(anth_pos < gem_pos4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m2_m3_m4_l4_provider_regression_tests() {
+        use crate::ChatRequest;
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-prov-m234-{}", random_hex(6).unwrap()));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        // M2: secret pasted into model must fail atomically before writing credentials.json or router.json.
+        let pasted = "sk-proj-PASTEDINMODEL1234567890";
+        for sync_r in [false, true] {
+            let err = orch
+                .provider_set(ProviderSetParams {
+                    provider: "openai".into(),
+                    model: Some(pasted.into()),
+                    auth_source: Some(ApiAuthSource::StoredKey),
+                    api_key: Some("sk-proj-REALKEY999888777".into()),
+                    api_key_env: None,
+                    base_url: None,
+                    enabled: Some(true),
+                    sync_router: sync_r,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains(pasted), "{err}");
+            assert!(!home.credentials_path().exists());
+            assert!(!home.router_config_path().exists());
+        }
+
+        // M3: sync openai -> unset openai (0-route router.json) -> unsynced gemini vault key still works in Auto!
+        orch.provider_set(ProviderSetParams {
+            provider: "openai".into(),
+            model: Some("gpt-4.1-mini".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some("sk-proj-OPENAIKEY123456".into()),
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: true,
+        })
+        .unwrap();
+        orch.provider_unset("openai", true).unwrap();
+        assert!(home
+            .load_router_config()
+            .unwrap()
+            .unwrap()
+            .routes
+            .is_empty());
+        // With a dry-run Auto call (no explicit profile), 0-route router.json is treated as unconfigured.
+        let resp = orch
+            .complete_chat(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "ping".into(),
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resp.provider, jeo_bot_ai::ProviderKind::Mock);
+        // Live check with zero routes + gemini stored key must NOT fail with "no logged-in agents or available routes"
+        // (it should resolve to gemini and attempt HTTP rather than returning router empty-route error).
+        orch.provider_set(ProviderSetParams {
+            provider: "gemini".into(),
+            model: Some("gemini-2.5-flash".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some("AIzaSySYNTHETICGEMINIKEY123456".into()),
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+        let live_err = orch
+            .complete_chat(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "ping".into(),
+                dry_run: false,
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !live_err.contains("no logged-in agents or available routes"),
+            "0-route router.json blocked Auto fallback: {live_err}"
+        );
+        orch.provider_unset("gemini", false).unwrap();
+
+        // M4: coding-role bot rejects provider_select with non-CLI API provider.
+        orch.provider_set(ProviderSetParams {
+            provider: "openai".into(),
+            model: Some("gpt-4.1".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some("sk-proj-CODINGTESTKEY123456".into()),
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Coder".into(),
+            slug: Some("coder".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let sel_err = orch
+            .provider_select(ProviderSelectParams {
+                provider: "openai".into(),
+                model: Some("gpt-4.1".into()),
+                bot_slug: Some("coder".into()),
+                sync_router: false,
+                claude_config_dir: None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(sel_err.contains("coding"), "{sel_err}");
+        assert!(sel_err.contains("chat"), "{sel_err}");
+
+        // Legacy coding bot with provider="openai", model="gpt-4.1" must NOT forward gpt-4.1 into CLI coding path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stub_claude = dir.join("claude");
+            fs::write(
+                &stub_claude,
+                "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'; exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\necho 'ok'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&stub_claude, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut bins = jeo_bot_ai::AgentBinaryOverrides::default();
+            for k in jeo_bot_types::CliAgentKind::ALL {
+                bins.bins.insert(
+                    k,
+                    dir.join(format!("missing-{}", k.as_str()))
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            bins.bins.insert(
+                jeo_bot_types::CliAgentKind::Claude,
+                stub_claude.to_string_lossy().to_string(),
+            );
+            let mut legacy = home.load_bot("coder").unwrap();
+            legacy.provider = Some("openai".into());
+            legacy.model = Some("gpt-4.1".into());
+            legacy.agent = None;
+            home.save_bot(&legacy).unwrap();
+            let coder_orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
+            let code_resp = coder_orch
+                .ask(
+                    "coder",
+                    "plan fix",
+                    &crate::AskOptions {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(code_resp.provider, jeo_bot_ai::ProviderKind::ClaudeCli);
+            assert_ne!(code_resp.model, "gpt-4.1");
+
+            // L4: stopped Ollama pointing at closed localhost port must NOT block Auto fallback to logged-in OAuth agent!
+            let closed_port = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            orch.provider_unset("openai", false).unwrap();
+            orch.provider_set(ProviderSetParams {
+                provider: "ollama".into(),
+                model: Some("llama3.2".into()),
+                auth_source: Some(ApiAuthSource::Local),
+                api_key: None,
+                api_key_env: None,
+                base_url: Some(format!("http://127.0.0.1:{closed_port}")),
+                enabled: Some(true),
+                sync_router: false,
+            })
+            .unwrap();
+            let auto_orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins);
+            // Stub claude handles `auth` and `--version`, return simple JSON for `-p`
+            fs::write(
+                &stub_claude,
+                "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'; exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\necho '{\"type\":\"result\",\"result\":\"oauth-fallback-ok\"}'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&stub_claude, fs::Permissions::from_mode(0o755)).unwrap();
+            let auto_resp = auto_orch
+                .complete_chat(&ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hello".into(),
+                    dry_run: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(auto_resp.provider, jeo_bot_ai::ProviderKind::ClaudeCli);
+            assert_eq!(auto_resp.text, "oauth-fallback-ok");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

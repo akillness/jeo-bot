@@ -964,12 +964,21 @@ impl BotOrchestrator {
                 .clone()
                 .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from(&bot.workspace));
+            let bot_model_for_coding = if bot
+                .provider
+                .as_deref()
+                .is_some_and(|p| p != "router" && CliAgentKind::from_provider_name(p).is_none())
+            {
+                None
+            } else {
+                bot.model.clone()
+            };
             let res = self.run_coding_agent_task_with_bins(
                 &self.binary_overrides,
                 prompt,
                 &CodingTaskOptions {
                     agent: explicit_agent,
-                    model: opts.model.clone().or_else(|| bot.model.clone()),
+                    model: opts.model.clone().or(bot_model_for_coding),
                     managed_account: opts
                         .managed_account
                         .clone()

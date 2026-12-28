@@ -147,7 +147,7 @@ jeo-bot ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [
 
 ### 동적 OAuth · API 모델 선택기 및 코딩 에이전트 입력기
 
-- **모드 / 모델 선택기**: `GET /api/ui/providers`에서 동적으로 채워지며 라우터 프로필(`router:*`)과 함께 로그인된 CLI 모델을 **`OAuth 모델 [OAuth]`**(`agent:<kind>/<model>`) 그룹으로, 설정된 API/로컬 모델(기본 + 커스텀 + 추천)을 **`API · 로컬 모델 [API/로컬]`**(`pinned:<provider>/<model>`) 그룹으로 제공합니다. 로그아웃된 에이전트는 잠금 상태로 표시되며 라이브 선택에서 제외됩니다. `opencode`는 검증된 읽기 전용/무셸 대화 플래그가 없어 **코딩 역할 전용**(`supports_chat: false`)입니다.
+- **모드 / 모델 선택기**: `GET /api/ui/providers`에서 동적으로 채워지며 라우터 프로필(`router:*`)과 함께 로그인된 CLI 모델을 **`OAuth 모델 [OAuth]`**(`agent:<kind>/<model>`) 그룹으로, 설정된 API/로컬 모델(기본 + 커스텀 + 추천)을 **`API · 로컬 모델 [API/로컬]`**(`pinned:<provider>/<model>`) 그룹으로 제공하고, 설정된 라우트 및 `Custom pinned…` 항목을 함께 제공합니다. 로그아웃된 에이전트는 잠금 상태로 표시되며 라이브 선택에서 제외됩니다. `opencode`는 검증된 읽기 전용/무셸 대화 플래그가 없어 **코딩 역할 전용**(`supports_chat: false`)입니다.
 - **대화 ↔ 코딩 에이전트 역할 전환**: 입력기에서 **대화**(`POST /api/ui/tasks`)와 **코딩 에이전트**(`POST /api/ui/code`)를 전환하고 워크스페이스 경로와 `드라이런` 토글을 지정합니다. 드라이런은 명령 미리보기와 `Receipt v2` 해시를 인라인으로 표시하며, 쓰기 가능 실행은 정확한 `agent`, `model`, 마스킹된 워크스페이스가 표시된 `[1]`/`[2]`/`[3]` HITL 승인 카드를 SSE로 표시합니다.
 - **CLI 프롬프트 전달 방식 (stdin vs argv)**: `claude`, `codex`, `pi`, `jeo chat`은 **stdin**으로 프롬프트를 전달하며, 비대화형 stdin을 지원하지 않는 CLI는 **argv**(`agy`는 `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`)로 전달하므로 로컬 `ps` 노출 가능성을 고려해 argv 기반 CLI 프롬프트에는 비밀값을 넣지 마세요.
 

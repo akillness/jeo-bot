@@ -1525,5 +1525,148 @@ mod tests {
             screen.contains("gpt-custom-tui"),
             "missing model:\n{screen}"
         );
+        assert!(
+            !screen.contains("/provider set"),
+            "must not advertise unimplemented /provider set:\n{screen}"
+        );
+        assert!(
+            screen.contains("jeo-bot provider set"),
+            "must show CLI hint:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn tui_view5_scrolls_all_7_oauth_and_5_api_local_rows_at_80x24_and_110x30() {
+        let mut app = TuiApp::new(
+            "sec",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let agents: Vec<jeo_bot_types::AgentAuthStatus> = jeo_bot_types::CliAgentKind::ALL
+            .iter()
+            .copied()
+            .map(|agent| jeo_bot_types::AgentAuthStatus {
+                agent,
+                display_name: agent.display_name().into(),
+                installed: true,
+                version: Some("1.0.0".into()),
+                logged_in: true,
+                cli_session_logged_in: true,
+                auth_source: jeo_bot_types::AuthSource::CliSession,
+                auth_method: Some("oauth".into()),
+                account_label: None,
+                default_model: Some("default-m".into()),
+                models: vec![jeo_bot_types::AgentModelInfo {
+                    agent,
+                    id: "default-m".into(),
+                    display_name: "Default".into(),
+                    source: jeo_bot_types::ModelSource::Catalog,
+                    available: true,
+                    is_default: true,
+                    roles: vec![jeo_bot_types::AgentRole::Chat],
+                    supports_thinking: false,
+                    locked_reason: None,
+                }],
+                orca_accounts: Vec::new(),
+                orca_active_account: None,
+                orca_selection_applies_to_direct_cli: false,
+                managed_accounts: Vec::new(),
+                active_managed_account: None,
+                auth_note: None,
+                remediation: None,
+                supports_chat: agent != jeo_bot_types::CliAgentKind::OpenCode,
+                supports_coding: true,
+                supports_model_discovery: false,
+            })
+            .collect();
+        let snap = jeo_bot_types::LoginRouterSnapshot {
+            checked_at: "2026-12-28T00:00:00Z".into(),
+            orca_available: false,
+            orca_error: None,
+            agents,
+            logged_in_agents: jeo_bot_types::CliAgentKind::ALL.to_vec(),
+            total_available_models: 7,
+        };
+        let api_providers: Vec<jeo_bot_types::ApiProviderStatus> =
+            jeo_bot_types::API_PROVIDER_NAMES
+                .iter()
+                .map(|&name| {
+                    let is_local = name == "ollama";
+                    jeo_bot_types::ApiProviderStatus {
+                        provider: name.into(),
+                        display_name: jeo_bot_types::api_provider_display_name(name).into(),
+                        kind: if is_local { "local" } else { "api" }.into(),
+                        configured: name == "openai" || name == "ollama",
+                        auth_source: if is_local { "local" } else { "stored_key" }.into(),
+                        has_stored_key: name == "openai",
+                        api_key_env: None,
+                        env_key_present: false,
+                        base_url: None,
+                        default_base_url: jeo_bot_types::api_provider_default_base_url(name).into(),
+                        default_model: jeo_bot_types::api_provider_default_model(name).into(),
+                        enabled: true,
+                        available: name == "openai",
+                        availability_reason: None,
+                        models: vec![jeo_bot_types::api_provider_default_model(name).into()],
+                        updated_at: None,
+                    }
+                })
+                .collect();
+
+        app.apply_providers_snapshot(snap, api_providers, None);
+        app.switch_view(state::TuiView::AgentsJev);
+
+        for (w, h) in [(80u16, 24u16), (110u16, 30u16)] {
+            app.agent_cursor = 0;
+            let mut seen_providers = std::collections::BTreeSet::new();
+            let mut saw_cli_hint = false;
+            for step in 0..12 {
+                let screen = render_to_string(&app, w, h);
+                assert!(
+                    !screen.contains("/provider set"),
+                    "L3 regression at {w}x{h}:\n{screen}"
+                );
+                if screen.contains("jeo-bot provider set") {
+                    saw_cli_hint = true;
+                }
+                for name in jeo_bot_types::API_PROVIDER_NAMES {
+                    if screen.contains(name) {
+                        seen_providers.insert(name);
+                    }
+                }
+                if step < 11 {
+                    let actions = app.handle_key(key(KeyCode::Down));
+                    assert!(actions.is_empty());
+                }
+            }
+            assert!(saw_cli_hint, "missing CLI hint at {w}x{h}");
+            for name in jeo_bot_types::API_PROVIDER_NAMES {
+                assert!(
+                    seen_providers.contains(name),
+                    "provider '{name}' was never visible when scrolling at {w}x{h}; seen={seen_providers:?}"
+                );
+            }
+        }
+
+        // Pressing Enter on available API row (openai, idx 7) emits SelectProvider without panicking.
+        app.agent_cursor = 7;
+        let acts = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            acts,
+            vec![TuiAction::SelectProvider {
+                provider: "openai".into(),
+                model: Some("gpt-4o-mini".into()),
+            }]
+        );
+        // Pressing Enter on unavailable API row (anthropic, idx 8) sets safe CLI hint notice.
+        app.agent_cursor = 8;
+        let acts2 = app.handle_key(key(KeyCode::Enter));
+        assert!(acts2.is_empty());
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("jeo-bot provider set anthropic --api-key-stdin")));
     }
 }

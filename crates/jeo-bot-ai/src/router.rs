@@ -626,65 +626,80 @@ impl SmartRouterProvider {
         &self,
         provider: &str,
         route_api_key_env: Option<&str>,
-    ) -> Option<(String, String)> {
+    ) -> Result<Option<(String, String)>, AiError> {
         // 1. Explicit route.api_key_env env var (if set & non-empty)
         if let Some(env_name) = route_api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(val) = self.read_env(env_name) {
-                return Some((val, format!("api key env {env_name} set")));
+                return Ok(Some((val, format!("api key env {env_name} set"))));
             }
         }
         // 2. Secure local ~/.jeo-bot/credentials.json stored key (or entry api_key_env)
-        if let Ok(file) = self.home.load_provider_credentials() {
-            if let Some(entry) = file.providers.get(provider).filter(|e| e.enabled) {
-                if let Some(k) = entry
-                    .api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some((k.to_string(), "stored key in credentials.json".to_string()));
-                }
-                if let Some(env_name) = entry
-                    .api_key_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(val) = self.read_env(env_name) {
-                        return Some((val, format!("api key env {env_name} set")));
-                    }
+        let file = self.home.load_provider_credentials().map_err(|e| {
+            AiError::Router(format!(
+                "failed to load credentials.json: {}",
+                redact_secrets(&e.to_string()).text
+            ))
+        })?;
+        if let Some(entry) = file.providers.get(provider).filter(|e| e.enabled) {
+            if let Some(k) = entry
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(Some((
+                    k.to_string(),
+                    "stored key in credentials.json".to_string(),
+                )));
+            }
+            if let Some(env_name) = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(val) = self.read_env(env_name) {
+                    return Ok(Some((val, format!("api key env {env_name} set"))));
                 }
             }
         }
         // 3. Standard default env var
         if let Some(default_env) = default_api_key_env_for_provider(provider) {
             if let Some(val) = self.read_env(default_env) {
-                return Some((val, format!("api key env {default_env} set")));
+                return Ok(Some((val, format!("api key env {default_env} set"))));
             }
         }
         if provider == "gemini" {
             if let Some(val) = self.read_env("GOOGLE_API_KEY") {
-                return Some((val, "api key env GOOGLE_API_KEY set".to_string()));
+                return Ok(Some((val, "api key env GOOGLE_API_KEY set".to_string())));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn resolve_route_base_url(&self, provider: &str, route_base_url: Option<&str>) -> String {
+    fn resolve_route_base_url(
+        &self,
+        provider: &str,
+        route_base_url: Option<&str>,
+    ) -> Result<String, AiError> {
         if let Some(u) = route_base_url.map(str::trim).filter(|s| !s.is_empty()) {
-            return u.to_string();
+            return Ok(u.to_string());
         }
-        if let Ok(file) = self.home.load_provider_credentials() {
-            if let Some(u) = file
-                .providers
-                .get(provider)
-                .filter(|e| e.enabled)
-                .and_then(|e| e.base_url.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return u.to_string();
-            }
+        let file = self.home.load_provider_credentials().map_err(|e| {
+            AiError::Router(format!(
+                "failed to load credentials.json: {}",
+                redact_secrets(&e.to_string()).text
+            ))
+        })?;
+        if let Some(u) = file
+            .providers
+            .get(provider)
+            .filter(|e| e.enabled)
+            .and_then(|e| e.base_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(u.to_string());
         }
         let env_base = match provider {
             "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
@@ -692,8 +707,8 @@ impl SmartRouterProvider {
             "ollama" => self.read_env("OLLAMA_HOST"),
             _ => None,
         };
-        env_base
-            .unwrap_or_else(|| jeo_bot_types::api_provider_default_base_url(provider).to_string())
+        Ok(env_base
+            .unwrap_or_else(|| jeo_bot_types::api_provider_default_base_url(provider).to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -824,7 +839,10 @@ impl SmartRouterProvider {
                 }
             }
             "ollama" => {
-                let host = self.resolve_route_base_url("ollama", route.base_url.as_deref());
+                let host = match self.resolve_route_base_url("ollama", route.base_url.as_deref()) {
+                    Ok(h) => h,
+                    Err(e) => return (false, format!("credentials.json error: {e}")),
+                };
                 if self.verify_url("ollama", &host).is_err() {
                     return (false, "ollama base_url rejected by SSRF policy".to_string());
                 }
@@ -857,20 +875,20 @@ impl SmartRouterProvider {
                 )
             }
             "anthropic" | "openai" | "gemini" | "openrouter" => {
-                if let Some((_key, reason)) =
-                    self.resolve_route_api_key(&route.provider, route.api_key_env.as_deref())
-                {
-                    (true, reason)
-                } else {
-                    let expected = route
-                        .api_key_env
-                        .as_deref()
-                        .or_else(|| default_api_key_env_for_provider(&route.provider))
-                        .unwrap_or("API_KEY");
-                    (
-                        false,
-                        format!("missing stored key in credentials.json or env {expected}"),
-                    )
+                match self.resolve_route_api_key(&route.provider, route.api_key_env.as_deref()) {
+                    Ok(Some((_key, reason))) => (true, reason),
+                    Ok(None) => {
+                        let expected = route
+                            .api_key_env
+                            .as_deref()
+                            .or_else(|| default_api_key_env_for_provider(&route.provider))
+                            .unwrap_or("API_KEY");
+                        (
+                            false,
+                            format!("missing stored key in credentials.json or env {expected}"),
+                        )
+                    }
+                    Err(e) => (false, format!("credentials.json error: {e}")),
                 }
             }
             other => (false, format!("unsupported provider '{other}'")),
@@ -1870,54 +1888,54 @@ impl SmartRouterProvider {
             }
             "anthropic" => {
                 let (key, _) = self
-                    .resolve_route_api_key("anthropic", route.api_key_env.as_deref())
+                    .resolve_route_api_key("anthropic", route.api_key_env.as_deref())?
                     .ok_or_else(|| {
                         AiError::Router(
                             "missing stored key or env var for provider 'anthropic'".to_string(),
                         )
                     })?;
-                let base = self.resolve_route_base_url("anthropic", route.base_url.as_deref());
+                let base = self.resolve_route_base_url("anthropic", route.base_url.as_deref())?;
                 self.verify_url("anthropic", &base)?;
                 ai.complete_anthropic_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openai" => {
                 let (key, _) = self
-                    .resolve_route_api_key("openai", route.api_key_env.as_deref())
+                    .resolve_route_api_key("openai", route.api_key_env.as_deref())?
                     .ok_or_else(|| {
                         AiError::Router(
                             "missing stored key or env var for provider 'openai'".to_string(),
                         )
                     })?;
-                let base = self.resolve_route_base_url("openai", route.base_url.as_deref());
+                let base = self.resolve_route_base_url("openai", route.base_url.as_deref())?;
                 self.verify_url("openai", &base)?;
                 ai.complete_openai_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "gemini" => {
                 let (key, _) = self
-                    .resolve_route_api_key("gemini", route.api_key_env.as_deref())
+                    .resolve_route_api_key("gemini", route.api_key_env.as_deref())?
                     .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
-                let base = self.resolve_route_base_url("gemini", route.base_url.as_deref());
+                let base = self.resolve_route_base_url("gemini", route.base_url.as_deref())?;
                 self.verify_url("gemini", &base)?;
                 ai.complete_gemini_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "openrouter" => {
                 let (key, _) = self
-                    .resolve_route_api_key("openrouter", route.api_key_env.as_deref())
+                    .resolve_route_api_key("openrouter", route.api_key_env.as_deref())?
                     .ok_or_else(|| {
                         AiError::Router(
                             "missing stored key or env var for provider 'openrouter'".to_string(),
                         )
                     })?;
-                let base = self.resolve_route_base_url("openrouter", route.base_url.as_deref());
+                let base = self.resolve_route_base_url("openrouter", route.base_url.as_deref())?;
                 self.verify_url("openrouter", &base)?;
                 ai.complete_openrouter_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "ollama" => {
-                let base = self.resolve_route_base_url("ollama", route.base_url.as_deref());
+                let base = self.resolve_route_base_url("ollama", route.base_url.as_deref())?;
                 self.verify_url("ollama", &base)?;
                 ai.complete_ollama_with_target(&agent, &req, &base)
             }
@@ -3336,6 +3354,7 @@ mod tests {
             .with_test_env(env_all);
         let (k1, src1) = r_all
             .resolve_route_api_key("openai", Some("CUSTOM_OPENAI_KEY"))
+            .unwrap()
             .unwrap();
         assert_eq!(k1, explicit_env_key);
         assert!(src1.contains("CUSTOM_OPENAI_KEY"));
@@ -3346,11 +3365,15 @@ mod tests {
         let r_def_only = SmartRouterProvider::new(home.clone())
             .with_test_loopback(true)
             .with_test_env(env_def_only.clone());
-        let (k2, src2) = r_def_only.resolve_route_api_key("openai", None).unwrap();
+        let (k2, src2) = r_def_only
+            .resolve_route_api_key("openai", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(k2, stored_key);
         assert!(src2.contains("credentials.json"));
         let (k2b, _) = r_def_only
             .resolve_route_api_key("openai", Some("UNSET_CUSTOM_ENV"))
+            .unwrap()
             .unwrap();
         assert_eq!(k2b, stored_key);
 
@@ -3359,7 +3382,10 @@ mod tests {
         let r_empty = SmartRouterProvider::new(home_empty)
             .with_test_loopback(true)
             .with_test_env(env_def_only);
-        let (k3, src3) = r_empty.resolve_route_api_key("openai", None).unwrap();
+        let (k3, src3) = r_empty
+            .resolve_route_api_key("openai", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(k3, default_env_key);
         assert!(src3.contains("OPENAI_API_KEY"));
 
@@ -3481,6 +3507,121 @@ mod tests {
         assert_eq!(auths.len(), 2);
         assert_eq!(auths[0], format!("Bearer {stored_key}"));
         assert_eq!(auths[1], format!("Bearer {stored_key}"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_pinned_call_honors_matching_route_api_key_env_and_surfaces_corrupt_vault() {
+        let (dir, home) = make_temp_home("direct-route-env-l5");
+        let work_key = "sk-proj-WORKKEYPINNED123456";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut hdr_end = None;
+            let mut clen = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                        let h = String::from_utf8_lossy(&buf[..pos]);
+                        for line in h.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("authorization") {
+                                    *cap_clone.lock().unwrap() = v.trim().to_string();
+                                }
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    clen = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = hdr_end {
+                    if buf.len() >= e + clen {
+                        break;
+                    }
+                }
+            }
+            let body = openai_ok("work-key-ok");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut route = make_route("openai", "gpt-fast", None, 10, CostTier::Low, 128_000);
+        route.api_key_env = Some("WORK_KEY".to_string());
+        home.save_router_config(&RouterConfig {
+            routes: vec![route],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("WORK_KEY".to_string(), work_key.to_string());
+        env.insert("OPENAI_BASE_URL".to_string(), base_url);
+        let direct_ai = AiRouter::new()
+            .with_home(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env.clone());
+        let resp = direct_ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::OpenAi),
+                model: Some("gpt-fast".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resp.text, "work-key-ok");
+        let _ = server.join();
+        assert_eq!(*captured.lock().unwrap(), format!("Bearer {work_key}"));
+
+        // L1: Corrupt credentials.json must surface an error across direct & routed APIs.
+        fs::write(home.credentials_path(), "{corrupt sk-RAWVAULTSECRET123").unwrap();
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let r_err = router
+            .resolve_route_api_key("openai", None)
+            .unwrap_err()
+            .to_string();
+        assert!(r_err.contains("credentials.json"), "{r_err}");
+        assert!(!r_err.contains("RAWVAULTSECRET"), "{r_err}");
+
+        let d_err = direct_ai
+            .resolve_api_provider_runtime("openai", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(d_err.contains("credentials.json"), "{d_err}");
+        assert!(!d_err.contains("RAWVAULTSECRET"), "{d_err}");
+
+        let c_err = direct_ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::OpenAi),
+                model: Some("gpt-fast".into()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(c_err.contains("credentials.json"), "{c_err}");
+        assert!(!c_err.contains("RAWVAULTSECRET"), "{c_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -92,6 +92,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("bot not found: {0}")]
     BotNotFound(String),
+    #[error("corrupt credentials vault: {0}")]
+    CorruptVault(String),
     #[error("bot already exists: {0}")]
     BotExists(String),
     #[error("cannot remove bot '{slug}': still referenced by channel(s): {}", channels.join(", "))]
@@ -236,10 +238,14 @@ impl BotHome {
         self.root.join("credentials.json")
     }
 
+    pub fn credentials_lock_path(&self) -> PathBuf {
+        self.root.join("credentials.lock")
+    }
+
     fn validate_home_regular_file(&self, path: &Path, label: &str) -> Result<bool, StoreError> {
         if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
             if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-                return Err(StoreError::InvalidArg(format!(
+                return Err(StoreError::CorruptVault(format!(
                     "jeo-bot home root must be a regular directory (refusing {label})"
                 )));
             }
@@ -250,7 +256,7 @@ impl BotHome {
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(StoreError::InvalidArg(format!(
+            return Err(StoreError::CorruptVault(format!(
                 "{label} must be a regular file (symlinks rejected)"
             )));
         }
@@ -258,11 +264,105 @@ impl BotHome {
         let canon_file = fs::canonicalize(path)?;
         if canon_file.parent() != Some(canon_root.as_path()) || !canon_file.starts_with(&canon_root)
         {
-            return Err(StoreError::InvalidArg(format!(
+            return Err(StoreError::CorruptVault(format!(
                 "{label} path escapes jeo-bot home directory"
             )));
         }
         Ok(true)
+    }
+
+    pub fn with_provider_credentials_lease<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        const CREDENTIALS_LOCK_WAIT_SECS: u64 = 15;
+        const CREDENTIALS_LOCK_STALE_SECS: u64 = 30;
+
+        struct CredentialsLockGuard {
+            path: PathBuf,
+        }
+        impl Drop for CredentialsLockGuard {
+            fn drop(&mut self) {
+                if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                        let _ = fs::remove_file(&self.path);
+                    }
+                }
+            }
+        }
+
+        if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
+            if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+                return Err(StoreError::CorruptVault(
+                    "jeo-bot home root must be a regular directory (refusing credentials.lock)"
+                        .to_string(),
+                ));
+            }
+        }
+        ensure_private_dir(&self.root)?;
+        let lock_path = self.credentials_lock_path();
+        let deadline = Instant::now() + Duration::from_secs(CREDENTIALS_LOCK_WAIT_SECS);
+        let mut attempt = 0u64;
+
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(StoreError::CorruptVault(
+                        "credentials.lock must be a regular file (symlinks rejected)".to_string(),
+                    ));
+                }
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let nonce = random_hex(4).unwrap_or_else(|_| "0".to_string());
+                    let _ = write!(f, "pid={}\nnonce={nonce}\n", std::process::id());
+                    let _ = f.flush();
+                    drop(f);
+                    let _guard = CredentialsLockGuard { path: lock_path };
+                    return op();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::symlink_metadata(&lock_path)
+                        .ok()
+                        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(CREDENTIALS_LOCK_STALE_SECS));
+                    if stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(StoreError::Conflict(
+                            "credentials vault is busy (timed out acquiring credentials.lock)"
+                                .to_string(),
+                        ));
+                    }
+                    attempt = attempt.wrapping_add(1);
+                    let tid_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::thread::current().id().hash(&mut h);
+                        std::process::id().hash(&mut h);
+                        attempt.hash(&mut h);
+                        h.finish()
+                    };
+                    let jitter_ms = 5 + (tid_hash % 21);
+                    std::thread::sleep(Duration::from_millis(jitter_ms));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     pub fn load_provider_credentials(&self) -> Result<ProviderCredentialsFile, StoreError> {
@@ -270,20 +370,64 @@ impl BotHome {
         if !self.validate_home_regular_file(&path, "credentials.json")? {
             return Ok(ProviderCredentialsFile::default());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(&path)?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o177 != 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                    StoreError::CorruptVault(format!(
+                        "failed to repair overly permissive credentials.json mode {mode:04o} to 0600: {e}"
+                    ))
+                })?;
+                eprintln!(
+                    "warning: repaired overly permissive credentials.json permissions ({mode:04o} -> 0600)"
+                );
+                if let Ok(db) = self.open_db() {
+                    let _ = db.append_audit_event(
+                        "provider",
+                        "repair_credentials_permissions",
+                        None,
+                        None,
+                        json!({
+                            "previous_mode": format!("{mode:04o}"),
+                            "repaired_mode": "0600",
+                        }),
+                    );
+                }
+            }
+        }
         let raw = fs::read_to_string(&path)?;
         let parsed: ProviderCredentialsFile = serde_json::from_str(&raw).map_err(|_| {
-            StoreError::InvalidArg("credentials.json contains invalid JSON".to_string())
+            StoreError::CorruptVault("credentials.json contains invalid JSON".to_string())
         })?;
         for (key, entry) in &parsed.providers {
-            let norm = jeo_bot_policy::validate_api_vault_provider_name(key)?;
+            let norm = jeo_bot_policy::validate_api_vault_provider_name(key)
+                .map_err(|e| StoreError::CorruptVault(format!("credentials.json: {e}")))?;
             if entry.provider != norm {
-                return Err(StoreError::InvalidArg(
+                return Err(StoreError::CorruptVault(
                     "credentials.json provider key mismatch".to_string(),
                 ));
             }
-            validate_provider_credential_entry(entry)?;
+            validate_provider_credential_entry(entry)
+                .map_err(|e| StoreError::CorruptVault(format!("credentials.json: {e}")))?;
         }
         Ok(parsed)
+    }
+
+    pub fn update_provider_credentials<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut ProviderCredentialsFile) -> Result<(bool, T), StoreError>,
+    {
+        self.with_provider_credentials_lease(|| {
+            let mut file = self.load_provider_credentials()?;
+            let (should_save, out) = op(&mut file)?;
+            if should_save {
+                self.save_provider_credentials(&file)?;
+            }
+            Ok(out)
+        })
     }
 
     pub fn save_provider_credentials(
@@ -358,14 +502,16 @@ impl BotHome {
         &self,
         entry: ProviderCredentialEntry,
     ) -> Result<ProviderCredentialsFile, StoreError> {
-        let mut file = self.load_provider_credentials()?;
         let norm = jeo_bot_policy::validate_api_vault_provider_name(&entry.provider)?;
         let mut clean = entry;
         clean.provider = norm.clone();
         clean.updated_at = now_iso();
         validate_provider_credential_entry(&clean)?;
-        file.providers.insert(norm, clean);
-        self.save_provider_credentials(&file)
+        self.with_provider_credentials_lease(|| {
+            let mut file = self.load_provider_credentials()?;
+            file.providers.insert(norm, clean);
+            self.save_provider_credentials(&file)
+        })
     }
 
     pub fn remove_provider_credential(
@@ -373,14 +519,16 @@ impl BotHome {
         provider: &str,
     ) -> Result<(bool, ProviderCredentialsFile), StoreError> {
         let norm = jeo_bot_policy::validate_api_vault_provider_name(provider)?;
-        let mut file = self.load_provider_credentials()?;
-        let removed = file.providers.remove(&norm).is_some();
-        if removed {
-            let saved = self.save_provider_credentials(&file)?;
-            Ok((true, saved))
-        } else {
-            Ok((false, file))
-        }
+        self.with_provider_credentials_lease(|| {
+            let mut file = self.load_provider_credentials()?;
+            let removed = file.providers.remove(&norm).is_some();
+            if removed {
+                let saved = self.save_provider_credentials(&file)?;
+                Ok((true, saved))
+            } else {
+                Ok((false, file))
+            }
+        })
     }
 
     pub fn accounts_config_path(&self) -> PathBuf {
@@ -9063,6 +9211,97 @@ mod tests {
             assert!(!outside_raw.contains("SYMLINKTEST"));
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn provider_credentials_concurrent_upserts_preserve_all_keys() {
+        use std::thread;
+        let providers = ["openai", "anthropic", "gemini", "openrouter"];
+        for round in 0..5 {
+            let base = std::env::temp_dir().join(format!(
+                "jeo-bot-creds-par-{round}-{}",
+                random_hex(6).unwrap()
+            ));
+            let home = BotHome::new(base.join("home"));
+            home.init().unwrap();
+            let mut handles = Vec::new();
+            for prov in providers {
+                let h = home.clone();
+                let p = prov.to_string();
+                handles.push(thread::spawn(move || {
+                    h.upsert_provider_credential(ProviderCredentialEntry {
+                        provider: p.clone(),
+                        auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+                        api_key: Some(format!("sk-par-{p}-round{round}-KEY123456")),
+                        api_key_env: None,
+                        base_url: None,
+                        default_model: jeo_bot_types::api_provider_default_model(&p).to_string(),
+                        enabled: true,
+                        updated_at: String::new(),
+                    })
+                    .unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            let loaded = home.load_provider_credentials().unwrap();
+            assert_eq!(
+                loaded.providers.len(),
+                4,
+                "round {round} lost keys: {:?}",
+                loaded.providers.keys().collect::<Vec<_>>()
+            );
+            for prov in providers {
+                assert!(loaded.providers.contains_key(prov));
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_credentials_load_repairs_mode_0644_and_surfaces_corrupt_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-creds-l1l7-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let creds_path = home.credentials_path();
+        home.upsert_provider_credential(ProviderCredentialEntry {
+            provider: "openai".into(),
+            auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+            api_key: Some("sk-proj-PERMREPAIR123456".into()),
+            api_key_env: None,
+            base_url: None,
+            default_model: "gpt-4.1".into(),
+            enabled: true,
+            updated_at: String::new(),
+        })
+        .unwrap();
+        fs::set_permissions(&creds_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let loaded = home.load_provider_credentials().unwrap();
+        assert_eq!(loaded.providers.len(), 1);
+        assert_eq!(
+            fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let raw_corrupt = "{not json sk-CORRUPTLEAK999888";
+        fs::write(&creds_path, raw_corrupt).unwrap();
+        let err = home.load_provider_credentials().unwrap_err();
+        match err {
+            StoreError::CorruptVault(msg) => {
+                assert!(msg.contains("credentials.json"), "{msg}");
+                assert!(!msg.contains("CORRUPTLEAK"), "{msg}");
+            }
+            other => panic!("expected CorruptVault, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -181,7 +181,19 @@ fn run(args: &[String]) -> Result<(), String> {
             let router_st = orch.router_status(false, 0, claude_cfg.as_deref()).ok();
             let router_configured = router_st.as_ref().is_some_and(|s| s.configured);
             let router_available_routes = router_st.as_ref().map_or(0, |s| s.available_routes);
-            let api_providers = orch.list_api_providers(false);
+            let (api_providers, credentials_vault_error) = match orch.try_list_api_providers(false)
+            {
+                Ok(list) => (list, None),
+                Err(e) => (
+                    Vec::new(),
+                    Some(
+                        jeo_bot_policy::redact_secrets(&e.to_string())
+                            .text
+                            .replace('@', "(at)"),
+                    ),
+                ),
+            };
+            let credentials_vault_ok = credentials_vault_error.is_none();
             let configured_api_provider_count =
                 api_providers.iter().filter(|p| p.available).count();
             let safe_api_providers: Vec<serde_json::Value> = api_providers
@@ -243,6 +255,8 @@ fn run(args: &[String]) -> Result<(), String> {
                         "agents": safe_agents,
                         "api_providers": safe_api_providers,
                         "configured_api_provider_count": configured_api_provider_count,
+                        "credentials_vault_ok": credentials_vault_ok,
+                        "credentials_vault_error": credentials_vault_error,
                         "router_configured": router_configured,
                         "router_available_routes": router_available_routes,
                         "orch_backend": status.resolved.as_str(),
@@ -300,6 +314,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     configured_api_provider_count,
                     api_providers.len()
                 );
+                if let Some(ref verr) = credentials_vault_error {
+                    println!("  Creds vault:    ERROR: {verr}");
+                }
                 for p in &api_providers {
                     let tag = if p.kind == "local" {
                         "[Local]"
@@ -2613,35 +2630,45 @@ fn run_repl(
                 "/provider" | "/providers" => {
                     let parts: Vec<&str> = arg.split_whitespace().collect();
                     if parts.is_empty() || parts[0].eq_ignore_ascii_case("list") {
-                        let res = orch.provider_list(
+                        match orch.provider_list(
                             false,
                             false,
                             default_opts.claude_config_dir.as_deref(),
-                        );
-                        println!(
-                            "  [OAuth] ready: {}  [API/Local] ready: {}",
-                            res.ready_oauth_count, res.ready_api_count
-                        );
-                        for st in &res.oauth_providers.agents {
-                            if st.logged_in {
+                        ) {
+                            Ok(res) => {
                                 println!(
-                                    "    [OAuth] {:<12} {}",
-                                    st.agent.provider_name(),
-                                    st.default_model.as_deref().unwrap_or("-")
+                                    "  [OAuth] ready: {}  [API/Local] ready: {}",
+                                    res.ready_oauth_count, res.ready_api_count
                                 );
+                                for st in &res.oauth_providers.agents {
+                                    if st.logged_in {
+                                        println!(
+                                            "    [OAuth] {:<12} {}",
+                                            st.agent.provider_name(),
+                                            st.default_model.as_deref().unwrap_or("-")
+                                        );
+                                    }
+                                }
+                                for p in &res.api_providers {
+                                    if p.configured || p.available {
+                                        let tag = if p.kind == "local" {
+                                            "[Local]"
+                                        } else {
+                                            "[API]"
+                                        };
+                                        println!(
+                                            "    {:<7} {:<12} auth={} avail={} model={}",
+                                            tag,
+                                            p.provider,
+                                            p.auth_source,
+                                            p.available,
+                                            p.default_model
+                                        );
+                                    }
+                                }
                             }
-                        }
-                        for p in &res.api_providers {
-                            if p.configured || p.available {
-                                let tag = if p.kind == "local" {
-                                    "[Local]"
-                                } else {
-                                    "[API]"
-                                };
-                                println!(
-                                    "    {:<7} {:<12} auth={} avail={} model={}",
-                                    tag, p.provider, p.auth_source, p.available, p.default_model
-                                );
+                            Err(e) => {
+                                println!("  error: {e}");
                             }
                         }
                     } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 2 {
@@ -2951,6 +2978,23 @@ fn run_repl(
     Ok(())
 }
 
+fn unknown_option_error(tok: &str) -> String {
+    let body = tok.trim_start_matches('-');
+    let lower = body.to_ascii_lowercase();
+    let looks_secret = jeo_bot_policy::redact_secrets(tok).redacted_lines > 0
+        || tok.len() > 40
+        || ["sk-", "ghp_", "gho_", "ghu_", "xox"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        || body.starts_with("AIza")
+        || body.starts_with("AKIA");
+    if looks_secret {
+        "unknown option (redacted). Run `jeo-bot --help` for usage.".to_string()
+    } else {
+        format!("unknown option '{tok}'. Run `jeo-bot --help` for usage.")
+    }
+}
+
 fn validate_flags(
     args: &[String],
     allowed_bool: &[&str],
@@ -2971,9 +3015,7 @@ fn validate_flags(
                 if allowed_bool.contains(&flag) {
                     return Err(format!("flag '{flag}' does not accept a value"));
                 }
-                return Err(format!(
-                    "unknown option '{flag}'. Run `jeo-bot --help` for usage."
-                ));
+                return Err(unknown_option_error(flag));
             }
             if allowed_val.contains(&a.as_str()) {
                 if args.get(i + 1).is_none() {
@@ -2986,9 +3028,7 @@ fn validate_flags(
                 i += 1;
                 continue;
             }
-            return Err(format!(
-                "unknown option '{a}'. Run `jeo-bot --help` for usage."
-            ));
+            return Err(unknown_option_error(a));
         }
         i += 1;
     }
@@ -5019,7 +5059,16 @@ exit 0"#,
         ));
         let home = BotHome::new(dir.join("home"));
         home.init().unwrap();
-        let orch = BotOrchestrator::new(home.clone());
+        let mut missing_bins = jeo_bot_bots::AgentBinaryOverrides::default();
+        for kind in jeo_bot_types::CliAgentKind::ALL {
+            missing_bins.bins.insert(
+                kind,
+                dir.join(format!("missing-{}", kind.as_str()))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(missing_bins);
 
         // 1. Zero providers configured + dry-run -> neutral guidance (no claude-cli hardcoded route)
         let args_dry: Vec<String> = [
@@ -5034,10 +5083,18 @@ exit 0"#,
         .map(|s| (*s).to_string())
         .collect();
         let mut out = Vec::new();
-        // Run directly only when host env has no API keys / OAuth agents ready.
-        let det =
-            orch.detect_local_environment(false, Some("/tmp/nonexistent-claude-cfg-jeo-test"));
-        if det.suggested_providers.is_empty() {
+        // Zero-provider check runs unconditionally when no host API env keys are set.
+        let env_api_set = [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OLLAMA_HOST",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+        if !env_api_set {
             handle_setup_io(&orch, &args_dry, false, &mut io::Cursor::new(""), &mut out).unwrap();
             let text = String::from_utf8(out).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();

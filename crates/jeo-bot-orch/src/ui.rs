@@ -2931,16 +2931,16 @@ fn handle_ui_agents_list(
     write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
 }
 
-fn build_sanitized_providers_payload(
+fn try_build_sanitized_providers_payload(
     home: &BotHome,
     ui_state: &UiServerState,
     refresh: bool,
     probe_ollama: bool,
-) -> Value {
+) -> Result<Value, BotsError> {
     let orch = make_orch(home, ui_state);
     let snap = orch.auth_status(refresh, None);
     let agents_payload = build_sanitized_agents_payload(home, &snap);
-    let api_providers = orch.list_api_providers(probe_ollama);
+    let api_providers = orch.try_list_api_providers(probe_ollama)?;
     let ready_oauth_count = snap.logged_in_agents.len();
     let ready_api_count = api_providers.iter().filter(|p| p.available).count();
     let (_, router_summary) = build_router_summary(home);
@@ -2957,14 +2957,14 @@ fn build_sanitized_providers_payload(
     if ready_api_count > 0 {
         profile_set.insert("default".to_string());
     }
-    json!({
+    Ok(json!({
         "oauth_providers": agents_payload,
         "api_providers": api_providers,
         "ready_oauth_count": ready_oauth_count,
         "ready_api_count": ready_api_count,
         "ready_router_profiles": profile_set.into_iter().collect::<Vec<_>>(),
         "router": router_summary,
-    })
+    }))
 }
 
 fn scrub_submitted_secret(msg: &str, secret: Option<&str>) -> String {
@@ -2989,8 +2989,21 @@ fn handle_ui_providers_list(
         .get("probe_ollama")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         || refresh;
-    let payload = build_sanitized_providers_payload(home, ui_state, refresh, probe_ollama);
-    write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+    match try_build_sanitized_providers_payload(home, ui_state, refresh, probe_ollama) {
+        Ok(payload) => write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token)),
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            let safe_msg = scrub_submitted_secret(&msg, None);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": safe_msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
 }
 
 fn handle_ui_providers_configure(
@@ -3013,22 +3026,47 @@ fn handle_ui_providers_configure(
             );
         }
     };
-    let raw_provider = parsed
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let raw_model = parsed
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let raw_auth_source = parsed
-        .get("auth_source")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let raw_provider = match parsed.get("provider") {
+        Some(Value::String(s)) => s.trim(),
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_provider_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_model = match parsed.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_model_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_auth_source = match parsed.get("auth_source") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_auth_source_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let raw_api_key = match parsed.get("api_key") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -3129,7 +3167,10 @@ fn handle_ui_providers_configure(
     }) {
         Ok(res) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
-            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let providers = try_build_sanitized_providers_payload(home, ui_state, false, false)
+                .unwrap_or_else(
+                    |e| json!({ "error": scrub_submitted_secret(&e.to_string(), None) }),
+                );
             let (_, router_summary) = build_router_summary(home);
             write_ui_json_scrub(
                 stream,
@@ -3182,11 +3223,19 @@ fn handle_ui_providers_remove(
             );
         }
     };
-    let raw_provider = parsed
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let raw_provider = match parsed.get("provider") {
+        Some(Value::String(s)) => s.trim(),
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_provider_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let sync_router = parsed
         .get("sync_router")
         .and_then(Value::as_bool)
@@ -3195,7 +3244,10 @@ fn handle_ui_providers_remove(
     match orch.provider_unset(raw_provider, sync_router) {
         Ok(res) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
-            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let providers = try_build_sanitized_providers_payload(home, ui_state, false, false)
+                .unwrap_or_else(
+                    |e| json!({ "error": scrub_submitted_secret(&e.to_string(), None) }),
+                );
             let (_, router_summary) = build_router_summary(home);
             write_ui_json_scrub(
                 stream,
@@ -3245,23 +3297,47 @@ fn handle_ui_providers_select(
             );
         }
     };
-    let raw_provider = parsed
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let raw_model = parsed
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let raw_bot = parsed
-        .get("bot")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let raw_provider = match parsed.get("provider") {
+        Some(Value::String(s)) => s.trim(),
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_provider_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_model = match parsed.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_model_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_bot = match parsed.get("bot") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_bot_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let sync_router = parsed
         .get("sync_router")
         .and_then(Value::as_bool)
@@ -3292,7 +3368,10 @@ fn handle_ui_providers_select(
     }) {
         Ok(sel) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
-            let providers = build_sanitized_providers_payload(home, ui_state, false, false);
+            let providers = try_build_sanitized_providers_payload(home, ui_state, false, false)
+                .unwrap_or_else(
+                    |e| json!({ "error": scrub_submitted_secret(&e.to_string(), None) }),
+                );
             let state_payload = read_ui_state_payload(home, ui_state, false, None).ok();
             let (_, router_summary) = build_router_summary(home);
             write_ui_json_scrub(
@@ -3316,6 +3395,14 @@ fn handle_ui_providers_select(
                 Some(server_token),
             )
         }
+        Err(BotsError::Store(StoreError::BotNotFound(slug))) => write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": format!("unknown bot: {}", sanitize_agent_text(&slug)) }),
+            &[],
+            Some(server_token),
+        ),
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
             write_ui_json_scrub(
@@ -4446,6 +4533,15 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         }
         BotsError::Store(StoreError::Conflict(msg)) => (409, "Conflict", msg),
         BotsError::Store(StoreError::InvalidArg(msg)) => (400, "Bad Request", msg),
+        BotsError::Store(StoreError::Policy(e)) => (400, "Bad Request", e.to_string()),
+        BotsError::Store(StoreError::ChannelPolicy(e)) => (400, "Bad Request", e.to_string()),
+        BotsError::Store(StoreError::RouterPolicy(e)) => (400, "Bad Request", e.to_string()),
+        BotsError::Store(StoreError::CorruptVault(msg)) => (
+            500,
+            "Internal Server Error",
+            format!("corrupt credentials vault: {msg}"),
+        ),
+        BotsError::ChannelPolicy(e) => (400, "Bad Request", e.to_string()),
         BotsError::InvalidArg(msg) => (400, "Bad Request", msg),
         BotsError::BotPaused(s) => (400, "Bad Request", format!("bot '{s}' is paused")),
         other => (500, "Internal Server Error", other.to_string()),
@@ -10776,7 +10872,7 @@ exit 0
                 shutdown: Some(s_c),
                 ..Default::default()
             };
-            let _ = crate::serve_with_runtime(h_c, listener, t_c, 120, Some(15), runtime);
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 120, Some(40), runtime);
         });
 
         let secret = "sk-proj-UIPROVIDERSSECRET88776655";
@@ -10922,6 +11018,124 @@ exit 0
         assert_eq!(http_status(&r_rm), 200, "{r_rm}");
         let rm_json: Value = serde_json::from_str(http_body(&r_rm)).unwrap();
         assert_eq!(rm_json["removed"]["removed_credentials"], true);
+
+        // 11. M2 + L6: validation errors (secret in model/api_key_env, invalid/unknown bot, coding-role mismatch) MUST return 400 (never 500)
+        let pasted_sec = "sk-proj-UIPASTEDSECRET1234567890";
+        for sync_r in [false, true] {
+            let b = json!({
+                "provider": "openai",
+                "model": pasted_sec,
+                "auth_source": "stored_key",
+                "api_key": "sk-proj-REALUIKEY987654",
+                "sync_router": sync_r
+            })
+            .to_string();
+            let r = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                    b.len()
+                ),
+            );
+            assert_eq!(http_status(&r), 400, "{r}");
+            assert!(!r.contains("UIPASTEDSECRET"), "{r}");
+            assert!(
+                home.load_provider_credentials()
+                    .unwrap()
+                    .providers
+                    .is_empty(),
+                "rejected configure must not write credentials.json"
+            );
+        }
+        let bad_env_b = json!({
+            "provider": "openai",
+            "auth_source": "env_var",
+            "api_key_env": pasted_sec
+        })
+        .to_string();
+        let r_bad_env = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_env_b}",
+                bad_env_b.len()
+            ),
+        );
+        assert_eq!(http_status(&r_bad_env), 400, "{r_bad_env}");
+        assert!(!r_bad_env.contains("UIPASTEDSECRET"), "{r_bad_env}");
+
+        for bad_sel in [
+            json!({ "provider": "openai", "bot": "../bad" }),
+            json!({ "provider": "openai", "bot": 123 }),
+            json!({ "provider": "openai", "bot": "ghost-bot" }),
+        ] {
+            let bs = bad_sel.to_string();
+            let r = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bs}",
+                    bs.len()
+                ),
+            );
+            assert_eq!(http_status(&r), 400, "sel={bs} resp={r}");
+        }
+
+        // Configure valid openai key, then confirm M4 coding-role bot returns 400.
+        let ws_code = base.join("ws-code");
+        fs::create_dir_all(&ws_code).unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "CodeBot".into(),
+            slug: Some("codebot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws_code,
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(jeo_bot_types::AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.provider_set(jeo_bot_bots::ProviderSetParams {
+            provider: "openai".into(),
+            model: Some("gpt-4.1".into()),
+            auth_source: Some(jeo_bot_types::ApiAuthSource::StoredKey),
+            api_key: Some("sk-proj-CODETESTKEY123456".into()),
+            api_key_env: None,
+            base_url: None,
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+        let code_sel = json!({ "provider": "openai", "bot": "codebot" }).to_string();
+        let r_code_sel = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/select HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{code_sel}",
+                code_sel.len()
+            ),
+        );
+        assert_eq!(http_status(&r_code_sel), 400, "{r_code_sel}");
+
+        // 12. L1: corrupt credentials.json returns HTTP 500 naming credentials.json without leaking raw bytes.
+        fs::write(home.credentials_path(), "{bad json sk-UICORRUPT999").unwrap();
+        let r_corrupt = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/providers HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_corrupt), 500, "{r_corrupt}");
+        assert!(r_corrupt.contains("credentials.json"), "{r_corrupt}");
+        assert!(!r_corrupt.contains("UICORRUPT"), "{r_corrupt}");
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();

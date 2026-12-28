@@ -42,6 +42,8 @@ pub struct SetupDetectionReport {
     pub stored_credentials_present: BTreeMap<String, bool>,
     #[serde(default)]
     pub api_providers: Vec<ApiProviderStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_vault_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +119,11 @@ impl BotOrchestrator {
         let should_use_router = if req.provider == Some(ProviderKind::Router) {
             true
         } else if req.provider.is_none() && req.model.is_none() {
-            let has_cfg = self.home.load_router_config()?.is_some();
+            // M3: Treat a router.json with zero enabled routes as unconfigured for neutral Auto fallback.
+            let has_cfg = self
+                .home
+                .load_router_config()?
+                .is_some_and(|cfg| cfg.routes.iter().any(|r| r.enabled));
             if req.dry_run {
                 has_cfg && req.router_profile.is_some()
             } else {
@@ -193,23 +199,46 @@ impl BotOrchestrator {
             }
             Ok(resp)
         } else {
-            // Neutral ExecutionMode::Auto fallback: when no router.json and no explicit provider/model
-            // are set, prefer configured API/env providers via AiRouter, otherwise pick the first
-            // logged-in chat-capable OAuth CLI agent neutrally (no hardcoded claude-cli default).
-            if req.provider.is_none()
-                && req.model.is_none()
-                && !req.dry_run
-                && !self.ai.has_any_configured_api_provider()
-            {
-                let snap = self.auth_status(false, req.claude_config_dir.as_deref());
-                if let Some(agent_st) = snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
-                {
-                    let mut eff_req = req.clone();
-                    eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
-                    if eff_req.model.is_none() {
-                        eff_req.model = agent_st.default_model.clone();
+            // Neutral ExecutionMode::Auto fallback: when no active router routes and no explicit
+            // provider/model are set, prefer ready API/env providers (skipping stopped Ollama, L4;
+            // surfacing corrupt vault errors, L1), otherwise pick the first logged-in chat-capable
+            // OAuth CLI agent neutrally (no hardcoded claude-cli default).
+            if req.provider.is_none() && req.model.is_none() && !req.dry_run {
+                let has_ready_api = self.ai.has_any_ready_api_provider()?;
+                if !has_ready_api {
+                    let snap = self.auth_status(false, req.claude_config_dir.as_deref());
+                    if let Some(agent_st) =
+                        snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
+                    {
+                        let mut eff_req = req.clone();
+                        eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
+                        if eff_req.model.is_none() {
+                            eff_req.model = agent_st.default_model.clone();
+                        }
+                        return Ok(self.ai.complete(&eff_req)?);
                     }
-                    return Ok(self.ai.complete(&eff_req)?);
+                }
+                match self.ai.complete(req) {
+                    Ok(resp) => return Ok(resp),
+                    Err(
+                        err @ jeo_bot_ai::AiError::Http {
+                            provider: "ollama", ..
+                        },
+                    ) => {
+                        let snap = self.auth_status(false, req.claude_config_dir.as_deref());
+                        if let Some(agent_st) =
+                            snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
+                        {
+                            let mut eff_req = req.clone();
+                            eff_req.provider = Some(ProviderKind::from_cli_agent(agent_st.agent));
+                            if eff_req.model.is_none() {
+                                eff_req.model = agent_st.default_model.clone();
+                            }
+                            return Ok(self.ai.complete(&eff_req)?);
+                        }
+                        return Err(err.into());
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
             Ok(self.ai.complete(req)?)
@@ -221,7 +250,15 @@ impl BotOrchestrator {
         probe_ollama: bool,
         claude_config_dir: Option<&str>,
     ) -> SetupDetectionReport {
-        let claude_cli = probe_claude_cli(claude_config_dir);
+        let claude_cli = if let Some(bin) = self
+            .binary_overrides
+            .bins
+            .get(&jeo_bot_types::CliAgentKind::Claude)
+        {
+            jeo_bot_ai::probe_claude_cli_with_bin(bin, claude_config_dir)
+        } else {
+            probe_claude_cli(claude_config_dir)
+        };
         let mut env_keys_present = BTreeMap::new();
         for key in [
             "ANTHROPIC_API_KEY",
@@ -260,7 +297,14 @@ impl BotOrchestrator {
         }
 
         let login_snap = self.auth_status(false, claude_config_dir);
-        let api_providers = self.list_api_providers(probe_ollama);
+        let (api_providers, credentials_vault_error) =
+            match self.try_list_api_providers(probe_ollama) {
+                Ok(list) => (list, None),
+                Err(e) => (
+                    Vec::new(),
+                    Some(jeo_bot_policy::redact_secrets(&e.to_string()).text),
+                ),
+            };
         let mut stored_credentials_present = BTreeMap::new();
         for st in &api_providers {
             stored_credentials_present.insert(st.provider.clone(), st.has_stored_key);
@@ -306,6 +350,7 @@ impl BotOrchestrator {
             orca_available: login_snap.orca_available,
             stored_credentials_present,
             api_providers,
+            credentials_vault_error,
         }
     }
 

@@ -713,6 +713,7 @@
     agentsBusy: false,
     apiProviders: [],
     providersBusy: false,
+    providerDrafts: Object.create(null),
     composerRole: "chat",
     lastCodingPlan: null,
     executor: { enabled: false, dry_run: false, in_flight: 0 },
@@ -1430,6 +1431,7 @@
     state.agentsBusy = false;
     state.apiProviders = [];
     state.providersBusy = false;
+    state.providerDrafts = Object.create(null);
     state.composerRole = "chat";
     state.lastCodingPlan = null;
     state.evolve = null;
@@ -3516,9 +3518,72 @@
     }
   }
 
-  function renderAgentsSection() {
-    clearNode(dom.agentsRouterSection);
+  function saveProviderDraft(provId, patch) {
+    if (!provId || !patch || typeof patch !== "object") return;
+    const key = String(provId);
+    const prev = state.providerDrafts[key] || {};
+    const next = {
+      model: Object.prototype.hasOwnProperty.call(patch, "model") ? String(patch.model) : prev.model,
+      auth_source: Object.prototype.hasOwnProperty.call(patch, "auth_source") ? String(patch.auth_source) : prev.auth_source,
+      api_key_env: Object.prototype.hasOwnProperty.call(patch, "api_key_env") ? String(patch.api_key_env) : prev.api_key_env,
+      base_url: Object.prototype.hasOwnProperty.call(patch, "base_url") ? String(patch.base_url) : prev.base_url
+    };
+    state.providerDrafts[key] = next;
+  }
+
+  function clearProviderDraft(provId) {
+    if (!provId) return;
+    delete state.providerDrafts[String(provId)];
+  }
+
+  function updateProviderBusyButtons() {
+    if (!dom.agentsRouterSection) return;
+    const cards = dom.agentsRouterSection.querySelectorAll(".provider-api-card");
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      const isAvail = card.getAttribute("data-provider-available") === "1";
+      const hasBot = Boolean(getSelectedBotObj());
+      const saveBtn = card.querySelector("[data-provider-action='save']");
+      if (saveBtn) {
+        saveBtn.disabled = state.providersBusy;
+        saveBtn.textContent = state.providersBusy ? t("providersSaving") : t("providersSaveBtn");
+      }
+      const useBotBtn = card.querySelector("[data-provider-action='use-bot']");
+      if (useBotBtn) {
+        useBotBtn.disabled = state.providersBusy || !isAvail || !hasBot;
+      }
+      const primaryBtn = card.querySelector("[data-provider-action='primary']");
+      if (primaryBtn) {
+        primaryBtn.disabled = state.providersBusy || !isAvail;
+      }
+      const rmBtn = card.querySelector("[data-provider-action='remove']");
+      if (rmBtn) {
+        rmBtn.disabled = state.providersBusy;
+        rmBtn.textContent = state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn");
+      }
+    }
+  }
+
+  function renderAgentsSection(opts) {
+    const forceAll = Boolean(opts && opts.forceAll);
+    const forceCard = opts && opts.forceCard ? String(opts.forceCard) : "";
     const snap = state.agents;
+
+    let headerSlot = dom.agentsRouterSection.querySelector(".providers-header-slot");
+    let apiSlot = dom.agentsRouterSection.querySelector(".providers-api-slot");
+    let oauthSlot = dom.agentsRouterSection.querySelector(".providers-oauth-slot");
+    if (forceAll || !headerSlot || !apiSlot || !oauthSlot) {
+      clearNode(dom.agentsRouterSection);
+      headerSlot = el("div", "providers-header-slot");
+      apiSlot = el("div", "providers-api-slot");
+      oauthSlot = el("div", "providers-oauth-slot");
+      dom.agentsRouterSection.appendChild(headerSlot);
+      dom.agentsRouterSection.appendChild(apiSlot);
+      dom.agentsRouterSection.appendChild(oauthSlot);
+    }
+
+    clearNode(headerSlot);
+    clearNode(oauthSlot);
 
     const headerCard = el("div", "glass-card");
     const head = el("div", "card-head");
@@ -3547,7 +3612,8 @@
 
     if (!snap) {
       headerCard.appendChild(el("div", "empty-state", t("agentsLoading")));
-      dom.agentsRouterSection.appendChild(headerCard);
+      headerSlot.appendChild(headerCard);
+      clearNode(apiSlot);
       return;
     }
 
@@ -3563,23 +3629,33 @@
       summaryRow.appendChild(el("span", "meta-pill", t("agentsReadyProfiles") + ": " + snap.ready_router_profiles.join(", ")));
     }
     headerCard.appendChild(summaryRow);
-    dom.agentsRouterSection.appendChild(headerCard);
+    headerSlot.appendChild(headerCard);
 
     if (apiList.length > 0) {
-      const apiSub = el("div", "providers-subhead");
+      let apiSub = apiSlot.querySelector(".providers-subhead");
+      let apiGrid = apiSlot.querySelector(".providers-api-grid");
+      if (!apiSub || !apiGrid) {
+        clearNode(apiSlot);
+        apiSub = el("div", "providers-subhead");
+        apiGrid = el("div", "providers-api-grid");
+        apiSlot.appendChild(apiSub);
+        apiSlot.appendChild(apiGrid);
+      }
+      clearNode(apiSub);
       apiSub.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
       apiSub.appendChild(el("span", "badge badge-neutral", readyApiCount + " / " + apiList.length));
-      dom.agentsRouterSection.appendChild(apiSub);
-      dom.agentsRouterSection.appendChild(renderApiProvidersGrid(apiList));
+      patchApiProvidersGrid(apiGrid, apiList, forceAll, forceCard);
+    } else {
+      clearNode(apiSlot);
     }
 
     const oauthSub = el("div", "providers-subhead");
     oauthSub.appendChild(el("h4", "providers-subhead-title", t("providersOauthSubhead")));
     oauthSub.appendChild(el("span", "badge badge-neutral", loggedInCount + " / " + agentsList.length));
-    dom.agentsRouterSection.appendChild(oauthSub);
+    oauthSlot.appendChild(oauthSub);
 
     if (agentsList.length === 0) {
-      dom.agentsRouterSection.appendChild(el("div", "empty-state", t("agentsEmpty")));
+      oauthSlot.appendChild(el("div", "empty-state", t("agentsEmpty")));
       return;
     }
 
@@ -3787,225 +3863,299 @@
 
       grid.appendChild(card);
     }
-    dom.agentsRouterSection.appendChild(grid);
+    oauthSlot.appendChild(grid);
   }
 
-  function renderApiProvidersGrid(apiList) {
-    const grid = el("div", "providers-api-grid");
+  function buildApiProviderCard(ap) {
+    const isLocal = ap.kind === "local";
+    const provKey = safeStr(ap.provider);
+    const draft = state.providerDrafts[provKey] || {};
+    const effectiveModel = typeof draft.model === "string" ? draft.model : safeStr(ap.default_model);
+    const effectiveBase = typeof draft.base_url === "string" ? draft.base_url : safeStr(ap.base_url || "");
+    const effectiveEnv = typeof draft.api_key_env === "string" ? draft.api_key_env : safeStr(ap.api_key_env || "");
+    const effectiveAuth = typeof draft.auth_source === "string"
+      ? draft.auth_source
+      : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var");
+
+    const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
+    card.setAttribute("data-provider-card", provKey);
+    card.setAttribute("data-provider-available", ap.available ? "1" : "0");
+
+    const cHead = el("div", "agent-card-head");
+    const nameWrap = el("div", "agent-title-wrap");
+    nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
+    nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
+    nameWrap.appendChild(el("span", "mono-cell agent-slug", provKey));
+    cHead.appendChild(nameWrap);
+
+    let statusCls = "badge-neutral";
+    let statusTxt = t("providersNotConfigured");
+    if (ap.has_stored_key) {
+      statusCls = "badge-live";
+      statusTxt = t("providersStoredKeyBadge");
+    } else if (ap.available && !isLocal) {
+      statusCls = "badge-live";
+      statusTxt = t("providersEnvReadyBadge");
+    } else if (ap.available) {
+      statusCls = "badge-live";
+      statusTxt = t("providersConfigured");
+    } else if (ap.configured) {
+      statusCls = "badge-confirm";
+      statusTxt = t("providersConfigured");
+    }
+    cHead.appendChild(el("span", "badge " + statusCls, statusTxt));
+    card.appendChild(cHead);
+
+    const form = el("div", "provider-form-grid");
+
+    // Model select + custom input
+    const modelField = el("div", "provider-field");
+    modelField.appendChild(el("label", "compact-label", t("providersModelLabel")));
+    const modelSel = el("select", "select-input");
+    modelSel.setAttribute("aria-label", provKey + " model preset");
+    const curated = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
+    for (let m = 0; m < curated.length; m += 1) {
+      const opt = el("option", "", safeStr(curated[m]));
+      opt.value = safeStr(curated[m]);
+      if (safeStr(curated[m]) === effectiveModel) {
+        opt.selected = true;
+      }
+      modelSel.appendChild(opt);
+    }
+    const modelInput = el("input", "text-input");
+    modelInput.type = "text";
+    modelInput.autocomplete = "off";
+    modelInput.spellcheck = false;
+    modelInput.value = effectiveModel;
+    modelInput.placeholder = t("providersModelCustomPlaceholder");
+    modelInput.setAttribute("aria-label", provKey + " custom model id");
+    modelSel.addEventListener("change", (function (pId, inp) {
+      return function () {
+        inp.value = this.value;
+        saveProviderDraft(pId, { model: this.value });
+      };
+    })(provKey, modelInput));
+    modelInput.addEventListener("input", (function (pId) {
+      return function () {
+        saveProviderDraft(pId, { model: this.value });
+      };
+    })(provKey));
+    modelField.appendChild(modelSel);
+    modelField.appendChild(modelInput);
+    form.appendChild(modelField);
+
+    let authSel = null;
+    let keyInput = null;
+    let envInput = null;
+
+    if (!isLocal) {
+      const authField = el("div", "provider-field");
+      authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
+      authSel = el("select", "select-input");
+      authSel.setAttribute("aria-label", provKey + " auth source");
+      const optStored = el("option", "", t("providersAuthStoredKey"));
+      optStored.value = "stored_key";
+      const optEnv = el("option", "", t("providersAuthEnvVar"));
+      optEnv.value = "env_var";
+      if (effectiveAuth === "env_var") {
+        optEnv.selected = true;
+      } else {
+        optStored.selected = true;
+      }
+      authSel.appendChild(optStored);
+      authSel.appendChild(optEnv);
+      authField.appendChild(authSel);
+      form.appendChild(authField);
+
+      const keyField = el("div", "provider-field");
+      keyField.appendChild(el("label", "compact-label", t("providersApiKeyLabel")));
+      keyInput = el("input", "text-input");
+      keyInput.type = "password";
+      keyInput.autocomplete = "new-password";
+      keyInput.spellcheck = false;
+      keyInput.placeholder = ap.has_stored_key ? t("providersApiKeyReplacePlaceholder") : t("providersApiKeyPlaceholder");
+      keyInput.setAttribute("aria-label", provKey + " api key");
+      keyField.appendChild(keyInput);
+      form.appendChild(keyField);
+
+      const envField = el("div", "provider-field");
+      envField.appendChild(el("label", "compact-label", t("providersEnvVarLabel")));
+      envInput = el("input", "text-input");
+      envInput.type = "text";
+      envInput.autocomplete = "off";
+      envInput.spellcheck = false;
+      envInput.value = effectiveEnv;
+      envInput.setAttribute("aria-label", provKey + " env var name");
+      envInput.addEventListener("input", (function (pId) {
+        return function () {
+          saveProviderDraft(pId, { api_key_env: this.value });
+        };
+      })(provKey));
+      envField.appendChild(envInput);
+      form.appendChild(envField);
+
+      const syncAuthVisibility = function () {
+        const isStored = authSel.value === "stored_key";
+        keyField.hidden = !isStored;
+        envField.hidden = isStored;
+      };
+      authSel.addEventListener("change", (function (pId) {
+        return function () {
+          saveProviderDraft(pId, { auth_source: this.value });
+          syncAuthVisibility();
+        };
+      })(provKey));
+      syncAuthVisibility();
+    } else {
+      form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
+    }
+
+    const baseField = el("div", "provider-field");
+    baseField.appendChild(el("label", "compact-label", t("providersBaseUrlLabel")));
+    const baseInput = el("input", "text-input");
+    baseInput.type = "text";
+    baseInput.autocomplete = "off";
+    baseInput.spellcheck = false;
+    baseInput.value = effectiveBase;
+    baseInput.placeholder = safeStr(ap.default_base_url || "");
+    baseInput.setAttribute("aria-label", provKey + " base url");
+    baseInput.addEventListener("input", (function (pId) {
+      return function () {
+        saveProviderDraft(pId, { base_url: this.value });
+      };
+    })(provKey));
+    baseField.appendChild(baseInput);
+    form.appendChild(baseField);
+
+    card.appendChild(form);
+
+    const actions = el("div", "provider-actions-row");
+    const saveBtn = el("button", "btn btn-primary btn-xs", state.providersBusy ? t("providersSaving") : t("providersSaveBtn"));
+    saveBtn.type = "button";
+    saveBtn.setAttribute("data-provider-action", "save");
+    saveBtn.disabled = state.providersBusy;
+    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, localFlag) {
+      return function () {
+        const modelVal = mInp.value.trim();
+        const baseVal = bInp.value.trim();
+        const body = {
+          provider: provId,
+          model: modelVal || undefined,
+          base_url: baseVal,
+          sync_router: true,
+        };
+        const draftPatch = { model: mInp.value, base_url: bInp.value };
+        if (localFlag) {
+          body.auth_source = "local";
+          draftPatch.auth_source = "local";
+        } else {
+          const src = aSel.value;
+          body.auth_source = src;
+          draftPatch.auth_source = src;
+          if (src === "stored_key") {
+            const kv = kInp.value.trim();
+            if (!kv && !hasKey) {
+              showToast(t("providersKeyRequired"), "warn");
+              return;
+            }
+            if (kv) body.api_key = kv;
+          } else {
+            body.api_key_env = eInp.value.trim();
+            draftPatch.api_key_env = eInp.value;
+          }
+        }
+        // Save non-secret draft ONLY (never api_key) so rejected saves preserve user input.
+        saveProviderDraft(provId, draftPatch);
+        configureApiProvider(body, kInp);
+      };
+    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, isLocal));
+    actions.appendChild(saveBtn);
+
+    const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
+    useBotBtn.type = "button";
+    useBotBtn.setAttribute("data-provider-action", "use-bot");
+    useBotBtn.disabled = state.providersBusy || !ap.available || !getSelectedBotObj();
+    useBotBtn.addEventListener("click", (function (provId, mInp) {
+      return function () {
+        selectUnifiedProvider({
+          provider: provId,
+          model: mInp.value.trim() || undefined,
+          bot: state.selectedBot,
+          sync_router: false,
+        });
+      };
+    })(provKey, modelInput));
+    actions.appendChild(useBotBtn);
+
+    const primaryBtn = el("button", "btn btn-ghost btn-xs", t("providersSetPrimaryBtn"));
+    primaryBtn.type = "button";
+    primaryBtn.setAttribute("data-provider-action", "primary");
+    primaryBtn.disabled = state.providersBusy || !ap.available;
+    primaryBtn.addEventListener("click", (function (provId, mInp) {
+      return function () {
+        selectUnifiedProvider({
+          provider: provId,
+          model: mInp.value.trim() || undefined,
+          sync_router: true,
+        });
+      };
+    })(provKey, modelInput));
+    actions.appendChild(primaryBtn);
+
+    if (ap.configured) {
+      const rmBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"));
+      rmBtn.type = "button";
+      rmBtn.setAttribute("data-provider-action", "remove");
+      rmBtn.disabled = state.providersBusy;
+      rmBtn.addEventListener("click", (function (provId) {
+        return function () {
+          removeApiProvider(provId);
+        };
+      })(provKey));
+      actions.appendChild(rmBtn);
+    }
+
+    card.appendChild(actions);
+    return card;
+  }
+
+  function patchApiProvidersGrid(grid, apiList, forceAll, forceCard) {
+    const existingByProvider = Object.create(null);
+    const oldChildren = Array.prototype.slice.call(grid.children);
+    for (let i = 0; i < oldChildren.length; i += 1) {
+      const node = oldChildren[i];
+      const pid = node.getAttribute("data-provider-card");
+      if (pid) existingByProvider[pid] = node;
+    }
+    const desiredIds = new Set();
+    const activeEl = document.activeElement;
     for (let i = 0; i < apiList.length; i += 1) {
       const ap = apiList[i];
-      const isLocal = ap.kind === "local";
-      const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
-      card.setAttribute("data-provider-card", safeStr(ap.provider));
-
-      const cHead = el("div", "agent-card-head");
-      const nameWrap = el("div", "agent-title-wrap");
-      nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
-      nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
-      nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ap.provider)));
-      cHead.appendChild(nameWrap);
-
-      let statusCls = "badge-neutral";
-      let statusTxt = t("providersNotConfigured");
-      if (ap.has_stored_key) {
-        statusCls = "badge-live";
-        statusTxt = t("providersStoredKeyBadge");
-      } else if (ap.available && !isLocal) {
-        statusCls = "badge-live";
-        statusTxt = t("providersEnvReadyBadge");
-      } else if (ap.available) {
-        statusCls = "badge-live";
-        statusTxt = t("providersConfigured");
-      } else if (ap.configured) {
-        statusCls = "badge-confirm";
-        statusTxt = t("providersConfigured");
+      const pid = safeStr(ap.provider);
+      desiredIds.add(pid);
+      const existing = existingByProvider[pid] || null;
+      const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
+      if (existing && isFocused && !forceAll && forceCard !== pid) {
+        // Keep focused card untouched during background SSE reloads so active typing is never lost.
+        continue;
       }
-      cHead.appendChild(el("span", "badge " + statusCls, statusTxt));
-      card.appendChild(cHead);
-
-      const form = el("div", "provider-form-grid");
-
-      // Model select + custom input
-      const modelField = el("div", "provider-field");
-      modelField.appendChild(el("label", "compact-label", t("providersModelLabel")));
-      const modelSel = el("select", "select-input");
-      modelSel.setAttribute("aria-label", ap.provider + " model preset");
-      const curated = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
-      for (let m = 0; m < curated.length; m += 1) {
-        const opt = el("option", "", safeStr(curated[m]));
-        opt.value = safeStr(curated[m]);
-        if (curated[m] === ap.default_model) {
-          opt.selected = true;
-        }
-        modelSel.appendChild(opt);
-      }
-      const modelInput = el("input", "text-input");
-      modelInput.type = "text";
-      modelInput.autocomplete = "off";
-      modelInput.spellcheck = false;
-      modelInput.value = safeStr(ap.default_model);
-      modelInput.placeholder = t("providersModelCustomPlaceholder");
-      modelInput.setAttribute("aria-label", ap.provider + " custom model id");
-      modelSel.addEventListener("change", (function (inp) {
-        return function () { inp.value = this.value; };
-      })(modelInput));
-      modelField.appendChild(modelSel);
-      modelField.appendChild(modelInput);
-      form.appendChild(modelField);
-
-      let authSel = null;
-      let keyInput = null;
-      let envInput = null;
-
-      if (!isLocal) {
-        const authField = el("div", "provider-field");
-        authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
-        authSel = el("select", "select-input");
-        authSel.setAttribute("aria-label", ap.provider + " auth source");
-        const optStored = el("option", "", t("providersAuthStoredKey"));
-        optStored.value = "stored_key";
-        const optEnv = el("option", "", t("providersAuthEnvVar"));
-        optEnv.value = "env_var";
-        if (ap.auth_source === "stored_key" || !ap.env_key_present) {
-          optStored.selected = true;
-        } else {
-          optEnv.selected = true;
-        }
-        authSel.appendChild(optStored);
-        authSel.appendChild(optEnv);
-        authField.appendChild(authSel);
-        form.appendChild(authField);
-
-        const keyField = el("div", "provider-field");
-        keyField.appendChild(el("label", "compact-label", t("providersApiKeyLabel")));
-        keyInput = el("input", "text-input");
-        keyInput.type = "password";
-        keyInput.autocomplete = "new-password";
-        keyInput.spellcheck = false;
-        keyInput.placeholder = ap.has_stored_key ? t("providersApiKeyReplacePlaceholder") : t("providersApiKeyPlaceholder");
-        keyInput.setAttribute("aria-label", ap.provider + " api key");
-        keyField.appendChild(keyInput);
-        form.appendChild(keyField);
-
-        const envField = el("div", "provider-field");
-        envField.appendChild(el("label", "compact-label", t("providersEnvVarLabel")));
-        envInput = el("input", "text-input");
-        envInput.type = "text";
-        envInput.autocomplete = "off";
-        envInput.spellcheck = false;
-        envInput.value = safeStr(ap.api_key_env || "");
-        envInput.setAttribute("aria-label", ap.provider + " env var name");
-        envField.appendChild(envInput);
-        form.appendChild(envField);
-
-        const syncAuthVisibility = function () {
-          const isStored = authSel.value === "stored_key";
-          keyField.hidden = !isStored;
-          envField.hidden = isStored;
-        };
-        authSel.addEventListener("change", syncAuthVisibility);
-        syncAuthVisibility();
+      const nextCard = buildApiProviderCard(ap);
+      if (existing) {
+        grid.replaceChild(nextCard, existing);
       } else {
-        form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
+        grid.appendChild(nextCard);
       }
-
-      const baseField = el("div", "provider-field");
-      baseField.appendChild(el("label", "compact-label", t("providersBaseUrlLabel")));
-      const baseInput = el("input", "text-input");
-      baseInput.type = "text";
-      baseInput.autocomplete = "off";
-      baseInput.spellcheck = false;
-      baseInput.value = safeStr(ap.base_url || "");
-      baseInput.placeholder = safeStr(ap.default_base_url || "");
-      baseInput.setAttribute("aria-label", ap.provider + " base url");
-      baseField.appendChild(baseInput);
-      form.appendChild(baseField);
-
-      card.appendChild(form);
-
-      const actions = el("div", "provider-actions-row");
-      const saveBtn = el("button", "btn btn-primary btn-xs", state.providersBusy ? t("providersSaving") : t("providersSaveBtn"));
-      saveBtn.type = "button";
-      saveBtn.disabled = state.providersBusy;
-      saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, localFlag) {
-        return function () {
-          const modelVal = mInp.value.trim();
-          const baseVal = bInp.value.trim();
-          const body = {
-            provider: provId,
-            model: modelVal || undefined,
-            base_url: baseVal,
-            sync_router: true,
-          };
-          if (localFlag) {
-            body.auth_source = "local";
-          } else {
-            const src = aSel.value;
-            body.auth_source = src;
-            if (src === "stored_key") {
-              const kv = kInp.value.trim();
-              if (!kv && !hasKey) {
-                showToast(t("providersKeyRequired"), "warn");
-                return;
-              }
-              if (kv) body.api_key = kv;
-            } else {
-              body.api_key_env = eInp.value.trim();
-            }
-          }
-          configureApiProvider(body, kInp);
-        };
-      })(ap.provider, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, isLocal));
-      actions.appendChild(saveBtn);
-
-      const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
-      useBotBtn.type = "button";
-      useBotBtn.disabled = state.providersBusy || !ap.available || !getSelectedBotObj();
-      useBotBtn.addEventListener("click", (function (provId, mInp) {
-        return function () {
-          selectUnifiedProvider({
-            provider: provId,
-            model: mInp.value.trim() || undefined,
-            bot: state.selectedBot,
-            sync_router: false,
-          });
-        };
-      })(ap.provider, modelInput));
-      actions.appendChild(useBotBtn);
-
-      const primaryBtn = el("button", "btn btn-ghost btn-xs", t("providersSetPrimaryBtn"));
-      primaryBtn.type = "button";
-      primaryBtn.disabled = state.providersBusy || !ap.available;
-      primaryBtn.addEventListener("click", (function (provId, mInp) {
-        return function () {
-          selectUnifiedProvider({
-            provider: provId,
-            model: mInp.value.trim() || undefined,
-            sync_router: true,
-          });
-        };
-      })(ap.provider, modelInput));
-      actions.appendChild(primaryBtn);
-
-      if (ap.configured) {
-        const rmBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"));
-        rmBtn.type = "button";
-        rmBtn.disabled = state.providersBusy;
-        rmBtn.addEventListener("click", (function (provId) {
-          return function () {
-            removeApiProvider(provId);
-          };
-        })(ap.provider));
-        actions.appendChild(rmBtn);
-      }
-
-      card.appendChild(actions);
-      grid.appendChild(card);
     }
-    return grid;
+    for (let i = 0; i < oldChildren.length; i += 1) {
+      const node = oldChildren[i];
+      const pid = node.getAttribute("data-provider-card");
+      if (pid && !desiredIds.has(pid) && node.parentNode === grid) {
+        grid.removeChild(node);
+      }
+    }
   }
 
-  function applyProvidersPayload(data) {
+  function applyProvidersPayload(data, opts) {
     if (!data || typeof data !== "object") return;
     if (data.oauth_providers && typeof data.oauth_providers === "object") {
       state.agents = data.oauth_providers;
@@ -4018,11 +4168,11 @@
     }
     state.modeSelectSig = "";
     syncSelectors();
-    renderAgentsSection();
+    renderAgentsSection(opts);
     renderSidebar();
   }
 
-  async function loadProviders(forceRefresh) {
+  async function loadProviders(forceRefresh, opts) {
     const query = forceRefresh ? "?refresh=1" : "";
     let res = null;
     try {
@@ -4038,13 +4188,13 @@
       showToast(extractErrMsg(res.data, res.status), "error");
       return;
     }
-    applyProvidersPayload(res.data);
+    applyProvidersPayload(res.data, opts);
   }
 
   async function configureApiProvider(payload, keyInputEl) {
     if (state.providersBusy) return;
     state.providersBusy = true;
-    renderAgentsSection();
+    updateProviderBusyButtons();
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: payload });
@@ -4055,6 +4205,7 @@
       if (keyInputEl) {
         keyInputEl.value = "";
       }
+      updateProviderBusyButtons();
     }
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -4062,13 +4213,13 @@
     }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
       return;
     }
+    clearProviderDraft(payload.provider);
     if (res.data && res.data.providers) {
-      applyProvidersPayload(res.data.providers);
+      applyProvidersPayload(res.data.providers, { forceCard: payload.provider });
     } else {
-      await loadProviders(false);
+      await loadProviders(false, { forceCard: payload.provider });
     }
     showToast(t("providersToastSaved") + safeStr(payload.provider), "success");
   }
@@ -4076,7 +4227,7 @@
   async function removeApiProvider(providerId) {
     if (state.providersBusy) return;
     state.providersBusy = true;
-    renderAgentsSection();
+    updateProviderBusyButtons();
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/remove", {
@@ -4087,6 +4238,7 @@
       res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.providersBusy = false;
+      updateProviderBusyButtons();
     }
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -4094,13 +4246,13 @@
     }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
       return;
     }
+    clearProviderDraft(providerId);
     if (res.data && res.data.providers) {
-      applyProvidersPayload(res.data.providers);
+      applyProvidersPayload(res.data.providers, { forceCard: providerId });
     } else {
-      await loadProviders(false);
+      await loadProviders(false, { forceCard: providerId });
     }
     showToast(t("providersToastRemoved") + safeStr(providerId), "success");
   }
@@ -4108,7 +4260,7 @@
   async function selectUnifiedProvider(payload) {
     if (state.providersBusy) return;
     state.providersBusy = true;
-    renderAgentsSection();
+    updateProviderBusyButtons();
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/select", { method: "POST", body: payload });
@@ -4116,6 +4268,7 @@
       res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.providersBusy = false;
+      updateProviderBusyButtons();
     }
     if (res.status === 401) {
       showAuthOverlay(t("authErr401"));
@@ -4123,7 +4276,6 @@
     }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
       return;
     }
     if (res.data && Array.isArray(res.data.bots)) {
@@ -5183,6 +5335,7 @@
       safeStorageSet(STORAGE_LANG_KEY, state.lang);
       applyStaticI18n();
       renderAll(false);
+      renderAgentsSection({ forceAll: true });
     });
 
     dom.themeToggle.addEventListener("click", function () {

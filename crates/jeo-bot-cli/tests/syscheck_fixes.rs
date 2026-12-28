@@ -201,3 +201,78 @@ fn evolve_kg_rollback_demo_v1_returns_zero() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn zero_provider_setup_and_router_init_are_neutral_in_isolated_env() {
+    let base = temp_dir("syscheck-zero-prov");
+    let home = base.join("home");
+    let jeo_home = base.join("jeo-home");
+    let empty_bin = base.join("empty-bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jeo_home).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+
+    let dry_out = Command::new(exe)
+        .env_clear()
+        .env("HOME", &home)
+        .env("JEO_BOT_HOME", &jeo_home)
+        .env("PATH", &empty_bin)
+        .args([
+            "setup",
+            "--yes",
+            "--dry-run",
+            "--skip-ollama-probe",
+            "--claude-config-dir",
+            "/tmp/nonexistent-claude-cfg-jeo-test",
+            "--json",
+        ])
+        .output()
+        .expect("run zero-provider setup dry-run");
+    assert!(
+        dry_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(parsed["providers_ready"], false, "{parsed}");
+    assert!(parsed["router_config"].is_null(), "{parsed}");
+    let guidance = parsed["guidance"].as_str().unwrap_or("");
+    assert!(guidance.contains("auth login"), "{guidance}");
+    assert!(guidance.contains("provider set"), "{guidance}");
+
+    let setup_out = Command::new(exe)
+        .env_clear()
+        .env("HOME", &home)
+        .env("JEO_BOT_HOME", &jeo_home)
+        .env("PATH", &empty_bin)
+        .args([
+            "setup",
+            "--yes",
+            "--skip-ollama-probe",
+            "--claude-config-dir",
+            "/tmp/nonexistent-claude-cfg-jeo-test",
+        ])
+        .output()
+        .expect("run zero-provider setup");
+    assert!(!setup_out.status.success());
+    let setup_err = String::from_utf8_lossy(&setup_out.stderr);
+    assert!(setup_err.contains("auth login"), "{setup_err}");
+    assert!(setup_err.contains("provider set"), "{setup_err}");
+
+    let rinit_out = Command::new(exe)
+        .env_clear()
+        .env("HOME", &home)
+        .env("JEO_BOT_HOME", &jeo_home)
+        .env("PATH", &empty_bin)
+        .args(["router", "init", "--skip-ollama-probe"])
+        .output()
+        .expect("run zero-provider router init");
+    assert!(!rinit_out.status.success());
+    let rinit_err = String::from_utf8_lossy(&rinit_out.stderr);
+    assert!(rinit_err.contains("auth login"), "{rinit_err}");
+    assert!(rinit_err.contains("provider set"), "{rinit_err}");
+
+    let _ = fs::remove_dir_all(&base);
+}

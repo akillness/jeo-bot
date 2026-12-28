@@ -7,7 +7,53 @@ use jeo_bot_policy::{validate_api_vault_provider_name, validate_router_provider_
 use jeo_bot_types::ApiAuthSource;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
+use crate::{first_positional, flag_value, has_flag, positionals};
+
+fn validate_provider_flags(
+    args: &[String],
+    allowed_bool: &[&str],
+    allowed_val: &[&str],
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') && a != "-" {
+            if let Some((flag, _val)) = a.split_once('=') {
+                if allowed_val.contains(&flag) {
+                    i += 1;
+                    continue;
+                }
+                if allowed_bool.contains(&flag) {
+                    return Err(format!("flag '{flag}' does not accept a value"));
+                }
+                return Err(
+                    "unknown option for 'jeo-bot provider' (run `jeo-bot --help` for usage; do not pass raw API keys on argv)"
+                        .to_string(),
+                );
+            }
+            if allowed_val.contains(&a.as_str()) {
+                if args.get(i + 1).is_none() {
+                    return Err(format!("missing value for '{a}'"));
+                }
+                i += 2;
+                continue;
+            }
+            if allowed_bool.contains(&a.as_str()) {
+                i += 1;
+                continue;
+            }
+            return Err(
+                "unknown option for 'jeo-bot provider' (run `jeo-bot --help` for usage; do not pass raw API keys on argv)"
+                    .to_string(),
+            );
+        }
+        i += 1;
+    }
+    Ok(())
+}
 
 const FORBIDDEN_SECRET_FLAGS: &[&str] = &[
     "--api-key",
@@ -84,7 +130,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
 
     match sub {
         "list" | "ls" => {
-            validate_flags(
+            validate_provider_flags(
                 rest,
                 &["--json", "--refresh", "--skip-ollama-probe"],
                 &["--claude-config-dir"],
@@ -92,7 +138,9 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
             let refresh = has_flag(rest, "--refresh");
             let probe_ollama = !has_flag(rest, "--skip-ollama-probe");
             let claude_cfg = flag_value(rest, "--claude-config-dir");
-            let res = orch.provider_list(refresh, probe_ollama, claude_cfg.as_deref());
+            let res = orch
+                .provider_list(refresh, probe_ollama, claude_cfg.as_deref())
+                .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -173,7 +221,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
             handle_provider_set_io(orch, rest, is_tty, &mut reader, &mut stdout)
         }
         "unset" | "rm" | "remove" => {
-            validate_flags(rest, &["--sync-router", "--json"], &[])?;
+            validate_provider_flags(rest, &["--sync-router", "--json"], &[])?;
             let provider = first_positional(rest).ok_or_else(|| {
                 "usage: jeo-bot provider unset <openai|anthropic|gemini|openrouter|ollama> [--sync-router] [--json]"
                     .to_string()
@@ -192,7 +240,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
             Ok(())
         }
         "select" => {
-            validate_flags(
+            validate_provider_flags(
                 rest,
                 &["--sync-router", "--json"],
                 &["--model", "--bot", "--claude-config-dir"],
@@ -227,7 +275,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
             Ok(())
         }
         "models" => {
-            validate_flags(
+            validate_provider_flags(
                 rest,
                 &["--all", "--refresh", "--skip-ollama-probe", "--json"],
                 &["--claude-config-dir"],
@@ -267,9 +315,10 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
             }
             Ok(())
         }
-        other => Err(format!(
-            "unknown provider subcommand '{other}' (expected: list, set, unset, select, models)"
-        )),
+        _ => Err(
+            "unknown provider subcommand (expected: list, set, unset, select, models; do not pass raw API keys on argv)"
+                .to_string(),
+        ),
     }
 }
 
@@ -282,7 +331,7 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
 ) -> Result<(), String> {
     // Reject raw secrets on argv BEFORE flag validation so values never echo.
     reject_argv_secrets(rest)?;
-    validate_flags(
+    validate_provider_flags(
         rest,
         &["--api-key-stdin", "--sync-router", "--json"],
         &["--model", "--api-key-env", "--base-url"],
@@ -313,8 +362,10 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
     let existing_cred = orch
         .home
         .load_provider_credentials()
-        .ok()
-        .and_then(|f| f.providers.get(&norm).cloned());
+        .map_err(|e| e.to_string())?
+        .providers
+        .get(&norm)
+        .cloned();
 
     let (auth_source, api_key) = if norm == "ollama" {
         (Some(ApiAuthSource::Local), None)
@@ -446,6 +497,48 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        // L2: unknown provider subcommand and unknown flag tokens must NEVER echo secrets.
+        let argv_leak = "sk-proj-SUBCMDFLAGSECRET777666";
+        for bad in [
+            vec![argv_leak.to_string()],
+            vec![
+                "set".to_string(),
+                "openai".to_string(),
+                format!("--{argv_leak}"),
+            ],
+            vec!["list".to_string(), format!("--{argv_leak}")],
+            vec![
+                "set".to_string(),
+                "openai".to_string(),
+                format!("--{argv_leak}=1"),
+            ],
+        ] {
+            let err = handle_provider(&orch, &bad).unwrap_err();
+            assert!(!err.contains(argv_leak), "token echoed: {err}");
+            assert!(!err.contains("SUBCMDFLAGSECRET"), "fragment echoed: {err}");
+        }
+
+        // L1: corrupt credentials.json must fail in list, set, and unset without leaking raw contents.
+        fs::write(home.credentials_path(), "{corrupt sk-RAWVAULTCLI999").unwrap();
+        let list_err = handle_provider(&orch, &["list".into()]).unwrap_err();
+        assert!(list_err.contains("credentials.json"), "{list_err}");
+        assert!(!list_err.contains("RAWVAULTCLI"), "{list_err}");
+
+        let set_err = handle_provider_set_io(
+            &orch,
+            &["openai".into(), "--api-key-stdin".into()],
+            false,
+            &mut io::Cursor::new("sk-proj-NEWKEY123456\n"),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(set_err.contains("credentials.json"), "{set_err}");
+        assert!(!set_err.contains("RAWVAULTCLI"), "{set_err}");
+
+        let unset_err = handle_provider(&orch, &["unset".into(), "openai".into()]).unwrap_err();
+        assert!(unset_err.contains("credentials.json"), "{unset_err}");
+        assert!(!unset_err.contains("RAWVAULTCLI"), "{unset_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

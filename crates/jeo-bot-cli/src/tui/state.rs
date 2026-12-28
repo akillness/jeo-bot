@@ -537,6 +537,12 @@ impl TuiApp {
         let mut merged = agent_items;
         merged.append(&mut self.model_choices);
         self.model_choices = merged;
+        let total_rows = snap.agents.len() + self.api_providers.len();
+        if total_rows == 0 {
+            self.agent_cursor = 0;
+        } else {
+            self.agent_cursor = self.agent_cursor.min(total_rows - 1);
+        }
         self.agents_snapshot = Some(snap);
     }
 
@@ -547,6 +553,12 @@ impl TuiApp {
         router_cfg: Option<&RouterConfig>,
     ) {
         self.model_choices = build_picker_items_unified(router_cfg, Some(&snap), &api_providers);
+        let total_rows = snap.agents.len() + api_providers.len();
+        if total_rows == 0 {
+            self.agent_cursor = 0;
+        } else {
+            self.agent_cursor = self.agent_cursor.min(total_rows - 1);
+        }
         self.agents_snapshot = Some(snap);
         self.api_providers = api_providers;
     }
@@ -1180,35 +1192,60 @@ impl TuiApp {
             .as_ref()
             .map(|s| s.agents.as_slice())
             .unwrap_or(&[]);
+        let oauth_len = agents.len();
+        let total_rows = oauth_len + self.api_providers.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.agent_cursor = self.agent_cursor.saturating_sub(1);
                 self.account_cursor = 0;
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !agents.is_empty() {
-                    self.agent_cursor = (self.agent_cursor + 1).min(agents.len() - 1);
+                if total_rows > 0 {
+                    self.agent_cursor = (self.agent_cursor + 1).min(total_rows - 1);
                     self.account_cursor = 0;
                 }
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                self.account_cursor = self.account_cursor.saturating_sub(1);
+                if self.agent_cursor < oauth_len {
+                    self.account_cursor = self.account_cursor.saturating_sub(1);
+                }
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                if let Some(ag) = agents.get(self.agent_cursor) {
-                    if !ag.managed_accounts.is_empty() {
-                        self.account_cursor =
-                            (self.account_cursor + 1).min(ag.managed_accounts.len() - 1);
+                if self.agent_cursor < oauth_len {
+                    if let Some(ag) = agents.get(self.agent_cursor) {
+                        if !ag.managed_accounts.is_empty() {
+                            self.account_cursor =
+                                (self.account_cursor + 1).min(ag.managed_accounts.len() - 1);
+                        }
                     }
                 }
             }
             KeyCode::Enter => {
-                if let Some(ag) = agents.get(self.agent_cursor) {
-                    if let Some(acct) = ag.managed_accounts.get(self.account_cursor) {
-                        return vec![TuiAction::SelectManagedAccount {
-                            agent: ag.agent,
-                            account: acct.id.clone(),
+                if self.agent_cursor < oauth_len {
+                    if let Some(ag) = agents.get(self.agent_cursor) {
+                        if let Some(acct) = ag.managed_accounts.get(self.account_cursor) {
+                            return vec![TuiAction::SelectManagedAccount {
+                                agent: ag.agent,
+                                account: acct.id.clone(),
+                            }];
+                        }
+                    }
+                } else if let Some(ap) = self.api_providers.get(self.agent_cursor - oauth_len) {
+                    if ap.available {
+                        return vec![TuiAction::SelectProvider {
+                            provider: ap.provider.clone(),
+                            model: Some(ap.default_model.clone()),
                         }];
+                    }
+                    if ap.provider == "ollama" {
+                        self.set_notice(
+                            "Configure: jeo-bot provider set ollama --base-url http://127.0.0.1:11434",
+                        );
+                    } else {
+                        self.set_notice(format!(
+                            "Configure: jeo-bot provider set {} --api-key-stdin",
+                            ap.provider
+                        ));
                     }
                 }
             }

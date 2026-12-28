@@ -693,6 +693,54 @@ impl AiRouter {
         validate_provider_base_url(provider, url).map_err(|e| AiError::Router(e.to_string()))
     }
 
+    fn lookup_matching_route_overrides(
+        &self,
+        provider: &str,
+        requested_model: Option<&str>,
+        fallback_model: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(cfg) = self
+            .home
+            .as_ref()
+            .and_then(|h| h.load_router_config().ok().flatten())
+        else {
+            return (None, None);
+        };
+        let target_model = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_model.map(str::trim).filter(|s| !s.is_empty()));
+        let matched = if let Some(model) = target_model {
+            cfg.routes
+                .iter()
+                .filter(|r| r.enabled && r.provider == provider && r.model == model)
+                .min_by_key(|r| r.priority)
+        } else {
+            cfg.routes
+                .iter()
+                .filter(|r| r.enabled && r.provider == provider)
+                .min_by_key(|r| r.priority)
+        };
+        matched
+            .map(|r| (r.api_key_env.clone(), r.base_url.clone()))
+            .unwrap_or((None, None))
+    }
+
+    fn resolve_direct_api_provider(
+        &self,
+        provider: &str,
+        requested_model: Option<&str>,
+    ) -> Result<(Option<String>, String, Option<String>), AiError> {
+        let (_, _, cred_model) = self.resolve_api_provider_runtime(provider, None, None)?;
+        let (route_key_env, route_base_url) =
+            self.lookup_matching_route_overrides(provider, requested_model, cred_model.as_deref());
+        self.resolve_api_provider_runtime(
+            provider,
+            route_key_env.as_deref(),
+            route_base_url.as_deref(),
+        )
+    }
+
     /// Resolve API key, base URL, and optional default model for a direct provider call.
     /// Key precedence:
     /// 1. Explicit `explicit_api_key_env` env var (if set & non-empty)
@@ -703,11 +751,18 @@ impl AiRouter {
         provider: &str,
         explicit_api_key_env: Option<&str>,
         explicit_base_url: Option<&str>,
-    ) -> (Option<String>, String, Option<String>) {
-        let cred_entry = self
-            .home
+    ) -> Result<(Option<String>, String, Option<String>), AiError> {
+        let cred_file = match self.home.as_ref() {
+            Some(h) => Some(h.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?),
+            None => None,
+        };
+        let cred_entry = cred_file
             .as_ref()
-            .and_then(|h| h.load_provider_credentials().ok())
             .and_then(|f| f.providers.get(provider).cloned())
             .filter(|e| e.enabled);
 
@@ -767,30 +822,57 @@ impl AiRouter {
             .map(|e| e.default_model.trim().to_string())
             .filter(|m| !m.is_empty());
 
-        (key, base_url, default_model)
+        Ok((key, base_url, default_model))
     }
 
-    pub fn has_any_configured_api_provider(&self) -> bool {
+    fn is_ollama_reachable_for_auto(&self) -> Result<bool, AiError> {
+        let (_, host, _) = self.resolve_api_provider_runtime("ollama", None, None)?;
+        if self.verify_api_url("ollama", &host).is_err() {
+            return Ok(false);
+        }
+        Ok(probe_ollama_reachable(&host, 250))
+    }
+
+    pub fn has_any_ready_api_provider(&self) -> Result<bool, AiError> {
+        let mut ollama_configured = false;
         if let Some(ref home) = self.home {
-            if let Ok(file) = home.load_provider_credentials() {
-                if file.providers.values().any(|e| {
-                    e.enabled
-                        && (e.provider == "ollama"
-                            || e.has_stored_key()
-                            || e.api_key_env
-                                .as_deref()
-                                .is_some_and(|v| self.read_env(v).is_some()))
-                }) {
-                    return true;
+            let file = home.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?;
+            for e in file.providers.values() {
+                if !e.enabled {
+                    continue;
+                }
+                if e.provider == "ollama" {
+                    ollama_configured = true;
+                } else if e.has_stored_key()
+                    || e.api_key_env
+                        .as_deref()
+                        .is_some_and(|v| self.read_env(v).is_some())
+                {
+                    return Ok(true);
                 }
             }
         }
-        self.read_env("ANTHROPIC_API_KEY").is_some()
+        if self.read_env("ANTHROPIC_API_KEY").is_some()
             || self.read_env("OPENAI_API_KEY").is_some()
             || self.read_env("GEMINI_API_KEY").is_some()
             || self.read_env("GOOGLE_API_KEY").is_some()
             || self.read_env("OPENROUTER_API_KEY").is_some()
-            || self.read_env("OLLAMA_HOST").is_some()
+        {
+            return Ok(true);
+        }
+        if ollama_configured || self.read_env("OLLAMA_HOST").is_some() {
+            return self.is_ollama_reachable_for_auto();
+        }
+        Ok(false)
+    }
+
+    pub fn has_any_configured_api_provider(&self) -> bool {
+        self.has_any_ready_api_provider().unwrap_or(false)
     }
 
     pub fn resolve_provider_for_request(&self, req: &ChatRequest) -> Result<ProviderKind, AiError> {
@@ -800,22 +882,30 @@ impl AiRouter {
         if let Some(p) = req.provider {
             return Ok(p);
         }
+        let mut ollama_configured = false;
         if let Some(ref home) = self.home {
-            if let Ok(file) = home.load_provider_credentials() {
-                for name in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
-                    if let Some(entry) = file.providers.get(name) {
-                        if !entry.enabled {
-                            continue;
-                        }
-                        let ready = name == "ollama"
-                            || entry.has_stored_key()
-                            || entry
-                                .api_key_env
-                                .as_deref()
-                                .is_some_and(|v| self.read_env(v).is_some());
-                        if ready {
-                            return ProviderKind::from_str(name).map_err(AiError::Router);
-                        }
+            let file = home.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?;
+            for name in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
+                if let Some(entry) = file.providers.get(name) {
+                    if !entry.enabled {
+                        continue;
+                    }
+                    if name == "ollama" {
+                        ollama_configured = true;
+                        continue;
+                    }
+                    let ready = entry.has_stored_key()
+                        || entry
+                            .api_key_env
+                            .as_deref()
+                            .is_some_and(|v| self.read_env(v).is_some());
+                    if ready {
+                        return ProviderKind::from_str(name).map_err(AiError::Router);
                     }
                 }
             }
@@ -832,7 +922,9 @@ impl AiRouter {
         if self.read_env("OPENROUTER_API_KEY").is_some() {
             return Ok(ProviderKind::OpenRouter);
         }
-        if self.read_env("OLLAMA_HOST").is_some() {
+        if (ollama_configured || self.read_env("OLLAMA_HOST").is_some())
+            && self.is_ollama_reachable_for_auto()?
+        {
             return Ok(ProviderKind::Ollama);
         }
         if req.fail_on_unconfigured_provider {
@@ -996,7 +1088,7 @@ impl AiRouter {
 
     fn complete_anthropic(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let (key_opt, base, cred_model) =
-            self.resolve_api_provider_runtime("anthropic", None, None);
+            self.resolve_direct_api_provider("anthropic", req.model.as_deref())?;
         let key = key_opt.ok_or(AiError::MissingApiKey("ANTHROPIC_API_KEY", "anthropic"))?;
         self.verify_api_url("anthropic", &base)?;
         let mut eff_req = req.clone();
@@ -1428,7 +1520,8 @@ impl AiRouter {
     }
 
     fn complete_openai(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let (key_opt, base, cred_model) = self.resolve_api_provider_runtime("openai", None, None);
+        let (key_opt, base, cred_model) =
+            self.resolve_direct_api_provider("openai", req.model.as_deref())?;
         let key = key_opt.ok_or(AiError::MissingApiKey("OPENAI_API_KEY", "openai"))?;
         self.verify_api_url("openai", &base)?;
         let mut eff_req = req.clone();
@@ -1545,7 +1638,7 @@ impl AiRouter {
 
     fn complete_openrouter(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
         let (key_opt, base, cred_model) =
-            self.resolve_api_provider_runtime("openrouter", None, None);
+            self.resolve_direct_api_provider("openrouter", req.model.as_deref())?;
         let key = key_opt.ok_or(AiError::MissingApiKey("OPENROUTER_API_KEY", "openrouter"))?;
         self.verify_api_url("openrouter", &base)?;
         let mut eff_req = req.clone();
@@ -1636,7 +1729,8 @@ impl AiRouter {
     }
 
     fn complete_gemini(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let (key_opt, base, cred_model) = self.resolve_api_provider_runtime("gemini", None, None);
+        let (key_opt, base, cred_model) =
+            self.resolve_direct_api_provider("gemini", req.model.as_deref())?;
         let key = key_opt.ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
         self.verify_api_url("gemini", &base)?;
         let mut eff_req = req.clone();
@@ -1754,7 +1848,8 @@ impl AiRouter {
     }
 
     fn complete_ollama(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        let (_, host, cred_model) = self.resolve_api_provider_runtime("ollama", None, None);
+        let (_, host, cred_model) =
+            self.resolve_direct_api_provider("ollama", req.model.as_deref())?;
         self.verify_api_url("ollama", &host)?;
         let mut eff_req = req.clone();
         if eff_req.model.is_none() {

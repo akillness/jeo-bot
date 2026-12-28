@@ -1144,17 +1144,26 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             )));
         }
         if !app.api_providers.is_empty() {
+            let oauth_len = snap.agents.len();
             top_lines.push(Line::from(Span::styled(
-                if app.lang == TuiLang::Ko {
-                    "── API · 로컬 프로바이더 (/provider set|select) ──"
-                } else {
-                    "── API & Local Providers (/provider set|select) ──"
-                },
+                truncate_width(
+                    if app.lang == TuiLang::Ko {
+                        "── API·로컬 프로바이더 (CLI: jeo-bot provider set <p> --api-key-stdin) ──"
+                    } else {
+                        "── API & Local Providers (jeo-bot provider set <p> --api-key-stdin) ──"
+                    },
+                    max_w,
+                ),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )));
-            for ap in &app.api_providers {
+            for (api_idx, ap) in app.api_providers.iter().enumerate() {
+                let row_idx = oauth_len + api_idx;
+                let sel = row_idx == app.agent_cursor;
+                if sel {
+                    selected_agent_line = top_lines.len();
+                }
                 let kind_tag = if ap.kind == "local" {
                     "[Local]"
                 } else {
@@ -1168,7 +1177,8 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     "OFF"
                 };
                 let line = format!(
-                    "  {:<7} {:<10} {:<3} {:<10} {}",
+                    "{} {:<7} {:<10} {:<3} {:<10} {}",
+                    if sel { "▸" } else { " " },
                     kind_tag,
                     ap.provider,
                     state_tag,
@@ -1177,7 +1187,9 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 );
                 top_lines.push(Line::from(Span::styled(
                     truncate_width(&line, max_w),
-                    if ap.available {
+                    if sel {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else if ap.available {
                         Style::default().fg(Color::Green)
                     } else if ap.configured {
                         Style::default().fg(Color::Yellow)
@@ -1200,6 +1212,26 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 truncate_width(&add_hint, max_w),
                 Style::default().fg(Color::Cyan),
             )));
+        } else if let Some(sel_ap) = app
+            .agent_cursor
+            .checked_sub(snap.agents.len())
+            .and_then(|idx| app.api_providers.get(idx))
+        {
+            let set_hint = if sel_ap.provider == "ollama" {
+                "Set: jeo-bot provider set ollama --base-url http://127.0.0.1:11434".to_string()
+            } else {
+                format!(
+                    "Set: jeo-bot provider set {} --api-key-stdin",
+                    sel_ap.provider
+                )
+            };
+            top_lines.push(Line::from(Span::styled(
+                truncate_width(&set_hint, max_w),
+                Style::default().fg(Color::Cyan),
+            )));
+            if app.agent_cursor + 1 == snap.agents.len() + app.api_providers.len() {
+                selected_agent_line = top_lines.len().saturating_sub(1);
+            }
         }
     } else {
         top_lines.push(Line::from(
