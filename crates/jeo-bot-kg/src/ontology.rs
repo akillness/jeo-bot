@@ -601,7 +601,7 @@ fn ensure_bootstrap_snapshot_for_version_conn(
     let Some(label) = label else {
         return Ok(());
     };
-    if label.starts_with("forgotten-v") {
+    if label != "v1-bootstrap" {
         return Ok(());
     }
     let payload = bootstrap_snapshot_payload(type_id, pred_id);
@@ -897,37 +897,46 @@ impl KgDb {
             let _depth = compute_hierarchy_depth_and_cycles(&parents)?;
 
             // M7: Check drift against latest snapshot and raise DriftHalted when threshold breached.
-            let latest_snap_raw: Option<String> = conn
+            // Skip drift halt when the latest snapshot is the untouched `v1-bootstrap` baseline so
+            // a bot's first real type promotion is not blocked (1/2 = 0.50 > 0.25).
+            let latest_snap: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT snapshot_json FROM ontology_snapshots WHERE bot_slug = ?1 ORDER BY version DESC LIMIT 1",
+                    "SELECT s.snapshot_json, v.label
+                     FROM ontology_snapshots s
+                     JOIN ontology_versions v ON v.version = s.version AND v.bot_slug = s.bot_slug
+                     WHERE s.bot_slug = ?1
+                     ORDER BY s.version DESC
+                     LIMIT 1",
                     params![bot_slug],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(raw) = latest_snap_raw {
-                if let Ok(prev_snap) = serde_json::from_str::<OntologySnapshotPayload>(&raw) {
-                    let mut next_snap = load_ontology_snapshot_conn(conn, bot_slug)?;
-                    for t in &mut next_snap.types {
-                        if t.id == type_id {
-                            t.status = "active".to_string();
+            if let Some((raw, label)) = latest_snap {
+                if label != "v1-bootstrap" {
+                    if let Ok(prev_snap) = serde_json::from_str::<OntologySnapshotPayload>(&raw) {
+                        let mut next_snap = load_ontology_snapshot_conn(conn, bot_slug)?;
+                        for t in &mut next_snap.types {
+                            if t.id == type_id {
+                                t.status = "active".to_string();
+                            }
                         }
-                    }
-                    let total_ents: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM kg_entities WHERE bot_slug = ?1 AND tombstoned_at IS NULL",
-                        params![bot_slug],
-                        |r| r.get(0),
-                    )?;
-                    let drift = compute_drift_report(
-                        &prev_snap,
-                        &next_snap,
-                        0,
-                        total_ents.max(0) as usize,
-                    );
-                    if drift.halted {
-                        return Err(KgError::DriftHalted(format!(
-                            "drift_score={:.3} (limit {ONTOLOGY_DRIFT_HALT_THRESHOLD:.2}) promoting '{type_id}'",
-                            drift.drift_score
-                        )));
+                        let total_ents: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM kg_entities WHERE bot_slug = ?1 AND tombstoned_at IS NULL",
+                            params![bot_slug],
+                            |r| r.get(0),
+                        )?;
+                        let drift = compute_drift_report(
+                            &prev_snap,
+                            &next_snap,
+                            0,
+                            total_ents.max(0) as usize,
+                        );
+                        if drift.halted {
+                            return Err(KgError::DriftHalted(format!(
+                                "drift_score={:.3} (limit {ONTOLOGY_DRIFT_HALT_THRESHOLD:.2}) promoting '{type_id}'",
+                                drift.drift_score
+                            )));
+                        }
                     }
                 }
             }
@@ -2220,5 +2229,117 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_candidate_type_skips_drift_halt_on_bootstrap_only_and_enforces_after_snapshot() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, root_id, _) = db.ensure_bootstrap_ontology("promo").unwrap();
+
+        let proj = db
+            .propose_candidate_type("promo", "Project", Some(&root_id), 5)
+            .unwrap();
+        for i in 0..5 {
+            let ep = db
+                .ingest_episode(
+                    "promo",
+                    "turn",
+                    ProvenanceTier::UserDirect,
+                    &format!("p-{i}"),
+                    &format!("pk-{i}"),
+                    &format!("proj ep {i}"),
+                )
+                .unwrap();
+            db.upsert_entity(
+                "promo",
+                &format!("ProjEnt{i}"),
+                &proj,
+                "proj entity",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        }
+        db.promote_candidate_type("promo", &proj, ProvenanceTier::UserDirect, 5, 5)
+            .expect("first promotion over v1-bootstrap snapshot must succeed");
+        let status: String = db
+            .conn
+            .query_row(
+                "SELECT status FROM ontology_types WHERE id = ?1",
+                params![proj],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "active");
+
+        // Record a non-bootstrap snapshot; adding a 3rd type scores 1/3 = 0.333 > 0.25 -> DriftHalted.
+        let _snap = db
+            .record_ontology_snapshot("promo", "after-first-type", None, "owner")
+            .unwrap();
+        let widget = db
+            .propose_candidate_type("promo", "Widget", Some(&root_id), 5)
+            .unwrap();
+        for i in 0..5 {
+            let ep = db
+                .ingest_episode(
+                    "promo",
+                    "turn",
+                    ProvenanceTier::UserDirect,
+                    &format!("w-{i}"),
+                    &format!("wk-{i}"),
+                    &format!("widget ep {i}"),
+                )
+                .unwrap();
+            db.upsert_entity(
+                "promo",
+                &format!("WidgetEnt{i}"),
+                &widget,
+                "widget entity",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.promote_candidate_type("promo", &widget, ProvenanceTier::UserDirect, 5, 5),
+            Err(KgError::DriftHalted(_))
+        ));
+    }
+
+    #[test]
+    fn ensure_bootstrap_does_not_overwrite_non_bootstrap_version_without_snapshot() {
+        let db = KgDb::open_in_memory().unwrap();
+        let ts = now_iso();
+        db.conn
+            .execute(
+                "INSERT INTO ontology_versions(bot_slug, label, schema_hash, created_by, created_at)
+                 VALUES ('custom', 'owner-label', 'owner_original_hash', 'owner', ?1)",
+                params![ts],
+            )
+            .unwrap();
+        let _ = db.ensure_bootstrap_ontology("custom").unwrap();
+
+        let recorded_hash: String = db
+            .conn
+            .query_row(
+                "SELECT schema_hash FROM ontology_versions WHERE bot_slug = 'custom' AND label = 'owner-label'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_hash, "owner_original_hash");
+        let snap_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ontology_snapshots WHERE bot_slug = 'custom'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(snap_cnt, 0);
     }
 }

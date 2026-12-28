@@ -2228,9 +2228,10 @@ pub(crate) fn run_cli_bounded(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let effective_env = crate::cli_agents::env_with_bin_dir_in_path(bin, clean_env);
     cmd.args(args)
         .env_clear()
-        .envs(clean_env)
+        .envs(&effective_env)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {

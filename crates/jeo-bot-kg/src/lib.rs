@@ -486,10 +486,11 @@ impl KgDb {
                         |r| r.get(0),
                     )
                     .ok();
-                let mut needs_repair = table_sql
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(legacy_col));
-                if !needs_repair && table_sql.is_some() {
+                let mut needs_repair = match table_sql.as_deref() {
+                    None => true,
+                    Some(s) => s.to_ascii_lowercase().contains(legacy_col),
+                };
+                if !needs_repair {
                     needs_repair = has_col(conn, fts_table, legacy_col)?;
                 }
                 if !needs_repair {
@@ -503,7 +504,7 @@ impl KgDb {
                             .ok();
                         if trg_sql
                             .as_deref()
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(legacy_col))
+                            .is_none_or(|s| s.to_ascii_lowercase().contains(legacy_col))
                         {
                             needs_repair = true;
                             break;
@@ -519,6 +520,14 @@ impl KgDb {
                     conn.execute_batch(&format!(
                         "INSERT INTO {fts_table}({fts_table}) VALUES('rebuild');"
                     ))?;
+                    if fts_table == "kg_fts" {
+                        conn.execute_batch(
+                            "INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, id)
+                             SELECT 'delete', rowid_id, canonical_name, aliases_text, summary, bot_slug, id
+                             FROM kg_entities
+                             WHERE tombstoned_at IS NOT NULL;",
+                        )?;
+                    }
                 }
             }
             crate::ontology::backfill_missing_bootstrap_snapshots_conn(conn)?;
@@ -1932,6 +1941,229 @@ END;
             fts5_match_count(&db2.conn, "kg_fts", "survived_entity_tok"),
             1
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts5_repair_restores_dropped_table_and_trigger_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-fts-missing-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kg.db");
+
+        {
+            let db = KgDb::open(&db_path).unwrap();
+            let (_, type_id, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+            let ep = db
+                .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "s1", "k1", "ep1")
+                .unwrap();
+            db.upsert_entity(
+                "sec",
+                "RestoreNode",
+                &type_id,
+                "restore_entity_tok",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+            db.register_skill(
+                "sec",
+                "restore-skill",
+                "restore_skill_tok",
+                jeo_bot_policy::SkillState::Drafted,
+                jeo_bot_policy::ConfirmIntent::NoConfirm,
+                jeo_bot_policy::SkillOrigin::AutoLearned,
+                "none",
+                false,
+                false,
+                &"b".repeat(64),
+                None,
+            )
+            .unwrap();
+            db.conn
+                .execute_batch("DROP TRIGGER trg_kg_entities_ai; DROP TABLE skill_catalog_fts;")
+                .unwrap();
+            let trg_missing: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_kg_entities_ai'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tbl_missing: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalog_fts'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(trg_missing, 0);
+            assert_eq!(tbl_missing, 0);
+        }
+
+        let db = KgDb::open(&db_path).unwrap();
+        let trg_restored: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_kg_entities_ai'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tbl_restored: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalog_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trg_restored, 1);
+        assert_eq!(tbl_restored, 1);
+        assert_fts5_healthy(&db.conn, "kg_fts", 1);
+        assert_fts5_healthy(&db.conn, "skill_catalog_fts", 1);
+        assert_eq!(
+            fts5_match_count(&db.conn, "kg_fts", "restore_entity_tok"),
+            1
+        );
+        assert_eq!(
+            fts5_match_count(&db.conn, "skill_catalog_fts", "restore_skill_tok"),
+            1
+        );
+
+        // Verify restored trg_kg_entities_ai indexes new inserts immediately.
+        let (_, type_id, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep2 = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "s2", "k2", "ep2")
+            .unwrap();
+        db.upsert_entity(
+            "sec",
+            "AfterRestoreNode",
+            &type_id,
+            "after_restore_insert_tok",
+            &[],
+            9000,
+            ProvenanceTier::UserDirect,
+            Some(&ep2.id),
+        )
+        .unwrap();
+        assert_eq!(
+            fts5_match_count(&db.conn, "kg_fts", "after_restore_insert_tok"),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts5_repair_excludes_tombstoned_entities_from_kg_fts_and_stays_consistent_on_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-fts-tomb-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kg.db");
+
+        let legacy_kg_fts_ddl = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS kg_fts USING fts5(
+    canonical_name, aliases_text, summary,
+    bot_slug UNINDEXED, entity_id UNINDEXED,
+    content='kg_entities', content_rowid='rowid_id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ai AFTER INSERT ON kg_entities
+WHEN NEW.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    VALUES (NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_ad AFTER DELETE ON kg_entities
+WHEN OLD.tombstoned_at IS NULL BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    VALUES ('delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_kg_entities_au AFTER UPDATE OF canonical_name, aliases_text, summary, tombstoned_at ON kg_entities BEGIN
+    INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    SELECT 'delete', OLD.rowid_id, OLD.canonical_name, OLD.aliases_text, OLD.summary, OLD.bot_slug, OLD.id WHERE OLD.tombstoned_at IS NULL;
+    INSERT INTO kg_fts(rowid, canonical_name, aliases_text, summary, bot_slug, entity_id)
+    SELECT NEW.rowid_id, NEW.canonical_name, NEW.aliases_text, NEW.summary, NEW.bot_slug, NEW.id WHERE NEW.tombstoned_at IS NULL;
+END;
+"#;
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(KG_SCHEMA_V1_DDL).unwrap();
+            raw.execute_batch(legacy_kg_fts_ddl).unwrap();
+            raw.execute_batch(CODE_CHUNKS_FTS_DDL).unwrap();
+            raw.execute_batch(SKILL_CATALOG_FTS_DDL).unwrap();
+            let ts = now_iso();
+            raw.execute(
+                "INSERT INTO kg_meta(key, value, updated_at) VALUES ('pending_wal_scrub', '0', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO ontology_versions(bot_slug, label, schema_hash, created_by, created_at)
+                 VALUES ('sec', 'v1-bootstrap', ?1, 'engine', ?2)",
+                params![sha256_hex(b"bootstrap"), ts],
+            )
+            .unwrap();
+            let ver = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO ontology_types(id, bot_slug, name, status, support_count, introduced_version, updated_at)
+                 VALUES ('type-sec-entity', 'sec', 'Entity', 'active', 10, ?1, ?2)",
+                params![ver, ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO kg_entities(id, bot_slug, canonical_name, normalized_name, entity_type_id, summary, provenance_tier, created_at, updated_at, last_accessed_at, tombstoned_at)
+                 VALUES ('ent-live-1', 'sec', 'LiveNode', 'livenode', 'type-sec-entity', 'live_only_tok', 'user_direct', ?1, ?1, ?1, NULL)",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO kg_entities(id, bot_slug, canonical_name, normalized_name, entity_type_id, summary, provenance_tier, created_at, updated_at, last_accessed_at, tombstoned_at)
+                 VALUES ('ent-tomb-1', 'sec', 'GhostNode', 'ghostnode', 'type-sec-entity', 'tombstoned_ghost_tok', 'user_direct', ?1, ?1, ?1, '2026-01-01T00:00:00Z')",
+                params![ts],
+            )
+            .unwrap();
+            raw.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+
+        let db = KgDb::open(&db_path).unwrap();
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "live_only_tok"), 1);
+        assert_eq!(
+            fts5_match_count(&db.conn, "kg_fts", "tombstoned_ghost_tok"),
+            0
+        );
+
+        db.conn
+            .execute("DELETE FROM kg_entities WHERE id = 'ent-tomb-1'", [])
+            .unwrap();
+        let ent_cnt: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM kg_entities", [], |r| r.get(0))
+            .unwrap();
+        let fts_cnt: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM kg_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ent_cnt, 1);
+        assert_eq!(fts_cnt, 1);
+        assert_eq!(fts5_match_count(&db.conn, "kg_fts", "live_only_tok"), 1);
+        assert_eq!(
+            fts5_match_count(&db.conn, "kg_fts", "tombstoned_ghost_tok"),
+            0
+        );
+        db.conn
+            .execute_batch("INSERT INTO kg_fts(kg_fts) VALUES('integrity-check');")
+            .unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

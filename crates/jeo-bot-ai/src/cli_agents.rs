@@ -156,9 +156,9 @@ fn home_fallback_rel_dirs(kind: CliAgentKind) -> &'static [&'static str] {
 
 /// Resolve a CLI agent binary with deterministic precedence:
 /// 1. Explicit override (returned verbatim, never falls back).
-/// 2. `PATH` entries.
-/// 3. Agent-appropriate `$HOME` fallback dirs (e.g. `$HOME/.gemini/bin` for `agy`).
-/// 4. Safe system fallback dirs (e.g. `/opt/homebrew/bin`, `/usr/local/bin` on Unix).
+/// 2. Absolute `PATH` entries.
+/// 3. Agent-appropriate `$HOME` fallback dirs (only when `HOME` is absolute).
+/// 4. Safe absolute system fallback dirs (e.g. `/opt/homebrew/bin`, `/usr/local/bin` on Unix).
 pub fn find_cli_agent_binary_in(
     kind: CliAgentKind,
     override_bin: Option<&str>,
@@ -172,7 +172,7 @@ pub fn find_cli_agent_binary_in(
     let name = kind.as_str();
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            if dir.as_os_str().is_empty() {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
             if let Some(found) = find_exec_in_dir(&dir, name) {
@@ -180,7 +180,7 @@ pub fn find_cli_agent_binary_in(
             }
         }
     }
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|h| h.is_absolute()) {
         for rel in home_fallback_rel_dirs(kind) {
             if let Some(found) = find_exec_in_dir(&home.join(rel), name) {
                 return Some(found);
@@ -188,11 +188,43 @@ pub fn find_cli_agent_binary_in(
         }
     }
     for sys_dir in system_fallback_dirs {
+        if !sys_dir.is_absolute() {
+            continue;
+        }
         if let Some(found) = find_exec_in_dir(sys_dir, name) {
             return Some(found);
         }
     }
     None
+}
+
+pub(crate) fn env_with_bin_dir_in_path(
+    bin: &str,
+    env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let bin_path = Path::new(bin);
+    if !bin_path.is_absolute() {
+        return env.clone();
+    }
+    let Some(parent) = bin_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+    else {
+        return env.clone();
+    };
+    let mut out = env.clone();
+    let mut dirs: Vec<PathBuf> = out
+        .get("PATH")
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    if dirs.iter().any(|d| d.as_path() == parent) {
+        return out;
+    }
+    dirs.push(parent.to_path_buf());
+    if let Ok(joined) = std::env::join_paths(&dirs) {
+        out.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
+    }
+    out
 }
 
 pub fn resolve_cli_agent_binary_in(
@@ -907,6 +939,23 @@ fn map_agy_effort(thinking: ThinkingLevel) -> Option<&'static str> {
     }
 }
 
+fn agy_model_has_effort_suffix(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    const SUFFIXES: [&str; 6] = ["-none", "-low", "-medium", "-high", "-xhigh", "-max"];
+    SUFFIXES.iter().any(|suffix| {
+        lower
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| !prefix.is_empty())
+    })
+}
+
+fn map_agy_effort_for_model(model: Option<&str>, thinking: ThinkingLevel) -> Option<&'static str> {
+    if model.is_some_and(agy_model_has_effort_suffix) {
+        return None;
+    }
+    map_agy_effort(thinking)
+}
+
 fn map_codex_effort(thinking: ThinkingLevel) -> Option<&'static str> {
     match thinking {
         ThinkingLevel::Auto | ThinkingLevel::Off => None,
@@ -1300,7 +1349,7 @@ impl CliAgentAdapter for AgyAdapter {
             args.push("--model".to_string());
             args.push(m.to_string());
         }
-        if let Some(eff) = map_agy_effort(requested_thinking) {
+        if let Some(eff) = map_agy_effort_for_model(model, requested_thinking) {
             args.push("--effort".to_string());
             args.push(eff.to_string());
         }
@@ -1376,7 +1425,7 @@ impl CliAgentAdapter for AgyAdapter {
             args.push("--model".to_string());
             args.push(m.to_string());
         }
-        if let Some(eff) = map_agy_effort(thinking) {
+        if let Some(eff) = map_agy_effort_for_model(model, thinking) {
             args.push("--effort".to_string());
             args.push(eff.to_string());
         }
@@ -3489,6 +3538,7 @@ impl AgentLoginManager {
             Stdio::inherit()
         };
         let bin = self.overrides.resolve_bin(agent);
+        let env = env_with_bin_dir_in_path(&bin, &env);
         let status = Command::new(&bin)
             .args(&argv)
             .env_clear()
@@ -3551,6 +3601,7 @@ impl AgentLoginManager {
                 Stdio::inherit()
             };
             let bin = self.overrides.resolve_bin(agent);
+            let env = env_with_bin_dir_in_path(&bin, &env);
             let status = Command::new(&bin)
                 .args(&argv)
                 .env_clear()
@@ -3602,6 +3653,7 @@ impl AgentLoginManager {
             Stdio::inherit()
         };
         let bin = self.overrides.resolve_bin(agent);
+        let env = env_with_bin_dir_in_path(&bin, &env);
         let status = Command::new(&bin)
             .args(&argv)
             .env_clear()
@@ -4491,6 +4543,236 @@ esac"#,
         .probe_single(CliAgentKind::Agy, None);
         assert!(!st.installed);
         assert!(!st.logged_in);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_effort_omitted_when_model_has_effort_suffix_and_kept_for_base_model() {
+        let req_base = ChatRequest {
+            bot_slug: "b".into(),
+            user_prompt: "hi".into(),
+            ..Default::default()
+        };
+        let ws = Path::new("/tmp/ws");
+
+        for thinking in [
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Auto,
+            ThinkingLevel::Max,
+            ThinkingLevel::Off,
+        ] {
+            let mut req = req_base.clone();
+            req.thinking = Some(thinking);
+            let chat_argv = AgyAdapter
+                .build_chat_argv(&req, Some("gemini-4-neon-high"), None)
+                .unwrap();
+            assert!(
+                !chat_argv.iter().any(|a| a == "--effort"),
+                "chat emitted --effort for suffixed model with {thinking:?}: {chat_argv:?}"
+            );
+            assert!(chat_argv
+                .windows(2)
+                .any(|w| w == ["--model", "gemini-4-neon-high"]));
+
+            let (code_argv, _) = AgyAdapter.build_coding_argv(
+                Some("gemini-4-neon-high"),
+                ws,
+                "fix",
+                thinking,
+                None,
+                None,
+            );
+            assert!(
+                !code_argv.iter().any(|a| a == "--effort"),
+                "coding emitted --effort for suffixed model with {thinking:?}: {code_argv:?}"
+            );
+            assert!(code_argv
+                .windows(2)
+                .any(|w| w == ["--model", "gemini-4-neon-high"]));
+        }
+
+        for suffixed in [
+            "model-none",
+            "model-LOW",
+            "model-Medium",
+            "model-high",
+            "Gemini-4-Neon-XHIGH",
+            "model-Max",
+        ] {
+            let mut req = req_base.clone();
+            req.thinking = Some(ThinkingLevel::Low);
+            let chat_argv = AgyAdapter
+                .build_chat_argv(&req, Some(suffixed), None)
+                .unwrap();
+            assert!(
+                !chat_argv.iter().any(|a| a == "--effort"),
+                "chat emitted --effort for {suffixed}: {chat_argv:?}"
+            );
+            let (code_argv, _) = AgyAdapter.build_coding_argv(
+                Some(suffixed),
+                ws,
+                "fix",
+                ThinkingLevel::High,
+                None,
+                None,
+            );
+            assert!(
+                !code_argv.iter().any(|a| a == "--effort"),
+                "coding emitted --effort for {suffixed}: {code_argv:?}"
+            );
+        }
+
+        for model_opt in [Some("gemini-4-neon"), None] {
+            for (thinking, expected_effort) in [
+                (ThinkingLevel::Low, Some("low")),
+                (ThinkingLevel::Medium, Some("medium")),
+                (ThinkingLevel::High, Some("high")),
+                (ThinkingLevel::Max, Some("max")),
+                (ThinkingLevel::Off, Some("none")),
+                (ThinkingLevel::Auto, None),
+            ] {
+                let mut req = req_base.clone();
+                req.thinking = Some(thinking);
+                let chat_argv = AgyAdapter.build_chat_argv(&req, model_opt, None).unwrap();
+                let (code_argv, _) =
+                    AgyAdapter.build_coding_argv(model_opt, ws, "fix", thinking, None, None);
+                match expected_effort {
+                    Some(eff) => {
+                        assert!(
+                            chat_argv.windows(2).any(|w| w == ["--effort", eff]),
+                            "expected chat --effort {eff} for {model_opt:?}/{thinking:?}: {chat_argv:?}"
+                        );
+                        assert!(
+                            code_argv.windows(2).any(|w| w == ["--effort", eff]),
+                            "expected coding --effort {eff} for {model_opt:?}/{thinking:?}: {code_argv:?}"
+                        );
+                    }
+                    None => {
+                        assert!(!chat_argv.iter().any(|a| a == "--effort"));
+                        assert!(!code_argv.iter().any(|a| a == "--effort"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_binary_lookup_ignores_relative_path_and_relative_home() {
+        let base = make_stub_dir("rel-lookup");
+        let rel_path_abs = base.join("rel-path");
+        let rel_home_abs = base.join("rel-home");
+        let rel_home_gemini = rel_home_abs.join(".gemini").join("bin");
+        fs::create_dir_all(&rel_path_abs).unwrap();
+        fs::create_dir_all(&rel_home_gemini).unwrap();
+        let path_bin = write_exec(&rel_path_abs, "agy", "echo 1.0.0");
+        let home_bin = write_exec(&rel_home_gemini, "agy", "echo 1.0.0");
+
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        let to_rel = |abs: &Path| -> PathBuf {
+            let mut p = PathBuf::new();
+            for _ in 0..depth {
+                p.push("..");
+            }
+            for comp in abs.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    p.push(seg);
+                }
+            }
+            p
+        };
+        let rel_path = to_rel(&rel_path_abs);
+        let rel_home = to_rel(&rel_home_abs);
+        assert!(!rel_path.is_absolute() && rel_path.exists());
+        assert!(!rel_home.is_absolute() && rel_home.exists());
+
+        assert!(find_cli_agent_binary_in(
+            CliAgentKind::Agy,
+            None,
+            Some(rel_path.as_os_str()),
+            Some(&rel_home),
+            &[],
+        )
+        .is_none());
+
+        assert_eq!(
+            find_cli_agent_binary_in(
+                CliAgentKind::Agy,
+                None,
+                Some(rel_path_abs.as_os_str()),
+                None,
+                &[],
+            )
+            .as_deref(),
+            Some(Path::new(&path_bin))
+        );
+        assert_eq!(
+            find_cli_agent_binary_in(
+                CliAgentKind::Agy,
+                None,
+                Some(std::ffi::OsStr::new("")),
+                Some(&rel_home_abs),
+                &[],
+            )
+            .as_deref(),
+            Some(Path::new(&home_bin))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_dir_appended_to_child_path_for_env_shebang_scripts() {
+        let base = make_stub_dir("env-shebang-fallback");
+        let home = base.join("home");
+        let bun_bin = home.join(".bun").join("bin");
+        fs::create_dir_all(&bun_bin).unwrap();
+        let _interp = write_exec(&bun_bin, "mock-bun-interp", r#"exec /bin/sh "$@""#);
+        let codex_path = bun_bin.join("codex");
+        fs::write(
+            &codex_path,
+            "#!/usr/bin/env mock-bun-interp\necho 'codex-cli 0.99.0'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_cli_agent_binary_in(
+            CliAgentKind::Codex,
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&home),
+            &[],
+        );
+        assert_eq!(resolved, codex_path.to_string_lossy());
+
+        let mut minimal_env = BTreeMap::new();
+        minimal_env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let with_dir = env_with_bin_dir_in_path(&resolved, &minimal_env);
+        let dirs: Vec<PathBuf> = std::env::split_paths(with_dir.get("PATH").unwrap()).collect();
+        assert_eq!(dirs.last().map(PathBuf::as_path), Some(bun_bin.as_path()));
+        let deduped = env_with_bin_dir_in_path(&resolved, &with_dir);
+        assert_eq!(deduped.get("PATH"), with_dir.get("PATH"));
+
+        let out = run_cli_bounded(
+            "codex-cli",
+            &resolved,
+            &["--version".to_string()],
+            &minimal_env,
+            None,
+            None,
+            5,
+        )
+        .expect("env-shebang script should succeed via appended fallback dir in PATH");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("codex-cli 0.99.0"));
 
         let _ = fs::remove_dir_all(&base);
     }

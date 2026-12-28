@@ -36,6 +36,32 @@ const DEFAULT_REPL_BOT: &str = "secretary";
 const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
 
+const TUI_BOOL_FLAGS: &[&str] = &[
+    "-h",
+    "--help",
+    "--live",
+    "--dry-run",
+    "--plain",
+    "--no-tui",
+    "--json",
+    "--confirm-owner",
+];
+const TUI_VALUE_FLAGS: &[&str] = &[
+    "--bot",
+    "--provider",
+    "--agent",
+    "--role",
+    "--account",
+    "--workspace",
+    "--profile",
+    "--model",
+    "--thinking",
+    "--claude-config-dir",
+    "--timeout-secs",
+    "--skills-dir",
+    "--mock-reply",
+];
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(err) = run(&args) {
@@ -75,34 +101,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "tui" => {
-            validate_flags(
-                rest,
-                &[
-                    "-h",
-                    "--help",
-                    "--live",
-                    "--dry-run",
-                    "--plain",
-                    "--no-tui",
-                    "--json",
-                    "--confirm-owner",
-                ],
-                &[
-                    "--bot",
-                    "--provider",
-                    "--agent",
-                    "--role",
-                    "--account",
-                    "--workspace",
-                    "--profile",
-                    "--model",
-                    "--thinking",
-                    "--claude-config-dir",
-                    "--timeout-secs",
-                    "--skills-dir",
-                    "--mock-reply",
-                ],
-            )?;
+            validate_flags(rest, TUI_BOOL_FLAGS, TUI_VALUE_FLAGS)?;
             if has_flag(rest, "-h") || has_flag(rest, "--help") {
                 print_tui_help();
                 return Ok(());
@@ -3435,6 +3434,8 @@ OPTIONS:
   --timeout-secs <n>         Request timeout in seconds
   --skills-dir <dir>         Additional skills directory
   --confirm-owner            Pre-authorize owner confirmation where applicable
+  --json                     Accepted for REPL/headless fallback compatibility
+  --mock-reply <key=val>     Seed deterministic dry-run mock reply (repeatable)
   -h, --help                 Show this TUI help and exit
 
 VIEWS & KEYBINDINGS:
@@ -4791,5 +4792,16 @@ exit 0"#,
             );
         }
         assert!(!text.contains('@'), "tui help must not contain '@' emails");
+    }
+
+    #[test]
+    fn tui_help_documents_every_allowed_tui_flag() {
+        let text = format_tui_help();
+        for flag in TUI_BOOL_FLAGS.iter().chain(TUI_VALUE_FLAGS.iter()) {
+            assert!(
+                text.contains(flag),
+                "tui help is missing allowed flag '{flag}':\n{text}"
+            );
+        }
     }
 }
