@@ -5,28 +5,37 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust 1.87
         uses: dtolnay/rust-toolchain@1.87.0
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -37,13 +46,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace
+        env:
+          CLAUDE_CONFIG_DIR: /tmp/nonexistent-claude-dir
+          CODEX_HOME: /tmp/nonexistent-codex-dir
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
-        run: cargo build --release --bin jeo-bot
+        run: cargo build --release --locked --bin jeo-bot
 
       - name: Check Rattle parity
         run: node scripts/check-rattle-parity.mjs

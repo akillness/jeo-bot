@@ -14,25 +14,66 @@ on:
   release:
     types: [published]
 
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  build-macos-binaries:
+    name: Build macOS binaries (darwin-arm64, darwin-x64)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@1.87.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release
+
+      - name: Build darwin-arm64 and darwin-x64 release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo build --release --locked --bin jeo-bot --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/jeo-bot dist/jeo-bot-darwin-arm64
+          cargo build --release --locked --bin jeo-bot --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/jeo-bot dist/jeo-bot-darwin-x64
+
+      - name: Upload darwin-arm64 binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jeo-bot-darwin-arm64
+          path: dist/jeo-bot-darwin-arm64
+          if-no-files-found: error
+
+      - name: Upload darwin-x64 binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jeo-bot-darwin-x64
+          path: dist/jeo-bot-darwin-x64
+          if-no-files-found: error
+
   build-binaries:
     name: Build binary (${{ matrix.target_name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            target_name: darwin-arm64
-            ext: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            target_name: darwin-x64
-            ext: ""
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             target_name: linux-x64
@@ -43,7 +84,7 @@ jobs:
             ext: ".exe"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
 
@@ -52,30 +93,95 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target_name }}-release
+
       - name: Build release binary
         shell: bash
         run: |
-          cargo build --release --bin jeo-bot --target "${{ matrix.target }}"
+          set -euo pipefail
+          cargo build --release --locked --bin jeo-bot --target "${{ matrix.target }}"
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/jeo-bot${{ matrix.ext }}" "dist/jeo-bot-${{ matrix.target_name }}${{ matrix.ext }}"
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jeo-bot-${{ matrix.target_name }}
           path: dist/jeo-bot-${{ matrix.target_name }}${{ matrix.ext }}
           if-no-files-found: error
 
-  publish:
-    name: Publish to npm (OIDC Trusted Publishing)
-    needs: build-binaries
+  attach-release-binaries:
+    name: Attach release binaries to GitHub Release
+    needs: [build-macos-binaries, build-binaries]
+    if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: "${{ github.sha }}"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify release tag matches package version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_TAG" != "v${PKG_VERSION}" ]; then
+            echo "::error::Release tag ${RELEASE_TAG} does not match package.json version v${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all 4 binary artifacts exist and are non-empty
+        run: |
+          set -euo pipefail
+          for f in \
+            dist/jeo-bot-darwin-arm64 \
+            dist/jeo-bot-darwin-x64 \
+            dist/jeo-bot-linux-x64 \
+            dist/jeo-bot-win32-x64.exe; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty release binary artifact: ${f}"
+              exit 1
+            fi
+          done
+          ls -lh dist/jeo-bot-*
+
+      - name: Attach binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/jeo-bot-* --clobber
+
+  publish:
+    name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN)
+    needs: [build-macos-binaries, build-binaries, attach-release-binaries]
+    if: ${{ always() && needs.build-macos-binaries.result == 'success' && needs.build-binaries.result == 'success' && (github.event_name != 'release' || needs.attach-release-binaries.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
       id-token: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
           fetch-depth: 0
@@ -84,6 +190,11 @@ jobs:
         uses: dtolnay/rust-toolchain@1.87.0
         with:
           components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-verify
 
       - name: Setup Node 22
         uses: actions/setup-node@v7
@@ -107,33 +218,26 @@ jobs:
         run: npm install -g npm@12.2.3 && npm --version
 
       - name: Verify package, parity, and tests
+        env:
+          CLAUDE_CONFIG_DIR: /tmp/nonexistent-claude-dir
+          CODEX_HOME: /tmp/nonexistent-codex-dir
         run: |
+          set -euo pipefail
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-          cargo build --release --bin jeo-bot
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked --no-fail-fast
+          cargo build --release --locked --bin jeo-bot
           node scripts/check-rattle-parity.mjs
           node scripts/check-package.mjs
           node --test test/npm-cli.test.mjs
 
-      - name: Download release binaries
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Attach binaries to GitHub Release
-        if: ${{ github.event_name == 'release' }}
+      - name: Verify publish auth prerequisites
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/jeo-bot-* --clobber
-
-      - name: Verify Trusted Publishing prerequisites
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "::error title=OIDC unavailable::Requires permissions.id-token: write."
+          if [ -z "${NPM_TOKEN:-}" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error title=Publish auth unavailable::Set NPM_TOKEN secret or enable OIDC Trusted Publishing (permissions.id-token: write)."
             exit 1
           fi
 
@@ -155,12 +259,20 @@ jobs:
       - name: Publish to npm
         id: publish
         if: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && steps.check_published.outputs.already_published != 'true' }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          unset NODE_AUTH_TOKEN
-          npm publish --access public --registry https://registry.npmjs.org/ --provenance
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            npm publish --access public --registry https://registry.npmjs.org/
+          else
+            unset NODE_AUTH_TOKEN
+            npm publish --access public --registry https://registry.npmjs.org/ --provenance
+          fi
 
       - name: Explain npm permission failures
         if: ${{ failure() && steps.publish.outcome == 'failure' }}
         run: |
-          echo "::error title=npm publish was rejected::An E404/E403 here usually means either (1) npmjs.com has no matching Trusted Publisher for this workflow (check package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions: owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank; no NPM_TOKEN secret is used), or (2) upstream npm/cli#9969 (GitHub immutable OIDC sub claim mismatch on repositories created after 2026-07-15). As a fallback, publish locally from clean main with 2FA: npm publish --access public --registry https://registry.npmjs.org/"
+          echo "::error title=npm publish was rejected::An E404/E403 here usually means either (1) npmjs.com has no matching Trusted Publisher for this workflow (check package jeo-bot -> Settings -> Trusted Publisher -> GitHub Actions: owner 'akillness', repository 'jeo-bot', workflow filename 'npm-publish.yml', environment blank; when NPM_TOKEN is unset, OIDC Trusted Publishing is used), or (2) upstream npm/cli#9969 (GitHub immutable OIDC sub claim mismatch on repositories created after 2026-07-15). As a fallback, configure NPM_TOKEN secret or publish locally from clean main with 2FA: npm publish --access public --registry https://registry.npmjs.org/"
           exit 1
