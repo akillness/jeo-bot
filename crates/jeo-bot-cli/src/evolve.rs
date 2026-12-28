@@ -1,5 +1,5 @@
 //! CLI subcommands for Phase B self-evolving features:
-//! `jeo-bot evolve kg|skill|jev|code ...`
+//! `jbs evolve kg|skill|jev|code ...`
 //!
 //! `skill approve` and `skill retire` fail closed without explicit `--confirm-owner`.
 
@@ -162,7 +162,7 @@ fn parse_args(
 pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(group) = args.first().map(String::as_str) else {
         return Err(
-            "usage: jeo-bot evolve <status|cua-status|cua-eval|kg|skill|jev|code> [subcommand] [options]"
+            "usage: jbs evolve <status|cua-status|cua-eval|kg|skill|jev|code> [subcommand] [options]"
                 .to_string(),
         );
     };
@@ -184,7 +184,7 @@ pub(crate) fn handle_evolve(orch: &BotOrchestrator, args: &[String]) -> Result<(
 fn handle_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let p = parse_args(args, &["--json"], &["--bot"])?;
     if !p.positionals.is_empty() {
-        return Err("usage: jeo-bot evolve status [--bot <slug>] [--json]".to_string());
+        return Err("usage: jbs evolve status [--bot <slug>] [--json]".to_string());
     }
     let bot = p.get("--bot");
     if let Some(slug) = bot {
@@ -270,7 +270,7 @@ fn handle_cua_status(orch: &BotOrchestrator, args: &[String]) -> Result<(), Stri
     let p = parse_args(args, &["--json"], &["--bot", "--limit"])?;
     if !p.positionals.is_empty() {
         return Err(
-            "usage: jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]".to_string(),
+            "usage: jbs evolve cua-status [--bot <slug>] [--limit <n>] [--json]".to_string(),
         );
     }
     let bot = p.get("--bot");
@@ -353,7 +353,7 @@ fn handle_cua_eval(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         ],
     )?;
     let bot = p.positionals.first().ok_or_else(|| {
-        "usage: jeo-bot evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]"
+        "usage: jbs evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]"
             .to_string()
     })?;
     let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
@@ -484,7 +484,7 @@ fn handle_cua_eval(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
 fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "usage: jeo-bot evolve kg <stats|search|ontology|rollback|export-turtle> [options]"
+            "usage: jbs evolve kg <stats|search|ontology|rollback|export-turtle> [options]"
                 .to_string(),
         );
     };
@@ -494,7 +494,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "stats" => {
             let p = parse_args(rest, &["--json"], &["--bot"])?;
             if !p.positionals.is_empty() {
-                return Err("usage: jeo-bot evolve kg stats [--bot <slug>] [--json]".to_string());
+                return Err("usage: jbs evolve kg stats [--bot <slug>] [--json]".to_string());
             }
             if let Some(bot) = p.get("--bot") {
                 let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
@@ -523,7 +523,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json"], &["--budget"])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve kg search <bot> <query> [--budget <chars>] [--json]"
+                    "usage: jbs evolve kg search <bot> <query> [--budget <chars>] [--json]"
                         .to_string(),
                 );
             }
@@ -553,7 +553,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let bot = p
                 .positionals
                 .first()
-                .ok_or_else(|| "usage: jeo-bot evolve kg ontology <bot> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs evolve kg ontology <bot> [--json]".to_string())?;
             let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let _ = kg
                 .ensure_bootstrap_ontology(bot)
@@ -588,7 +588,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "rollback" => {
             let p = parse_args(rest, &["--json"], &["--version"])?;
             let bot = p.positionals.first().ok_or_else(|| {
-                "usage: jeo-bot evolve kg rollback <bot> --version <n> [--json]".to_string()
+                "usage: jbs evolve kg rollback <bot> --version <n> [--json]".to_string()
             })?;
             let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let target_ver: i64 = p
@@ -613,7 +613,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "export-turtle" => {
             let p = parse_args(rest, &["--json"], &[])?;
             let bot = p.positionals.first().ok_or_else(|| {
-                "usage: jeo-bot evolve kg export-turtle <bot> [--json]".to_string()
+                "usage: jbs evolve kg export-turtle <bot> [--json]".to_string()
             })?;
             let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let turtle = kg.export_turtle(bot).map_err(|e| e.to_string())?;
@@ -633,7 +633,7 @@ fn handle_kg(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "usage: jeo-bot evolve skill <list|quarantine|restore|approve|retire> [options]"
+            "usage: jbs evolve skill <list|quarantine|restore|approve|retire> [options]"
                 .to_string(),
         );
     };
@@ -644,7 +644,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json"], &["--bot"])?;
             if p.positionals.len() > 1 {
                 return Err(
-                    "usage: jeo-bot evolve skill list [<bot> | --bot <slug>] [--json]".to_string(),
+                    "usage: jbs evolve skill list [<bot> | --bot <slug>] [--json]".to_string(),
                 );
             }
             let bot_filter = match (p.get("--bot"), p.positionals.first().map(String::as_str)) {
@@ -686,7 +686,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json"], &["--reason"])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve skill quarantine <bot> <skill> [--reason <text>] [--json]"
+                    "usage: jbs evolve skill quarantine <bot> <skill> [--reason <text>] [--json]"
                         .to_string(),
                 );
             }
@@ -712,7 +712,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "restore" => {
             let p = parse_args(rest, &["--json"], &["--batch"])?;
             let bot = p.positionals.first().ok_or_else(|| {
-                "usage: jeo-bot evolve skill restore <bot> --batch <id> [--json]".to_string()
+                "usage: jbs evolve skill restore <bot> --batch <id> [--json]".to_string()
             })?;
             let _ = orch.home.load_bot(bot).map_err(|e| e.to_string())?;
             let batch_id = p
@@ -737,7 +737,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json", "--confirm-owner"], &[])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve skill approve <bot> <skill> --confirm-owner [--json]"
+                    "usage: jbs evolve skill approve <bot> <skill> --confirm-owner [--json]"
                         .to_string(),
                 );
             }
@@ -766,7 +766,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json", "--confirm-owner"], &["--quarantine-days"])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve skill retire <bot> <skill> --confirm-owner [--json]"
+                    "usage: jbs evolve skill retire <bot> <skill> --confirm-owner [--json]"
                         .to_string(),
                 );
             }
@@ -803,7 +803,7 @@ fn handle_skill(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 
 fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: jeo-bot evolve jev <status|shadow-report> [options]".to_string());
+        return Err("usage: jbs evolve jev <status|shadow-report> [options]".to_string());
     };
     let rest = &args[1..];
     match sub {
@@ -895,7 +895,7 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 
 fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: jeo-bot evolve code <index|search> [options]".to_string());
+        return Err("usage: jbs evolve code <index|search> [options]".to_string());
     };
     let rest = &args[1..];
     let kg = orch.open_kg().map_err(|e| e.to_string())?;
@@ -905,7 +905,7 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let bot_slug = p
                 .positionals
                 .first()
-                .ok_or_else(|| "usage: jeo-bot evolve code index <bot> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs evolve code index <bot> [--json]".to_string())?;
             let bot = orch.home.load_bot(bot_slug).map_err(|e| e.to_string())?;
             let report = kg
                 .index_workspace_code(Path::new(&bot.workspace), &bot.slug, None)
@@ -925,7 +925,7 @@ fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let p = parse_args(rest, &["--json"], &["--limit"])?;
             if p.positionals.len() < 2 {
                 return Err(
-                    "usage: jeo-bot evolve code search <bot> <query> [--limit <n>] [--json]"
+                    "usage: jbs evolve code search <bot> <query> [--limit <n>] [--json]"
                         .to_string(),
                 );
             }

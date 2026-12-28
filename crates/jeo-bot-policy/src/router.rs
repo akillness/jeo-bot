@@ -13,7 +13,7 @@ use jeo_bot_types::{
 use std::net::IpAddr;
 use thiserror::Error;
 
-pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
+pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 15] = [
     "anthropic",
     "openai",
     "gemini",
@@ -26,11 +26,20 @@ pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 13] = [
     "opencode-cli",
     "pi-cli",
     "ollama",
+    "llama-cpp",
+    "vllm",
     "mock",
 ];
 
-pub const API_VAULT_PROVIDERS: [&str; 5] =
-    ["openai", "anthropic", "gemini", "openrouter", "ollama"];
+pub const API_VAULT_PROVIDERS: [&str; 7] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "ollama",
+    "llama-cpp",
+    "vllm",
+];
 
 pub const MAX_API_KEY_LEN: usize = 512;
 
@@ -40,7 +49,7 @@ pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterPolicyError {
-    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, ollama, mock)")]
+    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, ollama, llama-cpp, vllm, mock)")]
     UnsupportedProvider,
     #[error("invalid model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,
@@ -68,6 +77,8 @@ pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPol
         "opencode" | "opencode-cli" | "opencode_cli" => "opencode-cli",
         "pi" | "pi-cli" | "pi_cli" => "pi-cli",
         "ollama" | "local" => "ollama",
+        "llama-cpp" | "llamacpp" | "llama.cpp" | "llama_cpp" | "llama-server" => "llama-cpp",
+        "vllm" | "vllm-server" | "vllm_server" => "vllm",
         "mock" | "dry-run" | "offline" => "mock",
         _ => return Err(RouterPolicyError::UnsupportedProvider),
     };
@@ -115,6 +126,8 @@ pub fn default_api_key_env_for_provider(provider: &str) -> Option<&'static str> 
         "openai" => Some("OPENAI_API_KEY"),
         "gemini" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
+        "llama-cpp" => Some("LLAMA_CPP_API_KEY"),
+        "vllm" => Some("VLLM_API_KEY"),
         _ => None,
     }
 }
@@ -125,7 +138,7 @@ pub fn validate_api_vault_provider_name(provider: &str) -> Result<String, Router
         Ok(norm)
     } else {
         Err(RouterPolicyError::InvalidConfig(
-            "unsupported API credential provider (expected: openai, anthropic, gemini, openrouter, ollama)"
+            "unsupported API credential provider (expected: openai, anthropic, gemini, openrouter, ollama, llama-cpp, vllm)"
                 .to_string(),
         ))
     }
@@ -184,6 +197,35 @@ pub fn validate_provider_credential_entry(
             ));
         }
         return Ok(());
+    }
+    if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+        return match entry.auth_source {
+            ApiAuthSource::Local => {
+                if entry.api_key.is_some() {
+                    return Err(RouterPolicyError::InvalidConfig(format!(
+                        "{norm} local auth_source must not contain a stored api_key"
+                    )));
+                }
+                Ok(())
+            }
+            ApiAuthSource::StoredKey => {
+                let Some(ref raw_key) = entry.api_key else {
+                    return Err(RouterPolicyError::InvalidConfig(
+                        "stored_key provider entry requires a non-empty api_key".to_string(),
+                    ));
+                };
+                validate_api_key_secret_format(raw_key)?;
+                Ok(())
+            }
+            ApiAuthSource::EnvVar => {
+                if entry.api_key.is_some() {
+                    return Err(RouterPolicyError::InvalidConfig(
+                        "env_var provider entry must not contain a stored api_key".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        };
     }
     match entry.auth_source {
         ApiAuthSource::Local => Err(RouterPolicyError::InvalidConfig(
@@ -435,9 +477,173 @@ pub fn validate_provider_base_url(provider: &str, url: &str) -> Result<(), Route
         return Ok(());
     }
 
+    if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+        let Some((parsed_scheme, host, has_query)) = parse_http_url_host(url) else {
+            return Err(reject("malformed URL"));
+        };
+        if has_query || (parsed_scheme != "http" && parsed_scheme != "https") {
+            return Err(reject(
+                "URL must use http:// or https:// without query parameters",
+            ));
+        }
+        if let Some(port_str) = extract_optional_port(authority) {
+            let port_num: u16 = port_str
+                .parse()
+                .ok()
+                .filter(|p| *p >= 1)
+                .ok_or_else(|| reject("invalid port"))?;
+            let _ = port_num;
+        }
+        if is_exact_loopback_host(&host) {
+            return Ok(());
+        }
+        if parsed_scheme == "https" && is_safe_public_https_hostname(&host) {
+            return Ok(());
+        }
+        return Err(reject(&format!(
+            "{norm} host '{host}' must be loopback (http/https) or a public HTTPS hostname (no IP literals, private/local/rebind domains)"
+        )));
+    }
+
     Err(reject(&format!(
         "provider '{norm}' does not accept a base_url"
     )))
+}
+
+fn is_safe_public_https_hostname(host: &str) -> bool {
+    if host.is_empty() || host.ends_with('.') || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if host == "localhost" || host.starts_with("localhost.") {
+        return false;
+    }
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".internal",
+        ".nip.io",
+        ".xip.io",
+        ".sslip.io",
+        ".localtest.me",
+    ];
+    if FORBIDDEN_SUFFIXES.iter().any(|suf| host.ends_with(suf)) {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if !labels.iter().all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return false;
+    }
+    // Reject legacy numeric/octal/hex IPv4 literals (e.g. 169.254.43518, 0xa9.0xfe.0xa9.0xfe, 127.1, 0177.0.0.1).
+    let last = labels[labels.len() - 1];
+    let is_alpha_tld = last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_punycode_tld = last.len() > 4
+        && last.starts_with("xn--")
+        && last[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    is_alpha_tld || is_punycode_tld
+}
+
+pub fn is_allowed_remote_env_var(provider: &str, env_name: &str) -> bool {
+    let trimmed = env_name.trim();
+    match provider {
+        "llama-cpp" => trimmed == "LLAMA_CPP_API_KEY" || trimmed.starts_with("LLAMA_CPP_"),
+        "vllm" => trimmed == "VLLM_API_KEY" || trimmed.starts_with("VLLM_"),
+        _ => true,
+    }
+}
+
+pub fn base_url_origin_key(default_url: &str, raw_url: Option<&str>) -> String {
+    let candidate = raw_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_url);
+    let with_scheme = if candidate.contains("://") {
+        candidate.to_string()
+    } else {
+        format!("http://{candidate}")
+    };
+    let Some((scheme, host, _)) = parse_http_url_host(&with_scheme) else {
+        return with_scheme.to_ascii_lowercase();
+    };
+    let rest = with_scheme.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let default_port = if scheme == "https" { 443u16 } else { 80u16 };
+    let port = extract_optional_port(authority)
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(default_port);
+    format!("{scheme}://{host}:{port}")
+}
+
+pub fn is_public_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _d] = v4.octets();
+            if a == 0
+                || a == 10
+                || (a == 100 && (64..=127).contains(&b))
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 192 && b == 168)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 224
+            {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip_addr(IpAddr::V4(mapped));
+            }
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return false;
+            }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 -> validate embedded IPv4
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_public_ip_addr(IpAddr::V4(embedded));
+            }
+            // 6to4 prefix 2002::/16 -> validate embedded IPv4
+            if seg[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
+                );
+                return is_public_ip_addr(IpAddr::V4(embedded));
+            }
+            // ULA fc00::/7, link-local fe80::/10, docs 2001:db8::/32
+            if (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+            {
+                return false;
+            }
+            true
+        }
+    }
 }
 
 fn extract_optional_port(authority: &str) -> Option<&str> {
@@ -474,6 +680,20 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), RouterPolicyErro
         }
         if let Some(ref base_url) = route.base_url {
             validate_provider_base_url(&norm_provider, base_url)?;
+        }
+        if matches!(norm_provider.as_str(), "llama-cpp" | "vllm") {
+            if let Some(ref env_name) = route.api_key_env {
+                let is_remote = route
+                    .base_url
+                    .as_deref()
+                    .and_then(parse_http_url_host)
+                    .is_some_and(|(_, h, _)| !is_exact_loopback_host(&h));
+                if is_remote && !is_allowed_remote_env_var(&norm_provider, env_name) {
+                    return Err(RouterPolicyError::InvalidConfig(format!(
+                        "non-loopback {norm_provider} route cannot use env var '{env_name}'"
+                    )));
+                }
+            }
         }
         if route.max_context_tokens == 0 {
             return Err(RouterPolicyError::InvalidConfig(format!(
@@ -787,5 +1007,125 @@ mod tests {
         // Valid custom model IDs remain accepted.
         assert!(validate_router_model_name("my/custom-model:1").is_ok());
         assert!(validate_router_model_name("gpt-4.1").is_ok());
+    }
+
+    #[test]
+    fn llama_cpp_and_vllm_aliases_ssrf_and_auth_sources() {
+        for alias in [
+            "llama-cpp",
+            "llamacpp",
+            "llama.cpp",
+            "llama_cpp",
+            "llama-server",
+        ] {
+            assert_eq!(validate_router_provider_name(alias).unwrap(), "llama-cpp");
+            assert_eq!(
+                validate_api_vault_provider_name(alias).unwrap(),
+                "llama-cpp"
+            );
+        }
+        for alias in ["vllm", "vllm-server", "vllm_server"] {
+            assert_eq!(validate_router_provider_name(alias).unwrap(), "vllm");
+            assert_eq!(validate_api_vault_provider_name(alias).unwrap(), "vllm");
+        }
+        assert_eq!(
+            default_api_key_env_for_provider("llama-cpp"),
+            Some("LLAMA_CPP_API_KEY")
+        );
+        assert_eq!(
+            default_api_key_env_for_provider("vllm"),
+            Some("VLLM_API_KEY")
+        );
+
+        for provider in ["llama-cpp", "vllm"] {
+            assert!(validate_provider_base_url(provider, "http://127.0.0.1:8080/v1").is_ok());
+            assert!(validate_provider_base_url(provider, "http://localhost:8000/v1").is_ok());
+            assert!(validate_provider_base_url(provider, "https://[::1]:8000/v1").is_ok());
+            assert!(validate_provider_base_url(provider, "https://llm.example.com/v1").is_ok());
+            assert!(
+                validate_provider_base_url(provider, "https://vllm-prod.my-org.io:8443/v1").is_ok()
+            );
+
+            for bad_url in [
+                "http://169.254.169.254:8000/v1",
+                "http://10.0.0.1:8000/v1",
+                "http://remote.example/v1",
+                "https://169.254.169.254/v1",
+                "https://10.0.0.1/v1",
+                "https://127.0.0.1.nip.io/v1",
+                "https://metadata.google.internal/v1",
+                "https://box.local/v1",
+                "https://localhost.attacker.com/v1",
+                "https://my.xip.io/v1",
+                "https://my.sslip.io/v1",
+                "https://app.localtest.me/v1",
+                "http://0.0.0.0:8080/v1",
+                "http://127.0.0.1:0/v1",
+                "https://user:pass@llm.example.com/v1",
+                "https://llm.example.com/v1?x=1",
+                "https://llm.example.com/v1/../models",
+                "https://singlelabel/v1",
+                "https://169.254.43518/v1",
+                "https://0xa9.0xfe.0xa9.0xfe/v1",
+                "https://127.1/v1",
+                "https://10.1/v1",
+                "https://0177.0.0.1/v1",
+            ] {
+                assert!(
+                    validate_provider_base_url(provider, bad_url).is_err(),
+                    "expected SSRF reject for {provider} -> {bad_url}"
+                );
+            }
+            assert!(is_public_ip_addr("93.184.216.34".parse().unwrap()));
+            assert!(!is_public_ip_addr("127.0.0.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("169.254.169.254".parse().unwrap()));
+            assert!(!is_public_ip_addr("10.0.0.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("172.16.0.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("192.168.1.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("100.64.0.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("::ffff:127.0.0.1".parse().unwrap()));
+            assert!(!is_public_ip_addr("64:ff9b::a9fe:a9fe".parse().unwrap()));
+            assert!(!is_public_ip_addr("2002:a9fe:a9fe::1".parse().unwrap()));
+            assert!(!is_public_ip_addr("fc00::1".parse().unwrap()));
+            assert!(!is_public_ip_addr("fe80::1".parse().unwrap()));
+            assert!(is_public_ip_addr(
+                "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+            ));
+
+            let local_ok = ProviderCredentialEntry {
+                provider: provider.into(),
+                auth_source: ApiAuthSource::Local,
+                api_key: None,
+                api_key_env: None,
+                base_url: Some("http://127.0.0.1:8000/v1".into()),
+                default_model: "default".into(),
+                enabled: true,
+                updated_at: String::new(),
+            };
+            assert!(validate_provider_credential_entry(&local_ok).is_ok());
+
+            let mut local_with_key = local_ok.clone();
+            local_with_key.api_key = Some("sk-not-allowed-for-local".into());
+            assert!(validate_provider_credential_entry(&local_with_key).is_err());
+
+            let stored_ok = ProviderCredentialEntry {
+                auth_source: ApiAuthSource::StoredKey,
+                api_key: Some("sk-local-server-token-123".into()),
+                ..local_ok.clone()
+            };
+            assert!(validate_provider_credential_entry(&stored_ok).is_ok());
+
+            let env_ok = ProviderCredentialEntry {
+                auth_source: ApiAuthSource::EnvVar,
+                api_key: None,
+                api_key_env: Some("VLLM_API_KEY".into()),
+                ..local_ok.clone()
+            };
+            assert!(validate_provider_credential_entry(&env_ok).is_ok());
+
+            let mut env_with_key = env_ok;
+            env_with_key.api_key = Some("sk-forbidden".into());
+            assert!(validate_provider_credential_entry(&env_with_key).is_err());
+        }
     }
 }

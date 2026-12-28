@@ -3,6 +3,7 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STORAGE_THEME_KEY = "jeo_ui_theme";
+  const STORAGE_DESIGN_KEY = "jeo_ui_design";
   const STORAGE_LANG_KEY = "jeo_ui_lang";
   const DEFAULT_PROFILES = ["default", "fast", "coding", "reasoning", "cheap", "local"];
   const DEFAULT_THINKING = ["auto", "off", "low", "medium", "high", "max"];
@@ -19,11 +20,13 @@
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
   const TOAST_TTL_MS = 4200;
-  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua"];
+  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua"];
+  const SESSION_FILTERS = ["all", "direct", "discord", "slack", "room", "archived"];
+  const JEV_MODES = ["off", "shadow", "advisory", "enforce"];
 
   const I18N = {
     en: {
-      title: "jeo-bot — Control Dashboard",
+      title: "JeoBts — Control Dashboard",
       authTitle: "Sign in to Web UI",
       authSubtitle: "Enter the session token printed by the local server. Authentication uses an HttpOnly SameSite=Strict cookie and is never saved to browser storage.",
       authTokenLabel: "UI Access Token",
@@ -35,25 +38,207 @@
       authErr429: "Too many failed attempts (429). Please wait before retrying.",
       authErrGeneric: "Authentication failed",
       groupBots: "Bots",
-      groupWorkspace: "Workspace",
+      groupActiveSessions: "Active Sessions",
+      groupOrchestrator: "Orchestrator",
       groupEvolve: "Self-Evolving & JEV",
-      navChat: "Chat",
+      navSessions: "Bot Sessions",
+      navChannels: "Discord & Slack",
+      navChat: "Chat & Rooms",
       navTasks: "Tasks & Queue",
+      navJev: "Providers & JEV",
       navSkills: "Skills HITL",
       navOntology: "Knowledge & Ontology",
-      navJev: "JEV Routing & RTK",
       navCua: "Browser & CUA Gate",
-      viewTasksSubtitle: "Monitor queued, running, completed, and pending confirmation tasks across bots.",
-      viewSkillsSubtitle: "Owner-gated promotion, retirement, and quarantine recovery with SHA-256 verification.",
-      viewOntologySubtitle: "kg.db schema drift monitoring, storage capacity, invariant checks, and Ring-16 snapshots.",
-      viewJevSubtitle: "Live System-1 routing telemetry, circuit breakers, bulkhead queue, Receipt v2, and RTK compression savings.",
-      viewCuaSubtitle: "Fail-closed opt-in execution guardrails, Receipt v2 coverage, and denial audit trail.",
+      mobSessions: "Sessions",
+      mobChannels: "Channels",
+      mobChat: "Chat",
+      mobTasks: "Tasks",
+      mobMore: "More",
+      themeLight: "Light",
+      themeDark: "Dark",
+      themeAuto: "Auto",
+      designFramed: "Framed",
+      designCompact: "Compact",
+      langToggle: "KO",
+      signOut: "Sign out",
       needsYou: "Needs you",
       refresh: "Refresh",
       openNav: "Open navigation",
       closeNav: "Close navigation",
       closeInspector: "Close inspector",
       inspectorTitle: "Task Inspector",
+      botAddBtn: "+ Bot",
+      botCreateTitle: "New Bot",
+      botNamePlaceholder: "Display name",
+      botSlugPlaceholder: "slug (optional)",
+      botDescPlaceholder: "Description (optional)",
+      botAccessLabel: "Access Mode",
+      botAccessHint: "Full access mode is CLI-only for safety.",
+      botProviderPlaceholder: "provider (opt)",
+      botModelPlaceholder: "model (opt)",
+      botCreateSubmit: "Create",
+      botPause: "Pause",
+      botResume: "Resume",
+      botRemove: "Remove",
+      botConfirmRemove: "Confirm Remove",
+      botPaused: "paused",
+      botCore: "core",
+      botRecall: "recall",
+      botToastCreated: "Created bot @",
+      botToastPaused: "Paused bot @",
+      botToastResumed: "Resumed bot @",
+      botToastRemoved: "Removed bot @",
+      sidebarSessionsEmpty: "No active sessions yet.",
+      viewSessionsSubtitle: "Coordinate direct sessions, Discord/Slack threads, bots fleet, and multi-bot rooms.",
+      viewChannelsSubtitle: "Connect channels via server environment variable names, inspect webhook ingress, and run live polling loops.",
+      viewTasksSubtitle: "Monitor queued, running, completed, and pending confirmation tasks across bots.",
+      viewJevSubtitle: "Manage OAuth/API providers, live JEV mode switching, circuit breakers, Receipt v2, and RTK savings.",
+      viewSkillsSubtitle: "Owner-gated promotion, retirement, and quarantine recovery with SHA-256 verification.",
+      viewOntologySubtitle: "kg.db schema drift monitoring, storage capacity, invariant checks, and Ring-16 snapshots.",
+      viewCuaSubtitle: "Fail-closed opt-in execution guardrails, Receipt v2 coverage, and denial audit trail.",
+      kpiBackend: "Backend",
+      kpiAvailable: "available",
+      kpiUnavailable: "unavailable",
+      kpiBots: "Bots",
+      kpiListeners: "Active Listeners",
+      kpiRooms: "Rooms",
+      kpiExecutor: "Executor",
+      newSessionBtn: "+ New Session",
+      createSessionTitle: "Create Session",
+      createSessionSubmit: "Create Session",
+      scTitle: "Title",
+      scKind: "Kind",
+      scBot: "Bot",
+      scChannel: "Connected Channel",
+      scThread: "External Thread ID (optional)",
+      scMode: "Mode (optional)",
+      scThinking: "Thinking (optional)",
+      scWorkspace: "Workspace (optional)",
+      scRoom: "Room",
+      scRoomNewOpt: "+ Create new room…",
+      scMembers: "New Room Members",
+      scMaxHops: "Max Hops",
+      scMaxTurns: "Max Turns",
+      scNoChannelOpt: "(none)",
+      kindDirect: "Direct",
+      kindDiscord: "Discord",
+      kindSlack: "Slack",
+      kindRoom: "Room",
+      filterArchived: "Archived",
+      sessionsEmpty: "No sessions match this filter yet.",
+      sessionsEmptyCta: "Create First Session",
+      sessionOpen: "Open Workspace",
+      sessionSave: "Save",
+      sessionDispatchPlaceholder: "Quick dispatch prompt…",
+      sessionDispatchBtn: "Send",
+      sessionPollOnceBtn: "Poll Once",
+      sessionPause: "Pause",
+      sessionResume: "Resume",
+      sessionArchive: "Archive",
+      sessionRestore: "Restore",
+      sessionDelete: "Delete",
+      sessionConfirmDelete: "Confirm Delete",
+      sessionToastCreated: "Created session: ",
+      sessionToastUpdated: "Updated session.",
+      sessionToastDeleted: "Deleted session.",
+      sessionToastDispatched: "Dispatched to session.",
+      sessionToastPolled: "Polled channel once.",
+      sessionRoomMembersErr: "Select at least one bot member for the new room.",
+      fleetBotsTitle: "Bots Fleet",
+      fleetBotsSubtitle: "Create, pause, resume, or remove registered local bots.",
+      fleetBotsEmpty: "No bots registered yet.",
+      fleetRoomsTitle: "Multi-Bot Rooms",
+      fleetRoomsSubtitle: "Shared rooms with @mention handoffs, hop/turn budgets, and atomic stop.",
+      roomCreateBtn: "+ Create Room",
+      roomCreateTitle: "Create Multi-Bot Room",
+      roomCreateSubmit: "Create Room",
+      rcName: "Room Name",
+      rcMembers: "Members",
+      roomsEmpty: "No multi-bot rooms yet.",
+      roomOpen: "Open Room",
+      roomStop: "Stop Room",
+      roomRemove: "Remove",
+      roomConfirmRemove: "Confirm Remove",
+      roomToastCreated: "Created room: ",
+      roomToastStopped: "Stopped room handoffs.",
+      roomToastRemoved: "Removed room.",
+      roomToastPosted: "Posted message to room.",
+      roomMessagesLabel: "msgs",
+      roomHandoffsLabel: "handoffs",
+      roomActiveLabel: "active",
+      roomBudgetLabel: "Handoff Budget",
+      roomEmpty: "No messages in this room yet. Mention @bot below to start a handoff.",
+      roomComposerPlaceholder: "Message room (use @bot to trigger handoffs)…",
+      roomSendBtn: "Send to Room",
+      roomMentionHint: "Click to insert mention:",
+      chatSessionNewBtn: "+ Session",
+      chatNoSessionOpt: "Direct Bot Thread (un-sessioned)",
+      chatOptionsToggle: "Options",
+      chatOptionsHide: "Hide Options",
+      connectChannelBtn: "+ Connect Discord / Slack",
+      channelCreateTitle: "Connect Channel",
+      channelEditTitle: "Edit Channel",
+      channelSaveBtn: "Save Channel",
+      channelSecurityNote: "Raw tokens and secrets are never stored in the dashboard. Enter server environment variable names only.",
+      ccName: "Connection Name",
+      ccBot: "Bot",
+      ccRoom: "Room (optional)",
+      ccChannelId: "Channel ID (optional)",
+      ccWebhookEnv: "Webhook Env Var",
+      ccTokenEnv: "Bot Token Env Var",
+      ccPubkeyEnv: "Ed25519 Public Key Env Var",
+      ccSigningEnv: "Signing Secret Env Var",
+      ccAllowedChannels: "Allowed Channels (comma-separated)",
+      ccAllowedUsers: "Allowed Users (comma-separated)",
+      ccRequireMention: "Require @mention to dispatch",
+      ingressTitle: "Webhook Ingress Endpoints",
+      ingressSubtitle: "Configure these dynamically derived URLs in Slack/Discord developer portals.",
+      ingressSlackSig: "HMAC-SHA256 verified",
+      ingressDiscordSig: "Ed25519 verified",
+      channelsEmpty: "No Discord or Slack channels connected yet.",
+      envWebhook: "Webhook",
+      envToken: "Token",
+      envSigning: "Signing Secret",
+      envPubkey: "Public Key",
+      envReady: "Ready",
+      envMissing: "Missing",
+      envUnset: "Unset",
+      pollRunning: "POLLING",
+      pollIdle: "IDLE",
+      pollIntervalLabel: "Interval (s)",
+      pollStart: "Start Polling",
+      pollStop: "Stop Polling",
+      pollDryRun: "Dry-run",
+      pollStatPolls: "polls",
+      pollStatFetched: "fetched",
+      pollStatDispatched: "dispatched",
+      pollStatReplied: "replied",
+      pollStatErrors: "errors",
+      pollLastAt: "Last poll",
+      pollLastErr: "Last error",
+      channelResetCursor: "Reset Cursor",
+      channelEdit: "Edit",
+      channelTest: "Test",
+      channelSendPlaceholder: "Send a message to channel…",
+      channelSendBtn: "Send Message",
+      channelCreateSession: "Create Session",
+      channelRemove: "Remove",
+      channelConfirmRemove: "Confirm Remove",
+      channelAuditToggle: "Recent Events & Audit",
+      channelAuditEmpty: "No recent events or audit entries.",
+      channelRecentEvents: "Recent Events",
+      channelRecentAudit: "Recent Audit",
+      channelToastSaved: "Saved channel: ",
+      channelToastUpdated: "Updated channel: ",
+      channelToastRemoved: "Removed channel: ",
+      channelToastTested: "Channel test completed: ",
+      channelToastSent: "Sent channel message.",
+      channelToastPollStart: "Started polling: ",
+      channelToastPollStop: "Stopped polling: ",
+      channelToastCursorReset: "Reset cursor for ",
+      jevModeCardTitle: "Live JEV Runtime Mode",
+      jevModeCardSubtitle: "Applies immediately to routing decisions across all bots.",
+      jevModeToastUpdated: "JEV mode set to ",
       labelMode: "Mode",
       labelThinking: "Thinking",
       groupProfiles: "Router Profiles",
@@ -67,6 +252,7 @@
       cancel: "Cancel",
       cancelling: "Cancelling…",
       confirmAction: "Confirm",
+      save: "Save",
       customPinnedPlaceholder: "provider/model",
       customPinnedInvalid: "Enter a valid provider/model value (for example: openai/gpt-4.1).",
       execLive: "LIVE",
@@ -78,18 +264,11 @@
       sseReconnecting: "Reconnecting",
       sseDisconnected: "Disconnected",
       sseAuth: "Auth required",
-      langToggle: "KO",
-      themeToLight: "Light",
-      themeToDark: "Dark",
-      signOut: "Sign out",
       summaryAccess: "Access",
       summaryRoute: "Route",
       summaryThinking: "Thinking",
       summaryMemory: "Memory",
       summaryRouter: "Router",
-      botPaused: "paused",
-      botCore: "core",
-      botRecall: "recall",
       searchPlaceholder: "Search tasks, #id, @bot…",
       filterAll: "All",
       filterNeedsConfirm: "Needs you",
@@ -172,7 +351,6 @@
       reasonCancelledUi: "cancelled from Web UI",
       evolveEmpty: "No self-evolving telemetry recorded yet.",
       evolveNoSkills: "No pending NeedsConfirm or quarantined skills.",
-      evolveNoAllSkills: "No skills registered for this bot yet.",
       evolveNoSnapshots: "No ontology snapshots yet.",
       evolveNoDecisions: "No recent in-process JEV decisions recorded yet.",
       evolveNoReceipts: "No Receipt v2 entries yet.",
@@ -212,15 +390,12 @@
       evolveRtkSaved: "RTK Saved",
       evolveRtkRuns: "runs",
       evolveRtkTokens: "est. tokens",
-      evolveRtkOrig: "Original",
-      evolveRtkComp: "Compressed",
       evolveP2Eval: "Idle P2 Eval",
       evolveP2Ok: "completed",
       evolveP2Yield: "yielded",
       evolveP2Def: "deferred",
       evolveRecentDecisions: "Recent Routing Decisions",
       evolveReceipts: "Receipt v2 Audit",
-      evolveShadow: "Shadow Comparison",
       evolveColOp: "Operation",
       evolveColLane: "Lane",
       evolveColBackend: "Backend",
@@ -232,7 +407,6 @@
       evolveColOrigin: "Origin",
       evolveColRev: "Rev",
       evolveColScore: "Score",
-      evolveCuaEnabled: "Opt-in Status",
       evolveCuaDisabledHero: "DISABLED (Opt-in Required)",
       evolveCuaDisabledDesc: "Browser and OS GUI execution stays fail-closed unless cua.enabled = true is explicitly configured. No external GUI driver ships in this build.",
       evolveCuaEnabledHero: "ENABLED (Policy-Gated)",
@@ -245,7 +419,6 @@
       evolveCuaConfirm: "Needs Confirm",
       evolveCuaLimits: "Guardrails",
       evolveDenials: "Recent Denials",
-      evolveCuaAllReceipts: "Recent Gate Receipts",
       evolveLintFindings: "Lint Findings",
       evolveGrace: "Quarantine Grace",
       evolveEvalD3: "D3 Stage-2 Preserved",
@@ -284,6 +457,7 @@
       providersAuthStoredKey: "Stored API Key (0600 vault)",
       providersAuthEnvVar: "Environment Variable",
       providersAuthLocal: "Local loopback (no key)",
+      providersAuthLocalOption: "Local (keyless)",
       providersApiKeyLabel: "API Key (masked; never echoed)",
       providersApiKeyPlaceholder: "Enter API key to save securely…",
       providersApiKeyReplacePlaceholder: "Stored key set — enter new key to replace…",
@@ -292,6 +466,8 @@
       providersModelCustomPlaceholder: "Custom model ID…",
       providersBaseUrlLabel: "Base URL (optional, SSRF-validated)",
       providersSaveBtn: "Save",
+      providersTestBtn: "Test Saved",
+      providersTesting: "Testing…",
       providersUseBotBtn: "Use for Bot",
       providersSetPrimaryBtn: "Set Primary",
       providersRemoveBtn: "Remove",
@@ -300,6 +476,8 @@
       providersToastSaved: "Saved provider configuration: ",
       providersToastRemoved: "Removed provider configuration: ",
       providersToastSelected: "Selected provider/model: ",
+      providersToastTestOk: "Provider OK: ",
+      providersToastTestFail: "Provider test failed: ",
       providersKeyRequired: "Enter an API key or switch to Environment Variable mode.",
       providersVaultErrorTitle: "Credentials vault error",
       providersVaultErrorHint: "Repair or replace ~/.jeo-bot/credentials.json, then click Refresh. OAuth CLI agents remain available below.",
@@ -315,7 +493,7 @@
       agentsOrcaOffline: "Orca Offline",
       agentsOrcaAccountLabel: "Orca account",
       agentsOrcaNote: "Orca selection applies to Orca launches; direct CLI requires CLI sign-in.",
-      agentsManagedAccountLabel: "jeo-bot managed account",
+      agentsManagedAccountLabel: "JeoBts managed account",
       agentsManagedNote: "Applies immediately to direct CLI chat and coding runs.",
       agentsSwitchAccountBtn: "Switch Account",
       agentsSwitchingAccount: "Switching…",
@@ -331,14 +509,13 @@
       agentsLoginCmdLabel: "Sign in via terminal",
       agentsOrcaAddLabel: "Add in Orca",
       agentsCopyBtn: "Copy",
-      agentsCopied: "Copied command to clipboard.",
+      agentsCopied: "Copied to clipboard.",
       agentsCopyFallback: "Copy manually: ",
       agentsReadyProfiles: "Ready profiles",
       agentsToastRefreshed: "Agent login status refreshed.",
       agentsToastSynced: "Synced logged-in agents to router.json.",
       agentsToastSelected: "Updated agent selection.",
       agentsNoModelsReady: "No unlocked models yet.",
-      agentsSummaryLoggedIn: "logged in",
       agentsSummaryAvailable: "models ready",
       roleSwitchAria: "Composer execution role",
       roleChat: "Chat",
@@ -362,7 +539,7 @@
       codingDoneToast: "Coding run finished."
     },
     ko: {
-      title: "jeo-bot — 제어 대시보드",
+      title: "JeoBts — 제어 대시보드",
       authTitle: "Web UI 로그인",
       authSubtitle: "로컬 서버가 출력한 세션 토큰을 입력하세요. 인증은 HttpOnly SameSite=Strict 쿠키로 유지되며 브라우저 저장소에 저장되지 않습니다.",
       authTokenLabel: "UI 액세스 토큰",
@@ -374,25 +551,207 @@
       authErr429: "시도 횟수가 너무 많습니다 (429). 잠시 후 다시 시도해 주세요.",
       authErrGeneric: "인증 실패",
       groupBots: "봇 목록",
-      groupWorkspace: "워크스페이스",
+      groupActiveSessions: "활성 세션",
+      groupOrchestrator: "오케스트레이터",
       groupEvolve: "자가진화 · JEV",
-      navChat: "대화",
-      navTasks: "작업·확인함",
+      navSessions: "세션 · 오케스트레이터",
+      navChannels: "Discord · Slack",
+      navChat: "대화 · 룸",
+      navTasks: "작업 · 확인함",
+      navJev: "프로바이더 · JEV",
       navSkills: "스킬 승인",
-      navOntology: "지식·온톨로지",
-      navJev: "JEV 라우팅·압축",
-      navCua: "브라우저·CUA",
-      viewTasksSubtitle: "모든 봇의 대기·실행·완료 및 승인 대기 작업을 한눈에 확인하고 필터링합니다.",
-      viewSkillsSubtitle: "SHA-256 해시 검증 기반 소유자 HITL 승인, 은퇴 및 격리 스킬 복원 화면입니다.",
-      viewOntologySubtitle: "kg.db 스키마 드리프트, 용량 한도, 불변성 위반 및 Ring-16 스냅샷을 관리합니다.",
-      viewJevSubtitle: "실시간 System-1 라우팅, 서킷 브레이커, 벌크헤드 큐, Receipt v2 및 RTK 압축 절감량입니다.",
-      viewCuaSubtitle: "기본 비활성 fail-closed 옵트인 게이트, 영수증 커버리지 및 거부 감사 기록입니다.",
+      navOntology: "지식 · 온톨로지",
+      navCua: "브라우저 · CUA",
+      mobSessions: "세션",
+      mobChannels: "채널",
+      mobChat: "대화",
+      mobTasks: "작업",
+      mobMore: "더보기",
+      themeLight: "라이트",
+      themeDark: "다크",
+      themeAuto: "자동",
+      designFramed: "프레임",
+      designCompact: "컴팩트",
+      langToggle: "EN",
+      signOut: "로그아웃",
       needsYou: "승인 대기",
       refresh: "새로고침",
       openNav: "내비게이션 열기",
       closeNav: "내비게이션 닫기",
       closeInspector: "상세 패널 닫기",
       inspectorTitle: "작업 상세",
+      botAddBtn: "+ 봇",
+      botCreateTitle: "새 봇 만들기",
+      botNamePlaceholder: "표시 이름",
+      botSlugPlaceholder: "슬러그 (선택)",
+      botDescPlaceholder: "설명 (선택)",
+      botAccessLabel: "권한 모드",
+      botAccessHint: "보안상 full 권한 모드는 CLI 전용입니다.",
+      botProviderPlaceholder: "프로바이더 (선택)",
+      botModelPlaceholder: "모델 (선택)",
+      botCreateSubmit: "생성",
+      botPause: "일시정지",
+      botResume: "재개",
+      botRemove: "제거",
+      botConfirmRemove: "제거 확인",
+      botPaused: "일시정지",
+      botCore: "핵심",
+      botRecall: "회상",
+      botToastCreated: "봇 생성 완료 @",
+      botToastPaused: "봇 일시정지 @",
+      botToastResumed: "봇 재개 @",
+      botToastRemoved: "봇 제거 완료 @",
+      sidebarSessionsEmpty: "활성 세션이 아직 없습니다.",
+      viewSessionsSubtitle: "직접 세션, Discord/Slack 스레드, 봇 플릿, 멀티봇 룸을 한곳에서 조율합니다.",
+      viewChannelsSubtitle: "서버 환경 변수 이름만으로 채널을 연결하고, 웹훅 인그레스 및 실시간 폴링 루프를 제어합니다.",
+      viewTasksSubtitle: "모든 봇의 대기·실행·완료 및 승인 대기 작업을 한눈에 확인하고 필터링합니다.",
+      viewJevSubtitle: "OAuth/API 프로바이더, 실시간 JEV 모드 전환, 서킷 브레이커, Receipt v2 및 RTK 절감량입니다.",
+      viewSkillsSubtitle: "SHA-256 해시 검증 기반 소유자 HITL 승인, 은퇴 및 격리 스킬 복원 화면입니다.",
+      viewOntologySubtitle: "kg.db 스키마 드리프트, 용량 한도, 불변성 위반 및 Ring-16 스냅샷을 관리합니다.",
+      viewCuaSubtitle: "기본 비활성 fail-closed 옵트인 게이트, 영수증 커버리지 및 거부 감사 기록입니다.",
+      kpiBackend: "백엔드",
+      kpiAvailable: "사용 가능",
+      kpiUnavailable: "사용 불가",
+      kpiBots: "봇 수",
+      kpiListeners: "활성 리스너",
+      kpiRooms: "멀티봇 룸",
+      kpiExecutor: "실행기",
+      newSessionBtn: "+ 새 세션",
+      createSessionTitle: "세션 생성",
+      createSessionSubmit: "세션 생성",
+      scTitle: "제목",
+      scKind: "유형",
+      scBot: "봇",
+      scChannel: "연결된 채널",
+      scThread: "외부 스레드 ID (선택)",
+      scMode: "모드 (선택)",
+      scThinking: "사고 수준 (선택)",
+      scWorkspace: "워크스페이스 (선택)",
+      scRoom: "룸",
+      scRoomNewOpt: "+ 새 룸 만들기…",
+      scMembers: "새 룸 참여 봇",
+      scMaxHops: "최대 홉",
+      scMaxTurns: "최대 턴",
+      scNoChannelOpt: "(없음)",
+      kindDirect: "직접",
+      kindDiscord: "Discord",
+      kindSlack: "Slack",
+      kindRoom: "룸",
+      filterArchived: "보관됨",
+      sessionsEmpty: "이 필터에 해당하는 세션이 없습니다.",
+      sessionsEmptyCta: "첫 세션 만들기",
+      sessionOpen: "워크스페이스 열기",
+      sessionSave: "저장",
+      sessionDispatchPlaceholder: "빠른 프롬프트 전송…",
+      sessionDispatchBtn: "전송",
+      sessionPollOnceBtn: "1회 폴링",
+      sessionPause: "일시정지",
+      sessionResume: "재개",
+      sessionArchive: "보관",
+      sessionRestore: "복원",
+      sessionDelete: "삭제",
+      sessionConfirmDelete: "삭제 확인",
+      sessionToastCreated: "세션 생성 완료: ",
+      sessionToastUpdated: "세션 업데이트 완료.",
+      sessionToastDeleted: "세션 삭제 완료.",
+      sessionToastDispatched: "세션으로 전송 완료.",
+      sessionToastPolled: "채널 1회 폴링 완료.",
+      sessionRoomMembersErr: "새 룸에 참여할 봇을 최소 1개 선택하세요.",
+      fleetBotsTitle: "봇 플릿",
+      fleetBotsSubtitle: "로컬에 등록된 봇을 생성·일시정지·재개·제거합니다.",
+      fleetBotsEmpty: "등록된 봇이 아직 없습니다.",
+      fleetRoomsTitle: "멀티봇 룸",
+      fleetRoomsSubtitle: "@멘션 핸드오프, 홉/턴 예산, 즉시 정지가 적용되는 공용 룸입니다.",
+      roomCreateBtn: "+ 룸 만들기",
+      roomCreateTitle: "멀티봇 룸 생성",
+      roomCreateSubmit: "룸 생성",
+      rcName: "룸 이름",
+      rcMembers: "참여 봇",
+      roomsEmpty: "아직 멀티봇 룸이 없습니다.",
+      roomOpen: "룸 열기",
+      roomStop: "룸 정지",
+      roomRemove: "제거",
+      roomConfirmRemove: "제거 확인",
+      roomToastCreated: "룸 생성 완료: ",
+      roomToastStopped: "룸 핸드오프를 정지했습니다.",
+      roomToastRemoved: "룸 제거 완료.",
+      roomToastPosted: "룸에 메시지를 전송했습니다.",
+      roomMessagesLabel: "메시지",
+      roomHandoffsLabel: "핸드오프",
+      roomActiveLabel: "진행 중",
+      roomBudgetLabel: "핸드오프 예산",
+      roomEmpty: "아직 룸 메시지가 없습니다. 아래에서 @봇 을 멘션해 핸드오프를 시작하세요.",
+      roomComposerPlaceholder: "룸 메시지 입력 (@봇 멘션으로 핸드오프)…",
+      roomSendBtn: "룸에 전송",
+      roomMentionHint: "클릭하여 멘션 삽입:",
+      chatSessionNewBtn: "+ 세션",
+      chatNoSessionOpt: "직접 봇 스레드 (세션 미지정)",
+      chatOptionsToggle: "옵션",
+      chatOptionsHide: "옵션 접기",
+      connectChannelBtn: "+ Discord / Slack 연결",
+      channelCreateTitle: "채널 연결",
+      channelEditTitle: "채널 수정",
+      channelSaveBtn: "채널 저장",
+      channelSecurityNote: "원문 토큰·시크릿은 대시보드에 저장되지 않습니다. 서버 환경 변수 이름만 입력하세요.",
+      ccName: "연결 이름",
+      ccBot: "봇",
+      ccRoom: "룸 (선택)",
+      ccChannelId: "채널 ID (선택)",
+      ccWebhookEnv: "Webhook 환경 변수",
+      ccTokenEnv: "Bot Token 환경 변수",
+      ccPubkeyEnv: "Ed25519 공개키 환경 변수",
+      ccSigningEnv: "Signing Secret 환경 변수",
+      ccAllowedChannels: "허용 채널 (쉼표 구분)",
+      ccAllowedUsers: "허용 사용자 (쉼표 구분)",
+      ccRequireMention: "@멘션 시에만 디스패치",
+      ingressTitle: "웹훅 인그레스 엔드포인트",
+      ingressSubtitle: "Slack/Discord 개발자 포털에 아래 동적 URL을 설정하세요.",
+      ingressSlackSig: "HMAC-SHA256 검증",
+      ingressDiscordSig: "Ed25519 검증",
+      channelsEmpty: "연결된 Discord 또는 Slack 채널이 아직 없습니다.",
+      envWebhook: "웹훅",
+      envToken: "토큰",
+      envSigning: "Signing Secret",
+      envPubkey: "공개키",
+      envReady: "준비됨",
+      envMissing: "누락",
+      envUnset: "미지정",
+      pollRunning: "폴링 중",
+      pollIdle: "대기",
+      pollIntervalLabel: "주기 (초)",
+      pollStart: "폴링 시작",
+      pollStop: "폴링 중지",
+      pollDryRun: "드라이런",
+      pollStatPolls: "폴링",
+      pollStatFetched: "수신",
+      pollStatDispatched: "디스패치",
+      pollStatReplied: "응답",
+      pollStatErrors: "오류",
+      pollLastAt: "최근 폴링",
+      pollLastErr: "최근 오류",
+      channelResetCursor: "커서 초기화",
+      channelEdit: "수정",
+      channelTest: "테스트",
+      channelSendPlaceholder: "채널로 보낼 메시지 입력…",
+      channelSendBtn: "메시지 전송",
+      channelCreateSession: "세션 생성",
+      channelRemove: "제거",
+      channelConfirmRemove: "제거 확인",
+      channelAuditToggle: "최근 이벤트 · 감사 로그",
+      channelAuditEmpty: "최근 이벤트 또는 감사 로그가 없습니다.",
+      channelRecentEvents: "최근 이벤트",
+      channelRecentAudit: "최근 감사 로그",
+      channelToastSaved: "채널 저장 완료: ",
+      channelToastUpdated: "채널 수정 완료: ",
+      channelToastRemoved: "채널 제거 완료: ",
+      channelToastTested: "채널 테스트 완료: ",
+      channelToastSent: "채널 메시지 전송 완료.",
+      channelToastPollStart: "폴링 시작: ",
+      channelToastPollStop: "폴링 중지: ",
+      channelToastCursorReset: "커서 초기화 완료: ",
+      jevModeCardTitle: "실시간 JEV 런타임 모드",
+      jevModeCardSubtitle: "모든 봇의 라우팅 결정에 즉시 적용됩니다.",
+      jevModeToastUpdated: "JEV 모드 변경 완료: ",
       labelMode: "모드",
       labelThinking: "사고",
       groupProfiles: "라우터 프로필",
@@ -406,6 +765,7 @@
       cancel: "취소",
       cancelling: "취소 중…",
       confirmAction: "확인",
+      save: "저장",
       customPinnedPlaceholder: "provider/model",
       customPinnedInvalid: "올바른 provider/model 형식을 입력하세요 (예: openai/gpt-4.1).",
       execLive: "LIVE",
@@ -417,18 +777,11 @@
       sseReconnecting: "재연결 중",
       sseDisconnected: "연결 끊김",
       sseAuth: "인증 필요",
-      langToggle: "EN",
-      themeToLight: "라이트",
-      themeToDark: "다크",
-      signOut: "로그아웃",
       summaryAccess: "권한",
       summaryRoute: "라우트",
       summaryThinking: "사고",
       summaryMemory: "메모리",
       summaryRouter: "라우터",
-      botPaused: "일시정지",
-      botCore: "핵심",
-      botRecall: "회상",
       searchPlaceholder: "작업, #id, @bot 검색…",
       filterAll: "전체",
       filterNeedsConfirm: "승인 대기",
@@ -441,6 +794,8 @@
       emptyTasks: "현재 필터 또는 검색 조건에 맞는 작업이 없습니다.",
       needsConfirmTitle: "승인 대기 — 결정 필요",
       needsConfirmHint: "선택지를 고르세요 (CLI tasks confirm과 동일한 1부터 시작하는 번호):",
+      inlineConfirmMorePrefix: "외 ",
+      inlineConfirmMoreSuffix: "건 승인 대기 → 작업함",
       confirming: "전송 중…",
       viewDetail: "상세",
       replyTurn: "이어가기",
@@ -509,7 +864,6 @@
       reasonCancelledUi: "Web UI에서 취소됨",
       evolveEmpty: "아직 기록된 자가진화 텔레메트리가 없습니다.",
       evolveNoSkills: "승인 대기 또는 격리된 스킬이 없습니다.",
-      evolveNoAllSkills: "이 봇에 등록된 스킬이 아직 없습니다.",
       evolveNoSnapshots: "온톨로지 스냅샷이 아직 없습니다.",
       evolveNoDecisions: "최근 프로세스 내 JEV 결정 기록이 아직 없습니다.",
       evolveNoReceipts: "Receipt v2 감사 기록이 아직 없습니다.",
@@ -523,8 +877,6 @@
       evolveRestore: "복원",
       evolveRollback: "롤백",
       evolveRollbackPromptPrefix: "정말 v",
-      inlineConfirmMorePrefix: "외 ",
-      inlineConfirmMoreSuffix: "건 승인 대기 → 작업함",
       evolveRollbackPromptSuffix: " 스냅샷으로 롤백할까요? 이 스냅샷에 없는 타입·술어는 비활성화됩니다.",
       evolvePending: "승인 대기 카드",
       evolveQuarantined: "격리 복원 대상",
@@ -551,15 +903,12 @@
       evolveRtkSaved: "RTK 절감",
       evolveRtkRuns: "회 압축",
       evolveRtkTokens: "추정 토큰",
-      evolveRtkOrig: "원본",
-      evolveRtkComp: "압축 후",
       evolveP2Eval: "유휴 P2 평가",
       evolveP2Ok: "완료",
       evolveP2Yield: "양보",
       evolveP2Def: "보류",
       evolveRecentDecisions: "최근 라우팅 결정",
       evolveReceipts: "Receipt v2 감사",
-      evolveShadow: "섀도우 비교",
       evolveColOp: "연산",
       evolveColLane: "레인",
       evolveColBackend: "백엔드",
@@ -571,7 +920,6 @@
       evolveColOrigin: "출처",
       evolveColRev: "리비전",
       evolveColScore: "점수",
-      evolveCuaEnabled: "옵트인 상태",
       evolveCuaDisabledHero: "비활성 (옵트인 필수)",
       evolveCuaDisabledDesc: "cua.enabled = true를 명시하기 전까지 브라우저 및 OS GUI 실행은 fail-closed로 차단됩니다. 이 빌드에는 외부 GUI 드라이버가 포함되지 않습니다.",
       evolveCuaEnabledHero: "활성 (정책 게이트 적용)",
@@ -584,7 +932,6 @@
       evolveCuaConfirm: "승인 필요",
       evolveCuaLimits: "가드레일",
       evolveDenials: "최근 거부 기록",
-      evolveCuaAllReceipts: "최근 게이트 영수증",
       evolveLintFindings: "린트 검출",
       evolveGrace: "격리 유예",
       evolveEvalD3: "D3 Stage-2 보존율",
@@ -623,6 +970,7 @@
       providersAuthStoredKey: "저장된 API 키 (0600 볼트)",
       providersAuthEnvVar: "환경 변수 이름",
       providersAuthLocal: "로컬 루프백 (키 없음)",
+      providersAuthLocalOption: "로컬 (키 없음)",
       providersApiKeyLabel: "API 키 (마스킹 · 재노출 안 됨)",
       providersApiKeyPlaceholder: "안전하게 저장할 API 키 입력…",
       providersApiKeyReplacePlaceholder: "키가 저장됨 — 교체하려면 새 키 입력…",
@@ -631,6 +979,8 @@
       providersModelCustomPlaceholder: "커스텀 모델 ID…",
       providersBaseUrlLabel: "기본 URL (선택 · SSRF 검증)",
       providersSaveBtn: "저장",
+      providersTestBtn: "저장값 테스트",
+      providersTesting: "테스트 중…",
       providersUseBotBtn: "봇에 적용",
       providersSetPrimaryBtn: "기본 라우트",
       providersRemoveBtn: "제거",
@@ -639,6 +989,8 @@
       providersToastSaved: "프로바이더 설정 저장 완료: ",
       providersToastRemoved: "프로바이더 설정 제거 완료: ",
       providersToastSelected: "프로바이더/모델 선택 완료: ",
+      providersToastTestOk: "프로바이더 정상: ",
+      providersToastTestFail: "프로바이더 테스트 실패: ",
       providersKeyRequired: "API 키를 입력하거나 환경 변수 모드로 전환하세요.",
       providersVaultErrorTitle: "자격 증명 저장소 오류",
       providersVaultErrorHint: "~/.jeo-bot/credentials.json 파일을 복구하거나 교체한 뒤 새로고침을 누르세요. 아래 OAuth CLI 에이전트는 계속 사용할 수 있습니다.",
@@ -654,7 +1006,7 @@
       agentsOrcaOffline: "Orca 오프라인",
       agentsOrcaAccountLabel: "Orca 계정",
       agentsOrcaNote: "Orca 계정 선택은 Orca 실행에만 적용됩니다. 직접 CLI 실행은 CLI 로그인이 필요합니다.",
-      agentsManagedAccountLabel: "jeo-bot 관리 계정",
+      agentsManagedAccountLabel: "JeoBts 관리 계정",
       agentsManagedNote: "직접 CLI 대화 및 코딩 실행에 즉시 적용됩니다.",
       agentsSwitchAccountBtn: "계정 전환",
       agentsSwitchingAccount: "전환 중…",
@@ -670,14 +1022,13 @@
       agentsLoginCmdLabel: "터미널 로그인 명령",
       agentsOrcaAddLabel: "Orca 계정 추가",
       agentsCopyBtn: "복사",
-      agentsCopied: "명령을 클립보드에 복사했습니다.",
+      agentsCopied: "클립보드에 복사했습니다.",
       agentsCopyFallback: "직접 복사하세요: ",
       agentsReadyProfiles: "사용 가능 프로필",
       agentsToastRefreshed: "에이전트 로그인 상태를 새로고침했습니다.",
       agentsToastSynced: "로그인된 에이전트를 router.json에 동기화했습니다.",
       agentsToastSelected: "에이전트 선택을 업데이트했습니다.",
       agentsNoModelsReady: "사용 가능한 모델이 아직 없습니다.",
-      agentsSummaryLoggedIn: "로그인됨",
       agentsSummaryAvailable: "모델 준비됨",
       roleSwitchAria: "입력기 실행 역할",
       roleChat: "대화",
@@ -704,13 +1055,38 @@
 
   const state = {
     lang: "en",
-    theme: "dark",
-    themeExplicit: false,
+    themeMode: "light",
+    resolvedTheme: "light",
+    designMode: "framed",
     authenticated: false,
     csrfToken: "",
     bots: [],
     activeBot: null,
     selectedBot: "",
+    orch: null,
+    backends: [],
+    sessions: [],
+    channels: [],
+    rooms: [],
+    ingressPaths: { slack: "/api/ingress/slack", discord: "/api/ingress/discord" },
+    sessionsCount: 0,
+    channelsCount: 0,
+    roomsCount: 0,
+    selectedSessionId: null,
+    activeRoomDetail: null,
+    roomDetailLoadingId: null,
+    roomFetchSeq: 0,
+    sessionFilter: "all",
+    archivedSessions: [],
+    archivedSessionsLoaded: false,
+    channelCreateKind: "discord",
+    editingChannelName: null,
+    expandedChannelAudit: new Set(),
+    channelPollDrafts: Object.create(null),
+    channelDrafts: Object.create(null),
+    sessionDrafts: Object.create(null),
+    pendingConfirmKey: null,
+    composerOptionsOpen: false,
     tasksById: new Map(),
     taskEventsById: new Map(),
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },
@@ -730,11 +1106,12 @@
     evolveBusy: new Set(),
     expandedHashes: new Set(),
     pendingRollbackConfirmKey: null,
+    jevModeBusy: false,
     thinkingLevels: DEFAULT_THINKING.slice(),
     profiles: DEFAULT_PROFILES.slice(),
     schemaVersion: 5,
     latestEventId: 0,
-    activeView: "chat",
+    activeView: "sessions",
     filter: "all",
     searchQuery: "",
     selectedTaskId: null,
@@ -743,7 +1120,7 @@
     replyParentId: null,
     parentCleared: false,
     parentClearedAfterId: 0,
-    lastWasNarrowMobile: window.innerWidth <= 680,
+    lastWasNarrowMobile: window.innerWidth <= 768,
     pendingConfirm: new Set(),
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
@@ -760,140 +1137,296 @@
     thinkingSelectSig: ""
   };
 
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
   const dom = {
-    toastContainer: document.getElementById("toast-container"),
-    appShell: document.getElementById("app-shell"),
-    mainColumn: document.getElementById("main-column"),
-    authOverlay: document.getElementById("auth-overlay"),
-    authLogoSlot: document.getElementById("auth-logo-slot"),
-    authTitle: document.getElementById("auth-title"),
-    authSubtitle: document.getElementById("auth-subtitle"),
-    authForm: document.getElementById("auth-form"),
-    authTokenLabel: document.getElementById("auth-token-label"),
-    authTokenInput: document.getElementById("auth-token-input"),
-    authError: document.getElementById("auth-error"),
-    authSubmitBtn: document.getElementById("auth-submit-btn"),
-    sidebarBackdrop: document.getElementById("sidebar-backdrop"),
-    navSidebar: document.getElementById("nav-sidebar"),
-    brandLogoSlot: document.getElementById("brand-logo-slot"),
-    executorBadge: document.getElementById("executor-badge"),
-    sidebarCloseBtn: document.getElementById("sidebar-close-btn"),
-    labelBotsGroup: document.getElementById("label-bots-group"),
-    botsCountPill: document.getElementById("bots-count-pill"),
-    botSwitcher: document.getElementById("bot-switcher"),
-    navGroupWorkspaceLabel: document.getElementById("nav-group-workspace-label"),
-    navGroupEvolveLabel: document.getElementById("nav-group-evolve-label"),
-    navChat: document.getElementById("nav-chat"),
-    navChatLabel: document.getElementById("nav-chat-label"),
-    navTasks: document.getElementById("nav-tasks"),
-    navTasksLabel: document.getElementById("nav-tasks-label"),
-    navTasksBadge: document.getElementById("nav-tasks-badge"),
-    navSkills: document.getElementById("nav-skills"),
-    navSkillsLabel: document.getElementById("nav-skills-label"),
-    navSkillsBadge: document.getElementById("nav-skills-badge"),
-    navOntology: document.getElementById("nav-ontology"),
-    navOntologyLabel: document.getElementById("nav-ontology-label"),
-    navOntologyBadge: document.getElementById("nav-ontology-badge"),
-    navJev: document.getElementById("nav-jev"),
-    navJevLabel: document.getElementById("nav-jev-label"),
-    navJevBadge: document.getElementById("nav-jev-badge"),
-    navCua: document.getElementById("nav-cua"),
-    navCuaLabel: document.getElementById("nav-cua-label"),
-    navCuaBadge: document.getElementById("nav-cua-badge"),
-    sidebarBotSummary: document.getElementById("sidebar-bot-summary"),
-    themeToggle: document.getElementById("theme-toggle"),
-    themeToggleIcon: document.getElementById("theme-toggle-icon"),
-    themeToggleLabel: document.getElementById("theme-toggle-label"),
-    langToggle: document.getElementById("lang-toggle"),
-    logoutBtn: document.getElementById("logout-btn"),
-    logoutIcon: document.getElementById("logout-icon"),
-    logoutLabel: document.getElementById("logout-label"),
-    mobileMenuBtn: document.getElementById("mobile-menu-btn"),
-    topbarTitle: document.getElementById("topbar-title"),
-    topbarBotPill: document.getElementById("topbar-bot-pill"),
-    needsYouBtn: document.getElementById("needs-you-btn"),
-    needsYouLabel: document.getElementById("needs-you-label"),
-    needsYouCount: document.getElementById("needs-you-count"),
-    sseBadge: document.getElementById("sse-badge"),
-    sseBadgeText: document.getElementById("sse-badge-text"),
-    globalRefreshBtn: document.getElementById("global-refresh-btn"),
-    globalRefreshIcon: document.getElementById("global-refresh-icon"),
-    globalRefreshLabel: document.getElementById("global-refresh-label"),
-    viewChat: document.getElementById("view-chat"),
-    chatConfirmBanner: document.getElementById("chat-confirm-banner"),
-    threadScroll: document.getElementById("thread-scroll"),
-    threadHeaderMeta: document.getElementById("thread-header-meta"),
-    threadList: document.getElementById("thread-list"),
-    composerForm: document.getElementById("composer-form"),
-    codingPlanCard: document.getElementById("coding-plan-card"),
-    composerRoleSwitch: document.getElementById("composer-role-switch"),
-    roleChatBtn: document.getElementById("role-chat-btn"),
-    roleCodingBtn: document.getElementById("role-coding-btn"),
-    codingWorkspaceBar: document.getElementById("coding-workspace-bar"),
-    labelCodingWorkspace: document.getElementById("label-coding-workspace"),
-    codingWorkspaceInput: document.getElementById("coding-workspace-input"),
-    codingModeHint: document.getElementById("coding-mode-hint"),
-    composerParentBar: document.getElementById("composer-parent-bar"),
-    composerParentLabel: document.getElementById("composer-parent-label"),
-    composerParentClear: document.getElementById("composer-parent-clear"),
-    promptInput: document.getElementById("prompt-input"),
-    labelModeSelect: document.getElementById("label-mode-select"),
-    modeSelect: document.getElementById("mode-select"),
-    customPinnedWrap: document.getElementById("custom-pinned-wrap"),
-    customPinnedInput: document.getElementById("custom-pinned-input"),
-    customPinnedApply: document.getElementById("custom-pinned-apply"),
-    customPinnedCancel: document.getElementById("custom-pinned-cancel"),
-    labelThinkingSelect: document.getElementById("label-thinking-select"),
-    thinkingSelect: document.getElementById("thinking-select"),
-    dryRunWrap: document.getElementById("dry-run-wrap"),
-    dryRunCheckbox: document.getElementById("dry-run-checkbox"),
-    dryRunLabel: document.getElementById("dry-run-label"),
-    requireConfirmCheckbox: document.getElementById("require-confirm-checkbox"),
-    requireConfirmLabel: document.getElementById("require-confirm-label"),
-    composerHint: document.getElementById("composer-hint"),
-    resetChatBtn: document.getElementById("reset-chat-btn"),
-    sendBtn: document.getElementById("send-btn"),
-    viewTasks: document.getElementById("view-tasks"),
-    tasksViewTitle: document.getElementById("tasks-view-title"),
-    tasksViewSubtitle: document.getElementById("tasks-view-subtitle"),
-    taskSearchInput: document.getElementById("task-search-input"),
-    taskTotalPill: document.getElementById("task-total-pill"),
-    tasksKpiBar: document.getElementById("tasks-kpi-bar"),
-    tasksConfirmSection: document.getElementById("tasks-confirm-section"),
-    confirmSectionTitle: document.getElementById("confirm-section-title"),
-    confirmSectionCount: document.getElementById("confirm-section-count"),
-    tasksConfirmList: document.getElementById("tasks-confirm-list"),
-    taskList: document.getElementById("task-list"),
-    viewSkills: document.getElementById("view-skills"),
-    skillsViewTitle: document.getElementById("skills-view-title"),
-    skillsViewSubtitle: document.getElementById("skills-view-subtitle"),
-    skillsBotPill: document.getElementById("skills-bot-pill"),
-    skillsKpiBar: document.getElementById("skills-kpi-bar"),
-    skillsContent: document.getElementById("skills-content"),
-    viewOntology: document.getElementById("view-ontology"),
-    ontologyViewTitle: document.getElementById("ontology-view-title"),
-    ontologyViewSubtitle: document.getElementById("ontology-view-subtitle"),
-    ontologyBotPill: document.getElementById("ontology-bot-pill"),
-    ontologyDriftBanner: document.getElementById("ontology-drift-banner"),
-    ontologyContent: document.getElementById("ontology-content"),
-    viewJev: document.getElementById("view-jev"),
-    jevViewTitle: document.getElementById("jev-view-title"),
-    jevViewSubtitle: document.getElementById("jev-view-subtitle"),
-    jevModeBadge: document.getElementById("jev-mode-badge"),
-    agentsRouterSection: document.getElementById("agents-router-section"),
-    jevContent: document.getElementById("jev-content"),
-    viewCua: document.getElementById("view-cua"),
-    cuaViewTitle: document.getElementById("cua-view-title"),
-    cuaViewSubtitle: document.getElementById("cua-view-subtitle"),
-    cuaStatusBadge: document.getElementById("cua-status-badge"),
-    cuaContent: document.getElementById("cua-content"),
-    inspectorBackdrop: document.getElementById("inspector-backdrop"),
-    inspectorDrawer: document.getElementById("inspector-drawer"),
-    inspectorTitle: document.getElementById("inspector-title"),
-    inspectorHeaderId: document.getElementById("inspector-header-id"),
-    inspectorCloseBtn: document.getElementById("inspector-close-btn"),
-    detailEmpty: document.getElementById("detail-empty"),
-    detailContent: document.getElementById("detail-content")
+    toastContainer: byId("toast-container"),
+    appShell: byId("app-shell"),
+    mainColumn: byId("main-column"),
+    authOverlay: byId("auth-overlay"),
+    authLogoSlot: byId("auth-logo-slot"),
+    authTitle: byId("auth-title"),
+    authSubtitle: byId("auth-subtitle"),
+    authForm: byId("auth-form"),
+    authTokenLabel: byId("auth-token-label"),
+    authTokenInput: byId("auth-token-input"),
+    authError: byId("auth-error"),
+    authSubmitBtn: byId("auth-submit-btn"),
+    sidebarBackdrop: byId("sidebar-backdrop"),
+    navSidebar: byId("nav-sidebar"),
+    brandLogoSlot: byId("brand-logo-slot"),
+    executorBadge: byId("executor-badge"),
+    sidebarCloseBtn: byId("sidebar-close-btn"),
+    labelBotsGroup: byId("label-bots-group"),
+    botsCountPill: byId("bots-count-pill"),
+    botCreateToggle: byId("bot-create-toggle"),
+    botCreateForm: byId("bot-create-form"),
+    botCreateTitle: byId("bot-create-title"),
+    botCreateCancelTop: byId("bot-create-cancel-top"),
+    botCreateName: byId("bot-create-name"),
+    botCreateSlug: byId("bot-create-slug"),
+    botCreateDesc: byId("bot-create-desc"),
+    botCreateAccessLabel: byId("bot-create-access-label"),
+    botCreateAccess: byId("bot-create-access"),
+    botCreateAccessHint: byId("bot-create-access-hint"),
+    botCreateProvider: byId("bot-create-provider"),
+    botCreateModel: byId("bot-create-model"),
+    botCreateThinkingLabel: byId("bot-create-thinking-label"),
+    botCreateThinking: byId("bot-create-thinking"),
+    botCreateSubmit: byId("bot-create-submit"),
+    botCreateCancel: byId("bot-create-cancel"),
+    botSwitcher: byId("bot-switcher"),
+    labelSessionsQuick: byId("label-sessions-quick"),
+    sidebarSessionsCount: byId("sidebar-sessions-count"),
+    sidebarSessionAdd: byId("sidebar-session-add"),
+    sidebarSessionList: byId("sidebar-session-list"),
+    navGroupOrchestratorLabel: byId("nav-group-orchestrator-label"),
+    navGroupEvolveLabel: byId("nav-group-evolve-label"),
+    navSessions: byId("nav-sessions"),
+    navSessionsLabel: byId("nav-sessions-label"),
+    navSessionsBadge: byId("nav-sessions-badge"),
+    navChannels: byId("nav-channels"),
+    navChannelsLabel: byId("nav-channels-label"),
+    navChannelsBadge: byId("nav-channels-badge"),
+    navChat: byId("nav-chat"),
+    navChatLabel: byId("nav-chat-label"),
+    navTasks: byId("nav-tasks"),
+    navTasksLabel: byId("nav-tasks-label"),
+    navTasksBadge: byId("nav-tasks-badge"),
+    navJev: byId("nav-jev"),
+    navJevLabel: byId("nav-jev-label"),
+    navJevBadge: byId("nav-jev-badge"),
+    navSkills: byId("nav-skills"),
+    navSkillsLabel: byId("nav-skills-label"),
+    navSkillsBadge: byId("nav-skills-badge"),
+    navOntology: byId("nav-ontology"),
+    navOntologyLabel: byId("nav-ontology-label"),
+    navOntologyBadge: byId("nav-ontology-badge"),
+    navCua: byId("nav-cua"),
+    navCuaLabel: byId("nav-cua-label"),
+    navCuaBadge: byId("nav-cua-badge"),
+    sidebarBotSummary: byId("sidebar-bot-summary"),
+    themeOptLight: byId("theme-opt-light"),
+    themeOptDark: byId("theme-opt-dark"),
+    themeOptSystem: byId("theme-opt-system"),
+    designToggle: byId("design-toggle"),
+    designToggleLabel: byId("design-toggle-label"),
+    langToggle: byId("lang-toggle"),
+    logoutBtn: byId("logout-btn"),
+    logoutIcon: byId("logout-icon"),
+    logoutLabel: byId("logout-label"),
+    mobileMenuBtn: byId("mobile-menu-btn"),
+    topbarTitle: byId("topbar-title"),
+    topbarBotPill: byId("topbar-bot-pill"),
+    needsYouBtn: byId("needs-you-btn"),
+    needsYouLabel: byId("needs-you-label"),
+    needsYouCount: byId("needs-you-count"),
+    sseBadge: byId("sse-badge"),
+    sseBadgeText: byId("sse-badge-text"),
+    globalRefreshBtn: byId("global-refresh-btn"),
+    globalRefreshIcon: byId("global-refresh-icon"),
+    globalRefreshLabel: byId("global-refresh-label"),
+    viewSessions: byId("view-sessions"),
+    sessionsViewTitle: byId("sessions-view-title"),
+    sessionsViewSubtitle: byId("sessions-view-subtitle"),
+    sessionCreateToggle: byId("session-create-toggle"),
+    sessionsKpiBar: byId("sessions-kpi-bar"),
+    sessionCreateCard: byId("session-create-card"),
+    sessionCreateTitle: byId("session-create-title"),
+    sessionCreateClose: byId("session-create-close"),
+    sessionCreateForm: byId("session-create-form"),
+    scTitleLabel: byId("sc-title-label"),
+    scTitle: byId("sc-title"),
+    scKindLabel: byId("sc-kind-label"),
+    scKind: byId("sc-kind"),
+    scBotWrap: byId("sc-bot-wrap"),
+    scBotLabel: byId("sc-bot-label"),
+    scBot: byId("sc-bot"),
+    scChannelWrap: byId("sc-channel-wrap"),
+    scChannelLabel: byId("sc-channel-label"),
+    scChannel: byId("sc-channel"),
+    scThreadWrap: byId("sc-thread-wrap"),
+    scThreadLabel: byId("sc-thread-label"),
+    scThread: byId("sc-thread"),
+    scModeLabel: byId("sc-mode-label"),
+    scMode: byId("sc-mode"),
+    scThinkingLabel: byId("sc-thinking-label"),
+    scThinking: byId("sc-thinking"),
+    scWorkspaceWrap: byId("sc-workspace-wrap"),
+    scWorkspaceLabel: byId("sc-workspace-label"),
+    scWorkspace: byId("sc-workspace"),
+    scRoomConfig: byId("sc-room-config"),
+    scRoomSelectLabel: byId("sc-room-select-label"),
+    scRoomSelect: byId("sc-room-select"),
+    scNewRoomFields: byId("sc-new-room-fields"),
+    scMembersLabel: byId("sc-members-label"),
+    scMembersChecks: byId("sc-members-checks"),
+    scMaxHopsLabel: byId("sc-max-hops-label"),
+    scMaxHops: byId("sc-max-hops"),
+    scMaxTurnsLabel: byId("sc-max-turns-label"),
+    scMaxTurns: byId("sc-max-turns"),
+    sessionCreateSubmit: byId("session-create-submit"),
+    sessionCreateCancel: byId("session-create-cancel"),
+    sessionsFilterBar: byId("sessions-filter-bar"),
+    sessionsGrid: byId("sessions-grid"),
+    fleetBotsTitle: byId("fleet-bots-title"),
+    fleetBotsSubtitle: byId("fleet-bots-subtitle"),
+    fleetBotAddBtn: byId("fleet-bot-add-btn"),
+    fleetBotsGrid: byId("fleet-bots-grid"),
+    fleetRoomsTitle: byId("fleet-rooms-title"),
+    fleetRoomsSubtitle: byId("fleet-rooms-subtitle"),
+    roomCreateToggle: byId("room-create-toggle"),
+    roomCreateCard: byId("room-create-card"),
+    roomCreateTitle: byId("room-create-title"),
+    roomCreateClose: byId("room-create-close"),
+    roomCreateForm: byId("room-create-form"),
+    rcNameLabel: byId("rc-name-label"),
+    rcName: byId("rc-name"),
+    rcMaxHopsLabel: byId("rc-max-hops-label"),
+    rcMaxHops: byId("rc-max-hops"),
+    rcMaxTurnsLabel: byId("rc-max-turns-label"),
+    rcMaxTurns: byId("rc-max-turns"),
+    rcMembersLabel: byId("rc-members-label"),
+    rcMembersChecks: byId("rc-members-checks"),
+    roomCreateSubmit: byId("room-create-submit"),
+    roomCreateCancel: byId("room-create-cancel"),
+    fleetRoomsGrid: byId("fleet-rooms-grid"),
+    viewChannels: byId("view-channels"),
+    channelsViewTitle: byId("channels-view-title"),
+    channelsViewSubtitle: byId("channels-view-subtitle"),
+    channelCreateToggle: byId("channel-create-toggle"),
+    ingressBanner: byId("ingress-banner"),
+    channelCreateCard: byId("channel-create-card"),
+    channelCreateTitle: byId("channel-create-title"),
+    channelCreateClose: byId("channel-create-close"),
+    ccKindDiscord: byId("cc-kind-discord"),
+    ccKindSlack: byId("cc-kind-slack"),
+    ccSecurityNote: byId("cc-security-note"),
+    channelCreateForm: byId("channel-create-form"),
+    ccNameLabel: byId("cc-name-label"),
+    ccName: byId("cc-name"),
+    ccBotLabel: byId("cc-bot-label"),
+    ccBot: byId("cc-bot"),
+    ccRoomLabel: byId("cc-room-label"),
+    ccRoom: byId("cc-room"),
+    ccChannelIdLabel: byId("cc-channel-id-label"),
+    ccChannelId: byId("cc-channel-id"),
+    ccWebhookEnvLabel: byId("cc-webhook-env-label"),
+    ccWebhookEnv: byId("cc-webhook-env"),
+    ccTokenEnvLabel: byId("cc-token-env-label"),
+    ccTokenEnv: byId("cc-token-env"),
+    ccPubkeyWrap: byId("cc-pubkey-wrap"),
+    ccPubkeyEnvLabel: byId("cc-pubkey-env-label"),
+    ccPubkeyEnv: byId("cc-pubkey-env"),
+    ccSigningWrap: byId("cc-signing-wrap"),
+    ccSigningEnvLabel: byId("cc-signing-env-label"),
+    ccSigningEnv: byId("cc-signing-env"),
+    ccAllowedChannelsLabel: byId("cc-allowed-channels-label"),
+    ccAllowedChannels: byId("cc-allowed-channels"),
+    ccAllowedUsersLabel: byId("cc-allowed-users-label"),
+    ccAllowedUsers: byId("cc-allowed-users"),
+    ccRequireMention: byId("cc-require-mention"),
+    ccRequireMentionLabel: byId("cc-require-mention-label"),
+    channelCreateSubmit: byId("channel-create-submit"),
+    channelCreateCancel: byId("channel-create-cancel"),
+    channelsGrid: byId("channels-grid"),
+    viewChat: byId("view-chat"),
+    chatSessionKindPill: byId("chat-session-kind-pill"),
+    chatSessionSelect: byId("chat-session-select"),
+    chatNewSessionBtn: byId("chat-new-session-btn"),
+    roomStatusBar: byId("room-status-bar"),
+    chatConfirmBanner: byId("chat-confirm-banner"),
+    threadScroll: byId("thread-scroll"),
+    threadHeaderMeta: byId("thread-header-meta"),
+    threadList: byId("thread-list"),
+    composerForm: byId("composer-form"),
+    codingPlanCard: byId("coding-plan-card"),
+    composerRoleSwitch: byId("composer-role-switch"),
+    roleChatBtn: byId("role-chat-btn"),
+    roleCodingBtn: byId("role-coding-btn"),
+    composerOptionsToggle: byId("composer-options-toggle"),
+    composerOptionsPanel: byId("composer-options-panel"),
+    roomMentionChips: byId("room-mention-chips"),
+    codingWorkspaceBar: byId("coding-workspace-bar"),
+    labelCodingWorkspace: byId("label-coding-workspace"),
+    codingWorkspaceInput: byId("coding-workspace-input"),
+    codingModeHint: byId("coding-mode-hint"),
+    composerParentBar: byId("composer-parent-bar"),
+    composerParentLabel: byId("composer-parent-label"),
+    composerParentClear: byId("composer-parent-clear"),
+    promptInput: byId("prompt-input"),
+    composerSelectors: byId("composer-selectors"),
+    labelModeSelect: byId("label-mode-select"),
+    modeSelect: byId("mode-select"),
+    customPinnedWrap: byId("custom-pinned-wrap"),
+    customPinnedInput: byId("custom-pinned-input"),
+    customPinnedApply: byId("custom-pinned-apply"),
+    customPinnedCancel: byId("custom-pinned-cancel"),
+    labelThinkingSelect: byId("label-thinking-select"),
+    thinkingSelect: byId("thinking-select"),
+    dryRunWrap: byId("dry-run-wrap"),
+    dryRunCheckbox: byId("dry-run-checkbox"),
+    dryRunLabel: byId("dry-run-label"),
+    requireConfirmWrap: byId("require-confirm-wrap"),
+    requireConfirmCheckbox: byId("require-confirm-checkbox"),
+    requireConfirmLabel: byId("require-confirm-label"),
+    composerHint: byId("composer-hint"),
+    resetChatBtn: byId("reset-chat-btn"),
+    sendBtn: byId("send-btn"),
+    viewTasks: byId("view-tasks"),
+    tasksViewTitle: byId("tasks-view-title"),
+    tasksViewSubtitle: byId("tasks-view-subtitle"),
+    taskSearchInput: byId("task-search-input"),
+    taskTotalPill: byId("task-total-pill"),
+    tasksKpiBar: byId("tasks-kpi-bar"),
+    tasksConfirmSection: byId("tasks-confirm-section"),
+    confirmSectionTitle: byId("confirm-section-title"),
+    confirmSectionCount: byId("confirm-section-count"),
+    tasksConfirmList: byId("tasks-confirm-list"),
+    taskList: byId("task-list"),
+    viewJev: byId("view-jev"),
+    jevViewTitle: byId("jev-view-title"),
+    jevViewSubtitle: byId("jev-view-subtitle"),
+    jevModeBadge: byId("jev-mode-badge"),
+    agentsRouterSection: byId("agents-router-section"),
+    jevContent: byId("jev-content"),
+    viewSkills: byId("view-skills"),
+    skillsViewTitle: byId("skills-view-title"),
+    skillsViewSubtitle: byId("skills-view-subtitle"),
+    skillsBotPill: byId("skills-bot-pill"),
+    skillsKpiBar: byId("skills-kpi-bar"),
+    skillsContent: byId("skills-content"),
+    viewOntology: byId("view-ontology"),
+    ontologyViewTitle: byId("ontology-view-title"),
+    ontologyViewSubtitle: byId("ontology-view-subtitle"),
+    ontologyBotPill: byId("ontology-bot-pill"),
+    ontologyDriftBanner: byId("ontology-drift-banner"),
+    ontologyContent: byId("ontology-content"),
+    viewCua: byId("view-cua"),
+    cuaViewTitle: byId("cua-view-title"),
+    cuaViewSubtitle: byId("cua-view-subtitle"),
+    cuaStatusBadge: byId("cua-status-badge"),
+    cuaContent: byId("cua-content"),
+    mobNavSessions: byId("mob-nav-sessions"),
+    mobNavChannels: byId("mob-nav-channels"),
+    mobNavChat: byId("mob-nav-chat"),
+    mobNavTasks: byId("mob-nav-tasks"),
+    mobNavMore: byId("mob-nav-more"),
+    mobNavSessionsLabel: byId("mob-nav-sessions-label"),
+    mobNavChannelsLabel: byId("mob-nav-channels-label"),
+    mobNavChatLabel: byId("mob-nav-chat-label"),
+    mobNavTasksLabel: byId("mob-nav-tasks-label"),
+    mobNavMoreLabel: byId("mob-nav-more-label"),
+    mobTasksBadge: byId("mob-tasks-badge"),
+    inspectorBackdrop: byId("inspector-backdrop"),
+    inspectorDrawer: byId("inspector-drawer"),
+    inspectorTitle: byId("inspector-title"),
+    inspectorHeaderId: byId("inspector-header-id"),
+    inspectorCloseBtn: byId("inspector-close-btn"),
+    detailEmpty: byId("detail-empty"),
+    detailContent: byId("detail-content")
   };
 
   function t(key) {
@@ -931,6 +1464,7 @@
   }
 
   function clearNode(node) {
+    if (!node) return;
     while (node.firstChild) {
       node.removeChild(node.firstChild);
     }
@@ -956,11 +1490,13 @@
       "aria-hidden": "true"
     });
     svg.setAttribute("class", sizeClass ? "svg-icon " + sizeClass : "svg-icon");
-    if (name === "logo") {
-      svg.appendChild(svgEl("rect", { x: "3", y: "3", width: "18", height: "18", rx: "5" }));
-      svg.appendChild(svgEl("path", { d: "M9 9v6a2 2 0 0 1-2 2" }));
-      svg.appendChild(svgEl("path", { d: "M13 9h2a2 2 0 0 1 0 4h-2V9Z" }));
-      svg.appendChild(svgEl("path", { d: "M13 13h2.4a2 2 0 0 1 0 4H13v-4Z" }));
+    if (name === "sessions") {
+      svg.appendChild(svgEl("rect", { x: "3", y: "3", width: "7", height: "7", rx: "1.5" }));
+      svg.appendChild(svgEl("rect", { x: "14", y: "3", width: "7", height: "7", rx: "1.5" }));
+      svg.appendChild(svgEl("rect", { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }));
+      svg.appendChild(svgEl("rect", { x: "14", y: "14", width: "7", height: "7", rx: "1.5" }));
+    } else if (name === "channels") {
+      svg.appendChild(svgEl("path", { d: "M4 9h16M4 15h16M10 3L8 21M16 3l-2 18" }));
     } else if (name === "chat") {
       svg.appendChild(svgEl("path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }));
     } else if (name === "tasks") {
@@ -978,11 +1514,10 @@
     } else if (name === "cua") {
       svg.appendChild(svgEl("path", { d: "M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z" }));
       svg.appendChild(svgEl("path", { d: "M9 12l2 2 4-4" }));
-    } else if (name === "sun") {
-      svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "4" }));
-      svg.appendChild(svgEl("path", { d: "M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4" }));
-    } else if (name === "moon") {
-      svg.appendChild(svgEl("path", { d: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" }));
+    } else if (name === "more") {
+      svg.appendChild(svgEl("circle", { cx: "5", cy: "12", r: "1.5" }));
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "1.5" }));
+      svg.appendChild(svgEl("circle", { cx: "19", cy: "12", r: "1.5" }));
     } else if (name === "logout") {
       svg.appendChild(svgEl("path", { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" }));
       svg.appendChild(svgEl("path", { d: "M16 17l5-5-5-5M21 12H9" }));
@@ -999,11 +1534,18 @@
     return svg;
   }
 
+  function makeBrandIcon() {
+    const img = el("img", "brand-icon");
+    img.src = "/assets/icon.png";
+    img.alt = "";
+    return img;
+  }
+
   function mountStaticIcons() {
     clearNode(dom.authLogoSlot);
-    dom.authLogoSlot.appendChild(makeSvgIcon("logo", "is-logo"));
+    dom.authLogoSlot.appendChild(makeBrandIcon());
     clearNode(dom.brandLogoSlot);
-    dom.brandLogoSlot.appendChild(makeSvgIcon("logo", "is-logo"));
+    dom.brandLogoSlot.appendChild(makeBrandIcon());
     clearNode(dom.sidebarCloseBtn);
     dom.sidebarCloseBtn.appendChild(makeSvgIcon("close", ""));
     clearNode(dom.mobileMenuBtn);
@@ -1021,12 +1563,12 @@
       clearNode(slot);
       slot.appendChild(makeSvgIcon(slot.getAttribute("data-icon"), ""));
     }
-    updateThemeIcon();
-  }
-
-  function updateThemeIcon() {
-    clearNode(dom.themeToggleIcon);
-    dom.themeToggleIcon.appendChild(makeSvgIcon(state.theme === "dark" ? "sun" : "moon", "is-sm"));
+    const mobSlots = document.querySelectorAll(".mob-nav-icon[data-mob-icon]");
+    for (let i = 0; i < mobSlots.length; i += 1) {
+      const slot = mobSlots[i];
+      clearNode(slot);
+      slot.appendChild(makeSvgIcon(slot.getAttribute("data-mob-icon"), ""));
+    }
   }
 
   function safeStr(val) {
@@ -1044,11 +1586,23 @@
     return text.slice(0, Math.max(0, maxLen - 1)) + "…";
   }
 
+  function parseCsv(val) {
+    return safeStr(val)
+      .split(",")
+      .map(function (s) { return s.trim(); })
+      .filter(Boolean);
+  }
+
+  function toCsv(val) {
+    if (Array.isArray(val)) {
+      return val.map(safeStr).filter(Boolean).join(", ");
+    }
+    return safeStr(val);
+  }
+
   function shortHash(raw) {
     const s = safeStr(raw).trim();
-    if (s.length <= 16) {
-      return s;
-    }
+    if (s.length <= 16) return s;
     return s.slice(0, 8) + "…" + s.slice(-6);
   }
 
@@ -1063,11 +1617,8 @@
     btn.type = "button";
     btn.setAttribute("title", full + " — " + t("evolveHashExpand"));
     btn.addEventListener("click", function () {
-      if (state.expandedHashes.has(full)) {
-        state.expandedHashes.delete(full);
-      } else {
-        state.expandedHashes.add(full);
-      }
+      if (state.expandedHashes.has(full)) state.expandedHashes.delete(full);
+      else state.expandedHashes.add(full);
       renderEvolveViews();
     });
     wrap.appendChild(btn);
@@ -1077,12 +1628,11 @@
   function makeMeter(value, maxVal, toneClass, ariaLabel) {
     const bar = document.createElement("progress");
     bar.className = "meter" + (toneClass ? " " + toneClass : "");
-    bar.setAttribute("max", String(maxVal || 100));
-    const clamped = Math.max(0, Math.min(maxVal || 100, Number(value || 0)));
+    const maxNum = Number(maxVal || 100);
+    bar.setAttribute("max", String(maxNum));
+    const clamped = Math.max(0, Math.min(maxNum, Number(value || 0)));
     bar.setAttribute("value", String(clamped));
-    if (ariaLabel) {
-      bar.setAttribute("aria-label", ariaLabel);
-    }
+    if (ariaLabel) bar.setAttribute("aria-label", ariaLabel);
     bar.value = clamped;
     return bar;
   }
@@ -1095,19 +1645,13 @@
   }
 
   function formatLatency(ms) {
-    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
-      return "";
-    }
-    if (ms >= 1000) {
-      return (ms / 1000).toFixed(ms >= 10000 ? 1 : 2) + "s";
-    }
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+    if (ms >= 1000) return (ms / 1000).toFixed(ms >= 10000 ? 1 : 2) + "s";
     return Math.round(ms) + "ms";
   }
 
   function formatTimestamp(raw, compact) {
-    if (raw === null || raw === undefined || raw === "") {
-      return "—";
-    }
+    if (raw === null || raw === undefined || raw === "") return "—";
     let date = null;
     if (typeof raw === "number" && Number.isFinite(raw)) {
       date = new Date(raw < 1e12 ? raw * 1000 : raw);
@@ -1120,25 +1664,45 @@
         date = new Date(trimmed);
       }
     }
-    if (!date || Number.isNaN(date.getTime())) {
-      return safeStr(raw);
-    }
+    if (!date || Number.isNaN(date.getTime())) return safeStr(raw);
     const pad = function (n) { return n < 10 ? "0" + n : String(n); };
     const time = pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
-    if (compact) {
-      return time;
-    }
+    if (compact) return time;
     return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + time;
   }
 
-  function botMonogram(bot) {
-    const src = safeStr(bot.name || bot.slug).trim();
-    if (!src) return "JB";
-    const parts = src.split(/[\s_-]+/).filter(Boolean);
+  function botColorIndex(slug) {
+    const s = safeStr(slug);
+    let h = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      h = (h * 31 + s.charCodeAt(i)) % 5;
+    }
+    return Math.abs(h);
+  }
+
+  function botMonogram(botOrSlug) {
+    const src = typeof botOrSlug === "string"
+      ? botOrSlug
+      : safeStr((botOrSlug && (botOrSlug.name || botOrSlug.slug)) || "");
+    const clean = src.trim();
+    if (!clean) return "JB";
+    const parts = clean.split(/[\s_-]+/).filter(Boolean);
     if (parts.length >= 2) {
       return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
     }
-    return src.slice(0, 2).toUpperCase();
+    return clean.slice(0, 2).toUpperCase();
+  }
+
+  function kindLabel(kind) {
+    if (kind === "discord") return t("kindDiscord");
+    if (kind === "slack") return t("kindSlack");
+    if (kind === "room") return t("kindRoom");
+    return t("kindDirect");
+  }
+
+  function makeKindBadge(kind) {
+    const k = ["direct", "discord", "slack", "room"].indexOf(kind) >= 0 ? kind : "direct";
+    return el("span", "kind-badge is-" + k, kindLabel(k));
   }
 
   function isTerminalState(taskState) {
@@ -1156,9 +1720,7 @@
   }
 
   function makeStatusPill(taskState) {
-    const safeState = ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].indexOf(taskState) >= 0
-      ? taskState
-      : "queued";
+    const safeState = safeStr(taskState).replace(/[^a-z0-9_]/gi, "") || "queued";
     const pill = el("span", "status-pill status-" + safeState);
     if (safeState === "running") {
       const spin = el("span", "spinner");
@@ -1174,28 +1736,52 @@
     toast.setAttribute("role", kind === "error" ? "alert" : "status");
     dom.toastContainer.appendChild(toast);
     window.setTimeout(function () {
-      if (toast.parentNode) {
-        toast.parentNode.removeChild(toast);
-      }
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
     }, TOAST_TTL_MS);
   }
 
-  function getSelectedBotObj() {
-    if (!state.selectedBot) {
-      return null;
+  function copyText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(
+        function () { showToast(t("agentsCopied"), "success"); },
+        function () { showToast(t("agentsCopyFallback") + text, "warn"); }
+      );
+    } else {
+      showToast(t("agentsCopyFallback") + text, "warn");
     }
+  }
+
+  function getSelectedBotObj() {
+    if (!state.selectedBot) return null;
     for (let i = 0; i < state.bots.length; i += 1) {
-      if (state.bots[i].slug === state.selectedBot) {
-        return state.bots[i];
-      }
+      if (state.bots[i].slug === state.selectedBot) return state.bots[i];
     }
     return null;
   }
 
-  function routeBadgeText(task) {
-    if (task.provider && task.model) {
-      return task.provider + "/" + task.model;
+  function getSessionById(id) {
+    if (!id) return null;
+    for (let i = 0; i < state.sessions.length; i += 1) {
+      if (String(state.sessions[i].id) === String(id)) return state.sessions[i];
     }
+    return null;
+  }
+
+  function getRoomById(id) {
+    if (!id) return null;
+    for (let i = 0; i < state.rooms.length; i += 1) {
+      if (String(state.rooms[i].id) === String(id)) return state.rooms[i];
+    }
+    return null;
+  }
+
+  function getActiveSession() {
+    if (!state.selectedSessionId) return null;
+    return getSessionById(state.selectedSessionId);
+  }
+
+  function routeBadgeText(task) {
+    if (task.provider && task.model) return task.provider + "/" + task.model;
     if (task.model) return task.model;
     if (task.provider) return task.provider;
     if (task.route_summary) return truncate(task.route_summary, 28);
@@ -1205,60 +1791,82 @@
   function thinkingBadgeText(task) {
     const req = safeStr(task.requested_thinking);
     const eff = safeStr(task.effective_thinking);
-    if (eff && req && eff !== req && req !== "auto") {
-      return req + "→" + eff;
-    }
+    if (eff && req && eff !== req && req !== "auto") return req + "→" + eff;
     return eff || req;
   }
 
-  function applyTheme(theme, persist) {
-    state.theme = theme === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", state.theme);
-    if (persist) {
-      state.themeExplicit = true;
-      safeStorageSet(STORAGE_THEME_KEY, state.theme);
+  /* Theme (3-way: light | dark | system) & Design Mode (2-way: framed | compact) */
+  function resolveTheme(mode) {
+    if (mode === "dark") return "dark";
+    if (mode === "light") return "light";
+    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return prefersDark ? "dark" : "light";
+  }
+
+  function applyThemeMode(mode, persist) {
+    const next = (mode === "dark" || mode === "system") ? mode : "light";
+    state.themeMode = next;
+    state.resolvedTheme = resolveTheme(next);
+    document.documentElement.setAttribute("data-theme", state.resolvedTheme);
+    if (persist) safeStorageSet(STORAGE_THEME_KEY, next);
+    const buttons = [
+      [dom.themeOptLight, "light"],
+      [dom.themeOptDark, "dark"],
+      [dom.themeOptSystem, "system"]
+    ];
+    for (let i = 0; i < buttons.length; i += 1) {
+      const active = buttons[i][1] === next;
+      buttons[i][0].classList.toggle("is-active", active);
+      buttons[i][0].setAttribute("aria-pressed", active ? "true" : "false");
     }
-    dom.themeToggleLabel.textContent = state.theme === "dark" ? t("themeToLight") : t("themeToDark");
-    updateThemeIcon();
   }
 
   function initTheme() {
     const saved = safeStorageGet(STORAGE_THEME_KEY);
-    if (saved === "light" || saved === "dark") {
-      state.themeExplicit = true;
-      applyTheme(saved, false);
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      applyThemeMode(saved, false);
     } else {
-      const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
-      applyTheme(prefersLight ? "light" : "dark", false);
+      applyThemeMode("light", false);
     }
     if (window.matchMedia) {
-      const mq = window.matchMedia("(prefers-color-scheme: light)");
-      const handler = function (e) {
-        if (!state.themeExplicit) {
-          applyTheme(e.matches ? "light" : "dark", false);
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const handler = function () {
+        if (state.themeMode === "system") {
+          applyThemeMode("system", false);
         }
       };
-      if (typeof mq.addEventListener === "function") {
-        mq.addEventListener("change", handler);
-      }
+      if (typeof mq.addEventListener === "function") mq.addEventListener("change", handler);
     }
+  }
+
+  function applyDesignMode(mode, persist) {
+    const next = mode === "compact" ? "compact" : "framed";
+    state.designMode = next;
+    document.documentElement.setAttribute("data-design", next);
+    if (persist) safeStorageSet(STORAGE_DESIGN_KEY, next);
+    dom.designToggleLabel.textContent = next === "compact" ? t("designCompact") : t("designFramed");
+  }
+
+  function initDesignMode() {
+    const saved = safeStorageGet(STORAGE_DESIGN_KEY);
+    applyDesignMode(saved === "compact" ? "compact" : "framed", false);
   }
 
   function initLang() {
     const saved = safeStorageGet(STORAGE_LANG_KEY);
-    if (saved === "ko" || saved === "en") {
-      state.lang = saved;
-    }
+    if (saved === "ko" || saved === "en") state.lang = saved;
     applyStaticI18n();
   }
 
   function viewTitleKey(view) {
+    if (view === "channels") return "navChannels";
+    if (view === "chat") return "navChat";
     if (view === "tasks") return "navTasks";
+    if (view === "jev") return "navJev";
     if (view === "skills") return "navSkills";
     if (view === "ontology") return "navOntology";
-    if (view === "jev") return "navJev";
     if (view === "cua") return "navCua";
-    return "navChat";
+    return "navSessions";
   }
 
   function applyStaticI18n() {
@@ -1270,14 +1878,41 @@
     dom.authTokenInput.setAttribute("placeholder", t("authTokenPlaceholder"));
     dom.authSubmitBtn.textContent = t("authSubmit");
     dom.labelBotsGroup.textContent = t("groupBots");
-    dom.navGroupWorkspaceLabel.textContent = t("groupWorkspace");
+    dom.botCreateToggle.textContent = t("botAddBtn");
+    dom.botCreateTitle.textContent = t("botCreateTitle");
+    dom.botCreateName.setAttribute("placeholder", t("botNamePlaceholder"));
+    dom.botCreateSlug.setAttribute("placeholder", t("botSlugPlaceholder"));
+    dom.botCreateDesc.setAttribute("placeholder", t("botDescPlaceholder"));
+    dom.botCreateAccessLabel.textContent = t("botAccessLabel");
+    dom.botCreateAccessHint.textContent = t("botAccessHint");
+    dom.botCreateProvider.setAttribute("placeholder", t("botProviderPlaceholder"));
+    dom.botCreateModel.setAttribute("placeholder", t("botModelPlaceholder"));
+    dom.botCreateThinkingLabel.textContent = t("labelThinking");
+    dom.botCreateSubmit.textContent = t("botCreateSubmit");
+    dom.botCreateCancel.textContent = t("cancel");
+    dom.labelSessionsQuick.textContent = t("groupActiveSessions");
+    dom.navGroupOrchestratorLabel.textContent = t("groupOrchestrator");
     dom.navGroupEvolveLabel.textContent = t("groupEvolve");
+    dom.navSessionsLabel.textContent = t("navSessions");
+    dom.navChannelsLabel.textContent = t("navChannels");
     dom.navChatLabel.textContent = t("navChat");
     dom.navTasksLabel.textContent = t("navTasks");
+    dom.navJevLabel.textContent = t("navJev");
     dom.navSkillsLabel.textContent = t("navSkills");
     dom.navOntologyLabel.textContent = t("navOntology");
-    dom.navJevLabel.textContent = t("navJev");
     dom.navCuaLabel.textContent = t("navCua");
+    dom.mobNavSessionsLabel.textContent = t("mobSessions");
+    dom.mobNavChannelsLabel.textContent = t("mobChannels");
+    dom.mobNavChatLabel.textContent = t("mobChat");
+    dom.mobNavTasksLabel.textContent = t("mobTasks");
+    dom.mobNavMoreLabel.textContent = t("mobMore");
+    dom.themeOptLight.textContent = t("themeLight");
+    dom.themeOptDark.textContent = t("themeDark");
+    dom.themeOptSystem.textContent = t("themeAuto");
+    dom.designToggleLabel.textContent = state.designMode === "compact" ? t("designCompact") : t("designFramed");
+    dom.langToggle.textContent = t("langToggle");
+    dom.logoutLabel.textContent = t("signOut");
+    dom.logoutBtn.setAttribute("aria-label", t("signOut"));
     dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
     dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
     dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
@@ -1286,10 +1921,58 @@
     dom.needsYouLabel.textContent = t("needsYou");
     dom.globalRefreshLabel.textContent = t("refresh");
     dom.globalRefreshBtn.setAttribute("aria-label", t("refresh"));
-    dom.langToggle.textContent = t("langToggle");
-    dom.themeToggleLabel.textContent = state.theme === "dark" ? t("themeToLight") : t("themeToDark");
-    dom.logoutLabel.textContent = t("signOut");
-    dom.logoutBtn.setAttribute("aria-label", t("signOut"));
+    dom.sessionsViewTitle.textContent = t("navSessions");
+    dom.sessionsViewSubtitle.textContent = t("viewSessionsSubtitle");
+    dom.sessionCreateToggle.textContent = t("newSessionBtn");
+    dom.sessionCreateTitle.textContent = t("createSessionTitle");
+    dom.sessionCreateClose.textContent = t("cancel");
+    dom.scTitleLabel.textContent = t("scTitle");
+    dom.scKindLabel.textContent = t("scKind");
+    dom.scBotLabel.textContent = t("scBot");
+    dom.scChannelLabel.textContent = t("scChannel");
+    dom.scThreadLabel.textContent = t("scThread");
+    dom.scModeLabel.textContent = t("scMode");
+    dom.scThinkingLabel.textContent = t("scThinking");
+    dom.scWorkspaceLabel.textContent = t("scWorkspace");
+    dom.scRoomSelectLabel.textContent = t("scRoom");
+    dom.scMembersLabel.textContent = t("scMembers");
+    dom.scMaxHopsLabel.textContent = t("scMaxHops");
+    dom.scMaxTurnsLabel.textContent = t("scMaxTurns");
+    dom.sessionCreateSubmit.textContent = t("createSessionSubmit");
+    dom.sessionCreateCancel.textContent = t("cancel");
+    dom.fleetBotsTitle.textContent = t("fleetBotsTitle");
+    dom.fleetBotsSubtitle.textContent = t("fleetBotsSubtitle");
+    dom.fleetBotAddBtn.textContent = t("botAddBtn");
+    dom.fleetRoomsTitle.textContent = t("fleetRoomsTitle");
+    dom.fleetRoomsSubtitle.textContent = t("fleetRoomsSubtitle");
+    dom.roomCreateToggle.textContent = t("roomCreateBtn");
+    dom.roomCreateTitle.textContent = t("roomCreateTitle");
+    dom.roomCreateClose.textContent = t("cancel");
+    dom.rcNameLabel.textContent = t("rcName");
+    dom.rcMaxHopsLabel.textContent = t("scMaxHops");
+    dom.rcMaxTurnsLabel.textContent = t("scMaxTurns");
+    dom.rcMembersLabel.textContent = t("rcMembers");
+    dom.roomCreateSubmit.textContent = t("roomCreateSubmit");
+    dom.roomCreateCancel.textContent = t("cancel");
+    dom.channelsViewTitle.textContent = t("navChannels");
+    dom.channelsViewSubtitle.textContent = t("viewChannelsSubtitle");
+    dom.channelCreateToggle.textContent = t("connectChannelBtn");
+    dom.channelCreateClose.textContent = t("cancel");
+    dom.ccSecurityNote.textContent = t("channelSecurityNote");
+    dom.ccNameLabel.textContent = t("ccName");
+    dom.ccBotLabel.textContent = t("ccBot");
+    dom.ccRoomLabel.textContent = t("ccRoom");
+    dom.ccChannelIdLabel.textContent = t("ccChannelId");
+    dom.ccWebhookEnvLabel.textContent = t("ccWebhookEnv");
+    dom.ccTokenEnvLabel.textContent = t("ccTokenEnv");
+    dom.ccPubkeyEnvLabel.textContent = t("ccPubkeyEnv");
+    dom.ccSigningEnvLabel.textContent = t("ccSigningEnv");
+    dom.ccAllowedChannelsLabel.textContent = t("ccAllowedChannels");
+    dom.ccAllowedUsersLabel.textContent = t("ccAllowedUsers");
+    dom.ccRequireMentionLabel.textContent = t("ccRequireMention");
+    dom.channelCreateSubmit.textContent = t("channelSaveBtn");
+    dom.channelCreateCancel.textContent = t("cancel");
+    dom.chatNewSessionBtn.textContent = t("chatSessionNewBtn");
     dom.labelModeSelect.textContent = t("labelMode");
     dom.labelThinkingSelect.textContent = t("labelThinking");
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
@@ -1301,27 +1984,27 @@
     dom.labelCodingWorkspace.textContent = t("codingWorkspaceLabel");
     dom.codingWorkspaceInput.setAttribute("placeholder", t("codingWorkspacePlaceholder"));
     dom.codingModeHint.textContent = t("codingModeHint");
-    syncComposerRoleUi();
     dom.requireConfirmLabel.textContent = t("requireConfirmLabel");
     dom.composerHint.textContent = t("composerHint");
     dom.resetChatBtn.textContent = t("resetChat");
     dom.composerParentClear.setAttribute("aria-label", t("parentClearAria"));
+    dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.tasksViewTitle.textContent = t("navTasks");
     dom.tasksViewSubtitle.textContent = t("viewTasksSubtitle");
     dom.taskSearchInput.setAttribute("placeholder", t("searchPlaceholder"));
     dom.confirmSectionTitle.textContent = t("needsConfirmTitle");
+    dom.jevViewTitle.textContent = t("navJev");
+    dom.jevViewSubtitle.textContent = t("viewJevSubtitle");
     dom.skillsViewTitle.textContent = t("navSkills");
     dom.skillsViewSubtitle.textContent = t("viewSkillsSubtitle");
     dom.ontologyViewTitle.textContent = t("navOntology");
     dom.ontologyViewSubtitle.textContent = t("viewOntologySubtitle");
-    dom.jevViewTitle.textContent = t("navJev");
-    dom.jevViewSubtitle.textContent = t("viewJevSubtitle");
     dom.cuaViewTitle.textContent = t("navCua");
     dom.cuaViewSubtitle.textContent = t("viewCuaSubtitle");
     dom.topbarTitle.textContent = t(viewTitleKey(state.activeView));
     updateSseBadge(state.sseStatus);
     updateExecutorUi();
-    // Refresh ALL select signatures so inherited thinking label translates cleanly
+    syncComposerRoleUi();
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
     syncSelectors();
@@ -1433,6 +2116,23 @@
     state.bots = [];
     state.activeBot = null;
     state.selectedBot = "";
+    state.orch = null;
+    state.backends = [];
+    state.sessions = [];
+    state.channels = [];
+    state.rooms = [];
+    state.sessionsCount = 0;
+    state.channelsCount = 0;
+    state.roomsCount = 0;
+    state.selectedSessionId = null;
+    state.activeRoomDetail = null;
+    state.roomFetchSeq += 1;
+    state.editingChannelName = null;
+    state.expandedChannelAudit.clear();
+    state.channelPollDrafts = Object.create(null);
+    state.channelDrafts = Object.create(null);
+    state.sessionDrafts = Object.create(null);
+    state.pendingConfirmKey = null;
     state.router = null;
     state.agents = null;
     state.agentsBusy = false;
@@ -1462,9 +2162,7 @@
     state.counts = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
-    if (dom.promptInput) {
-      dom.promptInput.value = "";
-    }
+    if (dom.promptInput) dom.promptInput.value = "";
     closeInspector();
     closeDrawer();
     renderAll(false);
@@ -1500,9 +2198,7 @@
   function recomputeCountsFallback() {
     const c = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.tasksById.forEach(function (task) {
-      if (task && c[task.state] !== undefined) {
-        c[task.state] += 1;
-      }
+      if (task && c[task.state] !== undefined) c[task.state] += 1;
     });
     return c;
   }
@@ -1523,63 +2219,97 @@
   }
 
   function upsertTask(task) {
-    if (!task || typeof task.id !== "number") {
-      return;
-    }
+    if (!task || typeof task.id !== "number") return;
     state.tasksById.set(task.id, task);
   }
 
   function appendTaskEvent(taskId, evt) {
-    if (typeof taskId !== "number" || !evt || typeof evt !== "object") {
-      return;
-    }
+    if (typeof taskId !== "number" || !evt || typeof evt !== "object") return;
     let list = state.taskEventsById.get(taskId);
     if (!list) {
       list = [];
       state.taskEventsById.set(taskId, list);
     }
-    const exists = list.some(function (item) {
-      return item && evt.id !== undefined && item.id === evt.id;
-    });
+    const exists = list.some(function (item) { return item && evt.id !== undefined && item.id === evt.id; });
     if (!exists) {
       list.push(evt);
-      list.sort(function (a, b) {
-        return Number(a.id || 0) - Number(b.id || 0);
-      });
+      list.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
     }
     if (typeof evt.id === "number" && evt.id > state.latestEventId) {
       state.latestEventId = evt.id;
     }
   }
 
+  function normalizeChannel(entry) {
+    if (!entry || typeof entry !== "object") return null;
+    const base = (entry.channel && typeof entry.channel === "object") ? entry.channel : entry;
+    return Object.assign({}, base, {
+      env_status: entry.env_status || base.env_status || {},
+      cursor: entry.cursor !== undefined ? entry.cursor : (base.cursor || null),
+      recent_events: Array.isArray(entry.recent_events) ? entry.recent_events : (Array.isArray(base.recent_events) ? base.recent_events : []),
+      recent_audit: Array.isArray(entry.recent_audit) ? entry.recent_audit : (Array.isArray(base.recent_audit) ? base.recent_audit : []),
+      listener: entry.listener || base.listener || null
+    });
+  }
+
+  function formatAuditDetail(detail) {
+    if (detail === null || detail === undefined || detail === "") return "";
+    if (typeof detail === "string") return detail;
+    try {
+      return JSON.stringify(detail);
+    } catch (_err) {
+      return safeStr(detail);
+    }
+  }
+
+  function applyOrchPayload(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.orch && typeof payload.orch === "object") state.orch = payload.orch;
+    if (Array.isArray(payload.backends)) state.backends = payload.backends.slice();
+    if (Array.isArray(payload.sessions)) {
+      state.sessions = payload.sessions.slice();
+      state.sessionsCount = state.sessions.length;
+    } else if (typeof payload.sessions_count === "number") {
+      state.sessionsCount = payload.sessions_count;
+    }
+    if (Array.isArray(payload.channels)) {
+      state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
+      state.channelsCount = state.channels.length;
+    } else if (typeof payload.channels_count === "number") {
+      state.channelsCount = payload.channels_count;
+    }
+    if (Array.isArray(payload.rooms)) {
+      state.rooms = payload.rooms.slice();
+      state.roomsCount = state.rooms.length;
+    } else if (typeof payload.rooms_count === "number") {
+      state.roomsCount = payload.rooms_count;
+    }
+    if (payload.ingress_paths && typeof payload.ingress_paths === "object") {
+      state.ingressPaths = {
+        slack: safeStr(payload.ingress_paths.slack || state.ingressPaths.slack),
+        discord: safeStr(payload.ingress_paths.discord || state.ingressPaths.discord)
+      };
+    }
+    if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
+      state.selectedSessionId = null;
+      state.activeRoomDetail = null;
+    }
+  }
+
   function applySnapshot(payload, replaceTasks) {
-    if (!payload || typeof payload !== "object") {
-      return;
-    }
-    if (Array.isArray(payload.bots)) {
-      state.bots = payload.bots.slice();
-    }
-    if (typeof payload.active_bot === "string") {
-      state.activeBot = payload.active_bot;
-    }
-    if (payload.router && typeof payload.router === "object") {
-      state.router = payload.router;
-    }
-    if (payload.executor && typeof payload.executor === "object") {
-      state.executor = payload.executor;
-    }
+    if (!payload || typeof payload !== "object") return;
+    if (Array.isArray(payload.bots)) state.bots = payload.bots.slice();
+    if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
+    if (payload.router && typeof payload.router === "object") state.router = payload.router;
+    if (payload.executor && typeof payload.executor === "object") state.executor = payload.executor;
     if (Array.isArray(payload.thinking_levels) && payload.thinking_levels.length > 0) {
       state.thinkingLevels = payload.thinking_levels.slice();
     }
     if (Array.isArray(payload.profiles) && payload.profiles.length > 0) {
       state.profiles = payload.profiles.slice();
     }
-    if (typeof payload.schema_version === "number") {
-      state.schemaVersion = payload.schema_version;
-    }
-    if (typeof payload.csrf_token === "string" && payload.csrf_token) {
-      state.csrfToken = payload.csrf_token;
-    }
+    if (typeof payload.schema_version === "number") state.schemaVersion = payload.schema_version;
+    if (typeof payload.csrf_token === "string" && payload.csrf_token) state.csrfToken = payload.csrf_token;
     if (payload.evolve && typeof payload.evolve === "object") {
       if (!state.selectedBot || !payload.evolve.bot || payload.evolve.bot === state.selectedBot) {
         state.evolve = payload.evolve;
@@ -1589,18 +2319,15 @@
       state.latestEventId = payload.latest_event_id;
     }
     if (Array.isArray(payload.tasks)) {
-      if (replaceTasks) {
-        state.tasksById.clear();
-      }
+      if (replaceTasks) state.tasksById.clear();
       for (let i = 0; i < payload.tasks.length; i += 1) {
         upsertTask(payload.tasks[i]);
       }
     }
-    if (payload.counts) {
-      applyCounts(payload.counts);
-    } else if (Array.isArray(payload.tasks)) {
-      applyCounts(null);
-    }
+    if (payload.counts) applyCounts(payload.counts);
+    else if (Array.isArray(payload.tasks)) applyCounts(null);
+
+    applyOrchPayload(payload);
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
     if (!validSelected) {
@@ -1614,7 +2341,135 @@
     }
     updateExecutorUi();
     syncSelectors();
+    syncFormOptions();
     renderAll(false);
+  }
+
+  function syncFormOptions() {
+    // Bot creation thinking selector
+    const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
+    const fillThinking = function (sel, includeEmpty) {
+      const prev = sel.value;
+      clearNode(sel);
+      if (includeEmpty) {
+        const empty = el("option", "", "default");
+        empty.value = "";
+        sel.appendChild(empty);
+      }
+      for (let i = 0; i < levels.length; i += 1) {
+        const opt = el("option", "", levels[i]);
+        opt.value = levels[i];
+        sel.appendChild(opt);
+      }
+      if (prev) sel.value = prev;
+    };
+    fillThinking(dom.botCreateThinking, true);
+    fillThinking(dom.scThinking, true);
+
+    const fillBots = function (sel) {
+      const prev = sel.value;
+      clearNode(sel);
+      for (let i = 0; i < state.bots.length; i += 1) {
+        const b = state.bots[i];
+        const opt = el("option", "", (b.name || b.slug) + " (@" + b.slug + ")");
+        opt.value = b.slug;
+        sel.appendChild(opt);
+      }
+      if (prev && state.bots.some(function (b) { return b.slug === prev; })) sel.value = prev;
+      else if (state.selectedBot) sel.value = state.selectedBot;
+    };
+    fillBots(dom.scBot);
+    fillBots(dom.ccBot);
+
+    // Channel selector in session form
+    const scKind = dom.scKind.value;
+    const prevChan = dom.scChannel.value;
+    clearNode(dom.scChannel);
+    const emptyChan = el("option", "", t("scNoChannelOpt"));
+    emptyChan.value = "";
+    dom.scChannel.appendChild(emptyChan);
+    for (let i = 0; i < state.channels.length; i += 1) {
+      const ch = state.channels[i];
+      if (scKind === "discord" || scKind === "slack") {
+        if (ch.kind !== scKind) continue;
+      }
+      const opt = el("option", "", ch.name + " (" + ch.kind + ")");
+      opt.value = ch.name;
+      dom.scChannel.appendChild(opt);
+    }
+    if (prevChan) dom.scChannel.value = prevChan;
+
+    // Room selectors
+    const fillRooms = function (sel, includeNew) {
+      const prev = sel.value;
+      clearNode(sel);
+      const noneOpt = el("option", "", includeNew ? t("scRoomNewOpt") : t("scNoChannelOpt"));
+      noneOpt.value = includeNew ? "__new__" : "";
+      sel.appendChild(noneOpt);
+      for (let i = 0; i < state.rooms.length; i += 1) {
+        const rm = state.rooms[i];
+        const opt = el("option", "", rm.name + " (" + (Array.isArray(rm.members) ? rm.members.join(", ") : "") + ")");
+        opt.value = rm.id;
+        sel.appendChild(opt);
+      }
+      if (prev) sel.value = prev;
+    };
+    fillRooms(dom.scRoomSelect, true);
+    fillRooms(dom.ccRoom, false);
+
+    // Member checkboxes (preserve checked state)
+    const renderMemberChecks = function (container, prefix) {
+      const prevChecked = new Set();
+      const existing = container.querySelectorAll("input[type='checkbox']");
+      for (let i = 0; i < existing.length; i += 1) {
+        if (existing[i].checked) prevChecked.add(existing[i].value);
+      }
+      clearNode(container);
+      if (state.bots.length === 0) {
+        container.appendChild(el("span", "form-hint", t("fleetBotsEmpty")));
+        return;
+      }
+      for (let i = 0; i < state.bots.length; i += 1) {
+        const b = state.bots[i];
+        const lbl = el("label", "member-check-pill");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = b.slug;
+        cb.name = prefix + "_members";
+        cb.checked = prevChecked.has(b.slug);
+        lbl.appendChild(cb);
+        lbl.appendChild(el("span", "", "@" + b.slug));
+        container.appendChild(lbl);
+      }
+    };
+    renderMemberChecks(dom.scMembersChecks, "sc");
+    renderMemberChecks(dom.rcMembersChecks, "rc");
+    syncSessionCreateKindFields();
+  }
+
+  function syncSessionCreateKindFields() {
+    const kind = dom.scKind.value;
+    const isRoom = kind === "room";
+    const isExt = kind === "discord" || kind === "slack";
+    dom.scRoomConfig.hidden = !isRoom;
+    dom.scChannelWrap.hidden = !isExt;
+    dom.scThreadWrap.hidden = !isExt;
+    dom.scNewRoomFields.hidden = !isRoom || dom.scRoomSelect.value !== "__new__";
+    dom.scBotWrap.hidden = isRoom;
+  }
+
+  function syncChannelCreateKindFields() {
+    const isDiscord = state.channelCreateKind === "discord";
+    dom.ccKindDiscord.classList.toggle("is-active", isDiscord);
+    dom.ccKindDiscord.setAttribute("aria-pressed", isDiscord ? "true" : "false");
+    dom.ccKindSlack.classList.toggle("is-active", !isDiscord);
+    dom.ccKindSlack.setAttribute("aria-pressed", isDiscord ? "false" : "true");
+    dom.ccPubkeyWrap.hidden = !isDiscord;
+    dom.ccSigningWrap.hidden = isDiscord;
+    if (!state.editingChannelName) {
+      dom.ccWebhookEnv.placeholder = isDiscord ? "DISCORD_WEBHOOK_URL" : "SLACK_WEBHOOK_URL";
+      dom.ccTokenEnv.placeholder = isDiscord ? "DISCORD_BOT_TOKEN" : "SLACK_BOT_TOKEN";
+    }
   }
 
   function syncSelectors() {
@@ -1683,9 +2538,7 @@
             }
           }
         }
-        if (agentOpts > 0) {
-          dom.modeSelect.appendChild(grpAgents);
-        }
+        if (agentOpts > 0) dom.modeSelect.appendChild(grpAgents);
       }
 
       if (availApiProviders.length > 0) {
@@ -1709,9 +2562,7 @@
             }
           }
         }
-        if (apiOpts > 0) {
-          dom.modeSelect.appendChild(grpApi);
-        }
+        if (apiOpts > 0) dom.modeSelect.appendChild(grpApi);
       }
 
       if (routes.length > 0) {
@@ -1731,9 +2582,7 @@
             routeOpts += 1;
           }
         }
-        if (routeOpts > 0) {
-          dom.modeSelect.appendChild(grpRoutes);
-        }
+        if (routeOpts > 0) dom.modeSelect.appendChild(grpRoutes);
       }
 
       const grpPresets = el("optgroup");
@@ -1749,9 +2598,7 @@
           presetAdded += 1;
         }
       }
-      if (presetAdded > 0) {
-        dom.modeSelect.appendChild(grpPresets);
-      }
+      if (presetAdded > 0) dom.modeSelect.appendChild(grpPresets);
 
       if (currentMode && !seen.has(currentMode)) {
         const grpCurrent = el("optgroup");
@@ -1788,13 +2635,13 @@
         dom.thinkingSelect.appendChild(opt);
       }
     }
-    const botThinking = bot && bot.thinking ? bot.thinking : "";
-    dom.thinkingSelect.value = botThinking;
+    dom.thinkingSelect.value = bot && bot.thinking ? bot.thinking : "";
     dom.modeSelect.disabled = !bot;
     dom.thinkingSelect.disabled = !bot;
     dom.resetChatBtn.disabled = !bot;
   }
 
+  /* Modal / Drawer Focus Management */
   let lastDrawerTrigger = null;
   let lastInspectorTrigger = null;
   let lastInspectorTriggerMeta = null;
@@ -1802,59 +2649,40 @@
   function syncModalInert() {
     const authOpen = !dom.authOverlay.hidden;
     const isMobile = window.innerWidth < 1024;
-    if (dom.appShell) {
-      dom.appShell.inert = authOpen;
-    }
-    if (authOpen) {
-      return;
-    }
+    if (dom.appShell) dom.appShell.inert = authOpen;
+    if (authOpen) return;
     if (state.inspectorOpen) {
       dom.navSidebar.inert = true;
-      if (dom.mainColumn) {
-        dom.mainColumn.inert = true;
-      }
+      if (dom.mainColumn) dom.mainColumn.inert = true;
       dom.inspectorDrawer.inert = false;
     } else if (isMobile && state.drawerOpen) {
       dom.navSidebar.inert = false;
-      if (dom.mainColumn) {
-        dom.mainColumn.inert = true;
-      }
+      if (dom.mainColumn) dom.mainColumn.inert = true;
       dom.inspectorDrawer.inert = true;
     } else {
       dom.navSidebar.inert = isMobile;
-      if (dom.mainColumn) {
-        dom.mainColumn.inert = false;
-      }
+      if (dom.mainColumn) dom.mainColumn.inert = false;
       dom.inspectorDrawer.inert = true;
     }
   }
 
   function getFocusableElements(container) {
-    if (!container) {
-      return [];
-    }
+    if (!container) return [];
     const nodes = container.querySelectorAll(
       "button, [href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])"
     );
     const out = [];
     for (let i = 0; i < nodes.length; i += 1) {
       const node = nodes[i];
-      if (node.disabled || node.hidden || node.closest("[hidden]")) {
-        continue;
-      }
-      if (node.offsetParent !== null || node.getClientRects().length > 0) {
-        out.push(node);
-      }
+      if (node.disabled || node.hidden || node.closest("[hidden]")) continue;
+      if (node.offsetParent !== null || node.getClientRects().length > 0) out.push(node);
     }
     return out;
   }
 
   function trapModalTab(e, container) {
     const items = getFocusableElements(container);
-    if (items.length === 0) {
-      e.preventDefault();
-      return;
-    }
+    if (items.length === 0) { e.preventDefault(); return; }
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
@@ -1863,36 +2691,21 @@
       (e.shiftKey ? last : first).focus();
       return;
     }
-    if (e.shiftKey && active === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   }
 
   function findInspectorTriggerFallback(meta) {
-    if (!meta || meta.taskId === null || meta.taskId === undefined) {
-      return null;
-    }
+    if (!meta || meta.taskId === null || meta.taskId === undefined) return null;
     const idStr = String(meta.taskId);
     const exactBtns = document.querySelectorAll("[data-inspect-task]");
     let fallbackBtn = null;
     for (let i = 0; i < exactBtns.length; i += 1) {
       const btn = exactBtns[i];
-      if (btn.getAttribute("data-inspect-task") !== idStr) {
-        continue;
-      }
-      if (btn.closest("[hidden]")) {
-        continue;
-      }
-      if (meta.source && btn.getAttribute("data-inspect-source") === meta.source) {
-        return btn;
-      }
-      if (!fallbackBtn) {
-        fallbackBtn = btn;
-      }
+      if (btn.getAttribute("data-inspect-task") !== idStr) continue;
+      if (btn.closest("[hidden]")) continue;
+      if (meta.source && btn.getAttribute("data-inspect-source") === meta.source) return btn;
+      if (!fallbackBtn) fallbackBtn = btn;
     }
     return fallbackBtn;
   }
@@ -1925,9 +2738,7 @@
       const activeEl = triggerEl || document.activeElement;
       lastInspectorTrigger = activeEl;
       lastInspectorTriggerMeta = {
-        taskId: (taskId !== undefined && taskId !== null)
-          ? taskId
-          : (activeEl && activeEl.getAttribute ? activeEl.getAttribute("data-inspect-task") : null),
+        taskId: (taskId !== undefined && taskId !== null) ? taskId : null,
         source: activeEl && activeEl.getAttribute ? activeEl.getAttribute("data-inspect-source") : "",
         view: state.activeView
       };
@@ -1936,11 +2747,8 @@
     dom.inspectorDrawer.hidden = false;
     dom.inspectorBackdrop.hidden = false;
     syncModalInert();
-    if (taskId !== undefined && taskId !== null) {
-      selectTask(taskId, false);
-    } else {
-      renderDetail();
-    }
+    if (taskId !== undefined && taskId !== null) selectTask(taskId);
+    else renderDetail();
     dom.inspectorCloseBtn.focus();
   }
 
@@ -1954,38 +2762,38 @@
     dom.inspectorDrawer.hidden = true;
     dom.inspectorBackdrop.hidden = true;
     syncModalInert();
-    if (!wasOpen) {
-      return;
-    }
+    if (!wasOpen) return;
     if (savedTrigger && savedTrigger.isConnected && !savedTrigger.closest("[hidden]") && typeof savedTrigger.focus === "function") {
       savedTrigger.focus();
       return;
     }
     const fallback = findInspectorTriggerFallback(savedMeta);
-    if (fallback && typeof fallback.focus === "function") {
-      fallback.focus();
-    }
+    if (fallback && typeof fallback.focus === "function") fallback.focus();
   }
 
   function setActiveView(view) {
-    const next = VIEWS.indexOf(view) >= 0 ? view : "chat";
+    const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
     state.activeView = next;
     dom.topbarTitle.textContent = t(viewTitleKey(next));
 
     const paneMap = {
+      sessions: dom.viewSessions,
+      channels: dom.viewChannels,
       chat: dom.viewChat,
       tasks: dom.viewTasks,
+      jev: dom.viewJev,
       skills: dom.viewSkills,
       ontology: dom.viewOntology,
-      jev: dom.viewJev,
       cua: dom.viewCua
     };
     const navMap = {
+      sessions: dom.navSessions,
+      channels: dom.navChannels,
       chat: dom.navChat,
       tasks: dom.navTasks,
+      jev: dom.navJev,
       skills: dom.navSkills,
       ontology: dom.navOntology,
-      jev: dom.navJev,
       cua: dom.navCua
     };
 
@@ -1994,29 +2802,41 @@
       const active = k === next;
       paneMap[k].hidden = !active;
       navMap[k].classList.toggle("is-active", active);
-      if (active) {
-        navMap[k].setAttribute("aria-current", "page");
-      } else {
-        navMap[k].removeAttribute("aria-current");
-      }
+      if (active) navMap[k].setAttribute("aria-current", "page");
+      else navMap[k].removeAttribute("aria-current");
     }
 
-    if (window.innerWidth < 1024) {
-      closeDrawer();
+    const mobBtns = [dom.mobNavSessions, dom.mobNavChannels, dom.mobNavChat, dom.mobNavTasks];
+    for (let i = 0; i < mobBtns.length; i += 1) {
+      const mv = mobBtns[i].getAttribute("data-mob-view");
+      mobBtns[i].classList.toggle("is-active", mv === next);
     }
-    if ((next === "skills" || next === "ontology" || next === "jev" || next === "cua") && state.authenticated) {
-      loadEvolveOverview();
+
+    if (window.innerWidth < 1024) closeDrawer();
+    if (!state.authenticated) return;
+    if (next === "sessions" || next === "channels") loadOrch();
+    if (next === "chat") {
+      const s = getActiveSession();
+      if (s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
+      renderThread(true);
     }
-    if (next === "jev" && state.authenticated) {
-      loadProviders(false);
-    }
+    if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
+    if (next === "jev") loadProviders(false);
   }
 
-  function switchBot(slug) {
-    if (!slug || slug === state.selectedBot) {
-      if (window.innerWidth < 1024) {
-        closeDrawer();
+  function switchBot(slug, keepSession) {
+    if (!slug) return;
+    if (!keepSession) {
+      const activeS = getActiveSession();
+      if (activeS && activeS.kind !== "room" && activeS.bot_slug !== slug) {
+        state.selectedSessionId = null;
+        state.activeRoomDetail = null;
       }
+    }
+    if (slug === state.selectedBot) {
+      if (window.innerWidth < 1024) closeDrawer();
+      renderChatSessionBar();
+      renderThread(true);
       return;
     }
     state.selectedBot = slug;
@@ -2034,15 +2854,440 @@
     renderEvolveViews();
     renderThread(true);
     renderTaskList();
-    if (window.innerWidth < 1024) {
-      closeDrawer();
-    }
+    if (window.innerWidth < 1024) closeDrawer();
     if (state.authenticated) {
       connectSse();
       loadEvolveOverview();
     }
   }
 
+  function openSessionInChat(sessionId) {
+    const sess = getSessionById(sessionId);
+    if (!sess) return;
+    state.selectedSessionId = sess.id;
+    state.activeRoomDetail = null;
+    state.replyParentId = null;
+    state.parentCleared = false;
+    state.parentClearedAfterId = 0;
+    if (sess.kind === "room") {
+      state.composerRole = "chat";
+      setActiveView("chat");
+      renderAll(true);
+    } else {
+      if (sess.bot_slug && state.bots.some(function (b) { return b.slug === sess.bot_slug; })) {
+        state.selectedBot = sess.bot_slug;
+        connectSse();
+        loadEvolveOverview();
+      }
+      setActiveView("chat");
+      syncSelectors();
+      if (sess.thinking && dom.thinkingSelect) dom.thinkingSelect.value = sess.thinking;
+      if (sess.workspace && dom.codingWorkspaceInput) dom.codingWorkspaceInput.value = sess.workspace;
+      renderAll(true);
+    }
+  }
+
+  /* Orch API Calls */
+  async function loadArchivedSessions() {
+    const res = await apiFetch("/api/ui/sessions?include_archived=1");
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    const all = (res.data && Array.isArray(res.data.sessions)) ? res.data.sessions : [];
+    state.archivedSessions = all.filter(function (s) { return s.status === "archived"; });
+    state.archivedSessionsLoaded = true;
+    renderSessionsView();
+  }
+
+  async function loadOrch() {
+    const res = await apiFetch("/api/ui/orch");
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    applyOrchPayload(res.data);
+    syncFormOptions();
+    renderOrchDependentViews();
+    if (state.sessionFilter === "archived" || !state.archivedSessionsLoaded) loadArchivedSessions();
+  }
+
+  async function createBot(e) {
+    e.preventDefault();
+    const name = dom.botCreateName.value.trim();
+    if (!name) return;
+    const payload = {
+      name: name,
+      access_mode: dom.botCreateAccess.value || "readonly"
+    };
+    const slug = dom.botCreateSlug.value.trim();
+    const desc = dom.botCreateDesc.value.trim();
+    const prov = dom.botCreateProvider.value.trim();
+    const model = dom.botCreateModel.value.trim();
+    const thinking = dom.botCreateThinking.value;
+    if (slug) payload.slug = slug;
+    if (desc) payload.description = desc;
+    if (prov) payload.provider = prov;
+    if (model) payload.model = model;
+    if (thinking) payload.thinking = thinking;
+
+    dom.botCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/bots", { method: "POST", body: payload });
+    dom.botCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    const created = res.data && res.data.bot ? res.data.bot : null;
+    dom.botCreateForm.reset();
+    dom.botCreateForm.hidden = true;
+    dom.botCreateToggle.setAttribute("aria-expanded", "false");
+    if (created && created.slug) {
+      state.selectedBot = created.slug;
+      showToast(t("botToastCreated") + created.slug, "success");
+    }
+    syncFormOptions();
+    syncSelectors();
+    renderAll(false);
+    loadOrch();
+  }
+
+  async function toggleBotPause(slug, paused) {
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/pause", {
+      method: "POST",
+      body: { paused: paused }
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    showToast(t(paused ? "botToastPaused" : "botToastResumed") + slug, "success");
+    renderAll(false);
+  }
+
+  async function removeBot(slug) {
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    state.pendingConfirmKey = null;
+    if (state.selectedBot === slug) {
+      state.selectedBot = state.bots.length > 0 ? state.bots[0].slug : "";
+    }
+    showToast(t("botToastRemoved") + slug, "success");
+    syncFormOptions();
+    syncSelectors();
+    renderAll(false);
+    loadOrch();
+  }
+
+  async function createSession(e) {
+    e.preventDefault();
+    const title = dom.scTitle.value.trim();
+    const kind = dom.scKind.value;
+    if (!title) return;
+    const payload = { title: title, kind: kind };
+    if (kind === "room") {
+      const selRoom = dom.scRoomSelect.value;
+      if (selRoom && selRoom !== "__new__") {
+        payload.room_id = selRoom;
+        const roomObj = state.rooms.find(function (r) { return r && r.id === selRoom; });
+        const roomLead = (roomObj && Array.isArray(roomObj.members) && roomObj.members.length > 0) ? roomObj.members[0] : "";
+        const fallbackBot = roomLead || state.selectedBot || (state.bots.length > 0 ? state.bots[0].slug : "");
+        if (fallbackBot) payload.bot_slug = fallbackBot;
+      } else {
+        const checked = [];
+        const boxes = dom.scMembersChecks.querySelectorAll("input[type='checkbox']:checked");
+        for (let i = 0; i < boxes.length; i += 1) checked.push(boxes[i].value);
+        if (checked.length === 0) {
+          showToast(t("sessionRoomMembersErr"), "warn");
+          return;
+        }
+        payload.members = checked;
+        payload.bot_slug = checked[0];
+        payload.max_hops = Number(dom.scMaxHops.value || 4);
+        payload.max_turns = Number(dom.scMaxTurns.value || 8);
+      }
+    } else {
+      payload.bot_slug = dom.scBot.value || state.selectedBot;
+    }
+    if (kind === "discord" || kind === "slack") {
+      if (dom.scChannel.value) payload.channel_name = dom.scChannel.value;
+      const threadId = dom.scThread.value.trim();
+      if (threadId) payload.external_thread_id = threadId;
+    }
+    if (dom.scMode.value.trim()) payload.mode = dom.scMode.value.trim();
+    if (dom.scThinking.value) payload.thinking = dom.scThinking.value;
+    if (dom.scWorkspace.value.trim()) payload.workspace = dom.scWorkspace.value.trim();
+
+    dom.sessionCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/sessions", { method: "POST", body: payload });
+    dom.sessionCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    dom.sessionCreateForm.reset();
+    syncSessionCreateKindFields();
+    dom.sessionCreateCard.hidden = true;
+    dom.sessionCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t("sessionToastCreated") + title, "success");
+    await loadOrch();
+  }
+
+  async function updateSession(sessionId, patch) {
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/update", {
+      method: "POST",
+      body: patch
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    delete state.sessionDrafts[String(sessionId)];
+    showToast(t("sessionToastUpdated"), "success");
+    await loadOrch();
+  }
+
+  async function deleteSession(sessionId) {
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/delete", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.pendingConfirmKey = null;
+    if (String(state.selectedSessionId) === String(sessionId)) {
+      state.selectedSessionId = null;
+      state.activeRoomDetail = null;
+    }
+    showToast(t("sessionToastDeleted"), "success");
+    await loadOrch();
+  }
+
+  async function dispatchSession(sessionId, prompt, action) {
+    const body = {
+      prompt: prompt,
+      action: action || "send",
+      dry_run: state.executor.dry_run ? true : false
+    };
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/dispatch", {
+      method: "POST",
+      body: body
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && res.data.task) {
+      upsertTask(res.data.task);
+      applyCounts(null);
+      showToast(t("toastTaskCreated") + res.data.task.id, "success");
+    } else if (action === "poll_once") {
+      showToast(t("sessionToastPolled"), "success");
+    } else if (res.data && res.data.room_id) {
+      showToast(t("roomToastPosted"), "success");
+    } else {
+      showToast(t("sessionToastDispatched"), "success");
+    }
+    await loadOrch();
+    renderAll(false);
+  }
+
+  async function createRoom(e) {
+    e.preventDefault();
+    const name = dom.rcName.value.trim();
+    if (!name) return;
+    const members = [];
+    const boxes = dom.rcMembersChecks.querySelectorAll("input[type='checkbox']:checked");
+    for (let i = 0; i < boxes.length; i += 1) members.push(boxes[i].value);
+    if (members.length === 0) {
+      showToast(t("sessionRoomMembersErr"), "warn");
+      return;
+    }
+    dom.roomCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/rooms", {
+      method: "POST",
+      body: {
+        name: name,
+        members: members,
+        max_hops: Number(dom.rcMaxHops.value || 4),
+        max_turns: Number(dom.rcMaxTurns.value || 8)
+      }
+    });
+    dom.roomCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    dom.roomCreateForm.reset();
+    dom.roomCreateCard.hidden = true;
+    dom.roomCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t("roomToastCreated") + name, "success");
+    await loadOrch();
+  }
+
+  async function loadRoomDetail(roomId) {
+    const seq = ++state.roomFetchSeq;
+    state.roomDetailLoadingId = String(roomId);
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)));
+    if (seq !== state.roomFetchSeq) return;
+    state.roomDetailLoadingId = null;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.activeRoomDetail = res.data;
+    if (state.activeView === "chat") renderThread(false);
+  }
+
+  async function postRoomMessage(roomId, text) {
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
+      method: "POST",
+      body: { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) }
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    showToast(t("roomToastPosted"), "success");
+    await loadRoomDetail(roomId);
+    loadOrch();
+    return true;
+  }
+
+  async function stopRoom(roomId) {
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/stop", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    showToast(t("roomToastStopped"), "success");
+    if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
+      await loadRoomDetail(roomId);
+    }
+    await loadOrch();
+  }
+
+  async function removeRoom(roomId) {
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/remove", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.pendingConfirmKey = null;
+    if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
+      state.activeRoomDetail = null;
+      state.selectedSessionId = null;
+    }
+    showToast(t("roomToastRemoved"), "success");
+    await loadOrch();
+  }
+
+  function openChannelCreateForm(existingChannel) {
+    dom.channelCreateCard.hidden = false;
+    dom.channelCreateToggle.setAttribute("aria-expanded", "true");
+    syncFormOptions();
+    if (existingChannel) {
+      state.editingChannelName = existingChannel.name;
+      state.channelCreateKind = existingChannel.kind === "slack" ? "slack" : "discord";
+      dom.channelCreateTitle.textContent = t("channelEditTitle") + ": " + existingChannel.name;
+      dom.ccName.value = existingChannel.name;
+      dom.ccName.disabled = true;
+      dom.ccBot.value = existingChannel.bot_slug || state.selectedBot;
+      dom.ccRoom.value = existingChannel.room_id || "";
+      dom.ccChannelId.value = safeStr(existingChannel.channel_id);
+      dom.ccWebhookEnv.value = safeStr(existingChannel.webhook_env);
+      dom.ccTokenEnv.value = safeStr(existingChannel.token_env);
+      dom.ccPubkeyEnv.value = safeStr(existingChannel.public_key_env);
+      dom.ccSigningEnv.value = safeStr(existingChannel.signing_secret_env);
+      dom.ccAllowedChannels.value = toCsv(existingChannel.allowed_channels);
+      dom.ccAllowedUsers.value = toCsv(existingChannel.allowed_users);
+      dom.ccRequireMention.checked = Boolean(existingChannel.require_mention);
+    } else {
+      state.editingChannelName = null;
+      dom.channelCreateTitle.textContent = t("channelCreateTitle");
+      dom.channelCreateForm.reset();
+      dom.ccName.disabled = false;
+      if (state.selectedBot) dom.ccBot.value = state.selectedBot;
+    }
+    syncChannelCreateKindFields();
+    dom.channelCreateCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function saveChannel(e) {
+    e.preventDefault();
+    const editingName = state.editingChannelName;
+    const isSlack = state.channelCreateKind === "slack";
+    const chIdVal = dom.ccChannelId.value.trim();
+    const whVal = dom.ccWebhookEnv.value.trim();
+    const tokVal = dom.ccTokenEnv.value.trim();
+    const signVal = dom.ccSigningEnv.value.trim();
+    const pubVal = dom.ccPubkeyEnv.value.trim();
+    const payload = {
+      kind: isSlack ? "slack" : "discord",
+      bot_slug: dom.ccBot.value || state.selectedBot,
+      allowed_channels: parseCsv(dom.ccAllowedChannels.value),
+      allowed_users: parseCsv(dom.ccAllowedUsers.value),
+      require_mention: Boolean(dom.ccRequireMention.checked)
+    };
+    if (editingName) {
+      payload.room_id = dom.ccRoom.value || null;
+      payload.channel_id = chIdVal || null;
+      payload.webhook_env = whVal || null;
+      payload.token_env = tokVal || null;
+      if (isSlack) payload.signing_secret_env = signVal || null;
+      else payload.public_key_env = pubVal || null;
+    } else {
+      if (dom.ccRoom.value) payload.room_id = dom.ccRoom.value;
+      if (chIdVal) payload.channel_id = chIdVal;
+      if (whVal) payload.webhook_env = whVal;
+      if (tokVal) payload.token_env = tokVal;
+      if (isSlack && signVal) payload.signing_secret_env = signVal;
+      if (!isSlack && pubVal) payload.public_key_env = pubVal;
+    }
+    let path = "/api/ui/channels";
+    let label = dom.ccName.value.trim();
+    if (editingName) {
+      path = "/api/ui/channels/" + encodeURIComponent(editingName) + "/update";
+      label = editingName;
+    } else {
+      if (!label) return;
+      payload.name = label;
+    }
+    dom.channelCreateSubmit.disabled = true;
+    const res = await apiFetch(path, { method: "POST", body: payload });
+    dom.channelCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.editingChannelName = null;
+    dom.ccName.disabled = false;
+    dom.channelCreateForm.reset();
+    dom.channelCreateCard.hidden = true;
+    dom.channelCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
+    await loadOrch();
+  }
+
+  async function channelAction(name, suffix, body, okMsg) {
+    const res = await apiFetch("/api/ui/channels/" + encodeURIComponent(name) + suffix, {
+      method: "POST",
+      body: body || {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    showToast(okMsg, "success");
+    await loadOrch();
+    return true;
+  }
+
+  async function setJevMode(mode) {
+    if (state.jevModeBusy) return;
+    state.jevModeBusy = true;
+    renderJevView(state.evolve);
+    const res = await apiFetch("/api/ui/evolve/jev/mode", {
+      method: "POST",
+      body: { mode: mode }
+    });
+    state.jevModeBusy = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderJevView(state.evolve);
+      return;
+    }
+    if (!state.evolve) state.evolve = {};
+    if (res.data && res.data.jev) state.evolve.jev = res.data.jev;
+    else if (state.evolve.jev) state.evolve.jev.mode = mode;
+    showToast(t("jevModeToastUpdated") + mode.toUpperCase(), "success");
+    renderEvolveViews();
+  }
+
+  /* Renderers */
   function renderSidebar() {
     dom.botsCountPill.textContent = String(state.bots.length);
     clearNode(dom.botSwitcher);
@@ -2053,6 +3298,14 @@
         pendingByBot.set(task.bot_slug, (pendingByBot.get(task.bot_slug) || 0) + 1);
       }
     });
+    const channelsByBot = new Map();
+    for (let i = 0; i < state.channels.length; i += 1) {
+      const ch = state.channels[i];
+      if (!ch.bot_slug) continue;
+      let set = channelsByBot.get(ch.bot_slug);
+      if (!set) { set = new Set(); channelsByBot.set(ch.bot_slug, set); }
+      set.add(ch.kind);
+    }
 
     for (let i = 0; i < state.bots.length; i += 1) {
       const bot = state.bots[i];
@@ -2062,48 +3315,96 @@
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", selected ? "true" : "false");
 
-      const avatar = el("span", "bot-avatar bot-av-" + (i % 4), botMonogram(bot));
+      const avatar = el("span", "bot-avatar bot-av-" + botColorIndex(bot.slug), botMonogram(bot));
       avatar.setAttribute("aria-hidden", "true");
       btn.appendChild(avatar);
 
       const body = el("div", "bot-card-body");
       const top = el("div", "bot-card-top");
       top.appendChild(el("span", "bot-card-name", bot.name || bot.slug));
-      if (bot.paused) {
-        top.appendChild(el("span", "meta-pill is-paused", t("botPaused")));
-      }
+      if (bot.paused) top.appendChild(el("span", "meta-pill is-paused", t("botPaused")));
       body.appendChild(top);
       body.appendChild(el("span", "bot-card-slug", "@" + bot.slug));
-      if (bot.description) {
-        body.appendChild(el("span", "bot-card-sub", truncate(bot.description, 46)));
-      }
       btn.appendChild(body);
 
+      const tags = el("div", "bot-card-tags");
+      const chSet = channelsByBot.get(bot.slug);
+      if (chSet && chSet.has("discord")) tags.appendChild(el("span", "channel-tag is-discord", "D"));
+      if (chSet && chSet.has("slack")) tags.appendChild(el("span", "channel-tag is-slack", "S"));
       if ((pendingByBot.get(bot.slug) || 0) > 0) {
         const dot = el("span", "bot-pending-dot");
         dot.setAttribute("aria-label", t("statusNeedsConfirm"));
-        btn.appendChild(dot);
+        tags.appendChild(dot);
       }
+      if (tags.childNodes.length > 0) btn.appendChild(tags);
 
       btn.addEventListener("click", (function (slug) {
-        return function () { switchBot(slug); };
+        return function () { switchBot(slug, false); };
       })(bot.slug));
       dom.botSwitcher.appendChild(btn);
     }
 
-    // Sidebar badges
+    // Active Sessions Quick-Jump
+    const activeSessions = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    dom.sidebarSessionsCount.textContent = String(activeSessions.length);
+    clearNode(dom.sidebarSessionList);
+    if (activeSessions.length === 0) {
+      dom.sidebarSessionList.appendChild(el("p", "sidebar-empty-hint", t("sidebarSessionsEmpty")));
+    } else {
+      for (let i = 0; i < Math.min(activeSessions.length, 6); i += 1) {
+        const s = activeSessions[i];
+        const isSel = String(state.selectedSessionId) === String(s.id) && state.activeView === "chat";
+        const item = el("button", "sidebar-session-item" + (isSel ? " is-selected" : ""));
+        item.type = "button";
+        const dotCls = "sidebar-session-dot" + (s.status === "paused" ? " is-paused" : (" is-" + safeStr(s.kind)));
+        item.appendChild(el("span", dotCls));
+        item.appendChild(el("span", "sidebar-session-title", safeStr(s.title)));
+        item.addEventListener("click", (function (sid) {
+          return function () { openSessionInChat(sid); };
+        })(s.id));
+        dom.sidebarSessionList.appendChild(item);
+      }
+    }
+
+    // Nav Badges
+    if (activeSessions.length > 0) {
+      dom.navSessionsBadge.hidden = false;
+      dom.navSessionsBadge.className = "nav-badge";
+      dom.navSessionsBadge.textContent = String(activeSessions.length);
+    } else {
+      dom.navSessionsBadge.hidden = true;
+    }
+
+    const runningListeners = state.channels.filter(function (ch) { return ch.listener && ch.listener.running; }).length;
+    if (runningListeners > 0) {
+      dom.navChannelsBadge.hidden = false;
+      dom.navChannelsBadge.className = "nav-badge is-ok";
+      dom.navChannelsBadge.textContent = String(runningListeners);
+    } else if (state.channels.length > 0) {
+      dom.navChannelsBadge.hidden = false;
+      dom.navChannelsBadge.className = "nav-badge";
+      dom.navChannelsBadge.textContent = String(state.channels.length);
+    } else {
+      dom.navChannelsBadge.hidden = true;
+    }
+
     const c = state.counts;
     const activeTasksCount = c.queued + c.running + c.needs_confirm;
     if (c.needs_confirm > 0) {
       dom.navTasksBadge.hidden = false;
       dom.navTasksBadge.className = "nav-badge is-confirm";
       dom.navTasksBadge.textContent = String(c.needs_confirm);
+      dom.mobTasksBadge.hidden = false;
+      dom.mobTasksBadge.textContent = String(c.needs_confirm);
     } else if (activeTasksCount > 0) {
       dom.navTasksBadge.hidden = false;
       dom.navTasksBadge.className = "nav-badge";
       dom.navTasksBadge.textContent = String(activeTasksCount);
+      dom.mobTasksBadge.hidden = false;
+      dom.mobTasksBadge.textContent = String(activeTasksCount);
     } else {
       dom.navTasksBadge.hidden = true;
+      dom.mobTasksBadge.hidden = true;
     }
 
     const ev = state.evolve;
@@ -2121,7 +3422,7 @@
       dom.navOntologyBadge.hidden = false;
       const halted = onto.drift && onto.drift.drift_halted;
       dom.navOntologyBadge.className = "nav-badge" + (halted ? " is-danger" : "");
-      dom.navOntologyBadge.textContent = halted ? "HALT" : ("v" + Number(onto.drift && onto.drift.latest_version || (onto.kg_storage && onto.kg_storage.schema_version) || 1));
+      dom.navOntologyBadge.textContent = halted ? "HALT" : ("v" + Number((onto.drift && onto.drift.latest_version) || (onto.kg_storage && onto.kg_storage.schema_version) || 1));
     } else {
       dom.navOntologyBadge.hidden = true;
     }
@@ -2144,13 +3445,9 @@
       dom.navCuaBadge.hidden = true;
     }
 
-    // Active bot footer summary
     clearNode(dom.sidebarBotSummary);
     const activeBot = getSelectedBotObj();
-    if (!activeBot) {
-      dom.sidebarBotSummary.hidden = true;
-      return;
-    }
+    if (!activeBot) { dom.sidebarBotSummary.hidden = true; return; }
     dom.sidebarBotSummary.hidden = false;
     const addRow = function (label, val) {
       const r = el("div", "summary-row");
@@ -2158,19 +3455,10 @@
       r.appendChild(el("span", "summary-val", val));
       dom.sidebarBotSummary.appendChild(r);
     };
-    if (activeBot.access_mode) {
-      addRow(t("summaryAccess"), activeBot.access_mode);
-    }
-    const routeVal = [activeBot.provider, activeBot.model].filter(Boolean).join("/") || "auto";
-    addRow(t("summaryRoute"), truncate(routeVal, 24));
+    if (activeBot.access_mode) addRow(t("summaryAccess"), activeBot.access_mode);
+    addRow(t("summaryRoute"), truncate([activeBot.provider, activeBot.model].filter(Boolean).join("/") || "auto", 24));
     if (activeBot.effective_thinking) {
-      addRow(t("summaryThinking"), activeBot.effective_thinking + (activeBot.thinking_source ? " (" + activeBot.thinking_source + ")" : ""));
-    }
-    if (activeBot.memory_core_lines !== undefined || activeBot.memory_recall_entries !== undefined) {
-      addRow(
-        t("summaryMemory"),
-        Number(activeBot.memory_core_lines || 0) + " " + t("botCore") + " / " + Number(activeBot.memory_recall_entries || 0) + " " + t("botRecall")
-      );
+      addRow(t("summaryThinking"), activeBot.effective_thinking);
     }
     if (state.router && state.router.configured) {
       addRow(t("summaryRouter"), safeStr(state.router.strategy) + " · " + Number(state.router.route_count || 0));
@@ -2182,12 +3470,10 @@
     const bot = getSelectedBotObj();
     if (bot) {
       dom.topbarBotPill.hidden = false;
-      const th = bot.effective_thinking ? " · " + bot.effective_thinking : "";
-      dom.topbarBotPill.textContent = "@" + bot.slug + th;
+      dom.topbarBotPill.textContent = "@" + bot.slug;
     } else {
       dom.topbarBotPill.hidden = true;
     }
-
     const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
       ? state.evolve.skills.pending_confirm.length
       : 0;
@@ -2196,14 +3482,717 @@
     dom.needsYouCount.textContent = String(totalNeedsYou);
   }
 
+  function makeStatCard(label, value, note, toneClass, smallValue) {
+    const card = el("div", "stat-card" + (toneClass ? " " + toneClass : ""));
+    card.appendChild(el("span", "stat-card-label", label));
+    card.appendChild(el("span", "stat-card-value" + (smallValue ? " is-sm" : ""), safeStr(value)));
+    if (note) card.appendChild(el("span", "stat-card-note", safeStr(note)));
+    return card;
+  }
+
+  /* Sessions & Orchestrator View */
+  function renderSessionsView() {
+    const orch = state.orch || {};
+    const backendName = safeStr(orch.resolved || orch.configured || "headless");
+    const backendAvail = orch.tmux_available ? t("kpiAvailable") : (backendName === "headless" ? t("kpiAvailable") : t("kpiUnavailable"));
+    const listenerCount = state.channels.filter(function (ch) { return ch.listener && ch.listener.running; }).length;
+    const ex = state.executor || { enabled: false, dry_run: false };
+    const exLabel = !ex.enabled ? t("execObserver") : (ex.dry_run ? t("execDryRun") : t("execLive"));
+
+    clearNode(dom.sessionsKpiBar);
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBackend"), backendName, backendAvail, orch.tmux_available ? "is-ok" : "is-accent", true));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBots"), state.bots.length, "", ""));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, state.channels.length + " ch", listenerCount > 0 ? "is-ok" : ""));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiRooms"), state.rooms.length, "", state.rooms.length > 0 ? "is-accent" : ""));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
+
+    // Filter Tabs
+    clearNode(dom.sessionsFilterBar);
+    for (let i = 0; i < SESSION_FILTERS.length; i += 1) {
+      const f = SESSION_FILTERS[i];
+      const count = f === "archived"
+        ? (state.archivedSessionsLoaded ? state.archivedSessions.length : state.sessions.filter(function (s) { return s.status === "archived"; }).length)
+        : state.sessions.filter(function (s) {
+          if (f === "all") return s.status !== "archived";
+          return s.kind === f && s.status !== "archived";
+        }).length;
+      const lbl = f === "all" ? t("filterAll") : (f === "archived" ? t("filterArchived") : kindLabel(f));
+      const btn = el("button", "filter-tab-btn" + (state.sessionFilter === f ? " is-active" : ""));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
+      btn.appendChild(el("span", "", lbl));
+      btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
+      btn.addEventListener("click", (function (fk) {
+        return function () {
+          state.sessionFilter = fk;
+          if (fk === "archived") loadArchivedSessions();
+          else renderSessionsView();
+        };
+      })(f));
+      dom.sessionsFilterBar.appendChild(btn);
+    }
+
+    // Sessions Grid (skip replacing focused card to preserve active typing)
+    const filtered = state.sessionFilter === "archived"
+      ? (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; }))
+      : state.sessions.filter(function (s) {
+        if (state.sessionFilter === "all") return s.status !== "archived";
+        return s.kind === state.sessionFilter && s.status !== "archived";
+      });
+    const activeEl = document.activeElement;
+    const focusedCard = activeEl ? activeEl.closest(".session-card[data-session-card]") : null;
+    const focusedId = focusedCard ? focusedCard.getAttribute("data-session-card") : null;
+
+    if (filtered.length === 0) {
+      clearNode(dom.sessionsGrid);
+      const empty = el("div", "empty-state", t("sessionsEmpty"));
+      const cta = el("button", "btn btn-primary btn-sm", t("sessionsEmptyCta"));
+      cta.type = "button";
+      cta.addEventListener("click", function () {
+        dom.sessionCreateCard.hidden = false;
+        dom.sessionCreateToggle.setAttribute("aria-expanded", "true");
+        syncFormOptions();
+        dom.scTitle.focus();
+      });
+      empty.appendChild(cta);
+      dom.sessionsGrid.appendChild(empty);
+    } else {
+      const existingById = Object.create(null);
+      const oldNodes = Array.prototype.slice.call(dom.sessionsGrid.children);
+      for (let i = 0; i < oldNodes.length; i += 1) {
+        const sid = oldNodes[i].getAttribute("data-session-card");
+        if (sid) existingById[sid] = oldNodes[i];
+        else dom.sessionsGrid.removeChild(oldNodes[i]);
+      }
+      const desiredIds = new Set();
+      for (let i = 0; i < filtered.length; i += 1) {
+        const s = filtered[i];
+        const sid = String(s.id);
+        desiredIds.add(sid);
+        const existing = existingById[sid] || null;
+        if (existing && focusedId === sid) continue;
+        const card = buildSessionCard(s);
+        if (existing) dom.sessionsGrid.replaceChild(card, existing);
+        else dom.sessionsGrid.appendChild(card);
+      }
+      Object.keys(existingById).forEach(function (sid) {
+        if (!desiredIds.has(sid) && existingById[sid].parentNode === dom.sessionsGrid) {
+          dom.sessionsGrid.removeChild(existingById[sid]);
+        }
+      });
+    }
+
+    renderFleetBots();
+    renderFleetRooms();
+  }
+
+  function buildSessionCard(s) {
+    const sid = String(s.id);
+    const draft = state.sessionDrafts[sid] || {};
+    const card = el("div", "session-card is-active-kind-" + safeStr(s.kind || "direct"));
+    card.setAttribute("data-session-card", sid);
+
+    const head = el("div", "card-head");
+    const left = el("div", "confirm-card-idline");
+    left.appendChild(makeKindBadge(s.kind));
+    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), safeStr(s.status || "active")));
+    if (s.listener && s.listener.running) {
+      left.appendChild(el("span", "badge badge-live", t("pollRunning")));
+    }
+    if (s.pending_confirm_count > 0) {
+      left.appendChild(el("span", "badge badge-confirm", s.pending_confirm_count + " " + t("needsYou")));
+    }
+    head.appendChild(left);
+    head.appendChild(el("span", "task-time", formatTimestamp(s.updated_at || s.created_at, true)));
+    card.appendChild(head);
+
+    card.appendChild(el("h4", "session-title", safeStr(s.title)));
+
+    const meta = el("div", "session-meta-row");
+    if (s.bot_slug) meta.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(s.bot_slug)));
+    if (s.channel_name) meta.appendChild(el("span", "meta-pill", "#" + safeStr(s.channel_name)));
+    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", "room: " + safeStr(s.room.name)));
+    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", s.task_count + " tasks"));
+    if (s.room && s.room.active_handoff_count > 0) {
+      meta.appendChild(el("span", "meta-pill is-warn", s.room.active_handoff_count + " " + t("roomActiveLabel")));
+    }
+    card.appendChild(meta);
+
+    // Inline Bot / Mode / Thinking controls
+    const cfg = el("div", "session-config-grid");
+    const botSel = el("select", "select-input input-sm");
+    botSel.setAttribute("aria-label", s.title + " bot");
+    for (let i = 0; i < state.bots.length; i += 1) {
+      const opt = el("option", "", "@" + state.bots[i].slug);
+      opt.value = state.bots[i].slug;
+      if (state.bots[i].slug === (draft.bot_slug || s.bot_slug)) opt.selected = true;
+      botSel.appendChild(opt);
+    }
+    const modeInp = el("input", "text-input input-sm mono-input");
+    modeInp.type = "text";
+    modeInp.placeholder = "mode";
+    modeInp.value = draft.mode !== undefined ? draft.mode : safeStr(s.mode);
+    const thinkSel = el("select", "select-input input-sm");
+    const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
+    const defOpt = el("option", "", "default");
+    defOpt.value = "";
+    thinkSel.appendChild(defOpt);
+    for (let i = 0; i < levels.length; i += 1) {
+      const opt = el("option", "", levels[i]);
+      opt.value = levels[i];
+      if (levels[i] === (draft.thinking !== undefined ? draft.thinking : safeStr(s.thinking))) opt.selected = true;
+      thinkSel.appendChild(opt);
+    }
+    const saveDraft = function () {
+      state.sessionDrafts[sid] = { bot_slug: botSel.value, mode: modeInp.value, thinking: thinkSel.value };
+    };
+    botSel.addEventListener("change", saveDraft);
+    modeInp.addEventListener("input", saveDraft);
+    thinkSel.addEventListener("change", saveDraft);
+    if (s.kind !== "room") cfg.appendChild(botSel);
+    cfg.appendChild(modeInp);
+    cfg.appendChild(thinkSel);
+    card.appendChild(cfg);
+
+    // Quick Dispatch
+    const dispRow = el("div", "session-dispatch-row");
+    const dispInp = el("input", "text-input input-sm");
+    dispInp.type = "text";
+    dispInp.placeholder = t("sessionDispatchPlaceholder");
+    const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
+    dispBtn.type = "button";
+    dispBtn.addEventListener("click", function () {
+      const prompt = dispInp.value.trim();
+      if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
+      dispInp.value = "";
+      dispatchSession(s.id, prompt, "send");
+    });
+    dispRow.appendChild(dispInp);
+    dispRow.appendChild(dispBtn);
+    if (s.kind === "discord" || s.kind === "slack") {
+      const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
+      pollBtn.type = "button";
+      pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
+      dispRow.appendChild(pollBtn);
+    }
+    card.appendChild(dispRow);
+
+    // Actions Row
+    const actions = el("div", "session-actions");
+    const leftActs = el("div", "session-actions-group");
+    const openBtn = el("button", "btn btn-accent btn-xs", t("sessionOpen"));
+    openBtn.type = "button";
+    openBtn.addEventListener("click", function () { openSessionInChat(s.id); });
+    leftActs.appendChild(openBtn);
+
+    const saveBtn = el("button", "btn btn-ghost btn-xs", t("sessionSave"));
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", function () {
+      const patch = { mode: modeInp.value.trim() || null, thinking: thinkSel.value || null };
+      if (s.kind !== "room" && botSel.value) patch.bot_slug = botSel.value;
+      updateSession(s.id, patch);
+    });
+    leftActs.appendChild(saveBtn);
+    actions.appendChild(leftActs);
+
+    const rightActs = el("div", "session-actions-group");
+    if (s.status === "archived") {
+      const resBtn = el("button", "btn btn-ghost btn-xs", t("sessionRestore"));
+      resBtn.type = "button";
+      resBtn.addEventListener("click", function () { updateSession(s.id, { status: "active" }); });
+      rightActs.appendChild(resBtn);
+    } else {
+      const pBtn = el("button", "btn btn-ghost btn-xs", s.status === "paused" ? t("sessionResume") : t("sessionPause"));
+      pBtn.type = "button";
+      pBtn.addEventListener("click", function () {
+        updateSession(s.id, { status: s.status === "paused" ? "active" : "paused" });
+      });
+      rightActs.appendChild(pBtn);
+      const archBtn = el("button", "btn btn-ghost btn-xs", t("sessionArchive"));
+      archBtn.type = "button";
+      archBtn.addEventListener("click", function () { updateSession(s.id, { status: "archived" }); });
+      rightActs.appendChild(archBtn);
+    }
+    const delKey = "del_session:" + sid;
+    const isConfirmDel = state.pendingConfirmKey === delKey;
+    const delBtn = el("button", "btn btn-danger btn-xs", isConfirmDel ? t("sessionConfirmDelete") : t("sessionDelete"));
+    delBtn.type = "button";
+    delBtn.addEventListener("click", function () {
+      if (isConfirmDel) deleteSession(s.id);
+      else { state.pendingConfirmKey = delKey; renderSessionsView(); }
+    });
+    rightActs.appendChild(delBtn);
+    actions.appendChild(rightActs);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function renderFleetBots() {
+    clearNode(dom.fleetBotsGrid);
+    if (state.bots.length === 0) {
+      dom.fleetBotsGrid.appendChild(el("div", "empty-state", t("fleetBotsEmpty")));
+      return;
+    }
+    for (let i = 0; i < state.bots.length; i += 1) {
+      const b = state.bots[i];
+      const card = el("div", "glass-card");
+      const head = el("div", "card-head");
+      const left = el("div", "confirm-card-idline");
+      left.appendChild(el("span", "bot-avatar bot-av-" + botColorIndex(b.slug), botMonogram(b)));
+      const titles = el("div");
+      titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
+      titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
+      left.appendChild(titles);
+      head.appendChild(left);
+      if (b.paused) head.appendChild(el("span", "badge badge-danger", t("botPaused")));
+      card.appendChild(head);
+
+      const meta = el("div", "session-meta-row");
+      if (b.access_mode) meta.appendChild(el("span", "meta-pill", safeStr(b.access_mode)));
+      const rt = [b.provider, b.model].filter(Boolean).join("/") || "auto";
+      meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
+      if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
+      card.appendChild(meta);
+      if (b.description) card.appendChild(el("div", "confirm-context", truncate(b.description, 100)));
+
+      const acts = el("div", "session-actions-group");
+      const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
+      pBtn.type = "button";
+      pBtn.addEventListener("click", (function (slug, isPaused) {
+        return function () { toggleBotPause(slug, !isPaused); };
+      })(b.slug, Boolean(b.paused)));
+      acts.appendChild(pBtn);
+
+      const rmKey = "del_bot:" + b.slug;
+      const confirming = state.pendingConfirmKey === rmKey;
+      const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("botConfirmRemove") : t("botRemove"));
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", (function (slug, k, isConf) {
+        return function () {
+          if (isConf) removeBot(slug);
+          else { state.pendingConfirmKey = k; renderFleetBots(); }
+        };
+      })(b.slug, rmKey, confirming));
+      acts.appendChild(rmBtn);
+      card.appendChild(acts);
+      dom.fleetBotsGrid.appendChild(card);
+    }
+  }
+
+  function renderFleetRooms() {
+    clearNode(dom.fleetRoomsGrid);
+    if (state.rooms.length === 0) {
+      dom.fleetRoomsGrid.appendChild(el("div", "empty-state", t("roomsEmpty")));
+      return;
+    }
+    for (let i = 0; i < state.rooms.length; i += 1) {
+      const rm = state.rooms[i];
+      const card = el("div", "glass-card");
+      const head = el("div", "card-head");
+      const left = el("div", "confirm-card-idline");
+      left.appendChild(makeKindBadge("room"));
+      left.appendChild(el("h4", "card-title", safeStr(rm.name)));
+      head.appendChild(left);
+      if (rm.active_handoff_count > 0) {
+        head.appendChild(el("span", "badge badge-confirm", rm.active_handoff_count + " " + t("roomActiveLabel")));
+      }
+      card.appendChild(head);
+
+      const meta = el("div", "session-meta-row");
+      const members = Array.isArray(rm.members) ? rm.members : [];
+      for (let m = 0; m < members.length; m += 1) {
+        meta.appendChild(el("span", "meta-pill is-bot", "@" + members[m]));
+      }
+      meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
+      meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
+      meta.appendChild(el("span", "meta-pill", "hops " + Number(rm.max_hops || 4) + " / turns " + Number(rm.max_turns || 8)));
+      card.appendChild(meta);
+
+      const acts = el("div", "session-actions-group");
+      const openBtn = el("button", "btn btn-accent btn-xs", t("roomOpen"));
+      openBtn.type = "button";
+      openBtn.addEventListener("click", (function (room) {
+        return function () {
+          const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
+          if (matching) {
+            openSessionInChat(matching.id);
+          } else {
+            state.selectedSessionId = null;
+            setActiveView("chat");
+            loadRoomDetail(room.id);
+          }
+        };
+      })(rm));
+      acts.appendChild(openBtn);
+
+      const stopBtn = el("button", "btn btn-confirm btn-xs", t("roomStop"));
+      stopBtn.type = "button";
+      stopBtn.addEventListener("click", (function (rid) {
+        return function () { stopRoom(rid); };
+      })(rm.id));
+      acts.appendChild(stopBtn);
+
+      const rmKey = "del_room:" + rm.id;
+      const confirming = state.pendingConfirmKey === rmKey;
+      const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("roomConfirmRemove") : t("roomRemove"));
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", (function (rid, k, isConf) {
+        return function () {
+          if (isConf) removeRoom(rid);
+          else { state.pendingConfirmKey = k; renderFleetRooms(); }
+        };
+      })(rm.id, rmKey, confirming));
+      acts.appendChild(rmBtn);
+      card.appendChild(acts);
+      dom.fleetRoomsGrid.appendChild(card);
+    }
+  }
+
+  /* Discord & Slack Channels View */
+  function renderChannelsView() {
+    // Dynamic Webhook Ingress Banner (zero literal schemes!)
+    clearNode(dom.ingressBanner);
+    const iHead = el("div", "card-head");
+    const iTitles = el("div");
+    iTitles.appendChild(el("h3", "card-title", t("ingressTitle")));
+    iTitles.appendChild(el("p", "sub-section-subtitle", t("ingressSubtitle")));
+    iHead.appendChild(iTitles);
+    dom.ingressBanner.appendChild(iHead);
+
+    const grid = el("div", "ingress-grid");
+    const origin = window.location.origin;
+    const makeIngressItem = function (platform, pathStr, sigLabel) {
+      const item = el("div", "ingress-item");
+      const h = el("div", "ingress-item-head");
+      h.appendChild(makeKindBadge(platform));
+      h.appendChild(el("span", "badge badge-live", sigLabel));
+      item.appendChild(h);
+      const url = origin + safeStr(pathStr);
+      const row = el("div", "ingress-url-row");
+      row.appendChild(el("code", "ingress-url-code", url));
+      const cBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
+      cBtn.type = "button";
+      cBtn.addEventListener("click", function () { copyText(url); });
+      row.appendChild(cBtn);
+      item.appendChild(row);
+      return item;
+    };
+    grid.appendChild(makeIngressItem("slack", state.ingressPaths.slack, t("ingressSlackSig")));
+    grid.appendChild(makeIngressItem("discord", state.ingressPaths.discord, t("ingressDiscordSig")));
+    dom.ingressBanner.appendChild(grid);
+
+    // Channel Cards Grid (preserve focused card during SSE)
+    const activeEl = document.activeElement;
+    const focusedCard = activeEl ? activeEl.closest(".channel-card[data-channel-card]") : null;
+    const focusedName = focusedCard ? focusedCard.getAttribute("data-channel-card") : null;
+
+    if (state.channels.length === 0) {
+      clearNode(dom.channelsGrid);
+      const empty = el("div", "empty-state", t("channelsEmpty"));
+      const cta = el("button", "btn btn-primary btn-sm", t("connectChannelBtn"));
+      cta.type = "button";
+      cta.addEventListener("click", function () { openChannelCreateForm(null); });
+      empty.appendChild(cta);
+      dom.channelsGrid.appendChild(empty);
+      return;
+    }
+
+    const existingByName = Object.create(null);
+    const oldNodes = Array.prototype.slice.call(dom.channelsGrid.children);
+    for (let i = 0; i < oldNodes.length; i += 1) {
+      const nm = oldNodes[i].getAttribute("data-channel-card");
+      if (nm) existingByName[nm] = oldNodes[i];
+      else dom.channelsGrid.removeChild(oldNodes[i]);
+    }
+    const desired = new Set();
+    for (let i = 0; i < state.channels.length; i += 1) {
+      const ch = state.channels[i];
+      desired.add(ch.name);
+      const existing = existingByName[ch.name] || null;
+      if (existing && focusedName === ch.name) continue;
+      const card = buildChannelCard(ch);
+      if (existing) dom.channelsGrid.replaceChild(card, existing);
+      else dom.channelsGrid.appendChild(card);
+    }
+    Object.keys(existingByName).forEach(function (nm) {
+      if (!desired.has(nm) && existingByName[nm].parentNode === dom.channelsGrid) {
+        dom.channelsGrid.removeChild(existingByName[nm]);
+      }
+    });
+  }
+
+  function makeEnvPill(label, envName, isSet) {
+    const hasName = Boolean(safeStr(envName).trim());
+    let cls = "env-pill";
+    let status = t("envUnset");
+    if (isSet === true) { cls += " is-ready"; status = t("envReady"); }
+    else if (hasName) { cls += " is-missing"; status = t("envMissing"); }
+    return el("span", cls, hasName ? (label + ": " + envName + " · " + status) : (label + ": " + status));
+  }
+
+  function buildChannelCard(ch) {
+    const card = el("div", "glass-card channel-card");
+    card.setAttribute("data-channel-card", ch.name);
+
+    const head = el("div", "card-head");
+    const left = el("div", "confirm-card-idline");
+    left.appendChild(makeKindBadge(ch.kind));
+    left.appendChild(el("h4", "card-title", safeStr(ch.name)));
+    if (ch.bot_slug) left.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(ch.bot_slug)));
+    if (ch.room_id) {
+      const rm = getRoomById(ch.room_id);
+      left.appendChild(el("span", "meta-pill", "room: " + safeStr(rm ? rm.name : ch.room_id)));
+    }
+    if (ch.require_mention) left.appendChild(el("span", "meta-pill", "@mention"));
+    head.appendChild(left);
+    if (ch.channel_id) head.appendChild(el("span", "mono-cell agent-slug", "id: " + safeStr(ch.channel_id)));
+    card.appendChild(head);
+
+    // Env Readiness Matrix
+    const es = ch.env_status || {};
+    const envRow = el("div", "channel-env-matrix");
+    envRow.appendChild(makeEnvPill(t("envWebhook"), ch.webhook_env, es.webhook_env_set));
+    envRow.appendChild(makeEnvPill(t("envToken"), ch.token_env, es.token_env_set));
+    if (ch.kind === "slack") {
+      envRow.appendChild(makeEnvPill(t("envSigning"), ch.signing_secret_env, es.signing_secret_env_set));
+    } else {
+      envRow.appendChild(makeEnvPill(t("envPubkey"), ch.public_key_env, es.public_key_env_set));
+    }
+    card.appendChild(envRow);
+
+    // Live Polling Box
+    const listener = ch.listener || {};
+    const isRunning = Boolean(listener.running);
+    const pDraft = state.channelPollDrafts[ch.name] || {
+      interval_secs: Number(listener.interval_secs || 15),
+      dry_run: Boolean(listener.dry_run)
+    };
+    const pollBox = el("div", "poll-box");
+    const pHead = el("div", "poll-box-head");
+    const pStatus = el("div", "confirm-card-idline");
+    pStatus.appendChild(el("span", "poll-dot" + (isRunning ? " is-running" : "")));
+    pStatus.appendChild(el("span", "badge " + (isRunning ? "badge-live" : "badge-neutral"), isRunning ? t("pollRunning") : t("pollIdle")));
+    if (ch.cursor) pStatus.appendChild(el("span", "meta-pill", "cursor: " + truncate(safeStr(ch.cursor), 18)));
+    pHead.appendChild(pStatus);
+
+    const pControls = el("div", "poll-controls");
+    const intLbl = el("label", "compact-control");
+    intLbl.appendChild(el("span", "compact-label", t("pollIntervalLabel")));
+    const intInp = el("input", "text-input poll-interval-input");
+    intInp.type = "number";
+    intInp.min = "5";
+    intInp.max = "3600";
+    intInp.value = String(pDraft.interval_secs);
+    intInp.addEventListener("input", function () {
+      pDraft.interval_secs = Math.max(5, Number(intInp.value || 15));
+      state.channelPollDrafts[ch.name] = pDraft;
+    });
+    intLbl.appendChild(intInp);
+    pControls.appendChild(intLbl);
+
+    const dryLbl = el("label", "checkbox-label");
+    const dryCb = document.createElement("input");
+    dryCb.type = "checkbox";
+    dryCb.checked = Boolean(pDraft.dry_run);
+    dryCb.addEventListener("change", function () {
+      pDraft.dry_run = dryCb.checked;
+      state.channelPollDrafts[ch.name] = pDraft;
+    });
+    dryLbl.appendChild(dryCb);
+    dryLbl.appendChild(el("span", "", t("pollDryRun")));
+    pControls.appendChild(dryLbl);
+
+    if (isRunning) {
+      const stopBtn = el("button", "btn btn-danger btn-xs", t("pollStop"));
+      stopBtn.type = "button";
+      stopBtn.addEventListener("click", function () {
+        channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
+      });
+      pControls.appendChild(stopBtn);
+    } else {
+      const startBtn = el("button", "btn btn-primary btn-xs", t("pollStart"));
+      startBtn.type = "button";
+      startBtn.addEventListener("click", function () {
+        const secs = Math.max(5, Number(intInp.value || 15));
+        channelAction(ch.name, "/listen/start", { interval_secs: secs, dry_run: dryCb.checked }, t("channelToastPollStart") + ch.name);
+      });
+      pControls.appendChild(startBtn);
+    }
+    pHead.appendChild(pControls);
+    pollBox.appendChild(pHead);
+
+    const counters = el("div", "poll-counters");
+    counters.appendChild(el("span", "", Number(listener.polls || 0) + " " + t("pollStatPolls")));
+    counters.appendChild(el("span", "", Number(listener.fetched || 0) + " " + t("pollStatFetched")));
+    counters.appendChild(el("span", "", Number(listener.dispatched || 0) + " " + t("pollStatDispatched")));
+    counters.appendChild(el("span", "", Number(listener.replied || 0) + " " + t("pollStatReplied")));
+    counters.appendChild(el("span", "", Number(listener.poll_errors || 0) + " " + t("pollStatErrors")));
+    if (listener.last_poll_at) {
+      counters.appendChild(el("span", "", t("pollLastAt") + ": " + formatTimestamp(listener.last_poll_at, true)));
+    }
+    pollBox.appendChild(counters);
+    if (listener.last_error) {
+      pollBox.appendChild(el("div", "msg-error", t("pollLastErr") + ": " + safeStr(listener.last_error)));
+    }
+    card.appendChild(pollBox);
+
+    // Inline Send Message
+    const sendRow = el("div", "channel-send-row");
+    const sendInp = el("input", "text-input input-sm");
+    sendInp.type = "text";
+    sendInp.placeholder = t("channelSendPlaceholder");
+    const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
+    sendBtn.type = "button";
+    sendBtn.addEventListener("click", function () {
+      const txt = sendInp.value.trim();
+      if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
+      sendInp.value = "";
+      channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
+    });
+    sendRow.appendChild(sendInp);
+    sendRow.appendChild(sendBtn);
+    card.appendChild(sendRow);
+
+    // Actions Row
+    const acts = el("div", "session-actions");
+    const leftActs = el("div", "session-actions-group");
+    const testBtn = el("button", "btn btn-ghost btn-xs", t("channelTest"));
+    testBtn.type = "button";
+    testBtn.addEventListener("click", function () {
+      channelAction(ch.name, "/test", { dry_run: state.executor.dry_run ? true : false }, t("channelToastTested") + ch.name);
+    });
+    leftActs.appendChild(testBtn);
+
+    const editBtn = el("button", "btn btn-ghost btn-xs", t("channelEdit"));
+    editBtn.type = "button";
+    editBtn.addEventListener("click", function () { openChannelCreateForm(ch); });
+    leftActs.appendChild(editBtn);
+
+    const cursorBtn = el("button", "btn btn-ghost btn-xs", t("channelResetCursor"));
+    cursorBtn.type = "button";
+    cursorBtn.addEventListener("click", function () {
+      channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name);
+    });
+    leftActs.appendChild(cursorBtn);
+
+    const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
+    mkSessBtn.type = "button";
+    mkSessBtn.addEventListener("click", async function () {
+      const res = await apiFetch("/api/ui/sessions", {
+        method: "POST",
+        body: {
+          title: ch.name + " (" + ch.kind + ")",
+          kind: ch.kind,
+          bot_slug: ch.bot_slug || state.selectedBot,
+          channel_name: ch.name
+        }
+      });
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      showToast(t("sessionToastCreated") + ch.name, "success");
+      await loadOrch();
+      if (res.data && res.data.session) openSessionInChat(res.data.session.id);
+    });
+    leftActs.appendChild(mkSessBtn);
+    acts.appendChild(leftActs);
+
+    const rightActs = el("div", "session-actions-group");
+    const expanded = state.expandedChannelAudit.has(ch.name);
+    const auditBtn = el("button", "btn btn-ghost btn-xs", t("channelAuditToggle"));
+    auditBtn.type = "button";
+    auditBtn.addEventListener("click", function () {
+      if (expanded) state.expandedChannelAudit.delete(ch.name);
+      else state.expandedChannelAudit.add(ch.name);
+      renderChannelsView();
+    });
+    rightActs.appendChild(auditBtn);
+
+    const rmKey = "del_ch:" + ch.name;
+    const confirming = state.pendingConfirmKey === rmKey;
+    const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("channelConfirmRemove") : t("channelRemove"));
+    rmBtn.type = "button";
+    rmBtn.addEventListener("click", function () {
+      if (confirming) {
+        state.pendingConfirmKey = null;
+        channelAction(ch.name, "/remove", {}, t("channelToastRemoved") + ch.name);
+      } else {
+        state.pendingConfirmKey = rmKey;
+        renderChannelsView();
+      }
+    });
+    rightActs.appendChild(rmBtn);
+    acts.appendChild(rightActs);
+    card.appendChild(acts);
+
+    if (expanded) {
+      const panel = el("div", "channel-audit-panel");
+      const evts = Array.isArray(ch.recent_events) ? ch.recent_events : [];
+      const audits = Array.isArray(ch.recent_audit) ? ch.recent_audit : [];
+      if (evts.length === 0 && audits.length === 0) {
+        panel.appendChild(el("div", "form-hint", t("channelAuditEmpty")));
+      } else {
+        if (evts.length > 0) {
+          panel.appendChild(el("span", "compact-label", t("channelRecentEvents") + " (" + evts.length + ")"));
+          const eList = el("div", "audit-list");
+          for (let i = 0; i < Math.min(evts.length, 8); i += 1) {
+            const r = el("div", "audit-row");
+            const top = el("div", "audit-row-top");
+            top.appendChild(el("span", "mono-cell", safeStr(evts[i].event_id)));
+            top.appendChild(el("span", "task-time", formatTimestamp(evts[i].created_at, false)));
+            r.appendChild(top);
+            eList.appendChild(r);
+          }
+          panel.appendChild(eList);
+        }
+        if (audits.length > 0) {
+          panel.appendChild(el("span", "compact-label", t("channelRecentAudit") + " (" + audits.length + ")"));
+          const aList = el("div", "audit-list");
+          for (let i = 0; i < Math.min(audits.length, 8); i += 1) {
+            const a = audits[i];
+            const r = el("div", "audit-row");
+            const top = el("div", "audit-row-top");
+            top.appendChild(el("span", "mono-cell", safeStr(a.action)));
+            top.appendChild(el("span", "task-time", formatTimestamp(a.created_at, false)));
+            r.appendChild(top);
+            if (a.detail) r.appendChild(el("div", "audit-row-reason", formatAuditDetail(a.detail)));
+            aList.appendChild(r);
+          }
+          panel.appendChild(aList);
+        }
+      }
+      card.appendChild(panel);
+    }
+
+    return card;
+  }
+
+  /* Chat & Multi-Bot Rooms */
+  function renderChatSessionBar() {
+    const activeSess = getActiveSession();
+    const kind = activeSess ? safeStr(activeSess.kind) : (state.activeRoomDetail ? "room" : "direct");
+    dom.chatSessionKindPill.className = "kind-badge is-" + (["direct", "discord", "slack", "room"].indexOf(kind) >= 0 ? kind : "direct");
+    dom.chatSessionKindPill.textContent = kindLabel(kind);
+
+    clearNode(dom.chatSessionSelect);
+    const noneOpt = el("option", "", t("chatNoSessionOpt"));
+    noneOpt.value = "";
+    dom.chatSessionSelect.appendChild(noneOpt);
+    const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    for (let i = 0; i < activeList.length; i += 1) {
+      const s = activeList[i];
+      const opt = el("option", "", "[" + kindLabel(s.kind) + "] " + safeStr(s.title));
+      opt.value = String(s.id);
+      if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
+      dom.chatSessionSelect.appendChild(opt);
+    }
+    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : "";
+  }
+
   function getSortedTasks() {
     const list = [];
-    state.tasksById.forEach(function (task) {
-      list.push(task);
-    });
-    list.sort(function (a, b) {
-      return Number(b.id || 0) - Number(a.id || 0);
-    });
+    state.tasksById.forEach(function (task) { list.push(task); });
+    list.sort(function (a, b) { return Number(b.id || 0) - Number(a.id || 0); });
     return list;
   }
 
@@ -2214,9 +4203,7 @@
     idLine.appendChild(el("span", "task-id", "#" + task.id));
     idLine.appendChild(makeStatusPill("needs_confirm"));
     idLine.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-    if (task.dry_run) {
-      idLine.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-    }
+    if (task.dry_run) idLine.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     head.appendChild(idLine);
 
     const headActions = el("div", "msg-actions");
@@ -2224,18 +4211,14 @@
     inspectBtn.type = "button";
     inspectBtn.setAttribute("data-inspect-task", String(task.id));
     inspectBtn.setAttribute("data-inspect-source", compactMode ? "chat-confirm" : "tasks-confirm");
-    inspectBtn.addEventListener("click", function () {
-      openInspector(task.id, inspectBtn);
-    });
+    inspectBtn.addEventListener("click", function () { openInspector(task.id, inspectBtn); });
     headActions.appendChild(inspectBtn);
 
     const isCancelling = state.pendingCancel.has(task.id);
     const cancelBtn = el("button", "btn btn-danger btn-xs", isCancelling ? t("cancelling") : t("cancel"));
     cancelBtn.type = "button";
     cancelBtn.disabled = isCancelling;
-    cancelBtn.addEventListener("click", function () {
-      cancelTask(task.id);
-    });
+    cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
     headActions.appendChild(cancelBtn);
     head.appendChild(headActions);
     card.appendChild(head);
@@ -2253,18 +4236,10 @@
     for (let idx = 0; idx < options.length; idx += 1) {
       const label = safeStr(options[idx]);
       const isCancelOpt = options.length >= 2 && idx === options.length - 1 && /cancel|취소/i.test(label);
-      let choiceClass = "confirm-choice-btn ";
-      if (idx === 0) {
-        choiceClass += "is-primary-choice";
-      } else if (isCancelOpt || (options.length >= 3 && idx === options.length - 1)) {
-        choiceClass += "is-danger-choice";
-      } else {
-        choiceClass += "is-neutral-choice";
-      }
+      const choiceClass = "confirm-choice-btn " + (idx === 0 ? "is-primary-choice" : ((isCancelOpt || (options.length >= 3 && idx === options.length - 1)) ? "is-danger-choice" : "is-neutral-choice"));
       const btn = el("button", choiceClass);
       btn.type = "button";
       btn.disabled = busy;
-      // 1-based visual label matching CLI `tasks confirm <id> 1`, while API receives 0-based choice_index
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
       btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
       btn.addEventListener("click", (function (taskId, choiceIndex) {
@@ -2278,30 +4253,32 @@
 
   function resolveComposerParentId() {
     const bot = getSelectedBotObj();
-    if (!bot) {
-      return null;
-    }
+    if (!bot) return null;
     const resetAfter = Number(bot.reset_after_task_id || 0);
     if (state.replyParentId !== null) {
       const explicitTask = state.tasksById.get(state.replyParentId);
-      if (explicitTask && explicitTask.bot_slug === bot.slug && Number(explicitTask.id || 0) > resetAfter) {
-        return explicitTask.id;
-      }
+      if (explicitTask && explicitTask.bot_slug === bot.slug && Number(explicitTask.id || 0) > resetAfter) return explicitTask.id;
       return null;
     }
     const cutoff = Math.max(resetAfter, Number(state.parentClearedAfterId || 0));
     let latest = null;
+    const sess = getActiveSession();
     state.tasksById.forEach(function (task) {
-      if (task && task.bot_slug === bot.slug && task.state === "done" && Number(task.id || 0) > cutoff) {
-        if (!latest || Number(task.id) > Number(latest.id)) {
-          latest = task;
-        }
-      }
+      if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff) return;
+      if (sess && sess.kind !== "room" && String(task.session_id || "") !== String(sess.id)) return;
+      if (!sess && task.session_id) return;
+      if (!latest || Number(task.id) > Number(latest.id)) latest = task;
     });
     return latest ? latest.id : null;
   }
 
   function renderComposerParentBar() {
+    const sess = getActiveSession();
+    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && state.activeRoomDetail));
+    if (isRoom) {
+      dom.composerParentBar.hidden = true;
+      return;
+    }
     const parentId = resolveComposerParentId();
     if (parentId === null) {
       dom.composerParentBar.hidden = true;
@@ -2312,13 +4289,143 @@
     dom.composerParentLabel.textContent = "↳ " + t("parentContinuing") + parentId;
   }
 
+  function renderRoomThread(roomDetail, forceScrollBottom) {
+    const scrollEl = dom.threadScroll;
+    const prevGap = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    const wasNearBottom = prevGap < 96;
+
+    const room = (roomDetail && roomDetail.room) || {};
+    const messages = (roomDetail && Array.isArray(roomDetail.messages)) ? roomDetail.messages : [];
+    const handoffs = (roomDetail && Array.isArray(roomDetail.handoffs)) ? roomDetail.handoffs : [];
+    const members = Array.isArray(room.members) ? room.members : [];
+
+    dom.chatConfirmBanner.hidden = true;
+    dom.roomStatusBar.hidden = false;
+    clearNode(dom.roomStatusBar);
+
+    const top = el("div", "room-status-top");
+    const left = el("div", "room-status-left");
+    left.appendChild(makeKindBadge("room"));
+    left.appendChild(el("strong", "", safeStr(room.name || "Room")));
+    for (let i = 0; i < members.length; i += 1) {
+      left.appendChild(el("span", "meta-pill is-bot", "@" + members[i]));
+    }
+    top.appendChild(left);
+
+    const stopBtn = el("button", "btn btn-danger btn-xs", t("roomStop"));
+    stopBtn.type = "button";
+    stopBtn.addEventListener("click", function () { if (room.id) stopRoom(room.id); });
+    top.appendChild(stopBtn);
+    dom.roomStatusBar.appendChild(top);
+
+    const budgetRow = el("div", "room-budget-row");
+    const maxTurns = Number(room.max_turns || 8);
+    const maxHops = Number(room.max_hops || 4);
+    const usedHops = handoffs.reduce(function (acc, h) { return Math.max(acc, Number(h.hop || h.hop_count || 0)); }, 0);
+    budgetRow.appendChild(el("span", "", t("roomBudgetLabel") + ": " + usedHops + "/" + maxHops + " hops · " + handoffs.length + "/" + maxTurns + " turns"));
+    const meterWrap = el("div", "room-budget-meter");
+    meterWrap.appendChild(makeMeter(handoffs.length, maxTurns, handoffs.length >= maxTurns ? "is-danger" : "is-ok", t("roomBudgetLabel")));
+    budgetRow.appendChild(meterWrap);
+    dom.roomStatusBar.appendChild(budgetRow);
+
+    if (handoffs.length > 0) {
+      const hRow = el("div", "room-handoff-row");
+      for (let i = Math.max(0, handoffs.length - 8); i < handoffs.length; i += 1) {
+        const h = handoffs[i];
+        const st = safeStr(h.status || h.state || "queued").replace(/[^a-z0-9_]/gi, "");
+        const target = safeStr(h.to_bot || h.target_bot || h.bot_slug || "?");
+        hRow.appendChild(el("span", "status-pill status-" + st, "@" + target + ": " + st));
+      }
+      dom.roomStatusBar.appendChild(hRow);
+    }
+
+    // Mention chips
+    clearNode(dom.roomMentionChips);
+    dom.roomMentionChips.hidden = members.length === 0;
+    if (members.length > 0) {
+      dom.roomMentionChips.appendChild(el("span", "compact-label", t("roomMentionHint")));
+      for (let i = 0; i < members.length; i += 1) {
+        const chip = el("button", "mention-chip", "@" + members[i]);
+        chip.type = "button";
+        chip.addEventListener("click", (function (slug) {
+          return function () {
+            const cur = dom.promptInput.value;
+            const sep = cur && !/\s$/.test(cur) ? " " : "";
+            dom.promptInput.value = cur + sep + "@" + slug + " ";
+            dom.promptInput.focus();
+          };
+        })(members[i]));
+        dom.roomMentionChips.appendChild(chip);
+      }
+    }
+
+    // Thread messages
+    clearNode(dom.threadHeaderMeta);
+    dom.threadHeaderMeta.appendChild(el("span", "", safeStr(room.name || "Room") + " · " + members.map(function (m) { return "@" + m; }).join(", ")));
+    dom.threadHeaderMeta.appendChild(el("span", "task-time", messages.length + " " + t("roomMessagesLabel")));
+
+    clearNode(dom.threadList);
+    if (messages.length === 0) {
+      dom.threadList.appendChild(el("div", "empty-state", t("roomEmpty")));
+    } else {
+      for (let i = 0; i < messages.length; i += 1) {
+        const m = messages[i];
+        const sender = safeStr(m.sender || m.sender_bot || m.author || m.role || "owner");
+        const isUser = sender === "user" || sender === "owner" || sender === "human" || m.role === "user";
+        const bodyTxt = safeStr(m.text || m.body || m.content || "");
+        const seqNum = m.sequence !== undefined ? m.sequence : m.seq;
+        const row = el("div", "msg-row " + (isUser ? "is-user" : "is-assistant"));
+        const bubble = el("div", "msg-bubble");
+        const head = el("div", "msg-head");
+        head.appendChild(el("span", "msg-author", isUser ? t("youLabel") : "@" + sender));
+        if (seqNum !== undefined) head.appendChild(el("span", "task-id", "#" + seqNum));
+        if (!isUser && typeof m.hop === "number" && m.hop > 0) head.appendChild(el("span", "meta-pill", "hop " + m.hop));
+        head.appendChild(el("span", "task-time", formatTimestamp(m.created_at, true)));
+        bubble.appendChild(head);
+        bubble.appendChild(el("div", "msg-body", bodyTxt));
+        row.appendChild(bubble);
+
+        if (!isUser) {
+          const wrap = el("div", "msg-row-with-avatar");
+          wrap.appendChild(el("span", "bot-avatar is-sm bot-av-" + botColorIndex(sender), botMonogram(sender)));
+          wrap.appendChild(row);
+          dom.threadList.appendChild(wrap);
+        } else {
+          dom.threadList.appendChild(row);
+        }
+      }
+    }
+
+    if (forceScrollBottom || wasNearBottom) {
+      window.requestAnimationFrame(function () { scrollEl.scrollTop = scrollEl.scrollHeight; });
+    }
+  }
+
   function renderThread(forceScrollBottom) {
+    renderChatSessionBar();
+    const sess = getActiveSession();
+    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && state.activeRoomDetail));
+    syncComposerRoleUi();
+
+    if (isRoom) {
+      const targetRoomId = (sess && sess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+      if (state.activeRoomDetail && (!targetRoomId || String(state.activeRoomDetail.room.id) === String(targetRoomId))) {
+        renderRoomThread(state.activeRoomDetail, forceScrollBottom);
+      } else if (targetRoomId && state.roomDetailLoadingId !== String(targetRoomId)) {
+        loadRoomDetail(targetRoomId);
+      }
+      renderComposerParentBar();
+      return;
+    }
+
+    dom.roomStatusBar.hidden = true;
+    dom.roomMentionChips.hidden = true;
+
     const bot = getSelectedBotObj();
     const scrollEl = dom.threadScroll;
     const prevGap = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     const wasNearBottom = prevGap < 96;
 
-    // Inline Needs you banner inside Chat
     const pendingForBot = getSortedTasks().filter(function (task) {
       return task.state === "needs_confirm" && (!bot || task.bot_slug === bot.slug);
     });
@@ -2332,18 +4439,14 @@
     } else {
       dom.chatConfirmBanner.hidden = false;
       const inner = el("div", "inline-confirm-inner");
-      const maxCards = window.innerWidth <= 680 ? 1 : 2;
+      const maxCards = window.innerWidth <= 768 ? 1 : 2;
       for (let i = 0; i < Math.min(bannerTasks.length, maxCards); i += 1) {
         inner.appendChild(buildConfirmCard(bannerTasks[i], true));
       }
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
         const remaining = bannerTasks.length - maxCards;
-        const moreBtn = el(
-          "button",
-          "btn btn-confirm btn-xs",
-          t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix")
-        );
+        const moreBtn = el("button", "btn btn-confirm btn-xs", t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix"));
         moreBtn.type = "button";
         moreBtn.addEventListener("click", function () {
           state.filter = "needs_confirm";
@@ -2364,23 +4467,24 @@
       return;
     }
 
-    const resetAfter = Number(bot.reset_after_task_id || 0);
+    const resetAfter = sess ? 0 : Number(bot.reset_after_task_id || 0);
     const turns = [];
     state.tasksById.forEach(function (task) {
-      if (task.bot_slug === bot.slug && Number(task.id || 0) > resetAfter) {
-        turns.push(task);
+      if (sess) {
+        if (String(task.session_id || "") !== String(sess.id)) return;
+      } else {
+        if (task.bot_slug !== bot.slug || task.session_id || Number(task.id || 0) <= resetAfter) return;
       }
+      turns.push(task);
     });
-    turns.sort(function (a, b) {
-      return Number(a.id || 0) - Number(b.id || 0);
-    });
+    turns.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
 
-    const leftMeta = el("span", "", (bot.name || bot.slug) + " (@" + bot.slug + ") · " + (bot.description || ""));
+    const leftText = sess
+      ? safeStr(sess.title) + " · @" + safeStr(sess.bot_slug || bot.slug)
+      : (bot.name || bot.slug) + " (@" + bot.slug + ")";
     const rightParts = [turns.length + " " + t("threadCountSuffix")];
-    if (resetAfter > 0) {
-      rightParts.push(t("threadResetHint") + resetAfter);
-    }
-    dom.threadHeaderMeta.appendChild(leftMeta);
+    if (resetAfter > 0) rightParts.push(t("threadResetHint") + resetAfter);
+    dom.threadHeaderMeta.appendChild(el("span", "", leftText));
     dom.threadHeaderMeta.appendChild(el("span", "task-time", rightParts.join(" · ")));
 
     if (turns.length === 0) {
@@ -2393,30 +4497,24 @@
       const task = turns[i];
       const turn = el("div", "thread-turn");
 
-      // User prompt bubble
       const userRow = el("div", "msg-row is-user");
       const userBubble = el("div", "msg-bubble");
       const userHead = el("div", "msg-head");
       userHead.appendChild(el("span", "msg-author", t("youLabel")));
       userHead.appendChild(el("span", "task-id", "#" + task.id));
-      if (task.parent_task_id) {
-        userHead.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
-      }
+      if (task.parent_task_id) userHead.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       userHead.appendChild(el("span", "task-time", formatTimestamp(task.created_at, true)));
       userBubble.appendChild(userHead);
       userBubble.appendChild(el("div", "msg-body", safeStr(task.prompt || task.title)));
       userRow.appendChild(userBubble);
       turn.appendChild(userRow);
 
-      // Assistant bubble
       const botRow = el("div", "msg-row is-assistant" + (task.id === state.selectedTaskId ? " is-selected" : ""));
       const botBubble = el("div", "msg-bubble");
       const botHead = el("div", "msg-head");
       botHead.appendChild(el("span", "msg-author", "@" + task.bot_slug));
       botHead.appendChild(makeStatusPill(task.state));
-      if (task.dry_run) {
-        botHead.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-      }
+      if (task.dry_run) botHead.appendChild(el("span", "meta-pill is-dry", "dry-run"));
       botBubble.appendChild(botHead);
 
       if (task.result_text) {
@@ -2424,12 +4522,10 @@
       } else if (task.state === "queued") {
         botBubble.appendChild(el("div", "msg-body is-muted", t("waitingQueued")));
       } else if (task.state === "running") {
-        const msg = task.stage ? t("waitingStagePrefix") + task.stage : t("waitingRunning");
-        botBubble.appendChild(el("div", "msg-body is-muted", msg));
+        botBubble.appendChild(el("div", "msg-body is-muted", task.stage ? t("waitingStagePrefix") + task.stage : t("waitingRunning")));
       } else if (task.state === "cancelled" && !task.error_text) {
         botBubble.appendChild(el("div", "msg-body is-muted", t("statusCancelled")));
       }
-
       if (task.state === "needs_confirm") {
         botBubble.appendChild(el("div", "msg-confirm-note", task.confirm_question || t("needsConfirmHint")));
       }
@@ -2440,20 +4536,14 @@
       const footer = el("div", "msg-footer");
       const meta = el("div", "msg-meta");
       const routeText = routeBadgeText(task);
-      if (routeText) {
-        meta.appendChild(el("span", "meta-pill", truncate(routeText, 38)));
-      }
+      if (routeText) meta.appendChild(el("span", "meta-pill", truncate(routeText, 38)));
       const thinkText = thinkingBadgeText(task);
-      if (thinkText) {
-        meta.appendChild(el("span", "meta-pill is-thinking", thinkText));
-      }
+      if (thinkText) meta.appendChild(el("span", "meta-pill is-thinking", thinkText));
       if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
         meta.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
       }
       const latText = formatLatency(task.latency_ms);
-      if (latText) {
-        meta.appendChild(el("span", "meta-pill is-latency", latText));
-      }
+      if (latText) meta.appendChild(el("span", "meta-pill is-latency", latText));
       footer.appendChild(meta);
 
       const actions = el("div", "msg-actions");
@@ -2488,12 +4578,11 @@
 
     renderComposerParentBar();
     if (forceScrollBottom || wasNearBottom) {
-      window.requestAnimationFrame(function () {
-        scrollEl.scrollTop = scrollEl.scrollHeight;
-      });
+      window.requestAnimationFrame(function () { scrollEl.scrollTop = scrollEl.scrollHeight; });
     }
   }
 
+  /* Tasks & Queue View */
   function renderTasksKpiBar() {
     const c = state.counts;
     const total = c.queued + c.running + c.needs_confirm + c.done + c.failed + c.cancelled;
@@ -2510,7 +4599,6 @@
       ["cancelled", t("filterCancelled"), c.cancelled, ""],
       ["bot", t("filterBot"), botCount, ""]
     ];
-
     clearNode(dom.tasksKpiBar);
     for (let i = 0; i < specs.length; i += 1) {
       const sp = specs[i];
@@ -2523,10 +4611,7 @@
       btn.appendChild(el("span", "kpi-filter-label", sp[1]));
       btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
       btn.addEventListener("click", (function (filterKey) {
-        return function () {
-          state.filter = filterKey;
-          renderTaskList();
-        };
+        return function () { state.filter = filterKey; renderTaskList(); };
       })(sp[0]));
       dom.tasksKpiBar.appendChild(btn);
     }
@@ -2561,7 +4646,6 @@
 
   function renderTaskList() {
     renderTasksKpiBar();
-
     const allSorted = getSortedTasks();
     const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
     clearNode(dom.tasksConfirmList);
@@ -2575,9 +4659,7 @@
       }
     }
 
-    const filtered = allSorted.filter(function (task) {
-      return matchesFilter(task) && matchesSearch(task);
-    });
+    const filtered = allSorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     clearNode(dom.taskList);
     if (filtered.length === 0) {
       dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
@@ -2588,9 +4670,7 @@
       const task = filtered[i];
       const row = el("div", "task-row");
       row.setAttribute("role", "listitem");
-      if (task.id === state.selectedTaskId && state.inspectorOpen) {
-        row.classList.add("is-selected");
-      }
+      if (task.id === state.selectedTaskId && state.inspectorOpen) row.classList.add("is-selected");
       if (task.state === "needs_confirm") row.classList.add("is-needs-confirm");
       else if (task.state === "running") row.classList.add("is-running");
       else if (task.state === "failed") row.classList.add("is-failed");
@@ -2600,32 +4680,22 @@
       top.appendChild(el("span", "task-id", "#" + task.id));
       top.appendChild(makeStatusPill(task.state));
       top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-      if (task.dry_run) {
-        top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-      }
-      if (task.parent_task_id) {
-        top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
-      }
+      if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
+      if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       main.appendChild(top);
 
       main.appendChild(el("div", "task-row-title", truncate(task.title || task.prompt || t("untitledTask"), 120)));
 
       const meta = el("div", "task-row-meta");
       const routeText = routeBadgeText(task);
-      if (routeText) {
-        meta.appendChild(el("span", "meta-pill", truncate(routeText, 38)));
-      }
+      if (routeText) meta.appendChild(el("span", "meta-pill", truncate(routeText, 38)));
       const thinkText = thinkingBadgeText(task);
-      if (thinkText) {
-        meta.appendChild(el("span", "meta-pill is-thinking", thinkText));
-      }
+      if (thinkText) meta.appendChild(el("span", "meta-pill is-thinking", thinkText));
       if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
         meta.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
       }
       const latText = formatLatency(task.latency_ms);
-      if (latText) {
-        meta.appendChild(el("span", "meta-pill is-latency", latText));
-      }
+      if (latText) meta.appendChild(el("span", "meta-pill is-latency", latText));
       meta.appendChild(el("span", "task-time", formatTimestamp(task.updated_at || task.created_at, false)));
       main.appendChild(meta);
       row.appendChild(main);
@@ -2656,9 +4726,7 @@
   }
 
   function addKv(grid, label, value, asButtonHandler) {
-    if (value === null || value === undefined || value === "") {
-      return;
-    }
+    if (value === null || value === undefined || value === "") return;
     const card = el("div", "kv-card");
     card.appendChild(el("span", "kv-label", label));
     if (asButtonHandler) {
@@ -2673,9 +4741,7 @@
   }
 
   function formatPayloadJson(raw) {
-    if (raw === null || raw === undefined || raw === "") {
-      return "";
-    }
+    if (raw === null || raw === undefined || raw === "") return "";
     if (typeof raw === "object") {
       try {
         const str = JSON.stringify(raw, null, 2);
@@ -2685,14 +4751,10 @@
       }
     }
     const trimmed = safeStr(raw).trim();
-    if (!trimmed || trimmed === "{}" || trimmed === "[]" || trimmed === "null") {
-      return "";
-    }
+    if (!trimmed || trimmed === "{}" || trimmed === "[]" || trimmed === "null") return "";
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed === null || typeof parsed === "undefined") {
-        return "";
-      }
+      if (parsed === null || typeof parsed === "undefined") return "";
       const pretty = JSON.stringify(parsed, null, 2);
       return pretty === "{}" || pretty === "[]" ? "" : pretty;
     } catch (_err) {
@@ -2709,7 +4771,6 @@
       clearNode(dom.detailContent);
       return;
     }
-
     const task = state.tasksById.get(id);
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
@@ -2722,9 +4783,7 @@
     badges.appendChild(el("span", "task-id", "#" + task.id));
     badges.appendChild(makeStatusPill(task.state));
     badges.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-    if (task.dry_run) {
-      badges.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-    }
+    if (task.dry_run) badges.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
       badges.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
     }
@@ -2737,9 +4796,7 @@
       const cancelBtn = el("button", "btn btn-danger btn-sm", pending ? t("cancelling") : t("cancel"));
       cancelBtn.type = "button";
       cancelBtn.disabled = pending;
-      cancelBtn.addEventListener("click", function () {
-        cancelTask(task.id);
-      });
+      cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
       head.appendChild(cancelBtn);
     }
     dom.detailContent.appendChild(head);
@@ -2752,19 +4809,13 @@
     addKv(grid, t("fieldReqThinking"), task.requested_thinking);
     addKv(grid, t("fieldEffThinking"), task.effective_thinking);
     addKv(grid, t("fieldStage"), task.stage);
-    if (typeof task.fallback_count === "number") {
-      addKv(grid, t("fieldFallbacks"), String(task.fallback_count));
-    }
+    if (typeof task.fallback_count === "number") addKv(grid, t("fieldFallbacks"), String(task.fallback_count));
     const latText = formatLatency(task.latency_ms);
-    if (latText) {
-      addKv(grid, t("fieldLatency"), latText);
-    }
+    if (latText) addKv(grid, t("fieldLatency"), latText);
     if (task.parent_task_id !== null && task.parent_task_id !== undefined && task.parent_task_id !== "") {
       const parentId = Number(task.parent_task_id);
       const hasParent = Number.isFinite(parentId) && state.tasksById.has(parentId);
-      addKv(grid, t("fieldParent"), "#" + task.parent_task_id, hasParent ? function () {
-        openInspector(parentId);
-      } : null);
+      addKv(grid, t("fieldParent"), "#" + task.parent_task_id, hasParent ? function () { openInspector(parentId); } : null);
     }
     addKv(grid, t("fieldCreated"), formatTimestamp(task.created_at, false));
     if (task.started_at) addKv(grid, t("fieldStarted"), formatTimestamp(task.started_at, false));
@@ -2783,9 +4834,7 @@
       const cSec = el("div", "detail-section");
       cSec.appendChild(el("h4", "detail-section-title", t("secConfirm")));
       const cBox = el("div", "detail-confirm-box");
-      if (task.confirm_question) {
-        cBox.appendChild(el("div", "confirm-question", safeStr(task.confirm_question)));
-      }
+      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", safeStr(task.confirm_question)));
       if (task.state === "needs_confirm" && Array.isArray(task.confirm_options) && task.confirm_options.length > 0) {
         const busy = state.pendingConfirm.has(task.id);
         const choices = el("div", "confirm-choices");
@@ -2805,13 +4854,8 @@
         cBox.appendChild(choices);
       } else if (task.confirm_choice_index !== null && task.confirm_choice_index !== undefined) {
         const idx0 = Number(task.confirm_choice_index);
-        const label = task.confirm_choice_label ||
-          (Array.isArray(task.confirm_options) ? task.confirm_options[idx0] : "");
-        cBox.appendChild(el(
-          "div",
-          "msg-body",
-          t("choiceSelected") + ": [" + (idx0 + 1) + "] " + safeStr(label)
-        ));
+        const label = task.confirm_choice_label || (Array.isArray(task.confirm_options) ? task.confirm_options[idx0] : "");
+        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + safeStr(label)));
       }
       cSec.appendChild(cBox);
       dom.detailContent.appendChild(cSec);
@@ -2828,7 +4872,6 @@
       resSec.appendChild(el("pre", "code-block is-text", safeStr(task.result_text)));
       dom.detailContent.appendChild(resSec);
     }
-
     if (task.error_text) {
       const errSec = el("div", "detail-section");
       errSec.appendChild(el("h4", "detail-section-title", t("secError")));
@@ -2850,19 +4893,13 @@
         const tHead = el("div", "timeline-head");
         const tLeft = el("div", "timeline-head-left");
         tLeft.appendChild(el("span", "timeline-kind", kind));
-        if (evt.stage) {
-          tLeft.appendChild(el("span", "meta-pill", evt.stage));
-        }
+        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", evt.stage));
         tHead.appendChild(tLeft);
         tHead.appendChild(el("span", "timeline-time", formatTimestamp(evt.created_at, false)));
         item.appendChild(tHead);
-        if (evt.message) {
-          item.appendChild(el("div", "timeline-msg", safeStr(evt.message)));
-        }
+        if (evt.message) item.appendChild(el("div", "timeline-msg", safeStr(evt.message)));
         const prettyPayload = formatPayloadJson(evt.payload_json);
-        if (prettyPayload) {
-          item.appendChild(el("pre", "timeline-payload", prettyPayload));
-        }
+        if (prettyPayload) item.appendChild(el("pre", "timeline-payload", prettyPayload));
         timeline.appendChild(item);
       }
       evtSec.appendChild(timeline);
@@ -2870,26 +4907,15 @@
     dom.detailContent.appendChild(evtSec);
   }
 
-  function makeStatCard(label, value, note, toneClass, smallValue) {
-    const card = el("div", "stat-card" + (toneClass ? " " + toneClass : ""));
-    card.appendChild(el("span", "stat-card-label", label));
-    card.appendChild(el("span", "stat-card-value" + (smallValue ? " is-sm" : ""), safeStr(value)));
-    if (note) {
-      card.appendChild(el("span", "stat-card-note", safeStr(note)));
-    }
-    return card;
-  }
-
+  /* Self-Evolving Views */
   function renderSkillsView(ev) {
     clearNode(dom.skillsKpiBar);
     clearNode(dom.skillsContent);
-
     if (!ev || ev.error) {
       dom.skillsBotPill.hidden = true;
       dom.skillsContent.appendChild(el("div", "empty-state", ev && ev.error ? safeStr(ev.error) : t("evolveEmpty")));
       return;
     }
-
     dom.skillsBotPill.hidden = !ev.bot;
     dom.skillsBotPill.textContent = ev.bot ? "@" + safeStr(ev.bot) : "";
 
@@ -2916,9 +4942,7 @@
           const checkPrefix = "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name) + ":";
           const checkKey = checkPrefix + safeStr(rec.content_sha256);
           state.evolveOwnerChecks.forEach(function (_v, k) {
-            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) {
-              state.evolveOwnerChecks.delete(k);
-            }
+            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) state.evolveOwnerChecks.delete(k);
           });
 
           const card = el("div", "glass-card is-confirm");
@@ -2932,17 +4956,13 @@
             head.appendChild(el("span", "badge " + (evalRun.passed ? "badge-live" : "badge-danger"), evalRun.passed ? t("evolveEvalPass") : t("evolveEvalFail")));
           }
           card.appendChild(head);
-
-          if (rec.description) {
-            card.appendChild(el("div", "confirm-context", safeStr(rec.description)));
-          }
+          if (rec.description) card.appendChild(el("div", "confirm-context", safeStr(rec.description)));
 
           if (evalRun) {
             const bars = el("div", "metric-bars");
             const d3Bps = Number(evalRun.d3_stage2_preserved_bps || 0);
             const rubricBps = Number(evalRun.rubric_score_bps || 0);
             const deltaBps = Number(evalRun.comparative_delta_bps || 0);
-
             const makeMetric = function (lbl, valText, pctVal, tone) {
               const item = el("div", "metric-bar-item");
               const mHead = el("div", "metric-bar-head");
@@ -2958,12 +4978,8 @@
             card.appendChild(bars);
           }
 
-          if (rec.content_sha256) {
-            card.appendChild(makeHashPill(rec.content_sha256, t("evolveHashSha")));
-          }
-          if (evalRun && evalRun.jev_receipt_sha256) {
-            card.appendChild(makeHashPill(evalRun.jev_receipt_sha256, t("evolveHashReceipt")));
-          }
+          if (rec.content_sha256) card.appendChild(makeHashPill(rec.content_sha256, t("evolveHashSha")));
+          if (evalRun && evalRun.jev_receipt_sha256) card.appendChild(makeHashPill(evalRun.jev_receipt_sha256, t("evolveHashReceipt")));
           if (insp.on_disk_sha256 && insp.on_disk_sha256 !== rec.content_sha256) {
             card.appendChild(el("span", "badge badge-danger", t("evolveHashMismatch")));
           }
@@ -2972,9 +4988,7 @@
           if (findings.length > 0) {
             card.appendChild(el("div", "hash-label", t("evolveLintFindings") + " (" + findings.length + ")"));
             const ul = el("ul", "lint-list");
-            for (let f = 0; f < findings.length; f += 1) {
-              ul.appendChild(el("li", "", safeStr(findings[f])));
-            }
+            for (let f = 0; f < findings.length; f += 1) ul.appendChild(el("li", "", safeStr(findings[f])));
             card.appendChild(ul);
           }
 
@@ -2995,7 +5009,6 @@
           const approveAllowed = intent === "permanent_retire"
             ? cardData.can_approve_retire !== false
             : cardData.can_approve_promote !== false;
-
           [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"], ["defer", "evolveDefer", "btn-ghost"]].forEach(function (spec) {
             const btn = el("button", "btn " + spec[2] + " btn-sm", t(spec[1]));
             btn.type = "button";
@@ -3019,19 +5032,14 @@
           const checkPrefix = "restore:" + safeStr(rec.bot_slug) + ":" + batchId + ":";
           const checkKey = checkPrefix + safeStr(rec.content_sha256);
           state.evolveOwnerChecks.forEach(function (_v, k) {
-            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) {
-              state.evolveOwnerChecks.delete(k);
-            }
+            if (k.indexOf(checkPrefix) === 0 && k !== checkKey) state.evolveOwnerChecks.delete(k);
           });
-
           const card = el("div", "glass-card");
           const head = el("div", "card-head");
           head.appendChild(el("h4", "card-title", safeStr(rec.name)));
           head.appendChild(el("span", "meta-pill", batchId || "quarantined"));
           card.appendChild(head);
-          if (rec.content_sha256) {
-            card.appendChild(makeHashPill(rec.content_sha256, t("evolveHashSha")));
-          }
+          if (rec.content_sha256) card.appendChild(makeHashPill(rec.content_sha256, t("evolveHashSha")));
 
           const cbLabel = el("label", "checkbox-label");
           const cb = el("input");
@@ -3070,7 +5078,6 @@
       });
       thead.appendChild(hRow);
       table.appendChild(thead);
-
       const tbody = el("tbody");
       for (let i = 0; i < allSkills.length; i += 1) {
         const s = allSkills[i];
@@ -3083,9 +5090,7 @@
         tr.appendChild(el("td", "mono-cell", "r" + Number(s.revision || 1)));
         tr.appendChild(el("td", "mono-cell", (Number(s.decayed_score_milli || 0) / 1000).toFixed(2)));
         const shaTd = el("td");
-        if (s.content_sha256) {
-          shaTd.appendChild(makeHashPill(s.content_sha256, ""));
-        }
+        if (s.content_sha256) shaTd.appendChild(makeHashPill(s.content_sha256, ""));
         tr.appendChild(shaTd);
         tbody.appendChild(tr);
       }
@@ -3099,20 +5104,17 @@
   function renderOntologyView(ev) {
     clearNode(dom.ontologyContent);
     dom.ontologyDriftBanner.hidden = true;
-
     if (!ev || ev.error) {
       dom.ontologyBotPill.hidden = true;
       dom.ontologyContent.appendChild(el("div", "empty-state", ev && ev.error ? safeStr(ev.error) : t("evolveEmpty")));
       return;
     }
-
     dom.ontologyBotPill.hidden = !ev.bot;
     dom.ontologyBotPill.textContent = ev.bot ? "@" + safeStr(ev.bot) : "";
 
     const onto = ev.ontology || {};
     const drift = onto.drift || {};
     const storage = onto.kg_storage || {};
-
     if (drift.drift_halted) {
       dom.ontologyDriftBanner.hidden = false;
       dom.ontologyDriftBanner.textContent = t("evolveDriftHalted") + " (" + Number(drift.drift_score || 0).toFixed(3) + ")";
@@ -3174,26 +5176,18 @@
         if (s.type_count !== undefined && s.predicate_count !== undefined) {
           tGroup.appendChild(el("span", "meta-pill", Number(s.type_count) + "T / " + Number(s.predicate_count) + "P"));
         }
-        if (s.conservative_verdict) {
-          tGroup.appendChild(el("span", "badge badge-neutral", safeStr(s.conservative_verdict)));
-        }
+        if (s.conservative_verdict) tGroup.appendChild(el("span", "badge badge-neutral", safeStr(s.conservative_verdict)));
         top.appendChild(tGroup);
 
         const rbBtn = el("button", "btn btn-confirm btn-xs", t("evolveRollback"));
         rbBtn.type = "button";
         rbBtn.disabled = state.evolveBusy.has(rKey) || confirming;
         rbBtn.addEventListener("click", (function (k) {
-          return function () {
-            state.pendingRollbackConfirmKey = k;
-            renderOntologyView(state.evolve);
-          };
+          return function () { state.pendingRollbackConfirmKey = k; renderOntologyView(state.evolve); };
         })(rKey));
         top.appendChild(rbBtn);
         row.appendChild(top);
-
-        if (s.schema_hash) {
-          row.appendChild(makeHashPill(s.schema_hash, t("evolveHashSha")));
-        }
+        if (s.schema_hash) row.appendChild(makeHashPill(s.schema_hash, t("evolveHashSha")));
 
         if (confirming) {
           const confirmBox = el("div", "rollback-confirm-box");
@@ -3225,21 +5219,44 @@
 
   function renderJevView(ev) {
     clearNode(dom.jevContent);
-    if (!ev || ev.error) {
-      dom.jevModeBadge.textContent = "off";
-      dom.jevModeBadge.className = "badge badge-neutral";
-      dom.jevContent.appendChild(el("div", "empty-state", ev && ev.error ? safeStr(ev.error) : t("evolveEmpty")));
-      return;
-    }
-
-    const jev = ev.jev || {};
+    const jev = (ev && ev.jev) ? ev.jev : {};
     const mode = safeStr(jev.mode || "off");
     dom.jevModeBadge.textContent = mode;
     dom.jevModeBadge.className = "badge " + (mode !== "off" ? "badge-live" : "badge-neutral");
 
+    // Live JEV Mode Switcher card (always interactive)
+    const modeCard = el("div", "glass-card jev-mode-card");
+    const modeCopy = el("div");
+    modeCopy.appendChild(el("h3", "card-title", t("jevModeCardTitle")));
+    modeCopy.appendChild(el("p", "sub-section-subtitle", t("jevModeCardSubtitle")));
+    modeCard.appendChild(modeCopy);
+
+    const seg = el("div", "jev-mode-segmented");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", t("jevModeCardTitle"));
+    for (let i = 0; i < JEV_MODES.length; i += 1) {
+      const m = JEV_MODES[i];
+      const active = mode === m;
+      const btn = el("button", "jev-mode-btn" + (active ? " is-active" : ""), m);
+      btn.type = "button";
+      btn.setAttribute("data-jev-mode", m);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.disabled = state.jevModeBusy;
+      btn.addEventListener("click", (function (targetMode) {
+        return function () { setJevMode(targetMode); };
+      })(m));
+      seg.appendChild(btn);
+    }
+    modeCard.appendChild(seg);
+    dom.jevContent.appendChild(modeCard);
+
+    if (!ev || ev.error) {
+      dom.jevContent.appendChild(el("div", "empty-state", ev && ev.error ? safeStr(ev.error) : t("evolveEmpty")));
+      return;
+    }
+
     const rtk = jev.rtk || {};
     const p2 = jev.p2_eval || {};
-
     const heroes = el("div", "hero-grid");
     heroes.appendChild(makeStatCard(t("evolveMode"), mode.toUpperCase(), safeStr(jev.qev_gateway_url || ""), mode !== "off" ? "is-ok" : "", true));
     heroes.appendChild(makeStatCard(
@@ -3264,7 +5281,6 @@
     ));
     dom.jevContent.appendChild(heroes);
 
-    // Non-wrapping Circuit Breakers Card
     const brCard = el("div", "glass-card");
     brCard.appendChild(el("h3", "card-title", t("evolveBreakers")));
     const breakers = Array.isArray(jev.breakers) ? jev.breakers : [];
@@ -3288,7 +5304,6 @@
     }
     dom.jevContent.appendChild(brCard);
 
-    // Recent Routing Decisions Table
     const decCard = el("div", "glass-card");
     const decisions = Array.isArray(jev.recent_decisions) ? jev.recent_decisions : [];
     decCard.appendChild(el("h3", "card-title", t("evolveRecentDecisions") + " (" + decisions.length + ")"));
@@ -3304,7 +5319,6 @@
       });
       thead.appendChild(hRow);
       table.appendChild(thead);
-
       const tbody = el("tbody");
       for (let i = 0; i < Math.min(decisions.length, 20); i += 1) {
         const d = decisions[i];
@@ -3316,16 +5330,12 @@
         tr.appendChild(el("td", "mono-cell", safeStr(d.backend || "offline_fallback")));
         const vText = safeStr(d.verdict || "—");
         const vTd = el("td");
-        const vBadgeCls = vText === "permit"
-          ? "badge-live"
-          : (vText === "needs_confirm" ? "badge-confirm" : (vText === "reject" ? "badge-danger" : "badge-neutral"));
+        const vBadgeCls = vText === "permit" ? "badge-live" : (vText === "needs_confirm" ? "badge-confirm" : (vText === "reject" ? "badge-danger" : "badge-neutral"));
         vTd.appendChild(el("span", "badge " + vBadgeCls, vText));
         tr.appendChild(vTd);
         tr.appendChild(el("td", "mono-cell", Number(d.latency_ms || 0) + "ms"));
         const rcTd = el("td");
-        if (d.receipt_sha256) {
-          rcTd.appendChild(makeHashPill(d.receipt_sha256, ""));
-        }
+        if (d.receipt_sha256) rcTd.appendChild(makeHashPill(d.receipt_sha256, ""));
         tr.appendChild(rcTd);
         tbody.appendChild(tr);
       }
@@ -3335,7 +5345,6 @@
     }
     dom.jevContent.appendChild(decCard);
 
-    // Receipt v2 Audit Entries
     const receipts = Array.isArray(jev.receipt_entries) ? jev.receipt_entries : [];
     const recCard = el("div", "glass-card");
     recCard.appendChild(el("h3", "card-title", t("evolveReceipts") + " (" + receipts.length + ")"));
@@ -3356,9 +5365,7 @@
         top.appendChild(left);
         top.appendChild(el("span", "task-time", formatTimestamp(r.created_at, false)));
         row.appendChild(top);
-        if (detail.receipt_sha256) {
-          row.appendChild(makeHashPill(detail.receipt_sha256, t("evolveHashReceipt")));
-        }
+        if (detail.receipt_sha256) row.appendChild(makeHashPill(detail.receipt_sha256, t("evolveHashReceipt")));
         list.appendChild(row);
       }
       recCard.appendChild(list);
@@ -3375,7 +5382,6 @@
       dom.cuaContent.appendChild(el("div", "empty-state", ev && ev.error ? safeStr(ev.error) : t("evolveEmpty")));
       return;
     }
-
     const cua = ev.cua || {};
     const enabled = Boolean(cua.enabled);
     dom.cuaStatusBadge.textContent = enabled ? t("evolveCuaEnabledBadge") : t("evolveCuaDisabled");
@@ -3435,9 +5441,7 @@
         top.appendChild(el("span", "task-time", formatTimestamp(d.created_at, false)));
         row.appendChild(top);
         row.appendChild(el("div", "audit-row-reason", safeStr(d.reason || "")));
-        if (d.receipt_sha256) {
-          row.appendChild(makeHashPill(d.receipt_sha256, t("evolveHashReceipt")));
-        }
+        if (d.receipt_sha256) row.appendChild(makeHashPill(d.receipt_sha256, t("evolveHashReceipt")));
         list.appendChild(row);
       }
       denCard.appendChild(list);
@@ -3445,22 +5449,34 @@
     dom.cuaContent.appendChild(denCard);
   }
 
+  /* Composer Role & Coding Plan */
   function syncComposerRoleUi() {
-    const isCoding = state.composerRole === "coding";
+    const sess = getActiveSession();
+    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && state.activeRoomDetail));
+    const isCoding = !isRoom && state.composerRole === "coding";
+    dom.composerRoleSwitch.hidden = isRoom;
+    dom.composerOptionsToggle.hidden = isRoom;
+    dom.resetChatBtn.hidden = isRoom || Boolean(sess);
+    dom.composerSelectors.hidden = isRoom;
     dom.roleChatBtn.classList.toggle("is-active", !isCoding);
     dom.roleChatBtn.setAttribute("aria-pressed", isCoding ? "false" : "true");
     dom.roleCodingBtn.classList.toggle("is-active", isCoding);
     dom.roleCodingBtn.setAttribute("aria-pressed", isCoding ? "true" : "false");
     dom.codingWorkspaceBar.hidden = !isCoding;
-    dom.promptInput.setAttribute("placeholder", isCoding ? t("codingComposerPlaceholder") : t("composerPlaceholder"));
-    if (state.composerBusy) {
-      dom.sendBtn.textContent = isCoding ? t("codingRunning") : t("sending");
-    } else {
-      dom.sendBtn.textContent = isCoding ? t("codingSend") : t("send");
-    }
-    if (isCoding) {
+    if (isRoom) {
+      dom.promptInput.setAttribute("placeholder", t("roomComposerPlaceholder"));
+      dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("roomSendBtn");
+    } else if (isCoding) {
+      dom.promptInput.setAttribute("placeholder", t("codingComposerPlaceholder"));
+      dom.sendBtn.textContent = state.composerBusy ? t("codingRunning") : t("codingSend");
       syncCodingWorkspaceDefault();
+    } else {
+      dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
+      dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
+    dom.composerForm.classList.toggle("is-options-open", !isRoom && state.composerOptionsOpen);
+    dom.composerOptionsToggle.setAttribute("aria-expanded", state.composerOptionsOpen ? "true" : "false");
+    dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     renderCodingPlanCard();
   }
 
@@ -3470,9 +5486,7 @@
     const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
     const curVal = dom.codingWorkspaceInput.value.trim();
     const prevDefault = safeStr(dom.codingWorkspaceInput.dataset.defaultWs || "").trim();
-    if (!curVal || curVal === prevDefault) {
-      dom.codingWorkspaceInput.value = defaultWs;
-    }
+    if (!curVal || curVal === prevDefault) dom.codingWorkspaceInput.value = defaultWs;
     dom.codingWorkspaceInput.dataset.defaultWs = defaultWs;
   }
 
@@ -3493,10 +5507,7 @@
     head.appendChild(left);
     const closeBtn = el("button", "btn btn-ghost btn-xs", t("codingPlanClose"));
     closeBtn.type = "button";
-    closeBtn.addEventListener("click", function () {
-      state.lastCodingPlan = null;
-      renderCodingPlanCard();
-    });
+    closeBtn.addEventListener("click", function () { state.lastCodingPlan = null; renderCodingPlanCard(); });
     head.appendChild(closeBtn);
     dom.codingPlanCard.appendChild(head);
 
@@ -3510,33 +5521,20 @@
       dom.codingPlanCard.appendChild(el("div", "hash-label", t("codingPlanCmd")));
       dom.codingPlanCard.appendChild(el("pre", "code-block", plan.command_preview.join(" ")));
     }
-    if (info.receipt_sha256) {
-      dom.codingPlanCard.appendChild(makeHashPill(info.receipt_sha256, t("codingPlanReceipt")));
-    }
+    if (info.receipt_sha256) dom.codingPlanCard.appendChild(makeHashPill(info.receipt_sha256, t("codingPlanReceipt")));
   }
 
-  function copyCliCommand(cmd) {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(cmd).then(
-        function () { showToast(t("agentsCopied"), "success"); },
-        function () { showToast(t("agentsCopyFallback") + cmd, "warn"); }
-      );
-    } else {
-      showToast(t("agentsCopyFallback") + cmd, "warn");
-    }
-  }
-
+  /* Providers & Agents Section */
   function saveProviderDraft(provId, patch) {
     if (!provId || !patch || typeof patch !== "object") return;
     const key = String(provId);
     const prev = state.providerDrafts[key] || {};
-    const next = {
+    state.providerDrafts[key] = {
       model: Object.prototype.hasOwnProperty.call(patch, "model") ? String(patch.model) : prev.model,
       auth_source: Object.prototype.hasOwnProperty.call(patch, "auth_source") ? String(patch.auth_source) : prev.auth_source,
       api_key_env: Object.prototype.hasOwnProperty.call(patch, "api_key_env") ? String(patch.api_key_env) : prev.api_key_env,
       base_url: Object.prototype.hasOwnProperty.call(patch, "base_url") ? String(patch.base_url) : prev.base_url
     };
-    state.providerDrafts[key] = next;
   }
 
   function clearProviderDraft(provId) {
@@ -3552,23 +5550,15 @@
       const isAvail = card.getAttribute("data-provider-available") === "1";
       const hasBot = Boolean(getSelectedBotObj());
       const saveBtn = card.querySelector("[data-provider-action='save']");
-      if (saveBtn) {
-        saveBtn.disabled = state.providersBusy;
-        saveBtn.textContent = state.providersBusy ? t("providersSaving") : t("providersSaveBtn");
-      }
+      if (saveBtn) { saveBtn.disabled = state.providersBusy; saveBtn.textContent = state.providersBusy ? t("providersSaving") : t("providersSaveBtn"); }
+      const testBtn = card.querySelector("[data-provider-action='test']");
+      if (testBtn) { testBtn.disabled = state.providersBusy; testBtn.textContent = state.providersBusy ? t("providersTesting") : t("providersTestBtn"); }
       const useBotBtn = card.querySelector("[data-provider-action='use-bot']");
-      if (useBotBtn) {
-        useBotBtn.disabled = state.providersBusy || !isAvail || !hasBot;
-      }
+      if (useBotBtn) useBotBtn.disabled = state.providersBusy || !isAvail || !hasBot;
       const primaryBtn = card.querySelector("[data-provider-action='primary']");
-      if (primaryBtn) {
-        primaryBtn.disabled = state.providersBusy || !isAvail;
-      }
+      if (primaryBtn) primaryBtn.disabled = state.providersBusy || !isAvail;
       const rmBtn = card.querySelector("[data-provider-action='remove']");
-      if (rmBtn) {
-        rmBtn.disabled = state.providersBusy;
-        rmBtn.textContent = state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn");
-      }
+      if (rmBtn) { rmBtn.disabled = state.providersBusy; rmBtn.textContent = state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"); }
     }
   }
 
@@ -3683,7 +5673,6 @@
     for (let i = 0; i < agentsList.length; i += 1) {
       const ag = agentsList[i];
       const card = el("div", "glass-card agent-card" + (ag.logged_in ? " is-online" : ""));
-
       const cHead = el("div", "agent-card-head");
       const nameWrap = el("div", "agent-title-wrap");
       nameWrap.appendChild(el("span", "badge badge-neutral", t("providersOauthBadge")));
@@ -3693,26 +5682,15 @@
 
       let badgeCls = "badge-neutral";
       let badgeTxt = t("agentsNotInstalled");
-      if (ag.logged_in) {
-        badgeCls = "badge-live";
-        badgeTxt = t("agentsLoggedIn");
-      } else if (ag.installed) {
-        badgeCls = "badge-confirm";
-        badgeTxt = t("agentsSignedOut");
-      }
+      if (ag.logged_in) { badgeCls = "badge-live"; badgeTxt = t("agentsLoggedIn"); }
+      else if (ag.installed) { badgeCls = "badge-confirm"; badgeTxt = t("agentsSignedOut"); }
       cHead.appendChild(el("span", "badge " + badgeCls, badgeTxt));
       card.appendChild(cHead);
 
       const meta = el("div", "agent-meta-row");
-      if (ag.auth_source) {
-        meta.appendChild(el("span", "meta-pill", safeStr(ag.auth_source)));
-      }
-      if (ag.account_label) {
-        meta.appendChild(el("span", "meta-pill is-bot", safeStr(ag.account_label)));
-      }
-      if (ag.version) {
-        meta.appendChild(el("span", "meta-pill", truncate(ag.version, 22)));
-      }
+      if (ag.auth_source) meta.appendChild(el("span", "meta-pill", safeStr(ag.auth_source)));
+      if (ag.account_label) meta.appendChild(el("span", "meta-pill is-bot", safeStr(ag.account_label)));
+      if (ag.version) meta.appendChild(el("span", "meta-pill", truncate(ag.version, 22)));
       const models = Array.isArray(ag.models) ? ag.models : [];
       const availModels = models.filter(function (m) { return m && m.available; });
       const lockedCount = models.length - availModels.length;
@@ -3736,9 +5714,7 @@
           const srcTag = item.source === "discovered" ? t("agentsDiscoveredTag") : t("agentsCatalogTag");
           const opt = el("option", "", item.id + " [" + srcTag + "]");
           opt.value = item.id;
-          if (item.id === ag.default_model || item.is_default) {
-            opt.selected = true;
-          }
+          if (item.id === ag.default_model || item.is_default) opt.selected = true;
           modelSel.appendChild(opt);
         }
         modelRow.appendChild(modelSel);
@@ -3747,9 +5723,7 @@
         setBtn.type = "button";
         setBtn.disabled = state.agentsBusy;
         setBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () {
-            selectAgentOption({ agent: agentId, model: selEl.value, role: "both" });
-          };
+          return function () { selectAgentOption({ agent: agentId, model: selEl.value, role: "both" }); };
         })(ag.agent, modelSel));
         modelRow.appendChild(setBtn);
 
@@ -3757,9 +5731,7 @@
         useBtn.type = "button";
         useBtn.disabled = !getSelectedBotObj();
         useBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () {
-            updateBotConfig({ mode: "agent:" + agentId + "/" + selEl.value });
-          };
+          return function () { updateBotConfig({ mode: "agent:" + agentId + "/" + selEl.value }); };
         })(ag.agent, modelSel));
         modelRow.appendChild(useBtn);
         card.appendChild(modelRow);
@@ -3774,7 +5746,6 @@
         mgHead.appendChild(el("span", "compact-label", t("agentsManagedAccountLabel")));
         mgHead.appendChild(el("span", "badge badge-live", t("agentsDirectCliBadge")));
         mgWrap.appendChild(mgHead);
-
         const mgRow = el("div", "agent-select-row");
         const mgSel = el("select", "select-input agent-select");
         mgSel.setAttribute("aria-label", ag.agent + " " + t("agentsManagedAccountLabel"));
@@ -3785,9 +5756,7 @@
           const countTag = ma.logged_in ? " (" + Number(ma.model_count || 0) + ")" : "";
           const opt = el("option", "", baseLbl + provTag + countTag);
           opt.value = safeStr(ma.id);
-          if (ma.active || ma.id === ag.active_managed_account) {
-            opt.selected = true;
-          }
+          if (ma.active || ma.id === ag.active_managed_account) opt.selected = true;
           mgSel.appendChild(opt);
         }
         mgRow.appendChild(mgSel);
@@ -3795,9 +5764,7 @@
         switchBtn.type = "button";
         switchBtn.disabled = state.agentsBusy;
         switchBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () {
-            switchManagedAccount(agentId, selEl.value);
-          };
+          return function () { switchManagedAccount(agentId, selEl.value); };
         })(ag.agent, mgSel));
         mgRow.appendChild(switchBtn);
         mgWrap.appendChild(mgRow);
@@ -3819,9 +5786,7 @@
           const acct = orcaAccounts[a];
           const opt = el("option", "", safeStr(acct.masked_label || acct.id));
           opt.value = safeStr(acct.selector || acct.id);
-          if (acct.active || acct.selected) {
-            opt.selected = true;
-          }
+          if (acct.active || acct.selected) opt.selected = true;
           acctSel.appendChild(opt);
         }
         orcaRow.appendChild(acctSel);
@@ -3829,9 +5794,7 @@
         applyBtn.type = "button";
         applyBtn.disabled = state.agentsBusy;
         applyBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () {
-            selectAgentOption({ agent: agentId, account: selEl.value });
-          };
+          return function () { selectAgentOption({ agent: agentId, account: selEl.value }); };
         })(ag.agent, acctSel));
         orcaRow.appendChild(applyBtn);
         orcaWrap.appendChild(orcaRow);
@@ -3848,9 +5811,7 @@
           addRow.appendChild(el("code", "agent-cmd-code", addHint));
           const addCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           addCopy.type = "button";
-          addCopy.addEventListener("click", (function (cmd) {
-            return function () { copyCliCommand(cmd); };
-          })(addHint));
+          addCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(addHint));
           addRow.appendChild(addCopy);
           cmdBox.appendChild(addRow);
         }
@@ -3860,9 +5821,7 @@
           cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
           const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           copyBtn.type = "button";
-          copyBtn.addEventListener("click", (function (cmd) {
-            return function () { copyCliCommand(cmd); };
-          })(safeStr(ag.login_hint)));
+          copyBtn.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.login_hint)));
           cmdRow.appendChild(copyBtn);
           cmdBox.appendChild(cmdRow);
         }
@@ -3872,15 +5831,12 @@
           oRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.orca_add_hint)));
           const oCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           oCopy.type = "button";
-          oCopy.addEventListener("click", (function (cmd) {
-            return function () { copyCliCommand(cmd); };
-          })(safeStr(ag.orca_add_hint)));
+          oCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.orca_add_hint)));
           oRow.appendChild(oCopy);
           cmdBox.appendChild(oRow);
         }
         card.appendChild(cmdBox);
       }
-
       grid.appendChild(card);
     }
     oauthSlot.appendChild(grid);
@@ -3888,14 +5844,25 @@
 
   function buildApiProviderCard(ap) {
     const isLocal = ap.kind === "local";
+    const supportsApiKey = ap.supports_api_key !== false && ap.provider !== "ollama";
+    const supportsKeylessLocal = ap.supports_keyless_local === true || isLocal;
     const provKey = safeStr(ap.provider);
     const draft = state.providerDrafts[provKey] || {};
     const effectiveModel = typeof draft.model === "string" ? draft.model : safeStr(ap.default_model);
     const effectiveBase = typeof draft.base_url === "string" ? draft.base_url : safeStr(ap.base_url || "");
     const effectiveEnv = typeof draft.api_key_env === "string" ? draft.api_key_env : safeStr(ap.api_key_env || "");
-    const effectiveAuth = typeof draft.auth_source === "string"
-      ? draft.auth_source
-      : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var");
+    let effectiveAuth = "local";
+    if (!supportsApiKey) {
+      effectiveAuth = "local";
+    } else if (supportsKeylessLocal) {
+      effectiveAuth = typeof draft.auth_source === "string"
+        ? draft.auth_source
+        : (ap.has_stored_key ? "stored_key" : (ap.auth_source === "env_var" || ap.env_key_present ? "env_var" : "local"));
+    } else {
+      effectiveAuth = typeof draft.auth_source === "string"
+        ? draft.auth_source
+        : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var");
+    }
 
     const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
     card.setAttribute("data-provider-card", provKey);
@@ -3910,25 +5877,14 @@
 
     let statusCls = "badge-neutral";
     let statusTxt = t("providersNotConfigured");
-    if (ap.has_stored_key) {
-      statusCls = "badge-live";
-      statusTxt = t("providersStoredKeyBadge");
-    } else if (ap.available && !isLocal) {
-      statusCls = "badge-live";
-      statusTxt = t("providersEnvReadyBadge");
-    } else if (ap.available) {
-      statusCls = "badge-live";
-      statusTxt = t("providersConfigured");
-    } else if (ap.configured) {
-      statusCls = "badge-confirm";
-      statusTxt = t("providersConfigured");
-    }
+    if (ap.has_stored_key) { statusCls = "badge-live"; statusTxt = t("providersStoredKeyBadge"); }
+    else if (ap.available && !isLocal) { statusCls = "badge-live"; statusTxt = t("providersEnvReadyBadge"); }
+    else if (ap.available) { statusCls = "badge-live"; statusTxt = t("providersConfigured"); }
+    else if (ap.configured) { statusCls = "badge-confirm"; statusTxt = t("providersConfigured"); }
     cHead.appendChild(el("span", "badge " + statusCls, statusTxt));
     card.appendChild(cHead);
 
     const form = el("div", "provider-form-grid");
-
-    // Model select + custom input
     const modelField = el("div", "provider-field");
     modelField.appendChild(el("label", "compact-label", t("providersModelLabel")));
     const modelSel = el("select", "select-input");
@@ -3937,9 +5893,7 @@
     for (let m = 0; m < curated.length; m += 1) {
       const opt = el("option", "", safeStr(curated[m]));
       opt.value = safeStr(curated[m]);
-      if (safeStr(curated[m]) === effectiveModel) {
-        opt.selected = true;
-      }
+      if (safeStr(curated[m]) === effectiveModel) opt.selected = true;
       modelSel.appendChild(opt);
     }
     const modelInput = el("input", "text-input");
@@ -3950,15 +5904,10 @@
     modelInput.placeholder = t("providersModelCustomPlaceholder");
     modelInput.setAttribute("aria-label", provKey + " custom model id");
     modelSel.addEventListener("change", (function (pId, inp) {
-      return function () {
-        inp.value = this.value;
-        saveProviderDraft(pId, { model: this.value });
-      };
+      return function () { inp.value = this.value; saveProviderDraft(pId, { model: this.value }); };
     })(provKey, modelInput));
     modelInput.addEventListener("input", (function (pId) {
-      return function () {
-        saveProviderDraft(pId, { model: this.value });
-      };
+      return function () { saveProviderDraft(pId, { model: this.value }); };
     })(provKey));
     modelField.appendChild(modelSel);
     modelField.appendChild(modelInput);
@@ -3968,20 +5917,23 @@
     let keyInput = null;
     let envInput = null;
 
-    if (!isLocal) {
+    if (supportsApiKey) {
       const authField = el("div", "provider-field");
       authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
       authSel = el("select", "select-input");
       authSel.setAttribute("aria-label", provKey + " auth source");
+      if (supportsKeylessLocal) {
+        const optLocal = el("option", "", t("providersAuthLocalOption"));
+        optLocal.value = "local";
+        if (effectiveAuth === "local") optLocal.selected = true;
+        authSel.appendChild(optLocal);
+      }
       const optStored = el("option", "", t("providersAuthStoredKey"));
       optStored.value = "stored_key";
       const optEnv = el("option", "", t("providersAuthEnvVar"));
       optEnv.value = "env_var";
-      if (effectiveAuth === "env_var") {
-        optEnv.selected = true;
-      } else {
-        optStored.selected = true;
-      }
+      if (effectiveAuth === "env_var") optEnv.selected = true;
+      else if (effectiveAuth === "stored_key" || !supportsKeylessLocal) optStored.selected = true;
       authSel.appendChild(optStored);
       authSel.appendChild(optEnv);
       authField.appendChild(authSel);
@@ -4007,23 +5959,17 @@
       envInput.value = effectiveEnv;
       envInput.setAttribute("aria-label", provKey + " env var name");
       envInput.addEventListener("input", (function (pId) {
-        return function () {
-          saveProviderDraft(pId, { api_key_env: this.value });
-        };
+        return function () { saveProviderDraft(pId, { api_key_env: this.value }); };
       })(provKey));
       envField.appendChild(envInput);
       form.appendChild(envField);
 
       const syncAuthVisibility = function () {
-        const isStored = authSel.value === "stored_key";
-        keyField.hidden = !isStored;
-        envField.hidden = isStored;
+        keyField.hidden = authSel.value !== "stored_key";
+        envField.hidden = authSel.value !== "env_var";
       };
       authSel.addEventListener("change", (function (pId) {
-        return function () {
-          saveProviderDraft(pId, { auth_source: this.value });
-          syncAuthVisibility();
-        };
+        return function () { saveProviderDraft(pId, { auth_source: this.value }); syncAuthVisibility(); };
       })(provKey));
       syncAuthVisibility();
     } else {
@@ -4040,13 +5986,10 @@
     baseInput.placeholder = safeStr(ap.default_base_url || "");
     baseInput.setAttribute("aria-label", provKey + " base url");
     baseInput.addEventListener("input", (function (pId) {
-      return function () {
-        saveProviderDraft(pId, { base_url: this.value });
-      };
+      return function () { saveProviderDraft(pId, { base_url: this.value }); };
     })(provKey));
     baseField.appendChild(baseInput);
     form.appendChild(baseField);
-
     card.appendChild(form);
 
     const actions = el("div", "provider-actions-row");
@@ -4054,18 +5997,16 @@
     saveBtn.type = "button";
     saveBtn.setAttribute("data-provider-action", "save");
     saveBtn.disabled = state.providersBusy;
-    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, localFlag) {
+    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, apiKeyFlag) {
       return function () {
-        const modelVal = mInp.value.trim();
-        const baseVal = bInp.value.trim();
         const body = {
           provider: provId,
-          model: modelVal || undefined,
-          base_url: baseVal,
-          sync_router: true,
+          model: mInp.value.trim() || undefined,
+          base_url: bInp.value.trim(),
+          sync_router: true
         };
         const draftPatch = { model: mInp.value, base_url: bInp.value };
-        if (localFlag) {
+        if (!apiKeyFlag) {
           body.auth_source = "local";
           draftPatch.auth_source = "local";
         } else {
@@ -4074,22 +6015,25 @@
           draftPatch.auth_source = src;
           if (src === "stored_key") {
             const kv = kInp.value.trim();
-            if (!kv && !hasKey) {
-              showToast(t("providersKeyRequired"), "warn");
-              return;
-            }
+            if (!kv && !hasKey) { showToast(t("providersKeyRequired"), "warn"); return; }
             if (kv) body.api_key = kv;
-          } else {
+          } else if (src === "env_var") {
             body.api_key_env = eInp.value.trim();
             draftPatch.api_key_env = eInp.value;
           }
         }
-        // Save non-secret draft ONLY (never api_key) so rejected saves preserve user input.
         saveProviderDraft(provId, draftPatch);
         configureApiProvider(body, kInp);
       };
-    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, isLocal));
+    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, supportsApiKey));
     actions.appendChild(saveBtn);
+
+    const testBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersTesting") : t("providersTestBtn"));
+    testBtn.type = "button";
+    testBtn.setAttribute("data-provider-action", "test");
+    testBtn.disabled = state.providersBusy;
+    testBtn.addEventListener("click", (function (provId) { return function () { testApiProvider(provId); }; })(provKey));
+    actions.appendChild(testBtn);
 
     const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
     useBotBtn.type = "button";
@@ -4097,12 +6041,7 @@
     useBotBtn.disabled = state.providersBusy || !ap.available || !getSelectedBotObj();
     useBotBtn.addEventListener("click", (function (provId, mInp) {
       return function () {
-        selectUnifiedProvider({
-          provider: provId,
-          model: mInp.value.trim() || undefined,
-          bot: state.selectedBot,
-          sync_router: false,
-        });
+        selectUnifiedProvider({ provider: provId, model: mInp.value.trim() || undefined, bot: state.selectedBot, sync_router: false });
       };
     })(provKey, modelInput));
     actions.appendChild(useBotBtn);
@@ -4113,11 +6052,7 @@
     primaryBtn.disabled = state.providersBusy || !ap.available;
     primaryBtn.addEventListener("click", (function (provId, mInp) {
       return function () {
-        selectUnifiedProvider({
-          provider: provId,
-          model: mInp.value.trim() || undefined,
-          sync_router: true,
-        });
+        selectUnifiedProvider({ provider: provId, model: mInp.value.trim() || undefined, sync_router: true });
       };
     })(provKey, modelInput));
     actions.appendChild(primaryBtn);
@@ -4127,14 +6062,9 @@
       rmBtn.type = "button";
       rmBtn.setAttribute("data-provider-action", "remove");
       rmBtn.disabled = state.providersBusy;
-      rmBtn.addEventListener("click", (function (provId) {
-        return function () {
-          removeApiProvider(provId);
-        };
-      })(provKey));
+      rmBtn.addEventListener("click", (function (provId) { return function () { removeApiProvider(provId); }; })(provKey));
       actions.appendChild(rmBtn);
     }
-
     card.appendChild(actions);
     return card;
   }
@@ -4143,9 +6073,8 @@
     const existingByProvider = Object.create(null);
     const oldChildren = Array.prototype.slice.call(grid.children);
     for (let i = 0; i < oldChildren.length; i += 1) {
-      const node = oldChildren[i];
-      const pid = node.getAttribute("data-provider-card");
-      if (pid) existingByProvider[pid] = node;
+      const pid = oldChildren[i].getAttribute("data-provider-card");
+      if (pid) existingByProvider[pid] = oldChildren[i];
     }
     const desiredIds = new Set();
     const activeEl = document.activeElement;
@@ -4155,23 +6084,14 @@
       desiredIds.add(pid);
       const existing = existingByProvider[pid] || null;
       const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
-      if (existing && isFocused && !forceAll && forceCard !== pid) {
-        // Keep focused card untouched during background SSE reloads so active typing is never lost.
-        continue;
-      }
+      if (existing && isFocused && !forceAll && forceCard !== pid) continue;
       const nextCard = buildApiProviderCard(ap);
-      if (existing) {
-        grid.replaceChild(nextCard, existing);
-      } else {
-        grid.appendChild(nextCard);
-      }
+      if (existing) grid.replaceChild(nextCard, existing);
+      else grid.appendChild(nextCard);
     }
     for (let i = 0; i < oldChildren.length; i += 1) {
-      const node = oldChildren[i];
-      const pid = node.getAttribute("data-provider-card");
-      if (pid && !desiredIds.has(pid) && node.parentNode === grid) {
-        grid.removeChild(node);
-      }
+      const pid = oldChildren[i].getAttribute("data-provider-card");
+      if (pid && !desiredIds.has(pid) && oldChildren[i].parentNode === grid) grid.removeChild(oldChildren[i]);
     }
   }
 
@@ -4189,14 +6109,9 @@
         ready_router_profiles: []
       };
     }
-    if (Array.isArray(data.api_providers)) {
-      state.apiProviders = data.api_providers.slice();
-    } else if (state.providersVaultError) {
-      state.apiProviders = [];
-    }
-    if (data.router && typeof data.router === "object") {
-      state.router = data.router;
-    }
+    if (Array.isArray(data.api_providers)) state.apiProviders = data.api_providers.slice();
+    else if (state.providersVaultError) state.apiProviders = [];
+    if (data.router && typeof data.router === "object") state.router = data.router;
     state.modeSelectSig = "";
     syncSelectors();
     renderAgentsSection(opts);
@@ -4205,35 +6120,17 @@
 
   async function loadProviders(forceRefresh, opts) {
     const query = forceRefresh ? "?refresh=1" : "";
-    let res = null;
-    try {
-      res = await apiFetch("/api/ui/providers" + query);
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
-    }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
+    const res = await apiFetch("/api/ui/providers" + query);
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       const errMsg = extractErrMsg(res.data, res.status);
       showToast(errMsg, "error");
       if (res.data && typeof res.data === "object" && (res.data.vault_error || res.data.oauth_providers || Array.isArray(res.data.oauth_agents))) {
-        const errPayload = Object.assign({}, res.data, {
-          vault_error: safeStr(res.data.vault_error || errMsg),
-          api_providers: []
-        });
-        applyProvidersPayload(errPayload, opts);
+        applyProvidersPayload(Object.assign({}, res.data, { vault_error: safeStr(res.data.vault_error || errMsg), api_providers: [] }), opts);
       } else if (!state.agents) {
         state.providersVaultError = errMsg;
         state.apiProviders = [];
-        state.agents = {
-          agents: [],
-          logged_in_agents: [],
-          orca_available: false,
-          total_available_models: 0,
-          ready_router_profiles: []
-        };
+        state.agents = { agents: [], logged_in_agents: [], orca_available: false, total_available_models: 0, ready_router_profiles: [] };
         renderAgentsSection(opts);
       }
       return;
@@ -4248,29 +6145,16 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: payload });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.providersBusy = false;
-      if (keyInputEl) {
-        keyInputEl.value = "";
-      }
+      if (keyInputEl) keyInputEl.value = "";
       updateProviderBusyButtons();
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     clearProviderDraft(payload.provider);
-    if (res.data && res.data.providers) {
-      applyProvidersPayload(res.data.providers, { forceCard: payload.provider });
-    } else {
-      await loadProviders(false, { forceCard: payload.provider });
-    }
+    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: payload.provider });
+    else await loadProviders(false, { forceCard: payload.provider });
     showToast(t("providersToastSaved") + safeStr(payload.provider), "success");
   }
 
@@ -4280,31 +6164,37 @@
     updateProviderBusyButtons();
     let res = null;
     try {
-      res = await apiFetch("/api/ui/providers/remove", {
-        method: "POST",
-        body: { provider: providerId, sync_router: true },
-      });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
+      res = await apiFetch("/api/ui/providers/remove", { method: "POST", body: { provider: providerId, sync_router: true } });
     } finally {
       state.providersBusy = false;
       updateProviderBusyButtons();
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     clearProviderDraft(providerId);
-    if (res.data && res.data.providers) {
-      applyProvidersPayload(res.data.providers, { forceCard: providerId });
-    } else {
-      await loadProviders(false, { forceCard: providerId });
-    }
+    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: providerId });
+    else await loadProviders(false, { forceCard: providerId });
     showToast(t("providersToastRemoved") + safeStr(providerId), "success");
+  }
+
+  async function testApiProvider(providerId) {
+    if (state.providersBusy) return;
+    state.providersBusy = true;
+    updateProviderBusyButtons();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/providers/test", { method: "POST", body: { provider: providerId, timeout_ms: 3000 } });
+    } finally {
+      state.providersBusy = false;
+      updateProviderBusyButtons();
+    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: providerId });
+    else await loadProviders(false, { forceCard: providerId });
+    const testRes = res.data && res.data.result ? res.data.result : null;
+    const msg = testRes && testRes.message ? safeStr(testRes.message) : safeStr(providerId);
+    showToast(t(res.data && res.data.ok === true ? "providersToastTestOk" : "providersToastTestFail") + msg, res.data && res.data.ok === true ? "success" : "error");
   }
 
   async function selectUnifiedProvider(payload) {
@@ -4314,75 +6204,17 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/select", { method: "POST", body: payload });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.providersBusy = false;
       updateProviderBusyButtons();
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
-    if (res.data && Array.isArray(res.data.bots)) {
-      state.bots = res.data.bots.slice();
-    }
-    if (res.data && res.data.providers) {
-      applyProvidersPayload(res.data.providers);
-    } else {
-      await loadProviders(false);
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers);
+    else await loadProviders(false);
     const sel = res.data && res.data.selection ? res.data.selection : payload;
     showToast(t("providersToastSelected") + safeStr(sel.provider) + "/" + safeStr(sel.model || ""), "success");
-  }
-
-  function renderEvolveViews() {
-    renderSkillsView(state.evolve);
-    renderOntologyView(state.evolve);
-    renderAgentsSection();
-    renderJevView(state.evolve);
-    renderCuaView(state.evolve);
-    renderSidebar();
-    renderTopbar();
-  }
-
-  function renderAll(forceScrollThread) {
-    renderSidebar();
-    renderTopbar();
-    renderThread(forceScrollThread === true);
-    renderTaskList();
-    renderDetail();
-    renderCodingPlanCard();
-    renderEvolveViews();
-  }
-
-  async function loadAgents(forceRefresh) {
-    const query = forceRefresh ? "?refresh=1" : "";
-    let res = null;
-    try {
-      res = await apiFetch("/api/ui/agents" + query);
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
-    }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
-    state.agents = res.data;
-    if (res.data && res.data.router) {
-      state.router = res.data.router;
-    }
-    state.modeSelectSig = "";
-    syncSelectors();
-    renderAgentsSection();
   }
 
   async function refreshAgents() {
@@ -4392,20 +6224,11 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers?refresh=1");
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.agentsBusy = false;
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
     applyProvidersPayload(res.data);
     showToast(t("agentsToastRefreshed"), "success");
   }
@@ -4417,26 +6240,13 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: {} });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.agentsBusy = false;
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
-      return;
-    }
-    if (res.data && res.data.agents) {
-      state.agents = res.data.agents;
-    }
-    if (res.data && res.data.router) {
-      state.router = res.data.router;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
+    if (res.data && res.data.agents) state.agents = res.data.agents;
+    if (res.data && res.data.router) state.router = res.data.router;
     state.modeSelectSig = "";
     syncSelectors();
     renderAgentsSection();
@@ -4451,26 +6261,13 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/agents/select", { method: "POST", body: payload });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.agentsBusy = false;
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
-      return;
-    }
-    if (res.data && res.data.agents) {
-      state.agents = res.data.agents;
-    }
-    if (res.data && res.data.router) {
-      state.router = res.data.router;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
+    if (res.data && res.data.agents) state.agents = res.data.agents;
+    if (res.data && res.data.router) state.router = res.data.router;
     state.modeSelectSig = "";
     syncSelectors();
     renderAgentsSection();
@@ -4484,29 +6281,15 @@
     renderAgentsSection();
     let res = null;
     try {
-      res = await apiFetch("/api/ui/accounts/select", {
-        method: "POST",
-        body: { agent: agentId, account: accountId },
-      });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
+      res = await apiFetch("/api/ui/accounts/select", { method: "POST", body: { agent: agentId, account: accountId } });
     } finally {
       state.agentsBusy = false;
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderAgentsSection();
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
     if (res.data && res.data.agents) {
       state.agents = res.data.agents;
-      if (res.data.agents.router) {
-        state.router = res.data.agents.router;
-      }
+      if (res.data.agents.router) state.router = res.data.agents.router;
     }
     state.modeSelectSig = "";
     syncSelectors();
@@ -4515,246 +6298,140 @@
     showToast(t("agentsAccountSwitched"), "success");
   }
 
+  /* Evolve API Actions */
   async function loadEvolveOverview() {
     const targetBot = state.selectedBot;
     const seq = ++state.evolveFetchSeq;
     const query = targetBot ? "?bot=" + encodeURIComponent(targetBot) : "";
-    let res = null;
-    try {
-      res = await apiFetch("/api/ui/evolve/overview" + query);
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
-    }
-    if (seq !== state.evolveFetchSeq || targetBot !== state.selectedBot) {
-      return;
-    }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
+    const res = await apiFetch("/api/ui/evolve/overview" + query);
+    if (seq !== state.evolveFetchSeq || targetBot !== state.selectedBot) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       state.evolve = null;
       renderEvolveViews();
       showToast(extractErrMsg(res.data, res.status), "error");
       return;
     }
-    if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) {
-      return;
-    }
+    if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) return;
     state.evolve = res.data;
     renderEvolveViews();
   }
 
   async function submitSkillDecision(botSlug, skillName, expectedSha, action, key) {
-    if (!state.evolveOwnerChecks.get(key)) {
-      showToast(t("evolveOwnerConfirmRequired"), "warn");
-      return;
-    }
-    if (state.evolveBusy.has(key)) {
-      return;
-    }
+    if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
+    if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
     renderSkillsView(state.evolve);
     let res = null;
     try {
       res = await apiFetch("/api/ui/evolve/skills/decision", {
         method: "POST",
-        body: {
-          bot: botSlug,
-          skill: skillName,
-          action: action,
-          owner_confirmed: true,
-          expected_content_sha256: expectedSha
-        }
+        body: { bot: botSlug, skill: skillName, action: action, owner_confirmed: true, expected_content_sha256: expectedSha }
       });
     } finally {
       state.evolveBusy.delete(key);
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderSkillsView(state.evolve);
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
     state.evolveOwnerChecks.delete(key);
     showToast(t("evolveToastSkillDone") + skillName + " (" + action + ")", "success");
     await loadEvolveOverview();
   }
 
   async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
-    if (!state.evolveOwnerChecks.get(key)) {
-      showToast(t("evolveOwnerConfirmRequired"), "warn");
-      return;
-    }
-    if (state.evolveBusy.has(key)) {
-      return;
-    }
+    if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
+    if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
     renderSkillsView(state.evolve);
     let res = null;
     try {
       res = await apiFetch("/api/ui/evolve/skills/restore", {
         method: "POST",
-        body: {
-          bot: botSlug,
-          batch_id: batchId,
-          owner_confirmed: true,
-          expected_content_sha256: expectedSha
-        }
+        body: { bot: botSlug, batch_id: batchId, owner_confirmed: true, expected_content_sha256: expectedSha }
       });
     } finally {
       state.evolveBusy.delete(key);
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderSkillsView(state.evolve);
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
     state.evolveOwnerChecks.delete(key);
     showToast(t("evolveToastRestored") + batchId, "success");
     await loadEvolveOverview();
   }
 
   async function submitOntologyRollback(botSlug, version, key) {
-    if (state.evolveBusy.has(key)) {
-      return;
-    }
+    if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
     renderOntologyView(state.evolve);
     let res = null;
     try {
-      res = await apiFetch("/api/ui/evolve/ontology/rollback", {
-        method: "POST",
-        body: { bot: botSlug, version: version }
-      });
+      res = await apiFetch("/api/ui/evolve/ontology/rollback", { method: "POST", body: { bot: botSlug, version: version } });
     } finally {
       state.evolveBusy.delete(key);
       state.pendingRollbackConfirmKey = null;
     }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderOntologyView(state.evolve);
-      return;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderOntologyView(state.evolve); return; }
     showToast(t("evolveToastRollback") + version, "success");
     await loadEvolveOverview();
   }
 
+  /* Task Actions */
   async function selectTask(taskId) {
     state.selectedTaskId = taskId;
     renderTaskList();
     renderThread(false);
     renderDetail();
-
     const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
-    if (res.data && res.data.task) {
-      upsertTask(res.data.task);
-    }
-    if (res.data && Array.isArray(res.data.events)) {
-      state.taskEventsById.set(taskId, res.data.events);
-    }
-    if (state.selectedTaskId === taskId) {
-      renderAll(false);
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && res.data.task) upsertTask(res.data.task);
+    if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
+    if (state.selectedTaskId === taskId) renderAll(false);
   }
 
   async function confirmTask(taskId, choiceIndex) {
-    if (state.pendingConfirm.has(taskId)) {
-      return;
-    }
+    if (state.pendingConfirm.has(taskId)) return;
     state.pendingConfirm.add(taskId);
     renderThread(false);
     renderTaskList();
     renderDetail();
-
     let res = null;
     try {
       res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/confirm", {
         method: "POST",
         body: { choice_index: choiceIndex }
       });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.pendingConfirm.delete(taskId);
     }
-
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderThread(false);
-      renderTaskList();
-      renderDetail();
-      return;
-    }
-    if (res.data && res.data.task) {
-      upsertTask(res.data.task);
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastConfirmSent") + taskId, "success");
     renderAll(false);
-    if (state.selectedTaskId === taskId) {
-      selectTask(taskId);
-    }
+    if (state.selectedTaskId === taskId) selectTask(taskId);
   }
 
   async function cancelTask(taskId) {
-    if (state.pendingCancel.has(taskId)) {
-      return;
-    }
+    if (state.pendingCancel.has(taskId)) return;
     state.pendingCancel.add(taskId);
     renderThread(false);
     renderTaskList();
     renderDetail();
-
     let res = null;
     try {
       res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {
         method: "POST",
         body: { reason: t("reasonCancelledUi") }
       });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.pendingCancel.delete(taskId);
     }
-
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      renderThread(false);
-      renderTaskList();
-      renderDetail();
-      return;
-    }
-    if (res.data && res.data.task) {
-      upsertTask(res.data.task);
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastTaskCancelled") + taskId, "success");
     renderAll(false);
@@ -4762,51 +6439,27 @@
 
   function updateBotConfig(patch) {
     const bot = getSelectedBotObj();
-    if (!bot) {
-      return Promise.resolve(false);
-    }
+    if (!bot) return Promise.resolve(false);
     const targetSlug = bot.slug;
     state.pendingConfigCount += 1;
     const run = async function () {
-      let res = null;
-      try {
-        res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", {
-          method: "POST",
-          body: patch
-        });
-      } catch (_err) {
-        res = { ok: false, status: 0, data: { error: t("networkError") } };
-      }
-      if (res.status === 401) {
-        showAuthOverlay(t("authErr401"));
-        return false;
-      }
-      if (!res.ok) {
-        showToast(extractErrMsg(res.data, res.status), "error");
-        syncSelectors();
-        return false;
-      }
+      const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", { method: "POST", body: patch });
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); syncSelectors(); return false; }
       const data = res.data || {};
       if (data.bot && typeof data.bot === "object") {
         for (let i = 0; i < state.bots.length; i += 1) {
-          if (state.bots[i].slug === targetSlug) {
-            state.bots[i] = data.bot;
-            break;
-          }
+          if (state.bots[i].slug === targetSlug) { state.bots[i] = data.bot; break; }
         }
       } else {
-        let curBot = null;
         for (let i = 0; i < state.bots.length; i += 1) {
           if (state.bots[i].slug === targetSlug) {
-            curBot = state.bots[i];
+            if (data.execution_mode !== undefined) state.bots[i].execution_mode = data.execution_mode;
+            if (data.effective_thinking !== undefined) state.bots[i].effective_thinking = data.effective_thinking;
+            if (data.thinking_source !== undefined) state.bots[i].thinking_source = data.thinking_source;
+            if (patch.thinking !== undefined) state.bots[i].thinking = patch.thinking;
             break;
           }
-        }
-        if (curBot) {
-          if (data.execution_mode !== undefined) curBot.execution_mode = data.execution_mode;
-          if (data.effective_thinking !== undefined) curBot.effective_thinking = data.effective_thinking;
-          if (data.thinking_source !== undefined) curBot.thinking_source = data.thinking_source;
-          if (patch.thinking !== undefined) curBot.thinking = patch.thinking;
         }
       }
       state.modeSelectSig = "";
@@ -4827,55 +6480,46 @@
 
   async function resetChat() {
     const bot = getSelectedBotObj();
-    if (!bot) {
-      return;
-    }
+    if (!bot) return;
     dom.resetChatBtn.disabled = true;
     let res = null;
     try {
-      res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", {
-        method: "POST",
-        body: {}
-      });
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
+      res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", { method: "POST", body: {} });
     } finally {
       dom.resetChatBtn.disabled = !getSelectedBotObj();
     }
-
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
-    const resetId = res.data && res.data.reset_after_task_id !== undefined
-      ? Number(res.data.reset_after_task_id)
-      : 0;
-    bot.reset_after_task_id = resetId;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    bot.reset_after_task_id = res.data && res.data.reset_after_task_id !== undefined ? Number(res.data.reset_after_task_id) : 0;
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
     renderThread(false);
-    showToast(t("toastChatReset") + resetId, "success");
+    showToast(t("toastChatReset") + bot.reset_after_task_id, "success");
   }
 
   async function submitPrompt() {
-    if (state.composerBusy) {
-      return;
-    }
-    const initialBot = getSelectedBotObj();
-    if (!initialBot) {
-      showToast(t("toastNoBot"), "warn");
-      return;
-    }
+    if (state.composerBusy) return;
     const prompt = dom.promptInput.value.trim();
-    if (!prompt) {
-      showToast(t("toastEmptyPrompt"), "warn");
+    if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
+
+    const activeSess = getActiveSession();
+    const isRoom = Boolean((activeSess && activeSess.kind === "room") || (!activeSess && state.activeRoomDetail));
+    if (isRoom) {
+      const targetRoomId = (activeSess && activeSess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+      if (!targetRoomId) return;
+      state.composerBusy = true;
+      dom.sendBtn.disabled = true;
+      const ok = await postRoomMessage(targetRoomId, prompt);
+      state.composerBusy = false;
+      dom.sendBtn.disabled = false;
+      if (ok) dom.promptInput.value = "";
+      dom.promptInput.focus();
       return;
     }
+
+    const initialBot = getSelectedBotObj();
+    if (!initialBot) { showToast(t("toastNoBot"), "warn"); return; }
 
     state.composerBusy = true;
     dom.sendBtn.disabled = true;
@@ -4884,17 +6528,10 @@
 
     let res = null;
     try {
-      while (state.pendingConfigCount > 0) {
-        await state.pendingConfigPromise;
-      }
-      if (!state.authenticated) {
-        return;
-      }
+      while (state.pendingConfigCount > 0) await state.pendingConfigPromise;
+      if (!state.authenticated) return;
       const bot = getSelectedBotObj();
-      if (!bot) {
-        showToast(t("toastNoBot"), "warn");
-        return;
-      }
+      if (!bot) { showToast(t("toastNoBot"), "warn"); return; }
 
       if (isCoding) {
         const ws = dom.codingWorkspaceInput.value.trim();
@@ -4909,95 +6546,55 @@
           prompt: prompt,
           dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
         };
-        // Omit `workspace` when the user leaves the scrubbed display placeholder untouched
-        // so the server resolves the bot's real stored canonical workspace.
-        if (ws && ws !== defaultWs) {
-          codePayload.workspace = ws;
-        }
+        if (activeSess) codePayload.session_id = activeSess.id;
+        if (ws && ws !== defaultWs) codePayload.workspace = ws;
         const parentId = resolveComposerParentId();
-        if (parentId !== null) {
-          codePayload.parent_task_id = parentId;
-        }
-        const selectedThinking = dom.thinkingSelect.value;
-        if (selectedThinking) {
-          codePayload.thinking = selectedThinking;
-        }
+        if (parentId !== null) codePayload.parent_task_id = parentId;
+        if (dom.thinkingSelect.value) codePayload.thinking = dom.thinkingSelect.value;
         const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
         if (modeVal && modeVal.indexOf("agent:") === 0) {
           const rest = modeVal.slice(6);
           const slashIdx = rest.indexOf("/");
-          if (slashIdx > 0) {
-            codePayload.agent = rest.slice(0, slashIdx);
-            codePayload.model = rest.slice(slashIdx + 1);
-          } else if (rest) {
-            codePayload.agent = rest;
-          }
+          if (slashIdx > 0) { codePayload.agent = rest.slice(0, slashIdx); codePayload.model = rest.slice(slashIdx + 1); }
+          else if (rest) codePayload.agent = rest;
         }
-        res = await apiFetch("/api/ui/code", {
-          method: "POST",
-          body: codePayload
-        });
+        res = await apiFetch("/api/ui/code", { method: "POST", body: codePayload });
       } else {
         const payload = {
           bot: bot.slug,
           prompt: prompt,
           dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked)
         };
+        if (activeSess) payload.session_id = activeSess.id;
         const parentId = resolveComposerParentId();
-        if (parentId !== null) {
-          payload.parent_task_id = parentId;
-        }
-        const selectedThinking = dom.thinkingSelect.value;
-        if (selectedThinking) {
-          payload.thinking = selectedThinking;
-        }
+        if (parentId !== null) payload.parent_task_id = parentId;
+        if (dom.thinkingSelect.value) payload.thinking = dom.thinkingSelect.value;
         const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
-        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto") {
-          // Omit router:default (for both explicit router bots and bots inheriting router.json)
-          // so live JEV route-model runs instead of forcing an explicit profile override.
-          if (modeVal !== "router:default") {
-            payload.mode = modeVal;
-          }
+        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default") {
+          payload.mode = modeVal;
         }
-        if (dom.requireConfirmCheckbox.checked) {
-          payload.require_confirm = true;
-        }
-
-        res = await apiFetch("/api/ui/tasks", {
-          method: "POST",
-          body: payload
-        });
+        if (dom.requireConfirmCheckbox.checked) payload.require_confirm = true;
+        res = await apiFetch("/api/ui/tasks", { method: "POST", body: payload });
       }
-    } catch (_err) {
-      res = { ok: false, status: 0, data: { error: t("networkError") } };
     } finally {
       state.composerBusy = false;
       dom.sendBtn.disabled = false;
-      dom.sendBtn.textContent = state.composerRole === "coding" ? t("codingSend") : t("send");
+      syncComposerRoleUi();
     }
 
-    if (!res) {
-      return;
-    }
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
-    }
+    if (!res) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     dom.promptInput.value = "";
     state.replyParentId = null;
     state.parentCleared = false;
     if (isCoding) {
       if (res.data && res.data.task) {
-        const task = res.data.task;
-        upsertTask(task);
-        state.selectedTaskId = task.id;
+        upsertTask(res.data.task);
+        state.selectedTaskId = res.data.task.id;
         state.lastCodingPlan = null;
         applyCounts(null);
-        showToast(t("codingNeedsConfirmToast") + task.id, "warn");
+        showToast(t("codingNeedsConfirmToast") + res.data.task.id, "warn");
       } else if (res.data && res.data.dry_run && res.data.result) {
         state.lastCodingPlan = res.data.result;
         showToast(t("codingDryRunToast"), "success");
@@ -5006,11 +6603,10 @@
         showToast(t("codingDoneToast"), "success");
       }
     } else if (res.data && res.data.task) {
-      const task = res.data.task;
-      upsertTask(task);
-      state.selectedTaskId = task.id;
+      upsertTask(res.data.task);
+      state.selectedTaskId = res.data.task.id;
       applyCounts(null);
-      showToast(t("toastTaskCreated") + task.id, "success");
+      showToast(t("toastTaskCreated") + res.data.task.id, "success");
     }
     renderAll(true);
     dom.promptInput.focus();
@@ -5029,16 +6625,12 @@
     state.customPinnedOpen = false;
     dom.customPinnedWrap.hidden = true;
     const bot = getSelectedBotObj();
-    if (bot && bot.execution_mode) {
-      dom.modeSelect.value = bot.execution_mode;
-    }
+    if (bot && bot.execution_mode) dom.modeSelect.value = bot.execution_mode;
   }
 
   async function applyCustomPinned() {
     let raw = dom.customPinnedInput.value.trim();
-    if (raw.indexOf("pinned:") === 0) {
-      raw = raw.slice(7).trim();
-    }
+    if (raw.indexOf("pinned:") === 0) raw = raw.slice(7).trim();
     const slashIdx = raw.indexOf("/");
     if (!raw || /\s/.test(raw) || slashIdx <= 0 || slashIdx >= raw.length - 1) {
       showToast(t("customPinnedInvalid"), "warn");
@@ -5047,40 +6639,54 @@
     }
     dom.customPinnedApply.disabled = true;
     let ok = false;
-    try {
-      ok = await updateBotConfig({ mode: "pinned:" + raw });
-    } finally {
-      dom.customPinnedApply.disabled = false;
-    }
-    if (ok) {
-      state.customPinnedOpen = false;
-      dom.customPinnedWrap.hidden = true;
-    }
+    try { ok = await updateBotConfig({ mode: "pinned:" + raw }); }
+    finally { dom.customPinnedApply.disabled = false; }
+    if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
 
+  function renderOrchDependentViews() {
+    renderSidebar();
+    renderSessionsView();
+    renderChannelsView();
+    renderChatSessionBar();
+    renderTopbar();
+  }
+
+  function renderEvolveViews() {
+    renderSkillsView(state.evolve);
+    renderOntologyView(state.evolve);
+    renderAgentsSection();
+    renderJevView(state.evolve);
+    renderCuaView(state.evolve);
+    renderSidebar();
+    renderTopbar();
+  }
+
+  function renderAll(forceScrollThread) {
+    renderSidebar();
+    renderTopbar();
+    renderSessionsView();
+    renderChannelsView();
+    renderThread(forceScrollThread === true);
+    renderTaskList();
+    renderDetail();
+    renderCodingPlanCard();
+    renderEvolveViews();
+  }
+
+  /* SSE */
   function handleSseJson(eventName, rawData) {
     let payload = null;
-    try {
-      payload = JSON.parse(rawData);
-    } catch (_err) {
-      return;
-    }
+    try { payload = JSON.parse(rawData); } catch (_err) { return; }
     if (eventName === "snapshot") {
       applySnapshot(payload, true);
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
-      if (payload.task) {
-        upsertTask(payload.task);
-      }
-      if (payload.task && payload.event) {
-        appendTaskEvent(payload.task.id, payload.event);
-      }
-      if (payload.counts) {
-        applyCounts(payload.counts);
-      } else {
-        applyCounts(null);
-      }
+      if (payload.task) upsertTask(payload.task);
+      if (payload.task && payload.event) appendTaskEvent(payload.task.id, payload.event);
+      if (payload.counts) applyCounts(payload.counts);
+      else applyCounts(null);
       if (eventName === "needs_confirm" && payload.task && !state.notifiedConfirmIds.has(payload.task.id)) {
         state.notifiedConfirmIds.add(payload.task.id);
         showToast(t("toastNeedsConfirm") + payload.task.id, "warn");
@@ -5093,6 +6699,17 @@
       loadProviders(false);
       return;
     }
+    if (eventName === "orch_update") {
+      applyOrchPayload(payload);
+      syncFormOptions();
+      renderOrchDependentViews();
+      if (state.activeView === "chat") {
+        const s = getActiveSession();
+        const rid = (s && s.kind === "room" && s.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+        if (rid) loadRoomDetail(rid);
+      }
+      return;
+    }
     if (eventName === "evolve_update") {
       if (state.selectedBot && payload && payload.bot !== state.selectedBot) {
         return;
@@ -5102,45 +6719,29 @@
       return;
     }
     if (eventName === "ping") {
-      if (state.sseStatus !== "live") {
-        updateSseBadge("live");
-      }
+      if (state.sseStatus !== "live") updateSseBadge("live");
     }
   }
 
   function scheduleSseReconnect() {
-    if (!state.authenticated || state.sseRetryTimer !== null) {
-      return;
-    }
+    if (!state.authenticated || state.sseRetryTimer !== null) return;
     const exp = Math.min(SSE_MAX_BACKOFF_MS, SSE_BASE_BACKOFF_MS * Math.pow(2, state.sseAttempt));
     const jitter = Math.floor(Math.random() * 400);
     state.sseAttempt += 1;
     state.sseRetryTimer = window.setTimeout(function () {
       state.sseRetryTimer = null;
-      if (state.authenticated) {
-        connectSse();
-      }
+      if (state.authenticated) connectSse();
     }, exp + jitter);
   }
 
   async function probeStateAfterSseError() {
-    if (state.sseProbing || !state.authenticated) {
-      return;
-    }
+    if (state.sseProbing || !state.authenticated) return;
     state.sseProbing = true;
     try {
       const res = await apiFetch("/api/ui/state");
-      if (res.status === 401 || res.status === 403) {
-        if (res.status === 401) {
-          showAuthOverlay(t("authErr401"));
-        } else {
-          updateSseBadge("disconnected");
-        }
-        return;
-      }
-      if (res.ok && res.data) {
-        applySnapshot(res.data, false);
-      }
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (res.status === 403) { updateSseBadge("disconnected"); return; }
+      if (res.ok && res.data) applySnapshot(res.data, false);
       scheduleSseReconnect();
     } catch (_err) {
       scheduleSseReconnect();
@@ -5151,9 +6752,7 @@
 
   function connectSse() {
     closeSse();
-    if (!state.authenticated) {
-      return;
-    }
+    if (!state.authenticated) return;
     updateSseBadge(state.sseAttempt > 0 ? "reconnecting" : "connecting");
     const sseUrl = state.selectedBot
       ? ("/api/ui/events?bot=" + encodeURIComponent(state.selectedBot))
@@ -5166,18 +6765,14 @@
       updateSseBadge("live");
     });
 
-    ["snapshot", "task_update", "needs_confirm", "bot_update", "evolve_update", "ping"].forEach(function (evtName) {
+    ["snapshot", "task_update", "needs_confirm", "bot_update", "orch_update", "evolve_update", "ping"].forEach(function (evtName) {
       source.addEventListener(evtName, function (e) {
-        if (typeof e.data === "string") {
-          handleSseJson(evtName, e.data);
-        }
+        if (typeof e.data === "string") handleSseJson(evtName, e.data);
       });
     });
 
     source.addEventListener("error", function () {
-      if (state.sseSource !== source) {
-        return;
-      }
+      if (state.sseSource !== source) return;
       source.close();
       state.sseSource = null;
       updateSseBadge("reconnecting");
@@ -5187,23 +6782,13 @@
 
   async function loadTasksInitial() {
     const res = await apiFetch("/api/ui/tasks?limit=150");
-    if (res.status === 401) {
-      showAuthOverlay(t("authErr401"));
-      return false;
-    }
-    if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return true;
-    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return true; }
     if (res.data && Array.isArray(res.data.tasks)) {
       state.tasksById.clear();
-      for (let i = 0; i < res.data.tasks.length; i += 1) {
-        upsertTask(res.data.tasks[i]);
-      }
+      for (let i = 0; i < res.data.tasks.length; i += 1) upsertTask(res.data.tasks[i]);
     }
-    if (res.data && res.data.counts) {
-      applyCounts(res.data.counts);
-    }
+    if (res.data && res.data.counts) applyCounts(res.data.counts);
     renderAll(true);
     return true;
   }
@@ -5212,20 +6797,14 @@
     updateSseBadge("connecting");
     try {
       const res = await apiFetch("/api/ui/state");
-      if (res.status === 401) {
-        showAuthOverlay("");
-        return;
-      }
-      if (!res.ok) {
-        showToast(extractErrMsg(res.data, res.status), "error");
-        updateSseBadge("disconnected");
-        return;
-      }
+      if (res.status === 401) { showAuthOverlay(""); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); updateSseBadge("disconnected"); return; }
       hideAuthOverlay();
       applySnapshot(res.data, false);
       const ok = await loadTasksInitial();
       if (ok && state.authenticated) {
         connectSse();
+        loadOrch();
         loadEvolveOverview();
         loadProviders(false);
       }
@@ -5256,14 +6835,9 @@
       dom.authSubmitBtn.textContent = t("authSubmitting");
       dom.authError.hidden = true;
       try {
-        const res = await apiFetch("/api/ui/auth", {
-          method: "POST",
-          body: { token: token }
-        });
+        const res = await apiFetch("/api/ui/auth", { method: "POST", body: { token: token } });
         if (res.ok) {
-          if (res.data && typeof res.data.csrf_token === "string" && res.data.csrf_token) {
-            state.csrfToken = res.data.csrf_token;
-          }
+          if (res.data && typeof res.data.csrf_token === "string" && res.data.csrf_token) state.csrfToken = res.data.csrf_token;
           hideAuthOverlay();
           await bootstrapSession();
         } else if (res.status === 401) {
@@ -5288,26 +6862,35 @@
 
     dom.logoutBtn.addEventListener("click", async function () {
       dom.logoutBtn.disabled = true;
-      try {
-        await apiFetch("/api/ui/logout", { method: "POST", body: {} });
-      } catch (_err) {
-        // clear local state regardless
-      } finally {
-        dom.logoutBtn.disabled = false;
-      }
+      try { await apiFetch("/api/ui/logout", { method: "POST", body: {} }); }
+      finally { dom.logoutBtn.disabled = false; }
       clearSessionData();
       showAuthOverlay("");
       showToast(t("toastSignedOut"), "success");
     });
 
-    // Navigation
-    const navButtons = [dom.navChat, dom.navTasks, dom.navSkills, dom.navOntology, dom.navJev, dom.navCua];
+    // Primary Navigation
+    const navButtons = [
+      dom.navSessions, dom.navChannels, dom.navChat, dom.navTasks,
+      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua
+    ];
     for (let i = 0; i < navButtons.length; i += 1) {
-      const btn = navButtons[i];
-      btn.addEventListener("click", function () {
-        setActiveView(btn.getAttribute("data-view"));
+      navButtons[i].addEventListener("click", function () {
+        setActiveView(this.getAttribute("data-view"));
       });
     }
+
+    // Mobile Bottom Navigation
+    [dom.mobNavSessions, dom.mobNavChannels, dom.mobNavChat, dom.mobNavTasks].forEach(function (btn) {
+      btn.addEventListener("click", function () { setActiveView(this.getAttribute("data-mob-view")); });
+    });
+    dom.mobNavMore.addEventListener("click", openDrawer);
+
+    // Topbar Bot Pill opens sidebar drawer on mobile / scrolls switcher on desktop
+    dom.topbarBotPill.addEventListener("click", function () {
+      if (window.innerWidth < 1024) openDrawer();
+      else dom.botSwitcher.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
 
     dom.mobileMenuBtn.addEventListener("click", function () {
       if (state.drawerOpen) closeDrawer();
@@ -5315,69 +6898,19 @@
     });
     dom.sidebarCloseBtn.addEventListener("click", closeDrawer);
     dom.sidebarBackdrop.addEventListener("click", closeDrawer);
-
     dom.inspectorCloseBtn.addEventListener("click", closeInspector);
     dom.inspectorBackdrop.addEventListener("click", closeInspector);
 
-    dom.needsYouBtn.addEventListener("click", function () {
-      const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
-        ? state.evolve.skills.pending_confirm.length
-        : 0;
-      if (Number(state.counts.needs_confirm || 0) > 0) {
-        state.filter = "needs_confirm";
-        setActiveView("tasks");
-        renderTaskList();
-      } else if (pendingSkills > 0) {
-        setActiveView("skills");
-      } else {
-        showToast(t("toastNoPending"), "warn");
-      }
+    // Theme 3-way segmented control
+    [dom.themeOptLight, dom.themeOptDark, dom.themeOptSystem].forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        applyThemeMode(this.getAttribute("data-theme-mode"), true);
+      });
     });
 
-    dom.globalRefreshBtn.addEventListener("click", async function () {
-      if (!state.authenticated) return;
-      const res = await apiFetch("/api/ui/state");
-      if (res.status === 401) {
-        showAuthOverlay(t("authErr401"));
-        return;
-      }
-      if (res.ok && res.data) {
-        applySnapshot(res.data, false);
-      }
-      await loadTasksInitial();
-      await loadEvolveOverview();
-      await loadProviders(false);
-    });
-
-    dom.modeSelect.addEventListener("change", function () {
-      const val = dom.modeSelect.value;
-      if (val === CUSTOM_PINNED_VALUE) {
-        openCustomPinned();
-        return;
-      }
-      state.customPinnedOpen = false;
-      dom.customPinnedWrap.hidden = true;
-      if (val) {
-        updateBotConfig({ mode: val });
-      }
-    });
-
-    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
-    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
-    dom.customPinnedInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter") {
-        e.preventDefault();
-        applyCustomPinned();
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        closeCustomPinned();
-      }
-    });
-
-    dom.thinkingSelect.addEventListener("change", function () {
-      const val = dom.thinkingSelect.value;
-      updateBotConfig({ thinking: val ? val : null });
+    // Design mode toggle (framed | compact)
+    dom.designToggle.addEventListener("click", function () {
+      applyDesignMode(state.designMode === "compact" ? "framed" : "compact", true);
     });
 
     dom.langToggle.addEventListener("click", function () {
@@ -5388,8 +6921,128 @@
       renderAgentsSection({ forceAll: true });
     });
 
-    dom.themeToggle.addEventListener("click", function () {
-      applyTheme(state.theme === "dark" ? "light" : "dark", true);
+    // Bot Creator
+    const toggleBotForm = function (open) {
+      const next = open !== undefined ? open : dom.botCreateForm.hidden;
+      dom.botCreateForm.hidden = !next;
+      dom.botCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
+      if (next) { syncFormOptions(); dom.botCreateName.focus(); }
+    };
+    dom.botCreateToggle.addEventListener("click", function () { toggleBotForm(); });
+    dom.fleetBotAddBtn.addEventListener("click", function () {
+      if (window.innerWidth < 1024) openDrawer();
+      toggleBotForm(true);
+    });
+    dom.botCreateCancel.addEventListener("click", function () { toggleBotForm(false); });
+    dom.botCreateCancelTop.addEventListener("click", function () { toggleBotForm(false); });
+    dom.botCreateForm.addEventListener("submit", createBot);
+
+    dom.sidebarSessionAdd.addEventListener("click", function () {
+      setActiveView("sessions");
+      dom.sessionCreateCard.hidden = false;
+      dom.sessionCreateToggle.setAttribute("aria-expanded", "true");
+      syncFormOptions();
+      dom.scTitle.focus();
+    });
+
+    // Session Creator
+    const toggleSessionForm = function (open) {
+      const next = open !== undefined ? open : dom.sessionCreateCard.hidden;
+      dom.sessionCreateCard.hidden = !next;
+      dom.sessionCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
+      if (next) { syncFormOptions(); dom.scTitle.focus(); }
+    };
+    dom.sessionCreateToggle.addEventListener("click", function () { toggleSessionForm(); });
+    dom.sessionCreateClose.addEventListener("click", function () { toggleSessionForm(false); });
+    dom.sessionCreateCancel.addEventListener("click", function () { toggleSessionForm(false); });
+    dom.scKind.addEventListener("change", function () { syncFormOptions(); syncSessionCreateKindFields(); });
+    dom.scRoomSelect.addEventListener("change", syncSessionCreateKindFields);
+    dom.sessionCreateForm.addEventListener("submit", createSession);
+
+    // Room Creator
+    const toggleRoomForm = function (open) {
+      const next = open !== undefined ? open : dom.roomCreateCard.hidden;
+      dom.roomCreateCard.hidden = !next;
+      dom.roomCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
+      if (next) { syncFormOptions(); dom.rcName.focus(); }
+    };
+    dom.roomCreateToggle.addEventListener("click", function () { toggleRoomForm(); });
+    dom.roomCreateClose.addEventListener("click", function () { toggleRoomForm(false); });
+    dom.roomCreateCancel.addEventListener("click", function () { toggleRoomForm(false); });
+    dom.roomCreateForm.addEventListener("submit", createRoom);
+
+    // Channel Creator
+    dom.channelCreateToggle.addEventListener("click", function () {
+      if (dom.channelCreateCard.hidden || state.editingChannelName) openChannelCreateForm(null);
+      else { dom.channelCreateCard.hidden = true; dom.channelCreateToggle.setAttribute("aria-expanded", "false"); }
+    });
+    const closeChannelForm = function () {
+      state.editingChannelName = null;
+      dom.ccName.disabled = false;
+      dom.channelCreateCard.hidden = true;
+      dom.channelCreateToggle.setAttribute("aria-expanded", "false");
+    };
+    dom.channelCreateClose.addEventListener("click", closeChannelForm);
+    dom.channelCreateCancel.addEventListener("click", closeChannelForm);
+    dom.ccKindDiscord.addEventListener("click", function () { state.channelCreateKind = "discord"; syncChannelCreateKindFields(); });
+    dom.ccKindSlack.addEventListener("click", function () { state.channelCreateKind = "slack"; syncChannelCreateKindFields(); });
+    dom.channelCreateForm.addEventListener("submit", saveChannel);
+
+    // Chat Session Bar & Composer Options Toggle
+    dom.chatSessionSelect.addEventListener("change", function () {
+      const val = dom.chatSessionSelect.value;
+      if (!val) {
+        state.selectedSessionId = null;
+        state.activeRoomDetail = null;
+        renderThread(true);
+      } else {
+        openSessionInChat(val);
+      }
+    });
+    dom.chatNewSessionBtn.addEventListener("click", function () {
+      setActiveView("sessions");
+      toggleSessionForm(true);
+    });
+    dom.composerOptionsToggle.addEventListener("click", function () {
+      state.composerOptionsOpen = !state.composerOptionsOpen;
+      syncComposerRoleUi();
+    });
+
+    dom.needsYouBtn.addEventListener("click", function () {
+      const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
+        ? state.evolve.skills.pending_confirm.length
+        : 0;
+      if (Number(state.counts.needs_confirm || 0) > 0) { state.filter = "needs_confirm"; setActiveView("tasks"); renderTaskList(); }
+      else if (pendingSkills > 0) setActiveView("skills");
+      else showToast(t("toastNoPending"), "warn");
+    });
+
+    dom.globalRefreshBtn.addEventListener("click", async function () {
+      if (!state.authenticated) return;
+      const res = await apiFetch("/api/ui/state");
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (res.ok && res.data) applySnapshot(res.data, false);
+      await Promise.all([loadTasksInitial(), loadOrch(), loadEvolveOverview(), loadProviders(false)]);
+    });
+
+    dom.modeSelect.addEventListener("change", function () {
+      const val = dom.modeSelect.value;
+      if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
+      state.customPinnedOpen = false;
+      dom.customPinnedWrap.hidden = true;
+      if (val) updateBotConfig({ mode: val });
+    });
+
+    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
+    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
+    dom.customPinnedInput.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); applyCustomPinned(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeCustomPinned(); }
+    });
+
+    dom.thinkingSelect.addEventListener("change", function () {
+      updateBotConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
 
     dom.taskSearchInput.addEventListener("input", function () {
@@ -5406,6 +7059,7 @@
 
     dom.roleCodingBtn.addEventListener("click", function () {
       state.composerRole = "coding";
+      if (window.innerWidth <= 768) state.composerOptionsOpen = true;
       state.modeSelectSig = "";
       syncSelectors();
       syncComposerRoleUi();
@@ -5418,9 +7072,7 @@
         state.tasksById.forEach(function (task) {
           if (task && task.bot_slug === bot.slug) {
             const tid = Number(task.id || 0);
-            if (tid > maxId) {
-              maxId = tid;
-            }
+            if (tid > maxId) maxId = tid;
           }
         });
       }
@@ -5430,70 +7082,44 @@
       renderComposerParentBar();
     });
 
-    dom.composerForm.addEventListener("submit", function (e) {
-      e.preventDefault();
-      submitPrompt();
-    });
-
+    dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(); });
     dom.promptInput.addEventListener("keydown", function (e) {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        submitPrompt();
-      }
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
     });
-
     dom.resetChatBtn.addEventListener("click", resetChat);
 
     window.addEventListener("resize", function () {
-      if (window.innerWidth >= 1024 && state.drawerOpen) {
-        closeDrawer();
-      } else {
-        syncModalInert();
-      }
-      const isNarrow = window.innerWidth <= 680;
+      if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
+      else syncModalInert();
+      const isNarrow = window.innerWidth <= 768;
       if (isNarrow !== state.lastWasNarrowMobile) {
         state.lastWasNarrowMobile = isNarrow;
         renderThread(false);
       }
     });
 
-    // Keyboard shortcuts: 1-6 switch views when outside inputs/modals, Tab traps inside modal, Escape closes overlays
     document.addEventListener("keydown", function (e) {
       if (!dom.authOverlay.hidden) {
-        if (e.key === "Tab") {
-          trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
-        }
+        if (e.key === "Tab") trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
         return;
       }
       if (e.key === "Tab") {
-        if (state.inspectorOpen) {
-          trapModalTab(e, dom.inspectorDrawer);
-        } else if (state.drawerOpen && window.innerWidth < 1024) {
-          trapModalTab(e, dom.navSidebar);
-        }
+        if (state.inspectorOpen) trapModalTab(e, dom.inspectorDrawer);
+        else if (state.drawerOpen && window.innerWidth < 1024) trapModalTab(e, dom.navSidebar);
         return;
       }
       if (e.key === "Escape") {
-        if (state.customPinnedOpen) {
-          closeCustomPinned();
-        } else if (state.pendingRollbackConfirmKey) {
-          state.pendingRollbackConfirmKey = null;
-          renderOntologyView(state.evolve);
-        } else if (state.inspectorOpen) {
-          closeInspector();
-        } else if (state.drawerOpen) {
-          closeDrawer();
-        }
+        if (state.customPinnedOpen) closeCustomPinned();
+        else if (state.pendingRollbackConfirmKey) { state.pendingRollbackConfirmKey = null; renderOntologyView(state.evolve); }
+        else if (state.pendingConfirmKey) { state.pendingConfirmKey = null; renderOrchDependentViews(); }
+        else if (state.inspectorOpen) closeInspector();
+        else if (state.drawerOpen) closeDrawer();
         return;
       }
-      if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) {
-        return;
-      }
-      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) {
-        return;
-      }
-      const idx = ["1", "2", "3", "4", "5", "6"].indexOf(e.key);
+      if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) return;
+      const idx = ["1", "2", "3", "4", "5", "6", "7", "8"].indexOf(e.key);
       if (idx >= 0) {
         e.preventDefault();
         setActiveView(VIEWS[idx]);
@@ -5504,6 +7130,7 @@
 
   mountStaticIcons();
   initTheme();
+  initDesignMode();
   initLang();
   bindEvents();
   bootstrapSession();

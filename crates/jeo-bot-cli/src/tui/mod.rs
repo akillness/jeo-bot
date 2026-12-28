@@ -68,6 +68,38 @@ impl TerminalGuard {
 
         Ok(Self { terminal })
     }
+
+    /// Temporarily exit raw mode and alternate screen so interactive subprocesses
+    /// (e.g. `claude auth login`) can own the terminal, then cleanly restore TUI state.
+    pub fn suspend_and_run<T, F: FnOnce() -> T>(&mut self, f: F) -> Result<T, String> {
+        restore_terminal_if_active();
+        let output = f();
+        if let Err(err) = enable_raw_mode() {
+            restore_terminal_if_active();
+            return Err(format!("failed to re-enable raw mode after login: {err}"));
+        }
+        RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+            restore_terminal_if_active();
+            return Err(format!(
+                "failed to re-enter alternate screen after login: {err}"
+            ));
+        }
+        if let Err(err) = self.terminal.clear() {
+            restore_terminal_if_active();
+            return Err(format!("failed to redraw terminal after login: {err}"));
+        }
+        Ok(output)
+    }
+}
+
+pub struct TuiTermHandle<'a>(&'a mut TerminalGuard);
+
+impl TuiTermHandle<'_> {
+    pub fn suspend<T>(&mut self, f: impl FnOnce() -> T) -> Result<T, String> {
+        self.0.suspend_and_run(f)
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -138,13 +170,13 @@ pub fn sync_external_db_events(
     Ok(true)
 }
 
-pub fn run_tui_loop<F>(
+pub fn run_tui_loop_with_term<F>(
     app: &mut TuiApp,
     event_rx: Receiver<TaskActivityEvent>,
     mut on_action: F,
 ) -> Result<(), String>
 where
-    F: FnMut(TuiAction, &mut TuiApp) -> Result<(), String>,
+    F: FnMut(TuiAction, &mut TuiApp, &mut TuiTermHandle<'_>) -> Result<(), String>,
 {
     let mut guard = TerminalGuard::enter()?;
     let mut last_tick = Instant::now();
@@ -159,7 +191,8 @@ where
         }
 
         if last_external_sync.elapsed() >= external_sync_interval {
-            let _ = on_action(TuiAction::SyncExternal, app);
+            let mut handle = TuiTermHandle(&mut guard);
+            let _ = on_action(TuiAction::SyncExternal, app, &mut handle);
             last_external_sync = Instant::now();
         }
 
@@ -179,7 +212,8 @@ where
                 }
                 let actions = app.handle_key(key);
                 for action in actions {
-                    if let Err(err) = on_action(action, app) {
+                    let mut handle = TuiTermHandle(&mut guard);
+                    if let Err(err) = on_action(action, app, &mut handle) {
                         let safe = jeo_bot_policy::redact_secrets(&err)
                             .text
                             .replace(['\r', '\n'], " ");
@@ -236,6 +270,7 @@ mod tests {
             confirm_choice_index: None,
             confirm_choice_label: None,
             parent_task_id: None,
+            session_id: None,
             created_at: "2026-12-26T00:00:00Z".to_string(),
             started_at: Some("2026-12-26T00:00:01Z".to_string()),
             updated_at: "2026-12-26T00:00:02Z".to_string(),
@@ -779,7 +814,7 @@ mod tests {
                     managed_accounts: Vec::new(),
                     active_managed_account: None,
                     auth_note: None,
-                    remediation: Some("run jeo-bot auth login claude".to_string()),
+                    remediation: Some("run jbs auth login claude".to_string()),
                     supports_chat: true,
                     supports_coding: true,
                     supports_model_discovery: false,
@@ -1443,6 +1478,8 @@ mod tests {
                 default_model: "gpt-custom-tui".into(),
                 enabled: true,
                 available: true,
+                supports_api_key: true,
+                supports_keyless_local: false,
                 availability_reason: Some("stored key".into()),
                 models: vec!["gpt-custom-tui".into()],
                 updated_at: None,
@@ -1461,6 +1498,8 @@ mod tests {
                 default_model: "llama3.2".into(),
                 enabled: true,
                 available: true,
+                supports_api_key: false,
+                supports_keyless_local: true,
                 availability_reason: Some("reachable".into()),
                 models: vec!["llama3.2".into()],
                 updated_at: None,
@@ -1526,17 +1565,46 @@ mod tests {
             "missing model:\n{screen}"
         );
         assert!(
-            !screen.contains("/provider set"),
-            "must not advertise unimplemented /provider set:\n{screen}"
+            screen.contains("/login"),
+            "must advertise /login hint:\n{screen}"
         );
+        app.agent_cursor = 1;
+        let api_screen = render_to_string(&app, 80, 24);
         assert!(
-            screen.contains("jeo-bot provider set"),
-            "must show CLI hint:\n{screen}"
+            api_screen.contains("jbs provider set"),
+            "must show CLI hint when API row is selected:\n{api_screen}"
+        );
+
+        // /api <provider> --flags emits ConfigureProvider; /provider test claude routes to claude-cli
+        app.handle_key(key(KeyCode::Esc));
+        for ch in "/api llama-cpp --local --model qwen-7b".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::ConfigureProvider {
+                provider: "llama-cpp".into(),
+                model: Some("qwen-7b".into()),
+                auth_source: Some(jeo_bot_types::ApiAuthSource::Local),
+                api_key: None,
+                api_key_env: None,
+                base_url: None,
+                sync_router: false,
+            }]
+        );
+        for ch in "/provider test claude".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::TestProvider {
+                provider: "claude-cli".into(),
+            }]
         );
     }
 
     #[test]
-    fn tui_view5_scrolls_all_7_oauth_and_5_api_local_rows_at_80x24_and_110x30() {
+    fn tui_view5_scrolls_all_7_oauth_and_7_api_local_rows_at_80x24_and_110x30() {
         let mut app = TuiApp::new(
             "sec",
             true,
@@ -1593,7 +1661,7 @@ mod tests {
             jeo_bot_types::API_PROVIDER_NAMES
                 .iter()
                 .map(|&name| {
-                    let is_local = name == "ollama";
+                    let is_local = jeo_bot_types::is_local_api_provider(name);
                     jeo_bot_types::ApiProviderStatus {
                         provider: name.into(),
                         display_name: jeo_bot_types::api_provider_display_name(name).into(),
@@ -1608,6 +1676,10 @@ mod tests {
                         default_model: jeo_bot_types::api_provider_default_model(name).into(),
                         enabled: true,
                         available: name == "openai",
+                        supports_api_key: jeo_bot_types::provider_supports_api_key(name),
+                        supports_keyless_local: jeo_bot_types::provider_supports_keyless_local(
+                            name,
+                        ),
                         availability_reason: None,
                         models: vec![jeo_bot_types::api_provider_default_model(name).into()],
                         updated_at: None,
@@ -1618,17 +1690,14 @@ mod tests {
         app.apply_providers_snapshot(snap, api_providers, None);
         app.switch_view(state::TuiView::AgentsJev);
 
+        let total_rows = 7 + jeo_bot_types::API_PROVIDER_NAMES.len();
         for (w, h) in [(80u16, 24u16), (110u16, 30u16)] {
             app.agent_cursor = 0;
             let mut seen_providers = std::collections::BTreeSet::new();
             let mut saw_cli_hint = false;
-            for step in 0..12 {
+            for step in 0..total_rows {
                 let screen = render_to_string(&app, w, h);
-                assert!(
-                    !screen.contains("/provider set"),
-                    "L3 regression at {w}x{h}:\n{screen}"
-                );
-                if screen.contains("jeo-bot provider set") {
+                if screen.contains("jbs provider set") {
                     saw_cli_hint = true;
                 }
                 for name in jeo_bot_types::API_PROVIDER_NAMES {
@@ -1636,7 +1705,7 @@ mod tests {
                         seen_providers.insert(name);
                     }
                 }
-                if step < 11 {
+                if step + 1 < total_rows {
                     let actions = app.handle_key(key(KeyCode::Down));
                     assert!(actions.is_empty());
                 }
@@ -1660,13 +1729,158 @@ mod tests {
                 model: Some("gpt-4o-mini".into()),
             }]
         );
-        // Pressing Enter on unavailable API row (anthropic, idx 8) sets safe CLI hint notice.
+        // Pressing Enter on unavailable API row (anthropic, idx 8) opens ProviderConfig modal.
         app.agent_cursor = 8;
         let acts2 = app.handle_key(key(KeyCode::Enter));
         assert!(acts2.is_empty());
+        assert!(matches!(
+            app.modal,
+            state::ActiveModal::ProviderConfig(ref cfg) if cfg.provider == "anthropic"
+        ));
+    }
+
+    #[test]
+    fn tui_login_api_logout_and_masked_provider_config_modal() {
+        let mut app = TuiApp::new(
+            "secretary",
+            true,
+            ExecutionMode::Router {
+                profile: RouterProfile::Default,
+            },
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        // /login opens LoginMenu with all 7 OAuth + 7 API/Local providers
+        for ch in "/login".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        match &app.modal {
+            state::ActiveModal::LoginMenu { items, .. } => {
+                assert_eq!(items.len(), 7 + jeo_bot_types::API_PROVIDER_NAMES.len());
+                assert!(items.iter().any(|i| i.id == "llama-cpp"));
+                assert!(items.iter().any(|i| i.id == "vllm"));
+            }
+            other => panic!("expected LoginMenu, got {other:?}"),
+        }
+        let login_screen = render_to_string(&app, 80, 24);
+        assert!(login_screen.contains("/login"), "{login_screen}");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.modal, state::ActiveModal::None);
+
+        // /login claude emits LoginAgent
+        for ch in "/login claude".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::LoginAgent {
+                agent: jeo_bot_types::CliAgentKind::Claude,
+                device_auth: false,
+            }]
+        );
+
+        // /login llama-cpp, /login vllm, /api openai prefill defaults
+        for (cmd, expected_prov, expected_url) in [
+            ("/login llama-cpp", "llama-cpp", "http://127.0.0.1:8080/v1"),
+            ("/login vllm", "vllm", "http://127.0.0.1:8000/v1"),
+            ("/api openai", "openai", "https://api.openai.com/v1"),
+        ] {
+            for ch in cmd.chars() {
+                app.handle_key(key(KeyCode::Char(ch)));
+            }
+            assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+            match &app.modal {
+                state::ActiveModal::ProviderConfig(cfg) => {
+                    assert_eq!(cfg.provider, expected_prov);
+                    assert_eq!(cfg.base_url, expected_url);
+                }
+                other => panic!("expected ProviderConfig for {cmd}, got {other:?}"),
+            }
+            app.handle_key(key(KeyCode::Esc));
+        }
+
+        // Entering an API key masks display, redacts Debug, emits ConfigureProvider, and wipes buffer
+        let raw_secret = "sk-proj-TUIMODALSECRET777666555";
+        for ch in "/api openai".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Tab)); // AuthSource -> ApiKey
+        for ch in raw_secret.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let cfg_screen = render_to_string(&app, 80, 24);
+        assert!(!cfg_screen.contains(raw_secret), "secret leaked in TUI!");
+        assert!(!cfg_screen.contains("TUIMODALSECRET"));
+        assert!(cfg_screen.contains("*****"), "{cfg_screen}");
+        let dbg_modal = format!("{:?}", app.modal);
+        assert!(!dbg_modal.contains(raw_secret));
+        assert!(dbg_modal.contains("[REDACTED]"));
+
+        let save_acts = app.handle_key(ctrl('s'));
+        assert_eq!(save_acts.len(), 1);
+        let dbg_action = format!("{:?}", save_acts[0]);
+        assert!(!dbg_action.contains(raw_secret));
+        assert!(dbg_action.contains("[REDACTED]"));
+        match &save_acts[0] {
+            TuiAction::ConfigureProvider {
+                provider,
+                api_key,
+                sync_router,
+                ..
+            } => {
+                assert_eq!(provider, "openai");
+                assert_eq!(api_key.as_deref(), Some(raw_secret));
+                assert!(*sync_router);
+            }
+            other => panic!("expected ConfigureProvider, got {other:?}"),
+        }
+        if let state::ActiveModal::ProviderConfig(ref cfg) = app.modal {
+            assert!(cfg.api_key_buf.is_empty(), "api_key_buf must be wiped");
+        }
+        app.handle_key(key(KeyCode::Esc));
+
+        // /provider set rejects raw secret flag without echoing
+        for ch in format!("/provider set openai --api-key {raw_secret}").chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
         assert!(app
             .notice
             .as_deref()
-            .is_some_and(|n| n.contains("jeo-bot provider set anthropic --api-key-stdin")));
+            .is_some_and(|n| !n.contains(raw_secret) && !n.contains("TUIMODALSECRET")));
+
+        // /provider set vllm non-secret flags emit ConfigureProvider
+        for ch in
+            "/provider set vllm --base-url http://127.0.0.1:8000/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct --local"
+                .chars()
+        {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::ConfigureProvider {
+                provider: "vllm".into(),
+                model: Some("Qwen/Qwen2.5-Coder-32B-Instruct".into()),
+                auth_source: Some(jeo_bot_types::ApiAuthSource::Local),
+                api_key: None,
+                api_key_env: None,
+                base_url: Some("http://127.0.0.1:8000/v1".into()),
+                sync_router: false,
+            }]
+        );
+
+        // /provider test llama-cpp emits TestProvider
+        for ch in "/provider test llama-cpp".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![TuiAction::TestProvider {
+                provider: "llama-cpp".into(),
+            }]
+        );
     }
 }

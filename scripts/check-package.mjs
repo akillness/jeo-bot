@@ -78,6 +78,9 @@ const disallowed = [
 
 const errors = [];
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+if (pkg.bin?.jbs !== "bin/jeo-bot.mjs") {
+  errors.push(`package.json bin.jbs must be "bin/jeo-bot.mjs"`);
+}
 if (pkg.bin?.["jeo-bot"] !== "bin/jeo-bot.mjs") {
   errors.push(`package.json bin["jeo-bot"] must be "bin/jeo-bot.mjs"`);
 }

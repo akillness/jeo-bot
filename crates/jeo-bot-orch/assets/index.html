@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light" data-design="framed">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>jeo-bot — Control Dashboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>JeoBts — Control Dashboard</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
 </head>
@@ -16,7 +17,7 @@
     <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
       <div class="auth-brand">
         <span id="auth-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
-        <span class="brand-name">jeo-bot</span>
+        <span class="brand-name">JeoBts</span>
       </div>
       <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
       <p id="auth-subtitle" class="auth-subtitle">
@@ -48,7 +49,7 @@
         <div class="brand-identity">
           <span id="brand-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
           <div class="brand-text-wrap">
-            <span class="brand-name">jeo-bot</span>
+            <span class="brand-name">JeoBts</span>
             <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
           </div>
         </div>
@@ -63,64 +64,125 @@
       <div class="sidebar-scroll">
         <section class="sidebar-section" aria-labelledby="label-bots-group">
           <div class="sidebar-group-head">
-            <h2 id="label-bots-group" class="nav-group-label">Bots</h2>
-            <span id="bots-count-pill" class="group-count-pill">0</span>
+            <div class="sidebar-group-title-wrap">
+              <h2 id="label-bots-group" class="nav-group-label">Bots</h2>
+              <span id="bots-count-pill" class="group-count-pill">0</span>
+            </div>
+            <button id="bot-create-toggle" class="btn btn-ghost btn-xs sidebar-add-btn" type="button" aria-expanded="false" aria-controls="bot-create-form">+ Bot</button>
           </div>
+
+          <form id="bot-create-form" class="sidebar-create-form" autocomplete="off" hidden>
+            <div class="sidebar-create-head">
+              <span id="bot-create-title" class="compact-label">New Bot</span>
+              <button id="bot-create-cancel-top" class="parent-clear-btn" type="button" aria-label="Cancel">×</button>
+            </div>
+            <input id="bot-create-name" class="text-input input-sm" type="text" placeholder="Display name" required>
+            <input id="bot-create-slug" class="text-input input-sm mono-input" type="text" placeholder="slug (optional)" spellcheck="false">
+            <input id="bot-create-desc" class="text-input input-sm" type="text" placeholder="Description (optional)">
+            <label class="field-mini">
+              <span id="bot-create-access-label" class="compact-label">Access Mode</span>
+              <select id="bot-create-access" class="select-input input-sm">
+                <option value="readonly">readonly</option>
+                <option value="worktree-write">worktree-write</option>
+              </select>
+            </label>
+            <p id="bot-create-access-hint" class="form-hint">Full access mode is CLI-only for safety.</p>
+            <div class="sidebar-create-row">
+              <input id="bot-create-provider" class="text-input input-sm mono-input" type="text" placeholder="provider (opt)" spellcheck="false">
+              <input id="bot-create-model" class="text-input input-sm mono-input" type="text" placeholder="model (opt)" spellcheck="false">
+            </div>
+            <label class="field-mini">
+              <span id="bot-create-thinking-label" class="compact-label">Thinking</span>
+              <select id="bot-create-thinking" class="select-input input-sm"></select>
+            </label>
+            <div class="sidebar-create-actions">
+              <button id="bot-create-submit" class="btn btn-primary btn-xs" type="submit">Create</button>
+              <button id="bot-create-cancel" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+            </div>
+          </form>
+
           <div id="bot-switcher" class="bot-switcher" role="listbox" aria-label="Active bot"></div>
+        </section>
+
+        <section id="sidebar-sessions-section" class="sidebar-section" aria-labelledby="label-sessions-quick">
+          <div class="sidebar-group-head">
+            <div class="sidebar-group-title-wrap">
+              <h2 id="label-sessions-quick" class="nav-group-label">Active Sessions</h2>
+              <span id="sidebar-sessions-count" class="group-count-pill">0</span>
+            </div>
+            <button id="sidebar-session-add" class="btn btn-ghost btn-xs sidebar-add-btn" type="button" aria-label="New session">+</button>
+          </div>
+          <div id="sidebar-session-list" class="sidebar-session-list"></div>
         </section>
 
         <nav id="feature-nav" class="feature-nav" aria-label="Features">
           <div class="nav-group">
-            <div id="nav-group-workspace-label" class="nav-group-label">Workspace</div>
-            <button type="button" id="nav-chat" class="nav-item is-active" data-view="chat" aria-current="page" aria-keyshortcuts="1" title="Chat (1)">
-              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
-              <span id="nav-chat-label" class="nav-item-label">Chat</span>
+            <div id="nav-group-orchestrator-label" class="nav-group-label">Orchestrator</div>
+            <button type="button" id="nav-sessions" class="nav-item is-active" data-view="sessions" aria-current="page" aria-keyshortcuts="1" title="Sessions &amp; Orchestrator (1)">
+              <span class="nav-item-icon" data-icon="sessions" aria-hidden="true"></span>
+              <span id="nav-sessions-label" class="nav-item-label">Sessions &amp; Orchestrator</span>
               <span class="nav-item-right">
+                <span id="nav-sessions-badge" class="nav-badge" hidden>0</span>
                 <span class="nav-shortcut" aria-hidden="true">1</span>
               </span>
             </button>
-            <button type="button" id="nav-tasks" class="nav-item" data-view="tasks" aria-keyshortcuts="2" title="Tasks &amp; Queue (2)">
+            <button type="button" id="nav-channels" class="nav-item" data-view="channels" aria-keyshortcuts="2" title="Discord &amp; Slack (2)">
+              <span class="nav-item-icon" data-icon="channels" aria-hidden="true"></span>
+              <span id="nav-channels-label" class="nav-item-label">Discord &amp; Slack</span>
+              <span class="nav-item-right">
+                <span id="nav-channels-badge" class="nav-badge" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">2</span>
+              </span>
+            </button>
+            <button type="button" id="nav-chat" class="nav-item" data-view="chat" aria-keyshortcuts="3" title="Chat &amp; Rooms (3)">
+              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
+              <span id="nav-chat-label" class="nav-item-label">Chat &amp; Rooms</span>
+              <span class="nav-item-right">
+                <span class="nav-shortcut" aria-hidden="true">3</span>
+              </span>
+            </button>
+            <button type="button" id="nav-tasks" class="nav-item" data-view="tasks" aria-keyshortcuts="4" title="Tasks &amp; Queue (4)">
               <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
               <span id="nav-tasks-label" class="nav-item-label">Tasks &amp; Queue</span>
               <span class="nav-item-right">
                 <span id="nav-tasks-badge" class="nav-badge" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">2</span>
+                <span class="nav-shortcut" aria-hidden="true">4</span>
               </span>
             </button>
           </div>
 
           <div id="tab-evolve" class="nav-group">
             <div id="nav-group-evolve-label" class="nav-group-label">Self-Evolving &amp; JEV</div>
-            <button type="button" id="nav-skills" class="nav-item" data-view="skills" aria-keyshortcuts="3" title="Skills HITL (3)">
-              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
-              <span id="nav-skills-label" class="nav-item-label">Skills HITL</span>
-              <span class="nav-item-right">
-                <span id="nav-skills-badge" class="nav-badge is-confirm" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">3</span>
-              </span>
-            </button>
-            <button type="button" id="nav-ontology" class="nav-item" data-view="ontology" aria-keyshortcuts="4" title="Knowledge &amp; Ontology (4)">
-              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
-              <span id="nav-ontology-label" class="nav-item-label">Knowledge &amp; Ontology</span>
-              <span class="nav-item-right">
-                <span id="nav-ontology-badge" class="nav-badge" hidden>v1</span>
-                <span class="nav-shortcut" aria-hidden="true">4</span>
-              </span>
-            </button>
-            <button type="button" id="nav-jev" class="nav-item" data-view="jev" aria-keyshortcuts="5" title="JEV Routing &amp; RTK (5)">
+            <button type="button" id="nav-jev" class="nav-item" data-view="jev" aria-keyshortcuts="5" title="Providers &amp; JEV (5)">
               <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
-              <span id="nav-jev-label" class="nav-item-label">JEV Routing &amp; RTK</span>
+              <span id="nav-jev-label" class="nav-item-label">Providers &amp; JEV</span>
               <span class="nav-item-right">
                 <span id="nav-jev-badge" class="nav-badge" hidden>off</span>
                 <span class="nav-shortcut" aria-hidden="true">5</span>
               </span>
             </button>
-            <button type="button" id="nav-cua" class="nav-item" data-view="cua" aria-keyshortcuts="6" title="Browser &amp; CUA Gate (6)">
+            <button type="button" id="nav-skills" class="nav-item" data-view="skills" aria-keyshortcuts="6" title="Skills HITL (6)">
+              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
+              <span id="nav-skills-label" class="nav-item-label">Skills HITL</span>
+              <span class="nav-item-right">
+                <span id="nav-skills-badge" class="nav-badge is-confirm" hidden>0</span>
+                <span class="nav-shortcut" aria-hidden="true">6</span>
+              </span>
+            </button>
+            <button type="button" id="nav-ontology" class="nav-item" data-view="ontology" aria-keyshortcuts="7" title="Knowledge &amp; Ontology (7)">
+              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
+              <span id="nav-ontology-label" class="nav-item-label">Knowledge &amp; Ontology</span>
+              <span class="nav-item-right">
+                <span id="nav-ontology-badge" class="nav-badge" hidden>v1</span>
+                <span class="nav-shortcut" aria-hidden="true">7</span>
+              </span>
+            </button>
+            <button type="button" id="nav-cua" class="nav-item" data-view="cua" aria-keyshortcuts="8" title="Browser &amp; CUA Gate (8)">
               <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
               <span id="nav-cua-label" class="nav-item-label">Browser &amp; CUA Gate</span>
               <span class="nav-item-right">
                 <span id="nav-cua-badge" class="nav-badge" hidden>off</span>
-                <span class="nav-shortcut" aria-hidden="true">6</span>
+                <span class="nav-shortcut" aria-hidden="true">8</span>
               </span>
             </button>
           </div>
@@ -129,10 +191,14 @@
 
       <div class="sidebar-footer">
         <div id="sidebar-bot-summary" class="sidebar-bot-summary" aria-label="Active bot runtime summary"></div>
+        <div id="theme-segmented" class="theme-segmented" role="group" aria-label="Theme mode">
+          <button id="theme-opt-light" class="theme-seg-btn" type="button" data-theme-mode="light" aria-pressed="true">Light</button>
+          <button id="theme-opt-dark" class="theme-seg-btn" type="button" data-theme-mode="dark" aria-pressed="false">Dark</button>
+          <button id="theme-opt-system" class="theme-seg-btn" type="button" data-theme-mode="system" aria-pressed="false">Auto</button>
+        </div>
         <div class="sidebar-footer-actions">
-          <button id="theme-toggle" class="footer-action-btn" type="button" aria-label="Toggle color theme">
-            <span id="theme-toggle-icon" class="btn-icon-slot" aria-hidden="true"></span>
-            <span id="theme-toggle-label">Light</span>
+          <button id="design-toggle" class="footer-action-btn" type="button" aria-label="Toggle layout density">
+            <span id="design-toggle-label">Framed</span>
           </button>
           <button id="lang-toggle" class="footer-action-btn" type="button" aria-label="Switch language">KO</button>
           <button id="logout-btn" class="footer-action-btn is-logout" type="button" aria-label="Sign out">
@@ -155,8 +221,8 @@
             aria-controls="nav-sidebar"
           ></button>
           <div class="topbar-heading">
-            <h1 id="topbar-title" class="topbar-title">Chat</h1>
-            <span id="topbar-bot-pill" class="topbar-bot-pill" hidden></span>
+            <h1 id="topbar-title" class="topbar-title">Sessions &amp; Orchestrator</h1>
+            <button id="topbar-bot-pill" class="topbar-bot-pill" type="button" hidden aria-label="Switch bot"></button>
           </div>
         </div>
 
@@ -178,8 +244,253 @@
       </header>
 
       <main id="main-workspace" class="main-workspace">
-        <!-- 1. Chat View -->
-        <section id="view-chat" class="view-pane view-chat" aria-labelledby="topbar-title">
+        <!-- 1. Sessions & Orchestrator View (Default) -->
+        <section id="view-sessions" class="view-pane view-scroll" aria-labelledby="sessions-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="sessions-view-title" class="view-title">Sessions &amp; Orchestrator</h2>
+                <p id="sessions-view-subtitle" class="view-subtitle">Coordinate direct sessions, Discord/Slack threads, bots fleet, and multi-bot rooms.</p>
+              </div>
+              <div class="view-head-actions">
+                <button id="session-create-toggle" class="btn btn-primary btn-sm" type="button" aria-expanded="false" aria-controls="session-create-card">+ New Session</button>
+              </div>
+            </div>
+
+            <div id="sessions-kpi-bar" class="kpi-grid"></div>
+
+            <div id="session-create-card" class="glass-card creator-card" hidden>
+              <div class="card-head">
+                <h3 id="session-create-title" class="card-title">Create Session</h3>
+                <button id="session-create-close" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+              </div>
+              <form id="session-create-form" class="creator-form" autocomplete="off">
+                <div class="form-grid-2">
+                  <label class="provider-field">
+                    <span id="sc-title-label" class="compact-label">Title</span>
+                    <input id="sc-title" class="text-input" type="text" placeholder="Release triage" required>
+                  </label>
+                  <label class="provider-field">
+                    <span id="sc-kind-label" class="compact-label">Kind</span>
+                    <select id="sc-kind" class="select-input">
+                      <option value="direct">Direct</option>
+                      <option value="room">Room (Multi-Bot)</option>
+                      <option value="discord">Discord</option>
+                      <option value="slack">Slack</option>
+                    </select>
+                  </label>
+                  <label id="sc-bot-wrap" class="provider-field">
+                    <span id="sc-bot-label" class="compact-label">Bot</span>
+                    <select id="sc-bot" class="select-input"></select>
+                  </label>
+                  <label id="sc-channel-wrap" class="provider-field" hidden>
+                    <span id="sc-channel-label" class="compact-label">Connected Channel</span>
+                    <select id="sc-channel" class="select-input"></select>
+                  </label>
+                  <label id="sc-thread-wrap" class="provider-field" hidden>
+                    <span id="sc-thread-label" class="compact-label">External Thread ID (optional)</span>
+                    <input id="sc-thread" class="text-input mono-input" type="text" spellcheck="false" placeholder="thread id">
+                  </label>
+                  <label class="provider-field">
+                    <span id="sc-mode-label" class="compact-label">Mode (optional)</span>
+                    <input id="sc-mode" class="text-input mono-input" type="text" spellcheck="false" placeholder="router:default">
+                  </label>
+                  <label class="provider-field">
+                    <span id="sc-thinking-label" class="compact-label">Thinking (optional)</span>
+                    <select id="sc-thinking" class="select-input"></select>
+                  </label>
+                  <label id="sc-workspace-wrap" class="provider-field">
+                    <span id="sc-workspace-label" class="compact-label">Workspace (optional)</span>
+                    <input id="sc-workspace" class="text-input mono-input" type="text" spellcheck="false" placeholder="/path/to/repo">
+                  </label>
+                </div>
+
+                <div id="sc-room-config" class="room-inline-config" hidden>
+                  <label class="provider-field">
+                    <span id="sc-room-select-label" class="compact-label">Room</span>
+                    <select id="sc-room-select" class="select-input"></select>
+                  </label>
+                  <div id="sc-new-room-fields" class="new-room-subfields">
+                    <div class="compact-label" id="sc-members-label">New Room Members</div>
+                    <div id="sc-members-checks" class="member-checks"></div>
+                    <div class="form-grid-2">
+                      <label class="provider-field">
+                        <span id="sc-max-hops-label" class="compact-label">Max Hops</span>
+                        <input id="sc-max-hops" class="text-input mono-input" type="number" min="1" max="16" value="4">
+                      </label>
+                      <label class="provider-field">
+                        <span id="sc-max-turns-label" class="compact-label">Max Turns</span>
+                        <input id="sc-max-turns" class="text-input mono-input" type="number" min="1" max="32" value="8">
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="creator-actions">
+                  <button id="session-create-submit" class="btn btn-primary btn-sm" type="submit">Create Session</button>
+                  <button id="session-create-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="sessions-filter-bar" class="filter-tabs" role="tablist" aria-label="Filter sessions"></div>
+            <div id="sessions-grid" class="cards-grid-2"></div>
+
+            <section id="fleet-bots-section" class="sub-section" aria-labelledby="fleet-bots-title">
+              <div class="sub-section-head">
+                <div>
+                  <h3 id="fleet-bots-title" class="section-heading">Bots Fleet</h3>
+                  <p id="fleet-bots-subtitle" class="sub-section-subtitle">Create, pause, resume, or remove registered local bots.</p>
+                </div>
+                <button id="fleet-bot-add-btn" class="btn btn-ghost btn-sm" type="button">+ Bot</button>
+              </div>
+              <div id="fleet-bots-grid" class="cards-grid-3"></div>
+            </section>
+
+            <section id="fleet-rooms-section" class="sub-section" aria-labelledby="fleet-rooms-title">
+              <div class="sub-section-head">
+                <div>
+                  <h3 id="fleet-rooms-title" class="section-heading">Multi-Bot Rooms</h3>
+                  <p id="fleet-rooms-subtitle" class="sub-section-subtitle">Shared rooms with @mention handoffs, hop/turn budgets, and atomic stop.</p>
+                </div>
+                <button id="room-create-toggle" class="btn btn-ghost btn-sm" type="button" aria-expanded="false" aria-controls="room-create-card">+ Create Room</button>
+              </div>
+
+              <div id="room-create-card" class="glass-card creator-card" hidden>
+                <div class="card-head">
+                  <h4 id="room-create-title" class="card-title">Create Multi-Bot Room</h4>
+                  <button id="room-create-close" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+                </div>
+                <form id="room-create-form" class="creator-form" autocomplete="off">
+                  <div class="form-grid-3">
+                    <label class="provider-field">
+                      <span id="rc-name-label" class="compact-label">Room Name</span>
+                      <input id="rc-name" class="text-input" type="text" placeholder="war-room" required>
+                    </label>
+                    <label class="provider-field">
+                      <span id="rc-max-hops-label" class="compact-label">Max Hops</span>
+                      <input id="rc-max-hops" class="text-input mono-input" type="number" min="1" max="16" value="4">
+                    </label>
+                    <label class="provider-field">
+                      <span id="rc-max-turns-label" class="compact-label">Max Turns</span>
+                      <input id="rc-max-turns" class="text-input mono-input" type="number" min="1" max="32" value="8">
+                    </label>
+                  </div>
+                  <div class="provider-field">
+                    <span id="rc-members-label" class="compact-label">Members</span>
+                    <div id="rc-members-checks" class="member-checks"></div>
+                  </div>
+                  <div class="creator-actions">
+                    <button id="room-create-submit" class="btn btn-primary btn-sm" type="submit">Create Room</button>
+                    <button id="room-create-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+                  </div>
+                </form>
+              </div>
+
+              <div id="fleet-rooms-grid" class="cards-grid-2"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- 2. Discord & Slack Channels View -->
+        <section id="view-channels" class="view-pane view-scroll" hidden aria-labelledby="channels-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="channels-view-title" class="view-title">Discord &amp; Slack</h2>
+                <p id="channels-view-subtitle" class="view-subtitle">Connect channels via server environment variable names, inspect webhook ingress, and run live polling loops.</p>
+              </div>
+              <div class="view-head-actions">
+                <button id="channel-create-toggle" class="btn btn-primary btn-sm" type="button" aria-expanded="false" aria-controls="channel-create-card">+ Connect Discord / Slack</button>
+              </div>
+            </div>
+
+            <div id="ingress-banner" class="glass-card ingress-card"></div>
+
+            <div id="channel-create-card" class="glass-card creator-card" hidden>
+              <div class="card-head">
+                <h3 id="channel-create-title" class="card-title">Connect Channel</h3>
+                <button id="channel-create-close" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+              </div>
+              <div id="cc-kind-tabs" class="role-switch" role="group" aria-label="Channel platform">
+                <button id="cc-kind-discord" class="role-btn is-active" type="button" aria-pressed="true">Discord</button>
+                <button id="cc-kind-slack" class="role-btn" type="button" aria-pressed="false">Slack</button>
+              </div>
+              <div class="alert-banner is-info" id="cc-security-note">
+                Raw tokens and secrets are never stored in the dashboard. Enter server environment variable names only.
+              </div>
+              <form id="channel-create-form" class="creator-form" autocomplete="off">
+                <div class="form-grid-2">
+                  <label class="provider-field">
+                    <span id="cc-name-label" class="compact-label">Connection Name</span>
+                    <input id="cc-name" class="text-input mono-input" type="text" spellcheck="false" placeholder="ops-alerts" required>
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-bot-label" class="compact-label">Bot</span>
+                    <select id="cc-bot" class="select-input"></select>
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-room-label" class="compact-label">Room (optional)</span>
+                    <select id="cc-room" class="select-input"></select>
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-channel-id-label" class="compact-label">Channel ID (optional)</span>
+                    <input id="cc-channel-id" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel id">
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-webhook-env-label" class="compact-label">Webhook Env Var</span>
+                    <input id="cc-webhook-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_WEBHOOK_URL">
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-token-env-label" class="compact-label">Bot Token Env Var</span>
+                    <input id="cc-token-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_BOT_TOKEN">
+                  </label>
+                  <label id="cc-pubkey-wrap" class="provider-field">
+                    <span id="cc-pubkey-env-label" class="compact-label">Ed25519 Public Key Env Var</span>
+                    <input id="cc-pubkey-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_PUBLIC_KEY">
+                  </label>
+                  <label id="cc-signing-wrap" class="provider-field" hidden>
+                    <span id="cc-signing-env-label" class="compact-label">Signing Secret Env Var</span>
+                    <input id="cc-signing-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="SLACK_SIGNING_SECRET">
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-allowed-channels-label" class="compact-label">Allowed Channels (comma-separated)</span>
+                    <input id="cc-allowed-channels" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel ids">
+                  </label>
+                  <label class="provider-field">
+                    <span id="cc-allowed-users-label" class="compact-label">Allowed Users (comma-separated)</span>
+                    <input id="cc-allowed-users" class="text-input mono-input" type="text" spellcheck="false" placeholder="user ids">
+                  </label>
+                </div>
+                <label class="checkbox-label">
+                  <input id="cc-require-mention" type="checkbox">
+                  <span id="cc-require-mention-label">Require @mention to dispatch</span>
+                </label>
+                <div class="creator-actions">
+                  <button id="channel-create-submit" class="btn btn-primary btn-sm" type="submit">Save Channel</button>
+                  <button id="channel-create-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="channels-grid" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 3. Chat & Multi-Bot Rooms View -->
+        <section id="view-chat" class="view-pane view-chat" hidden aria-labelledby="topbar-title">
+          <div id="chat-session-bar" class="chat-session-bar">
+            <div class="chat-session-left">
+              <span id="chat-session-kind-pill" class="kind-badge is-direct">Direct</span>
+              <label for="chat-session-select" id="chat-session-select-label" class="sr-only">Active session</label>
+              <select id="chat-session-select" class="select-input chat-session-select" aria-label="Active session or room"></select>
+            </div>
+            <div class="chat-session-right">
+              <button id="chat-new-session-btn" class="btn btn-ghost btn-xs" type="button">+ Session</button>
+            </div>
+          </div>
+
+          <div id="room-status-bar" class="room-status-bar" hidden></div>
           <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
 
           <div id="thread-scroll" class="thread-scroll">
@@ -201,19 +512,24 @@
                   <span id="composer-parent-label" class="composer-parent-label"></span>
                   <button id="composer-parent-clear" class="parent-clear-btn" type="button" aria-label="Start fresh turn">×</button>
                 </div>
+                <button id="composer-options-toggle" class="btn btn-ghost btn-xs mobile-composer-opt-btn" type="button" aria-expanded="false" aria-controls="composer-options-panel">Options</button>
               </div>
 
-              <div id="coding-workspace-bar" class="coding-workspace-bar" hidden>
-                <label id="label-coding-workspace" class="compact-label" for="coding-workspace-input">Workspace</label>
-                <input
-                  id="coding-workspace-input"
-                  class="text-input coding-workspace-input"
-                  type="text"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="/path/to/project"
-                >
-                <span id="coding-mode-hint" class="coding-mode-hint">Write-capable runs require [1] HITL confirmation.</span>
+              <div id="room-mention-chips" class="room-mention-chips" hidden></div>
+
+              <div id="composer-options-panel" class="composer-options-panel">
+                <div id="coding-workspace-bar" class="coding-workspace-bar" hidden>
+                  <label id="label-coding-workspace" class="compact-label" for="coding-workspace-input">Workspace</label>
+                  <input
+                    id="coding-workspace-input"
+                    class="text-input coding-workspace-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="/path/to/project"
+                  >
+                  <span id="coding-mode-hint" class="coding-mode-hint">Write-capable runs require [1] HITL confirmation.</span>
+                </div>
               </div>
 
               <label for="prompt-input" id="prompt-input-label" class="sr-only">Prompt</label>
@@ -225,8 +541,8 @@
               ></textarea>
 
               <div class="composer-toolbar">
-                <div class="composer-selectors">
-                  <div class="mode-control-wrap">
+                <div id="composer-selectors" class="composer-selectors">
+                  <div class="mode-control-wrap" id="mode-control-wrap">
                     <label class="compact-control" for="mode-select">
                       <span id="label-mode-select" class="compact-label">Mode</span>
                       <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
@@ -246,7 +562,7 @@
                     </div>
                   </div>
 
-                  <label class="compact-control" for="thinking-select">
+                  <label class="compact-control" for="thinking-select" id="thinking-control-wrap">
                     <span id="label-thinking-select" class="compact-label">Thinking</span>
                     <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
                   </label>
@@ -272,7 +588,7 @@
           </div>
         </section>
 
-        <!-- 2. Tasks & Queue View -->
+        <!-- 4. Tasks & Queue View -->
         <section id="view-tasks" class="view-pane view-scroll" hidden aria-labelledby="tasks-view-title">
           <div class="view-container">
             <div class="view-head">
@@ -308,7 +624,22 @@
           </div>
         </section>
 
-        <!-- 3. Skills HITL View -->
+        <!-- 5. Providers & JEV View -->
+        <section id="view-jev" class="view-pane view-scroll" hidden aria-labelledby="jev-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="jev-view-title" class="view-title">Providers &amp; JEV</h2>
+                <p id="jev-view-subtitle" class="view-subtitle">Manage OAuth/API providers, live JEV mode switching, circuit breakers, Receipt v2, and RTK savings.</p>
+              </div>
+              <span id="jev-mode-badge" class="badge badge-neutral">off</span>
+            </div>
+            <div id="jev-content" class="stack-lg"></div>
+            <div id="agents-router-section" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 6. Skills HITL View -->
         <section id="view-skills" class="view-pane view-scroll" hidden aria-labelledby="skills-view-title">
           <div class="view-container">
             <div class="view-head">
@@ -323,7 +654,7 @@
           </div>
         </section>
 
-        <!-- 4. Knowledge & Ontology View -->
+        <!-- 7. Knowledge & Ontology View -->
         <section id="view-ontology" class="view-pane view-scroll" hidden aria-labelledby="ontology-view-title">
           <div class="view-container">
             <div class="view-head">
@@ -338,22 +669,7 @@
           </div>
         </section>
 
-        <!-- 5. JEV Routing & RTK View -->
-        <section id="view-jev" class="view-pane view-scroll" hidden aria-labelledby="jev-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="jev-view-title" class="view-title">JEV Routing &amp; RTK</h2>
-                <p id="jev-view-subtitle" class="view-subtitle">Live System-1 routing telemetry, circuit breakers, bulkhead queue, Receipt v2, and RTK compression savings.</p>
-              </div>
-              <span id="jev-mode-badge" class="badge badge-neutral">off</span>
-            </div>
-            <div id="agents-router-section" class="stack-lg"></div>
-            <div id="jev-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 6. Browser & CUA Gate View -->
+        <!-- 8. Browser & CUA Gate View -->
         <section id="view-cua" class="view-pane view-scroll" hidden aria-labelledby="cua-view-title">
           <div class="view-container">
             <div class="view-head">
@@ -368,6 +684,30 @@
         </section>
       </main>
     </div>
+
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile navigation">
+      <button type="button" class="mob-nav-btn is-active" data-mob-view="sessions" id="mob-nav-sessions">
+        <span class="mob-nav-icon" data-mob-icon="sessions" aria-hidden="true"></span>
+        <span id="mob-nav-sessions-label" class="mob-nav-label">Sessions</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-view="channels" id="mob-nav-channels">
+        <span class="mob-nav-icon" data-mob-icon="channels" aria-hidden="true"></span>
+        <span id="mob-nav-channels-label" class="mob-nav-label">Channels</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-view="chat" id="mob-nav-chat">
+        <span class="mob-nav-icon" data-mob-icon="chat" aria-hidden="true"></span>
+        <span id="mob-nav-chat-label" class="mob-nav-label">Chat</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-view="tasks" id="mob-nav-tasks">
+        <span class="mob-nav-icon" data-mob-icon="tasks" aria-hidden="true"></span>
+        <span id="mob-nav-tasks-label" class="mob-nav-label">Tasks</span>
+        <span id="mob-tasks-badge" class="mob-nav-badge" hidden>0</span>
+      </button>
+      <button type="button" class="mob-nav-btn" id="mob-nav-more" aria-label="More navigation">
+        <span class="mob-nav-icon" data-mob-icon="more" aria-hidden="true"></span>
+        <span id="mob-nav-more-label" class="mob-nav-label">More</span>
+      </button>
+    </nav>
 
     <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
     <aside id="inspector-drawer" class="inspector-drawer" role="dialog" aria-modal="true" hidden aria-label="Task Inspector">

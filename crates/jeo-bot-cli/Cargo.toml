@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "jeo-bot CLI binary and interactive Secretary REPL"
+description = "JeoBts CLI binary and interactive Secretary REPL"
 
 [[bin]]
-name = "jeo-bot"
+name = "jbs"
 path = "src/main.rs"
 
 [lints]

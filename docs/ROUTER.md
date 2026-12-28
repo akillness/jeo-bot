@@ -1,24 +1,12 @@
-# Smart Router, Auto-Fallback, `jeo-bot setup` & Compatible Proxy
+# Smart Router, Auto-Fallback, `jbs setup` & Compatible Proxy
 
-`jeo-bot` includes a zero-`unsafe`, env-var-only **Smart Router** (`provider = "router"`), guided **`jeo-bot setup`** wizard, circuit-breaker auto-fallback engine, and **OpenAI / Anthropic compatible HTTP proxy** served on `jeo-bot serve`.
+`JeoBts` includes a zero-`unsafe`, env-var-only **Smart Router** (`provider = "router"`), guided **`jbs setup`** wizard, circuit-breaker auto-fallback engine, and **OpenAI / Anthropic compatible HTTP proxy** served on `jbs serve`.
 
 [English](./ROUTER.md) · [한국어](./ROUTER.ko.md)
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    Clients["CLI / Rooms / Scheduler / Channels / OpenAI & Anthropic SDK (text chat)"] --> Entry["ask|room|schedule|channel or /v1/chat/completions /v1/messages"]
-    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + Rate Limit + 1 MiB Cap + 16-slot Proxy Cap"]
-    Auth --> Classify["Zero-LLM Task Classifier (Fast | Balanced | Coding | Reasoning)"]
-    Classify --> Rank["Strategy Ranker (task_auto | priority | cost | local_first)"]
-    Rank --> CB["Circuit Breaker (router_health, threshold=3, cooldown=60s)"]
-    CB --> Chain["Fallback Chain (max_fallback_hops=5, 120s default + per-hop budget)"]
-    Chain --> P1["claude-cli / anthropic"]
-    Chain --> P2["openai / gemini / openrouter"]
-    Chain --> P3["ollama (loopback only)"]
-    Chain --> Audit["Metadata-only router_audit (BEGIN IMMEDIATE, zero secrets)"]
-```
+![Smart Router flow from client request through classification, ranking, circuit breaker, and fallback chain](./assets/diagram-router-flow.svg)
 
 ## Policy Constants (Mirrored with Rattle Specs)
 
@@ -32,12 +20,12 @@ flowchart TD
 
 > Note: Static parity is checked by `node scripts/check-rattle-parity.mjs`. Formal `rattle`/`antt` proof checking requires x86-64 Linux + Bazel (`rattleCompilerExecuted: false` on `arm64`).
 
-## Quickstart with `jeo-bot setup`
+## Quickstart with `jbs setup`
 
 ### Interactive Wizard (TTY)
 
 ```bash
-jeo-bot setup
+jbs setup
 ```
 
 The wizard performs safe boolean-only local detection (`claude auth status`, presence of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, optional Ollama loopback probe, and Discord/Slack env presence — never printing secret values), then guides you through:
@@ -50,47 +38,47 @@ The wizard performs safe boolean-only local detection (`claude auth status`, pre
 
 ### Non-Interactive & Read-Only Dry-Run
 
-> Note: `jeo-bot setup` requires an interactive TTY unless you pass `--yes` / `--non-interactive` (or `--dry-run` to preview), and requires `--force` to overwrite an existing `router.json`.
+> Note: `jbs setup` requires an interactive TTY unless you pass `--yes` / `--non-interactive` (or `--dry-run` to preview), and requires `--force` to overwrite an existing `router.json`.
 
 ```bash
 # Preview detection and planned config without writing any files
-jeo-bot setup --non-interactive --dry-run --json
+jbs setup --non-interactive --dry-run --json
 
 # Apply in CI or scripts
-jeo-bot setup --non-interactive --yes \
+jbs setup --non-interactive --yes \
   --strategy task_auto \
   --providers claude-cli,anthropic,openai,gemini \
   --default-bot secretary \
   --json
 ```
 
-## Managing Routes with `jeo-bot router`
+## Managing Routes with `jbs router`
 
 ```bash
-jeo-bot router init --strategy task_auto --providers claude-cli,openai,gemini --force
-jeo-bot router show --json
+jbs router init --strategy task_auto --providers claude-cli,openai,gemini --force
+jbs router show --json
 
 # Add a route (env-var names only; official HTTPS hosts or loopback Ollama only)
-jeo-bot router add --provider openai --model gpt-4o-mini \
+jbs router add --provider openai --model gpt-4o-mini \
   --profile fast --profile cheap --priority 20 --cost low \
   --api-key-env OPENAI_API_KEY --max-context 128000 --cooldown-secs 60
 
 # Inspect ranked routing decision without mutating health or audit tables
-jeo-bot router test --prompt "Refactor this rust fn" --profile coding --dry-run --json
+jbs router test --prompt "Refactor this rust fn" --profile coding --dry-run --json
 
 # Check live availability, circuit-breaker cooldowns, and fallback counts
-jeo-bot router status --json
+jbs router status --json
 
 # Reset health / cooldown counters
-jeo-bot router reset-health --provider openai
-jeo-bot router remove --provider openai --model gpt-4o-mini
+jbs router reset-health --provider openai
+jbs router remove --provider openai --model gpt-4o-mini
 ```
 
 ### Routing Across CLI, Rooms, Schedules & Channels
 
 ```bash
-jeo-bot ask secretary "Refactor this parser" --provider router --profile coding --dry-run --json
-jeo-bot doctor --json   # includes router_configured and router_available_routes
+jbs ask secretary "Refactor this parser" --provider router --profile coding --dry-run --json
+jbs doctor --json   # includes router_configured and router_available_routes
 ```
 
 > Note: `--model` cannot be combined with `--provider router`; select a profile with `--profile <default|fast|coding|reasoning|cheap|local>` or pass an explicit `--provider <name> --model <model>`. When using `claude-cli`, `max_tokens` and `temperature` are ignored by the CLI adapter.
@@ -112,14 +100,14 @@ All `--json` outputs include non-secret `router_trace` (`selected_provider`, `se
 - **Proxy auth isolation**: `serve` verifies `Authorization: Bearer <token>` or `x-api-key: <token>` in constant time (`ct_eq`). Mismatched dual headers fail closed (`401`). The proxy token is **never** forwarded upstream.
 - **Redaction**: Error payloads and audit records pass through `env_filter::redact_secrets`.
 
-## OpenAI & Anthropic Compatible Text-Only Chat Proxy (`jeo-bot serve`)
+## OpenAI & Anthropic Compatible Text-Only Chat Proxy (`jbs serve`)
 
 > **Scope & streaming note**: This is a **text-only OpenAI/Anthropic chat proxy**. Non-empty `tools`, `functions`, `tool_choice` / `function_call` (other than `"none"`), `tool` / `function` message roles, and non-text content blocks (`image`, `image_url`, `document`, `tool_use`, `tool_result`, etc.) fail closed with HTTP `400` (`unsupported_feature` / `invalid_request_error`). Multi-turn conversation history is forwarded across HTTP providers and serialized with escaped role fences for `claude-cli`. Setting `stream: true` emits valid **buffered SSE** (a single text delta after the upstream turn completes, not token-by-token streaming or keep-alive heartbeats). Concurrent LLM completion requests (`POST /v1/chat/completions`, `POST /v1/messages`) are capped at `16` slots out of `32` `MAX_CONNS` (returning `503` with a slot-released `1 s` bounded drain when full) so slow completions never starve `GET /v1/models`, `GET /v1/router/status`, `/healthz`, or signed Discord/Slack webhooks.
 
 Start the loopback proxy:
 
 ```bash
-jeo-bot serve --host 127.0.0.1 --port 7878
+jbs serve --host 127.0.0.1 --port 7878
 TOKEN="$(cat ~/.jeo-bot/daemon.token)"
 ```
 
@@ -204,4 +192,4 @@ msg = client.messages.create(
 print(msg.content[0].text)
 ```
 
-> Full tool-using coding-agent workflows (file editing/reading via `tools`) are **not** supported through this text-only proxy and return HTTP `400` (`unsupported_feature`). Use `jeo-bot` directly or a tool-capable endpoint for agentic tool calls.
+> Full tool-using coding-agent workflows (file editing/reading via `tools`) are **not** supported through this text-only proxy and return HTTP `400` (`unsupported_feature`). Use `JeoBts` directly or a tool-capable endpoint for agentic tool calls.

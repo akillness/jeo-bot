@@ -1,6 +1,6 @@
 use super::state::{
-    matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, TaskFilter, TuiApp,
-    TuiLang, TuiView,
+    matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, LoginMenuItem,
+    ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
 };
 use jeo_bot_policy::{redact_secrets, strip_ansi_bidi_and_controls};
 use jeo_bot_types::{
@@ -87,6 +87,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         }
         ActiveModal::ThinkingPicker { selected } => {
             draw_thinking_picker(frame, area, app, *selected);
+        }
+        ActiveModal::LoginMenu { items, selected } => {
+            draw_login_menu(frame, area, items, *selected);
+        }
+        ActiveModal::ProviderConfig(cfg) => {
+            draw_provider_config_modal(frame, area, cfg);
         }
     }
 }
@@ -305,7 +311,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
         .title_top(Line::from(vec![
-            Span::styled(" jeo-bot ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" JeoBts ", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(
                 format!("({}) ", app.thinking_source),
                 Style::default().fg(Color::DarkGray),
@@ -1070,9 +1076,9 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .split(area);
 
     let top_title = if app.lang == TuiLang::Ko {
-        " OAuth·API 프로바이더 (직접 CLI / 자격증명 볼트) — [↑↓] 이동 · [←→] 계정 · [Enter] 전환 · [r] 새로고침 · [s] 동기화 "
+        " OAuth·API 프로바이더 — [↑↓] 이동 · [Enter/l] 로그인·전환 · [c] 설정 · [t] 테스트 · [r] 갱신 · [s] 동기화 "
     } else {
-        " OAuth & API Providers — [↑↓] Agent · [←→] Acct · [Enter] Switch · [r] Refresh · [s] Sync "
+        " OAuth & API Providers — [↑↓] Move · [Enter/l] Login/Switch · [c] Config · [t] Test · [r] Refresh · [s] Sync "
     };
     let top_block = Block::default()
         .borders(Borders::ALL)
@@ -1148,9 +1154,9 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             top_lines.push(Line::from(Span::styled(
                 truncate_width(
                     if app.lang == TuiLang::Ko {
-                        "── API·로컬 프로바이더 (CLI: jeo-bot provider set <p> --api-key-stdin) ──"
+                        "── API·로컬 프로바이더 (/login · [c] 설정 · [t] 테스트) ──"
                     } else {
-                        "── API & Local Providers (jeo-bot provider set <p> --api-key-stdin) ──"
+                        "── API & Local Providers (/login · [c] Config · [t] Test) ──"
                     },
                     max_w,
                 ),
@@ -1201,10 +1207,10 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
         if let Some(sel_ag) = snap.agents.get(app.agent_cursor) {
             let add_hint = if sel_ag.agent == jeo_bot_types::CliAgentKind::Jeo {
-                "Add: jeo-bot account add --agent jeo --provider anthropic --label work".to_string()
+                "Add: jbs account add --agent jeo --provider anthropic --label work".to_string()
             } else {
                 format!(
-                    "Add: jeo-bot account add --agent {} --label work",
+                    "Add: jbs account add --agent {} --label work",
                     sel_ag.agent.as_str()
                 )
             };
@@ -1218,11 +1224,16 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .and_then(|idx| app.api_providers.get(idx))
         {
             let set_hint = if sel_ap.provider == "ollama" {
-                "Set: jeo-bot provider set ollama --base-url http://127.0.0.1:11434".to_string()
+                "Config: [c] or /login ollama | jbs provider set ollama --base-url http://127.0.0.1:11434".to_string()
+            } else if matches!(sel_ap.provider.as_str(), "llama-cpp" | "vllm") {
+                format!(
+                    "Config: [c] or /login {} | [t] test | jbs provider set {} --base-url {}",
+                    sel_ap.provider, sel_ap.provider, sel_ap.default_base_url
+                )
             } else {
                 format!(
-                    "Set: jeo-bot provider set {} --api-key-stdin",
-                    sel_ap.provider
+                    "Config: [c] or /login {} | [t] test | jbs provider set {} --api-key-stdin",
+                    sel_ap.provider, sel_ap.provider
                 )
             };
             top_lines.push(Line::from(Span::styled(
@@ -1563,6 +1574,271 @@ fn draw_thinking_picker(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, selecte
     let mut state = ListState::default();
     state.select(Some(selected.min(ThinkingLevel::ALL.len() - 1)));
     frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn draw_login_menu(frame: &mut Frame<'_>, area: Rect, items: &[LoginMenuItem], selected: usize) {
+    let height = (items.len() as u16)
+        .saturating_add(4)
+        .clamp(8, area.height.saturating_sub(2));
+    let popup = centered_rect(82, height, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" /login — Select OAuth Agent or API/Local Provider ")
+        .title_bottom(" ↑/↓ Move · Enter Login/Config · Esc Cancel ");
+
+    let inner_w = popup.width.saturating_sub(4) as usize;
+    let rows: Vec<ListItem<'_>> = items
+        .iter()
+        .map(|item| {
+            let st_color = match item.status_text.as_str() {
+                "ON" => Color::Green,
+                "CFG" => Color::Yellow,
+                _ => Color::DarkGray,
+            };
+            let prefix = format!("{:<7} {:<11} ", item.badge, item.id);
+            let status = format!("{:<3} ", item.status_text);
+            let used = Span::raw(&prefix).width() + Span::raw(&status).width();
+            let detail_budget = inner_w.saturating_sub(used);
+            let detail_str = truncate_width(&sanitize_tui_text(&item.detail), detail_budget);
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(status, Style::default().fg(st_color)),
+                Span::styled(detail_str, Style::default().fg(Color::Gray)),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(rows)
+        .block(block)
+        .highlight_symbol("▸ ")
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
+
+    let mut state = ListState::default();
+    if !items.is_empty() {
+        state.select(Some(selected.min(items.len() - 1)));
+    }
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn draw_provider_config_modal(frame: &mut Frame<'_>, area: Rect, cfg: &ProviderConfigModal) {
+    let fields = cfg.fields();
+    let err_rows = u16::from(cfg.error_msg.is_some());
+    let height = (fields.len() as u16 + 4 + err_rows).clamp(9, area.height.saturating_sub(2));
+    let popup = centered_rect(86, height, area);
+    frame.render_widget(Clear, popup);
+
+    let title = format!(" Configure {} ({}) ", cfg.display_name, cfg.provider);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(truncate_width(
+            &title,
+            popup.width.saturating_sub(2) as usize,
+        ))
+        .title_bottom(" Tab/↑↓ Field · ←→ Option · Ctrl+S Save · Esc Cancel ");
+
+    let inner_w = popup.width.saturating_sub(4) as usize;
+    let cur_idx = cfg.focused_field.min(fields.len().saturating_sub(1));
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(fields.len() + 2);
+
+    for (idx, field) in fields.iter().copied().enumerate() {
+        let active = idx == cur_idx;
+        let marker = if active { "▸ " } else { "  " };
+        let line = match field {
+            ProviderConfigField::AuthSource => {
+                let allowed = cfg.allowed_auth_sources();
+                let mut spans = vec![Span::styled(
+                    format!("{marker}Auth Source : "),
+                    if active {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                )];
+                for src in allowed {
+                    let sel = src == cfg.auth_source;
+                    let label = if sel {
+                        format!("[{}]", src.as_str())
+                    } else {
+                        format!(" {} ", src.as_str())
+                    };
+                    spans.push(Span::styled(
+                        label,
+                        if sel {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        },
+                    ));
+                    spans.push(Span::raw(" "));
+                }
+                Line::from(spans)
+            }
+            ProviderConfigField::ApiKey => {
+                let masked = if !cfg.api_key_buf.is_empty() {
+                    "*".repeat(cfg.api_key_buf.chars().count().min(32))
+                } else if cfg.has_stored_key {
+                    "(stored — blank keeps)".to_string()
+                } else {
+                    "(hidden — type key)".to_string()
+                };
+                let val_budget = inner_w.saturating_sub(16);
+                let val = truncate_width(&masked, val_budget);
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker}API Key     : "),
+                        if active {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::styled(
+                        val,
+                        if cfg.api_key_buf.is_empty() {
+                            Style::default().fg(Color::DarkGray)
+                        } else {
+                            Style::default().fg(Color::Yellow)
+                        },
+                    ),
+                ])
+            }
+            ProviderConfigField::ApiKeyEnv => {
+                let val_budget = inner_w.saturating_sub(16);
+                let val = truncate_width(&sanitize_tui_text(&cfg.api_key_env), val_budget);
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker}API Key Env : "),
+                        if active {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::raw(val),
+                ])
+            }
+            ProviderConfigField::BaseUrl => {
+                let display = if cfg.base_url.is_empty() {
+                    format!("({})", cfg.default_base_url)
+                } else {
+                    sanitize_tui_text(&cfg.base_url)
+                };
+                let val_budget = inner_w.saturating_sub(16);
+                let val = truncate_width(&display, val_budget);
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker}Base URL    : "),
+                        if active {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::styled(
+                        val,
+                        if cfg.base_url.is_empty() {
+                            Style::default().fg(Color::DarkGray)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                ])
+            }
+            ProviderConfigField::DefaultModel => {
+                let val_budget = inner_w.saturating_sub(16);
+                let val = truncate_width(&sanitize_tui_text(&cfg.default_model), val_budget);
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker}Model       : "),
+                        if active {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                    Span::raw(val),
+                ])
+            }
+            ProviderConfigField::SyncRouter => Line::from(vec![
+                Span::styled(
+                    format!("{marker}Sync Router : "),
+                    if active {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(
+                    if cfg.sync_router { "[x] yes" } else { "[ ] no" },
+                    if cfg.sync_router {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ),
+            ]),
+            ProviderConfigField::Actions => {
+                let labels = ["Save", "Test", "Remove", "Cancel"];
+                let mut spans = vec![Span::styled(
+                    marker,
+                    if active {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                )];
+                for (bi, lbl) in labels.iter().enumerate() {
+                    let sel = active && cfg.action_cursor == bi;
+                    spans.push(Span::styled(
+                        format!(" [{lbl}] "),
+                        if sel {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(if bi == 2 { Color::Red } else { Color::Cyan })
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(if bi == 2 { Color::Red } else { Color::Gray })
+                        },
+                    ));
+                    spans.push(Span::raw(" "));
+                }
+                Line::from(spans)
+            }
+        };
+        lines.push(line);
+    }
+
+    if let Some(ref err) = cfg.error_msg {
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!("! {}", sanitize_tui_text(err)), inner_w),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {

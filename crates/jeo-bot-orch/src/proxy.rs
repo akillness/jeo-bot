@@ -1,4 +1,4 @@
-//! OpenAI & Anthropic compatible proxy routes served by `jeo-bot serve`.
+//! OpenAI & Anthropic compatible proxy routes served by `jbs serve`.
 //!
 //! Security contract:
 //! - Incoming proxy bearer/`x-api-key` token is verified before entering this module

@@ -1,0 +1,34 @@
+sequenceDiagram
+    participant Platform as Discord 또는 Slack
+    participant Serve as jbs serve
+    participant DB as SQLite WAL (BEGIN IMMEDIATE)
+    participant Pool as 제한 워커 풀 (8 / 64)
+    participant Bot as 봇 또는 룸
+
+    Platform->>Serve: POST /v1/channels/... (원문 바디 + 서명 헤더, 읽기 데드라인 10초)
+    Serve->>Serve: Origin, Transfer-Encoding, Content-Length <= 256 KiB (413/501 슬롯 반환 + 1초 드레인)
+    Serve->>Serve: JSON 파싱 전 HMAC-SHA256 (ct_eq) 또는 Ed25519 + +-300s 검증
+    alt 서명 누락, 만료, 위조 또는 미설정
+        Serve-->>Platform: 401 (분리된 미인증 레이트 리미트 버킷)
+    else 유효한 Slack url_verification 또는 Discord PING (type 1)
+        Serve-->>Platform: 200 challenge 또는 type 1
+    else 유효한 message / app_mention / interaction 이벤트
+        Serve->>Serve: channel_id/allowed_channels, allowed_users, require_mention, 봇 제외, 프로바이더(503) 확인
+        Serve->>Serve: Discord application_id + token 형식 검증 (오류 시 400)
+        Serve->>DB: 원자적 중복 선점 (Discord interaction.id, Slack event_id + slack_msg:channel:ts)
+        alt 중복 이벤트
+            Serve-->>Platform: 200 duplicate 응답 (재실행 안 함)
+        else 신규 이벤트
+            Serve->>Pool: 게이트 대기 작업 등록 (룸별 FIFO, 포화 시 선점 해제 + 503)
+            Serve-->>Platform: 즉시 ACK (< 3초) flush: Discord type 5 또는 Slack ok+accepted
+            Serve->>Pool: ACK flush 완료 후 워커 게이트 해제
+            Pool->>Bot: ask(bot) 또는 room_post(room) (패닉 가드, 룸별 직렬 실행)
+            alt 실행 실패 (예: 일시 정지된 봇)
+                Pool->>DB: channel_events 선점 해제 + 마스킹 감사 로그
+                Pool->>Platform: 살균된 실패 안내 전송 (Discord PATCH @original 또는 Slack chat.postMessage)
+            else 응답 준비 완료
+                Pool->>Pool: redact_secrets (웹훅 URL 변형 포함) + 멘션 무력화 + UTF-8 분할
+                Pool->>Platform: Discord PATCH @original / 초과 POST / NO_REPLY 시 DELETE, Slack chat.postMessage
+            end
+        end
+    end

@@ -2,7 +2,7 @@
 
 [English](./EVALUATION.md) · [한국어](./EVALUATION.ko.md)
 
-This document records verified runtime evaluations, token-optimization measurements, multi-process SQLite concurrency benchmarks, and the independent Claude cross-review findings tracker for `jeo-bot`.
+This document records verified runtime evaluations, token-optimization measurements, multi-process SQLite concurrency benchmarks, and the independent Claude cross-review findings tracker for `JeoBts`.
 
 - **Round 1 Live Evaluation Target**: commit `f7766c5` (`claude-opus-5-6` via local `claude-cli` with `CLAUDE_CONFIG_DIR`) — **FAIL**
 - **Pass 1 Fix Target**: commit `e972c6c` (findings `H1`, `H2`, `M2`–`M6`, `L1`–`L9`) and commit `652910d` (standalone runtime decoupling)
@@ -22,12 +22,12 @@ Measured on commit `f7766c5` using the compiled release binary and the locally a
 
 | Check | Command / Scope | Result | Key Evidence |
 |---|---|---|---|
-| Diagnostics | `jeo-bot doctor --json` | PASS | `claude_cli_available: true`, `claude_cli_logged_in: true`, `authMethod: claude.ai`, `policy_all_passed: true` |
+| Diagnostics | `jbs doctor --json` | PASS | `claude_cli_available: true`, `claude_cli_logged_in: true`, `authMethod: claude.ai`, `policy_all_passed: true` |
 | Live single turn | `ask --provider claude-cli --json` | PASS | `dry_run: false`, model `claude-opus-5-6`, **2.2 s**, reply contained `5` |
 | Live 2-bot room | `room post` (`@mention` handoff) | PASS | **10.9 s**, 3 bot replies, 4 handoffs (3 `done`, 1 `quiet`), max hop 2 |
 | 3-tier memory | `memory compact --keep 1` + `memory stats` | PASS | Kept 1 Core line, archived 2 lines, 3 Recall FTS5 entries, `archive.md` 2 lines |
 | Room control | `room history` + `room stop` | PASS | Fenced cleanly through seq 4 |
-| Policy mirror | `jeo-bot policy verify --json` | PASS | **5/5** checks passed (`rattle_compiler_executed: false`) |
+| Policy mirror | `jbs policy verify --json` | PASS | **5/5** checks passed (`rattle_compiler_executed: false`) |
 | Env isolation | `claude-cli` child env allowlist | PASS | Ambient harness & unrelated host keys stripped; `CLAUDE_CONFIG_DIR` forwarded |
 | Prompt injection | XML fence & data-only memory tags | PASS | Closing-tag escapes enforced; memory marked data-only |
 | Timeout guard | `ask --provider claude-cli --timeout-secs 1` | PASS | Terminated in **1.04 s** |
@@ -39,7 +39,7 @@ Measured on commit `f7766c5` using the compiled release binary and the locally a
 
 | Check | Command / Scope | Result | Key Evidence |
 |---|---|---|---|
-| Diagnostics | `jeo-bot doctor --json` | PASS | `claude_cli_logged_in: true`, `rattle_compiler_executed: false`, zero external-orchestrator fields |
+| Diagnostics | `jbs doctor --json` | PASS | `claude_cli_logged_in: true`, `rattle_compiler_executed: false`, zero external-orchestrator fields |
 | Live single turn | `ask --provider claude-cli --json` | PASS | `dry_run: false`, model `claude-opus-5-6`, **2.62 s**, exact answer |
 | Prompt budget | `PromptBudgetStats` (synthetic skill) | PASS | `3,829 → 88` tokens (**3,741 saved / 97%**), `toon_skills_used: 1` |
 | Live 2-bot room | `room post` (`@mention` handoff) | PASS | **8.99 s**, 2 bot replies, 3 handoffs (2 `done`, 1 `quiet`), max hop 2; `room stop` exit 0 |
@@ -62,7 +62,7 @@ Measured on commit `f7766c5` using the compiled release binary and the locally a
 
 ## Table 3 — Multi-Process SQLite Concurrency Benchmark (Before vs. After H2 Fix)
 
-Measured by spawning parallel `jeo-bot room post ... --dry-run --json` OS processes against a single `state.db` in an isolated temporary `JEO_BOT_HOME`.
+Measured by spawning parallel `jbs room post ... --dry-run --json` OS processes against a single `state.db` in an isolated temporary `JEO_BOT_HOME`.
 
 | Workload | Total Posts | Round 1 (`f7766c5`, deferred `SAVEPOINT`) Failed | Pass 1 (`652910d`, `BEGIN IMMEDIATE` + WAL + `busy_timeout=10000`) Failed | Locked Errors (Pass 1) | Elapsed (Pass 1) | Stuck `running` (After) |
 |---|---|---|---|---|---|---|
@@ -192,9 +192,9 @@ Measured during Round 2 independent verification on commit `b969aa2` using the c
 
 ## Honest Boundaries
 
-- **Rattle / AnTT Proof Execution**: The `rattle` and `antt` proof-checking compilers require x86-64 Linux, AVX2, 32 GiB RAM, and Bazel. They were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). Only static parity (`node scripts/check-rattle-parity.mjs`) and Rust mirror runtime tests (`cargo test --workspace`, `jeo-bot policy verify`) were executed.
+- **Rattle / AnTT Proof Execution**: The `rattle` and `antt` proof-checking compilers require x86-64 Linux, AVX2, 32 GiB RAM, and Bazel. They were **NOT executed** on Apple Silicon (`arm64`) macOS (`rattleCompilerExecuted: false`). Only static parity (`node scripts/check-rattle-parity.mjs`) and Rust mirror runtime tests (`cargo test --workspace`, `jbs policy verify`) were executed.
 - **Mock-Server vs. Live External Discord/Slack API Delivery**: Round 3 and Pass 2c verified signed HTTP ingress, outbound chunking/redaction/neutralization, and deferred `PATCH`/`POST`/`DELETE` flows against local loopback mock HTTP servers (and live `claude-cli` turns without external posting). No requests were sent to real external Discord or Slack servers.
-- **Abrupt Server Shutdown (`R3-L3`)**: Stopping `jeo-bot serve` abruptly while an already-acknowledged (`200`) background turn is executing drops that turn, and its `channel_events` entry remains recorded across restarts so resending the same event is treated as a duplicate.
+- **Abrupt Server Shutdown (`R3-L3`)**: Stopping `jbs serve` abruptly while an already-acknowledged (`200`) background turn is executing drops that turn, and its `channel_events` entry remains recorded across restarts so resending the same event is treated as a duplicate.
 - **Release Drift (`M1`) — Closed in `v0.2.0`**: Resolved by releasing `v0.2.0` (`release/v0.2.0`, tag `v0.2.0`, 4-OS GitHub Release binaries, and live `jeo-bot@0.2.0` on npm), replacing the stale `v0.1.0` (`43bf048`) release.
-- **Standalone Decoupling**: As of `652910d`, `jeo-bot` has zero external orchestrator backend coupling (`orch backends` reports only `tmux` and `headless`; `import --source <dir>` is a generic portable importer).
+- **Standalone Decoupling**: As of `652910d`, `JeoBts` has zero external orchestrator backend coupling (`orch backends` reports only `tmux` and `headless`; `import --source <dir>` is a generic portable importer).
 - **Zero-`unsafe` Timeout Semantics (`L4`)**: Because all 11 crates enforce `#![forbid(unsafe_code)]`, CLI timeouts terminate and reap the direct child process without calling raw libc `killpg`, paired with a 500 ms stdout/stderr drain limit.

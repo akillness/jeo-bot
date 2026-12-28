@@ -2,24 +2,27 @@
 
 use crate::{BotOrchestrator, BotsError, EditBotParams};
 use jeo_bot_ai::{
-    default_route_for_provider, probe_ollama_reachable, DEFAULT_OLLAMA_HOST,
-    DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+    default_route_for_provider, normalize_openai_compat_base_url, probe_cloud_provider_models,
+    probe_ollama_models, probe_openai_compat_models, AiRouter, DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
+    DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
 };
 use jeo_bot_policy::{
-    default_api_key_env_for_provider, validate_api_key_secret_format,
+    default_api_key_env_for_provider, redact_secrets, validate_api_key_secret_format,
     validate_api_vault_provider_name, validate_env_var_name, validate_provider_base_url,
     validate_router_config, validate_router_model_name, validate_router_provider_name,
 };
 use jeo_bot_store::now_iso;
 use jeo_bot_types::{
     api_provider_default_base_url, api_provider_default_model, api_provider_display_name,
-    curated_models_for_api_provider, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
+    curated_models_for_api_provider, is_local_api_provider, provider_supports_api_key,
+    provider_supports_keyless_local, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
     LoginRouterSnapshot, ProviderCredentialEntry, ProviderRouteEntry, RouterConfig, RouterProfile,
     RoutingStrategy, ThinkingLevel, API_PROVIDER_NAMES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderListResult {
@@ -123,6 +126,21 @@ pub struct ProviderModelsResult {
     pub models: Vec<UnifiedModelEntry>,
 }
 
+/// Safe public result DTO for `provider_test`. Structurally omits `api_key`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderTestResult {
+    pub provider: String,
+    pub kind: String,
+    pub ok: bool,
+    pub auth_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub discovered_models: Vec<String>,
+    pub latency_ms: u64,
+}
+
 fn non_empty_env(name: &str) -> bool {
     std::env::var(name)
         .ok()
@@ -165,6 +183,7 @@ fn collect_api_models(
     provider: &str,
     default_model: &str,
     router_cfg: Option<&RouterConfig>,
+    discovered: &[String],
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -174,6 +193,9 @@ fn collect_api_models(
             out.push(trimmed.to_string());
         }
     };
+    for m in discovered {
+        push(m);
+    }
     push(default_model);
     if let Some(cfg) = router_cfg {
         for r in &cfg.routes {
@@ -191,7 +213,7 @@ fn collect_api_models(
 impl BotOrchestrator {
     pub fn try_list_api_providers(
         &self,
-        probe_ollama: bool,
+        probe_local: bool,
     ) -> Result<Vec<ApiProviderStatus>, BotsError> {
         let creds = self.home.load_provider_credentials()?;
         let router_cfg = self.home.load_router_config().ok().flatten();
@@ -200,17 +222,31 @@ impl BotOrchestrator {
         for prov in API_PROVIDER_NAMES {
             let entry = creds.providers.get(prov);
             let default_base = api_provider_default_base_url(prov).to_string();
-            let base_url = entry.and_then(|e| e.base_url.clone()).or_else(|| {
-                if prov == "ollama" {
-                    std::env::var("OLLAMA_HOST")
+            let base_url = entry
+                .and_then(|e| e.base_url.clone())
+                .map(|s| match prov {
+                    "ollama" => jeo_bot_ai::normalize_ollama_host(&s),
+                    "llama-cpp" | "vllm" => normalize_openai_compat_base_url(&s),
+                    _ => s,
+                })
+                .or_else(|| match prov {
+                    "ollama" => std::env::var("OLLAMA_HOST")
                         .ok()
                         .map(|s| jeo_bot_ai::normalize_ollama_host(&s))
                         .filter(|s| !s.is_empty())
-                        .filter(|u| validate_provider_base_url("ollama", u).is_ok())
-                } else {
-                    None
-                }
-            });
+                        .filter(|u| validate_provider_base_url("ollama", u).is_ok()),
+                    "llama-cpp" => std::env::var("LLAMA_CPP_BASE_URL")
+                        .ok()
+                        .map(|s| normalize_openai_compat_base_url(&s))
+                        .filter(|s| !s.is_empty())
+                        .filter(|u| validate_provider_base_url("llama-cpp", u).is_ok()),
+                    "vllm" => std::env::var("VLLM_BASE_URL")
+                        .ok()
+                        .map(|s| normalize_openai_compat_base_url(&s))
+                        .filter(|s| !s.is_empty())
+                        .filter(|u| validate_provider_base_url("vllm", u).is_ok()),
+                    _ => None,
+                });
             let router_model = router_cfg.as_ref().and_then(|cfg| {
                 cfg.routes
                     .iter()
@@ -226,92 +262,203 @@ impl BotOrchestrator {
             let enabled = entry.is_none_or(|e| e.enabled);
             let custom_env = entry.and_then(|e| e.api_key_env.as_deref());
             let (api_key_env, env_key_present) = api_provider_env_ready(prov, custom_env);
+            let mut discovered_models = Vec::new();
 
-            let (kind, configured, auth_source, available, availability_reason) =
-                if prov == "ollama" {
-                    let host = base_url.as_deref().unwrap_or(DEFAULT_OLLAMA_HOST);
-                    let host_ok = validate_provider_base_url("ollama", host).is_ok();
-                    let reachable = if !host_ok {
-                        false
-                    } else if probe_ollama {
-                        probe_ollama_reachable(host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS)
-                    } else {
-                        false
-                    };
-                    let is_cfg = entry.is_some() || env_key_present || reachable;
-                    let (avail, reason) = if !enabled {
-                        (false, "disabled".to_string())
-                    } else if !host_ok {
-                        (false, "ollama base_url rejected by SSRF policy".to_string())
-                    } else if probe_ollama {
-                        if reachable {
-                            (true, "ollama reachable".to_string())
-                        } else if entry.is_some() || env_key_present {
-                            (false, "ollama configured but unreachable".to_string())
-                        } else {
-                            (false, "ollama unreachable".to_string())
-                        }
+            let (kind, configured, auth_source, available, availability_reason) = if prov
+                == "ollama"
+            {
+                let enabled = entry.is_none_or(|e| e.enabled);
+                let host = base_url.as_deref().unwrap_or(DEFAULT_OLLAMA_HOST);
+                let host_ok = validate_provider_base_url("ollama", host).is_ok();
+                let reachable = if !enabled || !host_ok {
+                    false
+                } else if probe_local {
+                    let (ok, models) = probe_ollama_models(host, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS);
+                    discovered_models = models;
+                    ok
+                } else {
+                    false
+                };
+                let is_cfg = entry.is_some() || env_key_present || reachable;
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if !host_ok {
+                    (false, "ollama base_url rejected by SSRF policy".to_string())
+                } else if probe_local {
+                    if reachable {
+                        (true, "ollama reachable".to_string())
                     } else if entry.is_some() || env_key_present {
-                        (true, "ollama configured (probe skipped)".to_string())
+                        (false, "ollama configured but unreachable".to_string())
                     } else {
-                        (false, "ollama not configured (probe skipped)".to_string())
-                    };
+                        (false, "ollama unreachable".to_string())
+                    }
+                } else if entry.is_some() || env_key_present {
+                    (true, "ollama configured (probe skipped)".to_string())
+                } else {
+                    (false, "ollama not configured (probe skipped)".to_string())
+                };
+                (
+                    "local".to_string(),
+                    is_cfg,
+                    if is_cfg {
+                        "local".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    avail,
+                    Some(reason),
+                )
+            } else if matches!(prov, "llama-cpp" | "vllm") {
+                let base_env_var = if prov == "llama-cpp" {
+                    "LLAMA_CPP_BASE_URL"
+                } else {
+                    "VLLM_BASE_URL"
+                };
+                let base_env_set = non_empty_env(base_env_var);
+                let effective_host = base_url.as_deref().unwrap_or(default_base.as_str());
+                let host_ok = validate_provider_base_url(prov, effective_host).is_ok();
+                let explicit_local = entry.is_some_and(|e| e.auth_source == ApiAuthSource::Local);
+                let is_remote = jeo_bot_policy::parse_http_url_host(effective_host)
+                    .is_some_and(|(_, h, _)| !jeo_bot_policy::is_exact_loopback_host(&h));
+                let probe_key = if !enabled || explicit_local {
+                    None
+                } else {
+                    entry
+                        .and_then(|e| e.api_key.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            api_key_env
+                                .as_deref()
+                                .filter(|env_name| {
+                                    !is_remote
+                                        || jeo_bot_policy::is_allowed_remote_env_var(prov, env_name)
+                                })
+                                .and_then(|env_name| std::env::var(env_name).ok())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                };
+                let reachable = if !enabled || !host_ok {
+                    false
+                } else if probe_local {
+                    let (ok, models) = probe_openai_compat_models(
+                        prov,
+                        effective_host,
+                        probe_key.as_deref(),
+                        DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
+                    );
+                    discovered_models = models;
+                    ok
+                } else {
+                    false
+                };
+                let is_cfg = entry.is_some()
+                    || base_env_set
+                    || (!explicit_local && env_key_present)
+                    || reachable;
+                let explicit_env_missing = entry
+                    .is_some_and(|e| e.auth_source == ApiAuthSource::EnvVar)
+                    && !env_key_present;
+                let auth_src = if explicit_local {
+                    "local"
+                } else if has_stored_key {
+                    "stored_key"
+                } else if entry.is_some_and(|e| e.auth_source == ApiAuthSource::EnvVar)
+                    || env_key_present
+                {
+                    "env_var"
+                } else if is_cfg {
+                    "local"
+                } else {
+                    "none"
+                };
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if !host_ok {
+                    (false, format!("{prov} base_url rejected by SSRF policy"))
+                } else if explicit_env_missing {
                     (
-                        "local".to_string(),
-                        is_cfg,
-                        if is_cfg {
-                            "local".to_string()
-                        } else {
-                            "none".to_string()
-                        },
-                        avail,
-                        Some(reason),
+                        false,
+                        format!(
+                            "missing api key env {}",
+                            api_key_env
+                                .as_deref()
+                                .or_else(|| default_api_key_env_for_provider(prov))
+                                .unwrap_or("API_KEY")
+                        ),
+                    )
+                } else if probe_local {
+                    if reachable {
+                        (true, format!("{prov} reachable"))
+                    } else if entry.is_some() || base_env_set || env_key_present {
+                        (false, format!("{prov} configured but unreachable"))
+                    } else {
+                        (false, format!("{prov} unreachable"))
+                    }
+                } else if entry.is_some() || base_env_set || env_key_present {
+                    (true, format!("{prov} configured (probe skipped)"))
+                } else {
+                    (false, format!("{prov} not configured (probe skipped)"))
+                };
+                (
+                    "local".to_string(),
+                    is_cfg,
+                    auth_src.to_string(),
+                    avail,
+                    Some(reason),
+                )
+            } else {
+                let is_cfg = has_stored_key || env_key_present || entry.is_some();
+                let auth_src = if has_stored_key {
+                    "stored_key"
+                } else if env_key_present {
+                    "env_var"
+                } else if let Some(e) = entry {
+                    e.auth_source.as_str()
+                } else {
+                    "none"
+                };
+                let (avail, reason) = if !enabled {
+                    (false, "disabled".to_string())
+                } else if has_stored_key {
+                    (true, "stored key in credentials.json".to_string())
+                } else if env_key_present {
+                    (
+                        true,
+                        format!(
+                            "api key env {} set",
+                            api_key_env.as_deref().unwrap_or("API_KEY")
+                        ),
                     )
                 } else {
-                    let is_cfg = has_stored_key || env_key_present || entry.is_some();
-                    let auth_src = if has_stored_key {
-                        "stored_key"
-                    } else if env_key_present {
-                        "env_var"
-                    } else if let Some(e) = entry {
-                        e.auth_source.as_str()
-                    } else {
-                        "none"
-                    };
-                    let (avail, reason) = if !enabled {
-                        (false, "disabled".to_string())
-                    } else if has_stored_key {
-                        (true, "stored key in credentials.json".to_string())
-                    } else if env_key_present {
-                        (
-                            true,
-                            format!(
-                                "api key env {} set",
-                                api_key_env.as_deref().unwrap_or("API_KEY")
-                            ),
-                        )
-                    } else {
-                        (
-                            false,
-                            format!(
-                                "missing stored key or env {}",
-                                api_key_env
-                                    .as_deref()
-                                    .or_else(|| default_api_key_env_for_provider(prov))
-                                    .unwrap_or("API_KEY")
-                            ),
-                        )
-                    };
                     (
-                        "api".to_string(),
-                        is_cfg,
-                        auth_src.to_string(),
-                        avail,
-                        Some(reason),
+                        false,
+                        format!(
+                            "missing stored key or env {}",
+                            api_key_env
+                                .as_deref()
+                                .or_else(|| default_api_key_env_for_provider(prov))
+                                .unwrap_or("API_KEY")
+                        ),
                     )
                 };
+                (
+                    "api".to_string(),
+                    is_cfg,
+                    auth_src.to_string(),
+                    avail,
+                    Some(reason),
+                )
+            };
 
-            let models = collect_api_models(prov, &default_model, router_cfg.as_ref());
+            let models = collect_api_models(
+                prov,
+                &default_model,
+                router_cfg.as_ref(),
+                &discovered_models,
+            );
             out.push(ApiProviderStatus {
                 provider: prov.to_string(),
                 display_name: api_provider_display_name(prov).to_string(),
@@ -326,6 +473,8 @@ impl BotOrchestrator {
                 default_model,
                 enabled,
                 available,
+                supports_api_key: provider_supports_api_key(prov),
+                supports_keyless_local: provider_supports_keyless_local(prov),
                 availability_reason,
                 models,
                 updated_at: entry
@@ -393,9 +542,14 @@ impl BotOrchestrator {
                 if trimmed.is_empty() {
                     Some(None)
                 } else {
-                    validate_provider_base_url(&norm, trimmed)
+                    let candidate = if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+                        normalize_openai_compat_base_url(trimmed)
+                    } else {
+                        trimmed.to_string()
+                    };
+                    validate_provider_base_url(&norm, &candidate)
                         .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                    Some(Some(trimmed.to_string()))
+                    Some(Some(candidate))
                 }
             }
             None => None,
@@ -467,19 +621,58 @@ impl BotOrchestrator {
                     updated_at: now_iso(),
                 }
             } else {
+                let default_src = if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+                    ApiAuthSource::Local
+                } else {
+                    ApiAuthSource::EnvVar
+                };
                 let desired_source = match params.auth_source {
                     Some(src) => src,
                     None if explicit_key.is_some() => ApiAuthSource::StoredKey,
                     None if explicit_env.is_some() => ApiAuthSource::EnvVar,
-                    None => prev.map(|e| e.auth_source).unwrap_or(ApiAuthSource::EnvVar),
+                    None => prev.map(|e| e.auth_source).unwrap_or(default_src),
                 };
                 match desired_source {
                     ApiAuthSource::Local => {
-                        return Err(jeo_bot_store::StoreError::InvalidArg(
-                            "cloud API providers cannot use auth_source 'local'".to_string(),
-                        ));
+                        if !matches!(norm.as_str(), "llama-cpp" | "vllm") {
+                            return Err(jeo_bot_store::StoreError::InvalidArg(
+                                "cloud API providers cannot use auth_source 'local'".to_string(),
+                            ));
+                        }
+                        if explicit_key.is_some() || explicit_env.is_some() {
+                            return Err(jeo_bot_store::StoreError::InvalidArg(
+                                "local auth_source does not accept api_key or api_key_env"
+                                    .to_string(),
+                            ));
+                        }
+                        ProviderCredentialEntry {
+                            provider: norm.clone(),
+                            auth_source: ApiAuthSource::Local,
+                            api_key: None,
+                            api_key_env: None,
+                            base_url,
+                            default_model,
+                            enabled,
+                            updated_at: now_iso(),
+                        }
                     }
                     ApiAuthSource::StoredKey => {
+                        if let Some(p) = prev {
+                            if explicit_key.is_none()
+                                && jeo_bot_policy::base_url_origin_key(
+                                    api_provider_default_base_url(&norm),
+                                    base_url.as_deref(),
+                                ) != jeo_bot_policy::base_url_origin_key(
+                                    api_provider_default_base_url(&norm),
+                                    p.base_url.as_deref(),
+                                )
+                            {
+                                return Err(jeo_bot_store::StoreError::InvalidArg(
+                                    "changing base_url origin requires re-entering the API key"
+                                        .to_string(),
+                                ));
+                            }
+                        }
                         let key_to_store = explicit_key
                             .clone()
                             .or_else(|| prev.and_then(|e| e.api_key.clone()))
@@ -507,6 +700,24 @@ impl BotOrchestrator {
                             .or_else(|| {
                                 default_api_key_env_for_provider(&norm).map(str::to_string)
                             });
+                        if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+                            let effective_base = base_url
+                                .as_deref()
+                                .unwrap_or_else(|| api_provider_default_base_url(&norm));
+                            let is_remote = jeo_bot_policy::parse_http_url_host(effective_base)
+                                .is_some_and(|(_, h, _)| {
+                                    !jeo_bot_policy::is_exact_loopback_host(&h)
+                                });
+                            if is_remote {
+                                if let Some(ref en) = env_name {
+                                    if !jeo_bot_policy::is_allowed_remote_env_var(&norm, en) {
+                                        return Err(jeo_bot_store::StoreError::InvalidArg(format!(
+                                            "non-loopback {norm} endpoint cannot use env var '{en}' (use provider-specific prefix)"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         ProviderCredentialEntry {
                             provider: norm.clone(),
                             auth_source: ApiAuthSource::EnvVar,
@@ -551,16 +762,25 @@ impl BotOrchestrator {
                     }
                     if has_explicit_api_key_env {
                         existing_route.api_key_env = entry.api_key_env.clone();
+                    } else if matches!(norm.as_str(), "llama-cpp" | "vllm")
+                        && matches!(
+                            entry.auth_source,
+                            ApiAuthSource::StoredKey | ApiAuthSource::Local
+                        )
+                    {
+                        existing_route.api_key_env = None;
                     } else if !is_non_default_api_key_env(
                         &norm,
                         existing_route.api_key_env.as_deref(),
                     ) {
-                        existing_route.api_key_env =
-                            if entry.auth_source == ApiAuthSource::StoredKey {
-                                None
-                            } else {
-                                entry.api_key_env.clone()
-                            };
+                        existing_route.api_key_env = if matches!(
+                            entry.auth_source,
+                            ApiAuthSource::StoredKey | ApiAuthSource::Local
+                        ) {
+                            None
+                        } else {
+                            entry.api_key_env.clone()
+                        };
                     }
                 };
                 if let Some(existing_route) = cfg
@@ -581,7 +801,10 @@ impl BotOrchestrator {
                     route.model = entry.default_model.clone();
                     route.base_url = entry.base_url.clone();
                     route.enabled = entry.enabled;
-                    route.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
+                    route.api_key_env = if matches!(
+                        entry.auth_source,
+                        ApiAuthSource::StoredKey | ApiAuthSource::Local
+                    ) {
                         None
                     } else {
                         entry.api_key_env.clone()
@@ -722,7 +945,7 @@ impl BotOrchestrator {
                 && CliAgentKind::from_provider_name(&norm).is_none()
             {
                 return Err(BotsError::InvalidArg(format!(
-                    "bot '@{slug}' has role 'coding' and requires a logged-in coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi); API provider '{norm}' cannot run coding tasks — select a coding CLI agent or switch the bot role to 'chat' (`jeo-bot edit {slug} --role chat`)"
+                    "bot '@{slug}' has role 'coding' and requires a logged-in coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi); API provider '{norm}' cannot run coding tasks — select a coding CLI agent or switch the bot role to 'chat' (`jbs edit {slug} --role chat`)"
                 )));
             }
         }
@@ -743,7 +966,7 @@ impl BotOrchestrator {
             let st = snap.agents.iter().find(|a| a.agent == agent);
             if !st.is_some_and(|a| a.logged_in) {
                 return Err(BotsError::InvalidArg(format!(
-                        "OAuth provider '{norm}' is not logged in; run `jeo-bot auth login {}` (or configure an API provider via `jeo-bot provider set <provider> ...`)",
+                        "OAuth provider '{norm}' is not logged in; run `jbs auth login {}` (or configure an API provider via `jbs provider set <provider> ...`)",
                         agent.as_str()
                     )));
             }
@@ -760,11 +983,17 @@ impl BotOrchestrator {
             let st = statuses.iter().find(|p| p.provider == norm);
             if !st.is_some_and(|s| s.available) {
                 let hint = if norm == "ollama" {
-                    "start local Ollama or configure it via `jeo-bot provider set ollama --base-url http://127.0.0.1:11434`"
+                    "start local Ollama or configure it via `jbs provider set ollama --base-url http://127.0.0.1:11434`"
                             .to_string()
+                } else if norm == "llama-cpp" {
+                    "start llama-server or configure it via `jbs provider set llama-cpp --base-url http://127.0.0.1:8080/v1 --model <id>`"
+                        .to_string()
+                } else if norm == "vllm" {
+                    "start vLLM or configure it via `jbs provider set vllm --base-url http://127.0.0.1:8000/v1 --model <id>`"
+                        .to_string()
                 } else {
                     format!(
-                            "API provider '{norm}' is not configured; run `jeo-bot provider set {norm} --api-key-stdin` or `--api-key-env <VAR>` (or login to an OAuth agent via `jeo-bot auth login <agent>`)"
+                            "API provider '{norm}' is not configured; run `jbs provider set {norm} --api-key-stdin` or `--api-key-env <VAR>` (or login to an OAuth agent via `jbs auth login <agent>`)"
                         )
                 };
                 return Err(BotsError::InvalidArg(hint));
@@ -778,7 +1007,11 @@ impl BotOrchestrator {
                 })
                 .or(existing_route_model)
                 .unwrap_or_else(|| api_provider_default_model(&norm).to_string());
-            let kind_label = if norm == "ollama" { "local" } else { "api" };
+            let kind_label = if is_local_api_provider(&norm) {
+                "local"
+            } else {
+                "api"
+            };
             (kind_label.to_string(), model, cred_entry)
         };
 
@@ -834,7 +1067,10 @@ impl BotOrchestrator {
                             r.base_url = entry.base_url.clone();
                         }
                         if !is_non_default_api_key_env(&norm_c, r.api_key_env.as_deref()) {
-                            r.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
+                            r.api_key_env = if matches!(
+                                entry.auth_source,
+                                ApiAuthSource::StoredKey | ApiAuthSource::Local
+                            ) {
                                 None
                             } else {
                                 entry.api_key_env.clone()
@@ -854,7 +1090,10 @@ impl BotOrchestrator {
                     }
                     if let Some(ref entry) = cred_c {
                         route.base_url = entry.base_url.clone();
-                        route.api_key_env = if entry.auth_source == ApiAuthSource::StoredKey {
+                        route.api_key_env = if matches!(
+                            entry.auth_source,
+                            ApiAuthSource::StoredKey | ApiAuthSource::Local
+                        ) {
                             None
                         } else {
                             entry.api_key_env.clone()
@@ -981,6 +1220,257 @@ impl BotOrchestrator {
             count: models.len(),
             models,
         })
+    }
+
+    pub fn provider_test(
+        &self,
+        provider: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<ProviderTestResult, BotsError> {
+        let norm = validate_router_provider_name(provider)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if norm == "mock" {
+            return Ok(ProviderTestResult {
+                provider: norm,
+                kind: "local".to_string(),
+                ok: true,
+                auth_source: "none".to_string(),
+                base_url: None,
+                message: "mock provider is always available offline".to_string(),
+                discovered_models: vec!["mock-offline-v1".to_string()],
+                latency_ms: 0,
+            });
+        }
+        let eff_timeout = timeout_ms.unwrap_or(3000).clamp(100, 10_000);
+        let start = Instant::now();
+
+        if let Some(agent) = CliAgentKind::from_provider_name(&norm) {
+            let snap = self.auth_status(true, None).sanitized();
+            let lat = start.elapsed().as_millis() as u64;
+            let Some(st) = snap.agents.into_iter().find(|a| a.agent == agent) else {
+                return Ok(ProviderTestResult {
+                    provider: norm,
+                    kind: "oauth".to_string(),
+                    ok: false,
+                    auth_source: "none".to_string(),
+                    base_url: None,
+                    message: "CLI agent status unavailable".to_string(),
+                    discovered_models: Vec::new(),
+                    latency_ms: lat,
+                });
+            };
+            let models: Vec<String> = st
+                .models
+                .into_iter()
+                .filter(|m| m.available)
+                .map(|m| m.id)
+                .take(64)
+                .collect();
+            let msg = if st.logged_in {
+                format!(
+                    "{} ready ({} model(s))",
+                    st.agent.provider_name(),
+                    models.len()
+                )
+            } else {
+                st.remediation
+                    .unwrap_or_else(|| format!("run `jbs auth login {}`", st.agent.as_str()))
+            };
+            return Ok(ProviderTestResult {
+                provider: norm,
+                kind: "oauth".to_string(),
+                ok: st.logged_in,
+                auth_source: st.auth_source.as_str().to_string(),
+                base_url: None,
+                message: redact_secrets(&msg).text,
+                discovered_models: models,
+                latency_ms: lat,
+            });
+        }
+
+        let cred_file = self.home.load_provider_credentials()?;
+        if let Some(entry) = cred_file.providers.get(&norm) {
+            if !entry.enabled {
+                return Ok(ProviderTestResult {
+                    provider: norm.clone(),
+                    kind: if is_local_api_provider(&norm) {
+                        "local"
+                    } else {
+                        "api"
+                    }
+                    .to_string(),
+                    ok: false,
+                    auth_source: entry.auth_source.as_str().to_string(),
+                    base_url: entry.base_url.clone(),
+                    message: format!("provider '{norm}' is disabled"),
+                    discovered_models: Vec::new(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        let cred_entry = cred_file.providers.get(&norm).filter(|e| e.enabled);
+        let ai = AiRouter::new().with_home(self.home.clone());
+        let (key_opt, base_url, _) = ai
+            .resolve_api_provider_runtime(&norm, None, None)
+            .map_err(|e| BotsError::InvalidArg(redact_secrets(&e.to_string()).text))?;
+        let auth_source = if cred_entry.is_some_and(|e| e.auth_source == ApiAuthSource::Local) {
+            "local".to_string()
+        } else if cred_entry.is_some_and(ProviderCredentialEntry::has_stored_key) {
+            "stored_key".to_string()
+        } else if key_opt.is_some() {
+            "env_var".to_string()
+        } else if is_local_api_provider(&norm) {
+            "local".to_string()
+        } else {
+            "none".to_string()
+        };
+
+        if norm == "ollama" {
+            if let Err(e) = validate_provider_base_url("ollama", &base_url) {
+                return Ok(ProviderTestResult {
+                    provider: norm,
+                    kind: "local".to_string(),
+                    ok: false,
+                    auth_source,
+                    base_url: Some(base_url),
+                    message: redact_secrets(&e.to_string()).text,
+                    discovered_models: Vec::new(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            let (ok, models) = probe_ollama_models(&base_url, eff_timeout);
+            let msg = if ok {
+                format!("ollama reachable ({} model(s))", models.len())
+            } else {
+                format!("ollama unreachable at {base_url}")
+            };
+            return Ok(ProviderTestResult {
+                provider: norm,
+                kind: "local".to_string(),
+                ok,
+                auth_source,
+                base_url: Some(base_url),
+                message: redact_secrets(&msg).text,
+                discovered_models: models,
+                latency_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
+        if matches!(norm.as_str(), "llama-cpp" | "vllm") {
+            let norm_base = normalize_openai_compat_base_url(&base_url);
+            if let Err(e) = validate_provider_base_url(&norm, &norm_base) {
+                return Ok(ProviderTestResult {
+                    provider: norm,
+                    kind: "local".to_string(),
+                    ok: false,
+                    auth_source,
+                    base_url: Some(norm_base),
+                    message: redact_secrets(&e.to_string()).text,
+                    discovered_models: Vec::new(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            let is_remote = jeo_bot_policy::parse_http_url_host(&norm_base)
+                .is_some_and(|(_, h, _)| !jeo_bot_policy::is_exact_loopback_host(&h));
+            if is_remote
+                && cred_entry.is_some_and(|e| {
+                    e.auth_source == ApiAuthSource::EnvVar
+                        && e.api_key_env
+                            .as_deref()
+                            .is_some_and(|en| !jeo_bot_policy::is_allowed_remote_env_var(&norm, en))
+                })
+            {
+                let env_name = cred_entry
+                    .and_then(|e| e.api_key_env.as_deref())
+                    .unwrap_or("API_KEY");
+                return Ok(ProviderTestResult {
+                    provider: norm.clone(),
+                    kind: "local".to_string(),
+                    ok: false,
+                    auth_source: "env_var".to_string(),
+                    base_url: Some(norm_base),
+                    message: format!(
+                        "non-loopback {norm} endpoint cannot use env var '{env_name}'"
+                    ),
+                    discovered_models: Vec::new(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            if cred_entry.is_some_and(|e| e.auth_source == ApiAuthSource::EnvVar)
+                && key_opt.is_none()
+            {
+                let env_name = cred_entry
+                    .and_then(|e| e.api_key_env.as_deref())
+                    .or_else(|| default_api_key_env_for_provider(&norm))
+                    .unwrap_or("API_KEY");
+                return Ok(ProviderTestResult {
+                    provider: norm,
+                    kind: "local".to_string(),
+                    ok: false,
+                    auth_source: "env_var".to_string(),
+                    base_url: Some(norm_base),
+                    message: format!("missing API key env {env_name}"),
+                    discovered_models: Vec::new(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            let (ok, models) =
+                probe_openai_compat_models(&norm, &norm_base, key_opt.as_deref(), eff_timeout);
+            let msg = if ok {
+                format!("{norm} reachable ({} model(s))", models.len())
+            } else {
+                format!("{norm} unreachable or rejected request at {norm_base}")
+            };
+            return Ok(ProviderTestResult {
+                provider: norm,
+                kind: "local".to_string(),
+                ok,
+                auth_source,
+                base_url: Some(norm_base),
+                message: redact_secrets(&msg).text,
+                discovered_models: models,
+                latency_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
+        let Some(ref key) = key_opt else {
+            let env_name = cred_entry
+                .and_then(|e| e.api_key_env.as_deref())
+                .or_else(|| default_api_key_env_for_provider(&norm))
+                .unwrap_or("API_KEY");
+            return Ok(ProviderTestResult {
+                provider: norm,
+                kind: "api".to_string(),
+                ok: false,
+                auth_source: "none".to_string(),
+                base_url: Some(base_url),
+                message: format!("missing stored key or env {env_name}"),
+                discovered_models: Vec::new(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            });
+        };
+        match probe_cloud_provider_models(&norm, &base_url, key, eff_timeout) {
+            Ok(models) => Ok(ProviderTestResult {
+                provider: norm.clone(),
+                kind: "api".to_string(),
+                ok: true,
+                auth_source,
+                base_url: Some(base_url),
+                message: format!("{norm} OK ({} model(s))", models.len()),
+                discovered_models: models,
+                latency_ms: start.elapsed().as_millis() as u64,
+            }),
+            Err(err) => Ok(ProviderTestResult {
+                provider: norm,
+                kind: "api".to_string(),
+                ok: false,
+                auth_source,
+                base_url: Some(base_url),
+                message: redact_secrets(&err.replace(key, "[REDACTED]")).text,
+                discovered_models: Vec::new(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            }),
+        }
     }
 }
 
@@ -1838,6 +2328,273 @@ mod tests {
             .unwrap();
         assert_eq!(fixed.role, Some(AgentRole::Coding));
         assert_eq!(fixed.provider, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llama_cpp_and_vllm_set_select_test_unset_and_secret_scrubbing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-prov-local-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_auth);
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = srv.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen_clone.lock().unwrap().push(raw);
+                    let body = r#"{"object":"list","data":[{"id":"qwen2.5-coder-32b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        // 1. Keyless llama-cpp normalizes missing /v1 and defaults to local auth_source
+        let set_llama = orch
+            .provider_set(ProviderSetParams {
+                provider: "llama-cpp".into(),
+                model: Some("qwen2.5-coder-32b".into()),
+                auth_source: None,
+                api_key: None,
+                api_key_env: None,
+                base_url: Some(format!("127.0.0.1:{port}")),
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+        assert_eq!(set_llama.provider.kind, "local");
+        assert_eq!(set_llama.provider.auth_source, "local");
+        assert_eq!(
+            set_llama.provider.base_url.as_deref(),
+            Some(format!("http://127.0.0.1:{port}/v1").as_str())
+        );
+        assert!(set_llama.provider.supports_api_key);
+        assert!(set_llama.provider.supports_keyless_local);
+        assert!(set_llama.synced_router);
+
+        let t_llama = orch.provider_test("llama-cpp", Some(1500)).unwrap();
+        assert!(t_llama.ok, "{t_llama:?}");
+        assert_eq!(t_llama.discovered_models, vec!["qwen2.5-coder-32b"]);
+
+        // 2. vLLM with stored key, probe sends Bearer token without leaking secret
+        let secret = "sk-vllm-LOCALSERVERSECRET887766";
+        let set_vllm = orch
+            .provider_set(ProviderSetParams {
+                provider: "vllm".into(),
+                model: Some("qwen2.5-coder-32b".into()),
+                auth_source: Some(ApiAuthSource::StoredKey),
+                api_key: Some(secret.into()),
+                api_key_env: None,
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+        assert!(set_vllm.provider.has_stored_key);
+        assert_eq!(set_vllm.provider.auth_source, "stored_key");
+        let set_vllm_json = serde_json::to_string(&set_vllm).unwrap();
+        assert!(!set_vllm_json.contains(secret));
+
+        let t_vllm = orch.provider_test("vllm", Some(1500)).unwrap();
+        assert!(t_vllm.ok, "{t_vllm:?}");
+        let t_vllm_json = serde_json::to_string(&t_vllm).unwrap();
+        assert!(!t_vllm_json.contains(secret));
+
+        // 3. Switch vLLM back to keyless local -> clears stored key
+        let back_local = orch
+            .provider_set(ProviderSetParams {
+                provider: "vllm".into(),
+                model: None,
+                auth_source: Some(ApiAuthSource::Local),
+                api_key: None,
+                api_key_env: None,
+                base_url: None,
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+        assert_eq!(back_local.provider.auth_source, "local");
+        assert!(!back_local.provider.has_stored_key);
+
+        // 4. Unset removes credentials and synced routes
+        let rm = orch.provider_unset("llama-cpp", true).unwrap();
+        assert!(rm.removed_credentials);
+        assert_eq!(rm.removed_routes, 1);
+
+        handle.join().unwrap();
+        let reqs = seen_auth.lock().unwrap();
+        assert!(!reqs[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(reqs[1].contains(secret));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_security_origin_change_remote_env_explicit_local_and_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-prov-sec-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+
+        let secret = "sk-vllm-ORIGINCHECKSECRET123";
+        orch.provider_set(ProviderSetParams {
+            provider: "vllm".into(),
+            model: Some("orig-model".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some(secret.into()),
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:18000/v1".into()),
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+
+        // 1. Changing base_url origin without re-entering api_key MUST be rejected.
+        let origin_err = orch
+            .provider_set(ProviderSetParams {
+                provider: "vllm".into(),
+                model: None,
+                auth_source: None,
+                api_key: None,
+                api_key_env: None,
+                base_url: Some("https://llm.example.com/v1".into()),
+                enabled: Some(true),
+                sync_router: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            origin_err.contains("re-entering the API key"),
+            "{origin_err}"
+        );
+
+        // 2. Non-loopback vllm endpoint rejects unrelated env var (e.g. OPENAI_API_KEY).
+        let env_err = orch
+            .provider_set(ProviderSetParams {
+                provider: "vllm".into(),
+                model: None,
+                auth_source: Some(ApiAuthSource::EnvVar),
+                api_key: None,
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                base_url: Some("https://llm.example.com/v1".into()),
+                enabled: Some(true),
+                sync_router: false,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(env_err.contains("cannot use env var"), "{env_err}");
+
+        // 3. Explicit Local skips key and keeps auth_source = "local" in list.
+        orch.provider_set(ProviderSetParams {
+            provider: "vllm".into(),
+            model: None,
+            auth_source: Some(ApiAuthSource::Local),
+            api_key: None,
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:18000/v1".into()),
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+        let listed = orch.provider_list(false, false, None).unwrap();
+        let vllm_row = listed
+            .api_providers
+            .iter()
+            .find(|p| p.provider == "vllm")
+            .unwrap();
+        assert_eq!(vllm_row.auth_source, "local");
+        assert!(!vllm_row.has_stored_key);
+
+        // 4. Disabled provider fails provider_test immediately without probing.
+        orch.provider_set(ProviderSetParams {
+            provider: "vllm".into(),
+            model: None,
+            auth_source: Some(ApiAuthSource::Local),
+            api_key: None,
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:18000/v1".into()),
+            enabled: Some(false),
+            sync_router: false,
+        })
+        .unwrap();
+        let disabled_res = orch.provider_test("vllm", Some(200)).unwrap();
+        assert!(!disabled_res.ok);
+        assert!(
+            disabled_res.message.contains("disabled"),
+            "{disabled_res:?}"
+        );
+
+        // 5. Two-step bypass regression: env_var OPENAI_API_KEY on loopback -> local on remote URL
+        //    must clear route.api_key_env AND validate_router_config must reject bad pairs.
+        orch.provider_set(ProviderSetParams {
+            provider: "vllm".into(),
+            model: Some("swap-model".into()),
+            auth_source: Some(ApiAuthSource::EnvVar),
+            api_key: None,
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some("http://127.0.0.1:18000/v1".into()),
+            enabled: Some(true),
+            sync_router: true,
+        })
+        .unwrap();
+        orch.provider_set(ProviderSetParams {
+            provider: "vllm".into(),
+            model: Some("swap-model".into()),
+            auth_source: Some(ApiAuthSource::Local),
+            api_key: None,
+            api_key_env: None,
+            base_url: Some("https://llm.example.com/v1".into()),
+            enabled: Some(true),
+            sync_router: true,
+        })
+        .unwrap();
+        let cfg_after = home.load_router_config().unwrap().unwrap();
+        let vllm_route = cfg_after
+            .routes
+            .iter()
+            .find(|r| r.provider == "vllm" && r.model == "swap-model")
+            .unwrap();
+        assert_eq!(vllm_route.api_key_env, None);
+
+        let mut bad_cfg = cfg_after.clone();
+        bad_cfg
+            .routes
+            .iter_mut()
+            .find(|r| r.provider == "vllm" && r.model == "swap-model")
+            .unwrap()
+            .api_key_env = Some("OPENAI_API_KEY".into());
+        assert!(jeo_bot_policy::validate_router_config(&bad_cfg).is_err());
+
+        let mut test_env = std::collections::BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "sk-should-not-leak".into());
+        let sr = jeo_bot_ai::SmartRouterProvider::new(home.clone()).with_test_env(test_env);
+        assert!(sr
+            .resolve_route_api_key_for_url(
+                "vllm",
+                Some("OPENAI_API_KEY"),
+                Some("https://llm.example.com/v1")
+            )
+            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -31,6 +31,10 @@ pub struct SetupDetectionReport {
     pub env_keys_present: BTreeMap<String, bool>,
     pub ollama_host_env_set: bool,
     pub ollama_reachable: bool,
+    #[serde(default)]
+    pub llama_cpp_reachable: bool,
+    #[serde(default)]
+    pub vllm_reachable: bool,
     pub discord_env_present: BTreeMap<String, bool>,
     pub slack_env_present: BTreeMap<String, bool>,
     pub suggested_providers: Vec<String>,
@@ -210,17 +214,24 @@ impl BotOrchestrator {
                 if has_ready_cloud {
                     return Ok(self.ai.complete(req)?);
                 }
-                let has_ollama = self.ai.has_configured_ollama()?;
+                let has_local = self.ai.has_configured_local_api_provider()?;
                 let snap = self.auth_status(false, req.claude_config_dir.as_deref());
                 if let Some(agent_st) = snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
                 {
-                    if has_ollama && self.ai.is_ollama_reachable_for_auto()? {
-                        match self.ai.complete(req) {
-                            Ok(resp) => return Ok(resp),
-                            Err(jeo_bot_ai::AiError::Http {
-                                provider: "ollama", ..
-                            }) => {}
-                            Err(err) => return Err(err.into()),
+                    if has_local {
+                        if let Some(local_kind) =
+                            self.ai.first_reachable_local_api_provider_for_auto()?
+                        {
+                            let mut local_req = req.clone();
+                            local_req.provider = Some(local_kind);
+                            match self.ai.complete(&local_req) {
+                                Ok(resp) => return Ok(resp),
+                                Err(jeo_bot_ai::AiError::Http {
+                                    provider: "ollama" | "llama-cpp" | "vllm",
+                                    ..
+                                }) => {}
+                                Err(err) => return Err(err.into()),
+                            }
                         }
                     }
                     let mut eff_req = req.clone();
@@ -256,6 +267,8 @@ impl BotOrchestrator {
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
             "OPENROUTER_API_KEY",
+            "LLAMA_CPP_API_KEY",
+            "VLLM_API_KEY",
         ] {
             env_keys_present.insert(key.to_string(), env_present(key));
         }
@@ -326,6 +339,14 @@ impl BotOrchestrator {
             suggested_providers.push("ollama".to_string());
         }
 
+        let llama_cpp_reachable = probe_ollama
+            && api_providers
+                .iter()
+                .any(|p| p.provider == "llama-cpp" && p.available);
+        let vllm_reachable = probe_ollama
+            && api_providers
+                .iter()
+                .any(|p| p.provider == "vllm" && p.available);
         let router_configured = self.home.load_router_config().ok().flatten().is_some();
 
         SetupDetectionReport {
@@ -335,6 +356,8 @@ impl BotOrchestrator {
             env_keys_present,
             ollama_host_env_set,
             ollama_reachable,
+            llama_cpp_reachable,
+            vllm_reachable,
             discord_env_present,
             slack_env_present,
             suggested_providers,
@@ -383,7 +406,10 @@ impl BotOrchestrator {
                 if cred.base_url.is_some() {
                     entry.base_url = cred.base_url.clone();
                 }
-                entry.api_key_env = if cred.auth_source == ApiAuthSource::StoredKey {
+                entry.api_key_env = if matches!(
+                    cred.auth_source,
+                    ApiAuthSource::StoredKey | ApiAuthSource::Local
+                ) {
                     None
                 } else {
                     cred.api_key_env.clone().or(entry.api_key_env)
@@ -491,8 +517,7 @@ impl BotOrchestrator {
     pub fn router_show(&self) -> Result<RouterConfig, BotsError> {
         self.home.load_router_config()?.ok_or_else(|| {
             BotsError::InvalidArg(
-                "router.json is not configured; run `jeo-bot setup` or `jeo-bot router init`"
-                    .to_string(),
+                "router.json is not configured; run `jbs setup` or `jbs router init`".to_string(),
             )
         })
     }

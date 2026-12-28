@@ -1,6 +1,6 @@
-# `jeo-bot` Architecture
+# `JeoBts` Architecture
 
-`jeo-bot` is a standalone Rust workspace mirroring `jeo-code`'s bot,
+`JeoBts` is a standalone Rust workspace mirroring `jeo-code`'s bot,
 room, memory, scheduler, MCP, orchestration, and CUA security domains with zero external orchestrator coupling.
 
 ## Crate Graph (11 Crates)
@@ -14,8 +14,8 @@ room, memory, scheduler, MCP, orchestration, and CUA security domains with zero 
 7. `jeo-bot-mcp` — per-bot `tools.json` validation, SSRF host/IP/`::ffff:` blocking, stripped stdio env, JSON-RPC 2.0 stdio and HTTP `tools/list` + `tools/call` with `method`-absent reply matching, timeouts, schema SHA-256 rug-pull pinning, and optional disabled-by-default `OpenOntologiesBridge` (`onto_lint`, `onto_shacl`, `onto_dl_check`, `onto_conservative_check`, `onto_drift`, `onto_rollback`).
 8. `jeo-bot-agent` — static-to-dynamic prompt assembler (`<bot-persona>` → `<bot-memory tier="core">` → `<bot-skills>` → `<bot-memory tier="kg">` → `<bot-memory tier="recall">` → `<group-room>`), `Bm25SkillRouter`, `TurnRuntimeGuard` (`LoopGuard` + `ToolGate` with optional JEV gating after hard checks), `HookPipeline` (`EpisodicTurnHook`, `SkillOutcomeHook`, `AutoCompactMemoryHook`), and workspace code search helper.
 9. `jeo-bot-bots` — high-level orchestrator wiring `TurnRuntimeGuard`, 6-stage KG hybrid retrieval, `HookPipeline` (`EpisodicTurnHook`, `SkillOutcomeHook` on registered/loaded local skills, `AutoCompactMemoryHook`), `memory_add` → `kg.db` mirroring (`UserDirect`/`LocalWorkspace`), fail-closed cross-tier `memory_forget` (fenced lease + durable `state_meta` pending marker + `kg.db` + `.quarantine/` scrub + `state.db` + `.forgotten.json` + `MEMORY.md` + `memory/*.md`), `JevRuntimeMode::Shadow` passive comparison logging (`jev_shadow_log`), `session > bot > global` thinking precedence (bot `thinking` caps `auto`/JEV only), `agent_auth` (`auth_status`/`models`/`login`/`logout`/`select`/`sync_router` and `run_coding_agent_task` with `AgentBinaryOverrides` forwarding and HITL confirmation reconstruction), `TaskExecutor` with optional `evaluate-run`, rooms, channels, and scheduler.
-10. `jeo-bot-orch` — standalone native backend resolver, stdlib `TcpListener` loopback daemon, OpenAI/Anthropic compatible text-only proxy, and embedded Orca-inspired 3-zone Web Dashboard (`jeo-bot ui` / `jeo-bot serve --ui`) with SSE live sync, cookie/CSRF auth, self-evolving REST views, sanitized Agent Login Router & Managed Accounts endpoints (`/api/ui/agents`, `/refresh`, `/select`, `/sync-router`, `GET /api/ui/accounts`, CSRF `POST /api/ui/accounts/select`), and HITL-gated Coding Agent runner (`POST /api/ui/code`).
-11. `jeo-bot-cli` — `jeo-bot` binary with full 6-view `ratatui` TUI (`Chat`, `Tasks`, `Skills HITL`, `Ontology` 2-step rollback, `Agents·Accounts·JEV`, `CUA Gate`, EN/KO `/lang`, privacy masking), REPL fallback, `account` (`add|list|select|rm`), `auth`/`agents` (`status|login|logout|models|select|sync-router`), `code`, `ui`, `serve --ui`, `tasks`, `setup` (zero-API-key CLI agent auto-detection), `router`, `channel`, `mcp list|check|call`, and `evolve status|cua-status|cua-eval|kg|skill|jev|code` subcommands (HITL `--confirm-owner` required for `skill approve` and `skill retire`; `approve` verifies live on-disk `content_sha256` and `retire` computes elapsed days from DB `quarantined_at`).
+10. `jeo-bot-orch` — standalone native backend resolver, stdlib `TcpListener` loopback daemon, OpenAI/Anthropic compatible text-only proxy, and embedded Orca-inspired 3-zone Web Dashboard (`jbs ui` / `jbs serve --ui`) with SSE live sync, cookie/CSRF auth, self-evolving REST views, sanitized Agent Login Router & Managed Accounts endpoints (`/api/ui/agents`, `/refresh`, `/select`, `/sync-router`, `GET /api/ui/accounts`, CSRF `POST /api/ui/accounts/select`), and HITL-gated Coding Agent runner (`POST /api/ui/code`).
+11. `jeo-bot-cli` — `JeoBts` binary with full 6-view `ratatui` TUI (`Chat`, `Tasks`, `Skills HITL`, `Ontology` 2-step rollback, `Agents·Accounts·JEV`, `CUA Gate`, EN/KO `/lang`, privacy masking), REPL fallback, `account` (`add|list|select|rm`), `auth`/`agents` (`status|login|logout|models|select|sync-router`), `code`, `ui`, `serve --ui`, `tasks`, `setup` (zero-API-key CLI agent auto-detection), `router`, `channel`, `mcp list|check|call`, and `evolve status|cua-status|cua-eval|kg|skill|jev|code` subcommands (HITL `--confirm-owner` required for `skill approve` and `skill retire`; `approve` verifies live on-disk `content_sha256` and `retire` computes elapsed days from DB `quarantined_at`).
 
 See [`docs/SELF_EVOLVING.md`](./SELF_EVOLVING.md) and [`docs/SELF_EVOLVING.ko.md`](./SELF_EVOLVING.ko.md) for self-evolving runtime configuration, wired-vs-library status, security invariants, and `rattleCompilerExecuted: false` status.
 
@@ -38,7 +38,7 @@ See [`docs/SELF_EVOLVING.md`](./SELF_EVOLVING.md) and [`docs/SELF_EVOLVING.ko.md
 ## Disk & Dependency Discipline
 
 To run comfortably on constrained machines (including ~19 GiB free disk hosts),
-`jeo-bot` intentionally omits `tokio`, `reqwest`, `hyper`/`axum`, and `clap`.
+`JeoBts` intentionally omits `tokio`, `reqwest`, `hyper`/`axum`, and `clap`.
 All networking uses blocking `ureq` (`rustls`) and `std::net::TcpListener`,
 SQLite uses `rusqlite` with `bundled` (including FTS5), and the TUI uses only
 `ratatui 0.29` + `crossterm 0.28.1` with `std::thread` + `std::sync::mpsc`

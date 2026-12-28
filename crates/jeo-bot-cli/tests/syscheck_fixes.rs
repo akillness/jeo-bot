@@ -19,12 +19,12 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn tui_help_and_short_h_exit_zero() {
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
     for flag in ["--help", "-h"] {
         let out = Command::new(exe)
             .args(["tui", flag])
             .output()
-            .expect("run jeo-bot tui help");
+            .expect("run jbs tui help");
         assert!(
             out.status.success(),
             "flag={flag} rc={:?} stderr={}",
@@ -37,7 +37,7 @@ fn tui_help_and_short_h_exit_zero() {
             stderr_s.is_empty(),
             "expected empty stderr, got: {stderr_s}"
         );
-        assert!(stdout_s.contains("jeo-bot tui"), "{stdout_s}");
+        assert!(stdout_s.contains("jbs tui"), "{stdout_s}");
         assert!(stdout_s.contains("Alt+1..6"), "{stdout_s}");
         assert!(stdout_s.contains("Ctrl+M"), "{stdout_s}");
         assert!(!stdout_s.contains('@'), "help output must not leak emails");
@@ -61,7 +61,7 @@ fn agy_fallback_discovery_via_home_gemini_bin_and_absent_case() {
     .unwrap();
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
     let found_out = Command::new(exe)
         .env_clear()
         .env("HOME", &home_with_agy)
@@ -130,7 +130,7 @@ fn evolve_kg_rollback_demo_v1_returns_zero() {
     fs::create_dir_all(&jeo_home).unwrap();
     fs::create_dir_all(&ws).unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
     let create = Command::new(exe)
         .env_clear()
         .env("HOME", &home)
@@ -212,7 +212,7 @@ fn zero_provider_setup_and_router_init_are_neutral_in_isolated_env() {
     fs::create_dir_all(&jeo_home).unwrap();
     fs::create_dir_all(&empty_bin).unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
 
     let dry_out = Command::new(exe)
         .env_clear()

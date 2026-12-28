@@ -48,10 +48,10 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
-    AccessMode, AgentRole, BotConfig, ChannelKind, CliAgentKind, CuaRiskDecision, DeliveryMode,
-    HandoffStatus, MemoryCompactResult, MemoryEntry, MemoryStats, RoomHandoff, RoomMessage,
-    RoomState, RouterExecutionTrace, RouterProfile, ScheduleKind, ScheduleRule, ScheduleRun,
-    ThinkingLevel,
+    AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, CliAgentKind, CuaRiskDecision,
+    DeliveryMode, HandoffStatus, MemoryCompactResult, MemoryEntry, MemoryStats, RoomHandoff,
+    RoomMessage, RoomState, RouterExecutionTrace, RouterProfile, ScheduleKind, ScheduleRule,
+    ScheduleRun, SessionKind, SessionStatus, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -145,6 +145,32 @@ pub struct EditBotParams {
     pub clear_provider: bool,
     pub clear_agent: bool,
     pub clear_role: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateSessionParams {
+    pub title: String,
+    pub kind: SessionKind,
+    pub bot_slug: String,
+    pub room_id: Option<String>,
+    pub channel_name: Option<String>,
+    pub external_thread_id: Option<String>,
+    pub mode: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateSessionParams {
+    pub title: Option<String>,
+    pub status: Option<SessionStatus>,
+    pub bot_slug: Option<String>,
+    pub room_id: Option<Option<String>>,
+    pub channel_name: Option<Option<String>>,
+    pub external_thread_id: Option<Option<String>>,
+    pub mode: Option<Option<String>>,
+    pub thinking: Option<Option<ThinkingLevel>>,
+    pub workspace: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -263,7 +289,7 @@ pub(crate) fn validate_bot_role_provider_compat(
         if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
             if p != "router" && CliAgentKind::from_provider_name(p).is_none() {
                 return Err(BotsError::InvalidArg(format!(
-                    "bot '@{slug}' has role 'coding' and cannot use non-CLI provider '{p}'; coding-role bots require a coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi) or auto/router mode — select a coding CLI agent (e.g. `jeo-bot edit {slug} --agent claude`) or switch role to 'chat' (`jeo-bot edit {slug} --role chat`)"
+                    "bot '@{slug}' has role 'coding' and cannot use non-CLI provider '{p}'; coding-role bots require a coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi) or auto/router mode — select a coding CLI agent (e.g. `jbs edit {slug} --agent claude`) or switch role to 'chat' (`jbs edit {slug} --role chat`)"
                 )));
             }
         }
@@ -1324,6 +1350,211 @@ impl BotOrchestrator {
         Ok(db.stop_room(room_id)?)
     }
 
+    pub fn room_remove(&self, room_id: &str) -> Result<bool, BotsError> {
+        let db = self.home.open_db()?;
+        let removed = db.delete_room(room_id)?;
+        if removed {
+            let _ = db.append_audit_event("room", "remove", None, Some(room_id), json!({}));
+        }
+        Ok(removed)
+    }
+
+    pub fn room_update(
+        &self,
+        room_id: &str,
+        members: &[String],
+        max_hops: u32,
+        max_turns: u32,
+    ) -> Result<RoomState, BotsError> {
+        for m in members {
+            let _ = self.home.load_bot(m)?;
+        }
+        let db = self.home.open_db()?;
+        let room = db.update_room(room_id, members, max_hops, max_turns)?;
+        let _ = db.append_audit_event(
+            "room",
+            "update",
+            None,
+            Some(room_id),
+            json!({ "members": room.members, "max_hops": room.max_hops, "max_turns": room.max_turns }),
+        );
+        Ok(room)
+    }
+
+    pub fn session_create(
+        &self,
+        params: CreateSessionParams,
+    ) -> Result<BotSessionRecord, BotsError> {
+        jeo_bot_policy::validate_bot_slug(&params.bot_slug)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let _ = self.home.load_bot(&params.bot_slug)?;
+        let title = redact_secrets(params.title.trim()).text;
+        let title_len = title.chars().count();
+        if title_len == 0 || title_len > 120 {
+            return Err(BotsError::InvalidArg(
+                "session title must be 1..=120 characters".to_string(),
+            ));
+        }
+        let db = self.home.open_db()?;
+        if let Some(ref room_id) = params.room_id {
+            let _ = db.get_room(room_id)?;
+        }
+        if let Some(ref ch_name) = params.channel_name {
+            let ch = db.get_channel(ch_name)?;
+            match (params.kind, ch.kind) {
+                (SessionKind::Discord, ChannelKind::Discord)
+                | (SessionKind::Slack, ChannelKind::Slack)
+                | (SessionKind::Direct, _)
+                | (SessionKind::Room, _) => {}
+                _ => {
+                    return Err(BotsError::InvalidArg(format!(
+                        "channel '{}' is kind '{}', incompatible with session kind '{}'",
+                        ch.name,
+                        ch.kind.as_str(),
+                        params.kind.as_str()
+                    )));
+                }
+            }
+        }
+        let workspace = match params.workspace {
+            Some(ref raw_ws) if !raw_ws.trim().is_empty() => {
+                let forbidden = self.home.forbidden_roots();
+                let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+                let canon = jeo_bot_policy::validate_coding_workspace_path(
+                    Path::new(raw_ws.trim()),
+                    &forbidden_refs,
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                Some(canon.to_string_lossy().to_string())
+            }
+            _ => None,
+        };
+        let id = format!("sess-{}", jeo_bot_store::random_hex(6)?);
+        let rec = BotSessionRecord {
+            id,
+            title,
+            kind: params.kind,
+            status: SessionStatus::Active,
+            bot_slug: params.bot_slug,
+            room_id: params.room_id,
+            channel_name: params.channel_name,
+            external_thread_id: params
+                .external_thread_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            mode: params
+                .mode
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            thinking: params.thinking,
+            workspace,
+            last_task_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        db.create_session(&rec).map_err(BotsError::Store)
+    }
+
+    pub fn session_list(
+        &self,
+        bot_slug: Option<&str>,
+        kind: Option<SessionKind>,
+        include_archived: bool,
+    ) -> Result<Vec<BotSessionRecord>, BotsError> {
+        if let Some(slug) = bot_slug {
+            jeo_bot_policy::validate_bot_slug(slug)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        }
+        let db = self.home.open_db()?;
+        Ok(db.list_sessions(bot_slug, kind, include_archived)?)
+    }
+
+    pub fn session_get(&self, id: &str) -> Result<Option<BotSessionRecord>, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.get_session(id)?)
+    }
+
+    pub fn session_update(
+        &self,
+        id: &str,
+        params: UpdateSessionParams,
+    ) -> Result<BotSessionRecord, BotsError> {
+        let db = self.home.open_db()?;
+        let mut rec = db
+            .get_session(id)?
+            .ok_or_else(|| BotsError::Store(StoreError::InvalidArg("session not found".into())))?;
+        if let Some(title_raw) = params.title {
+            let title = redact_secrets(title_raw.trim()).text;
+            let len = title.chars().count();
+            if len == 0 || len > 120 {
+                return Err(BotsError::InvalidArg(
+                    "session title must be 1..=120 characters".to_string(),
+                ));
+            }
+            rec.title = title;
+        }
+        if let Some(status) = params.status {
+            rec.status = status;
+        }
+        if let Some(slug) = params.bot_slug {
+            jeo_bot_policy::validate_bot_slug(&slug)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            let _ = self.home.load_bot(&slug)?;
+            rec.bot_slug = slug;
+        }
+        if let Some(room_opt) = params.room_id {
+            if let Some(ref room_id) = room_opt {
+                let _ = db.get_room(room_id)?;
+            }
+            rec.room_id = room_opt;
+        }
+        if let Some(ch_opt) = params.channel_name {
+            if let Some(ref ch_name) = ch_opt {
+                let _ = db.get_channel(ch_name)?;
+            }
+            rec.channel_name = ch_opt;
+        }
+        if let Some(thread_opt) = params.external_thread_id {
+            rec.external_thread_id = thread_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(mode_opt) = params.mode {
+            rec.mode = mode_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(thinking_opt) = params.thinking {
+            rec.thinking = thinking_opt;
+        }
+        if let Some(ws_opt) = params.workspace {
+            rec.workspace = match ws_opt {
+                Some(ref raw_ws) if !raw_ws.trim().is_empty() => {
+                    let forbidden = self.home.forbidden_roots();
+                    let forbidden_refs: Vec<&Path> =
+                        forbidden.iter().map(PathBuf::as_path).collect();
+                    let canon = jeo_bot_policy::validate_coding_workspace_path(
+                        Path::new(raw_ws.trim()),
+                        &forbidden_refs,
+                    )
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                    Some(canon.to_string_lossy().to_string())
+                }
+                _ => None,
+            };
+        }
+        if !db.update_session(&rec)? {
+            return Err(BotsError::InvalidArg("session not found".to_string()));
+        }
+        db.get_session(id)?
+            .ok_or_else(|| BotsError::InvalidArg("session not found".to_string()))
+    }
+
+    pub fn session_delete(&self, id: &str) -> Result<bool, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.delete_session(id)?)
+    }
+
     pub fn room_post(
         &self,
         room_id: &str,
@@ -1394,7 +1625,7 @@ impl BotOrchestrator {
                     }
                     Ok(false) => {
                         // Only bail immediately on true same-thread re-entrancy; other threads
-                        // in the same process (e.g. `jeo-bot serve`) wait with jittered backoff.
+                        // in the same process (e.g. `jbs serve`) wait with jittered backoff.
                         if db.is_lease_held_by_current_thread_for_db(&lease_key)
                             || std::time::Instant::now() >= lease_deadline
                         {
@@ -4221,8 +4452,44 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut req_bytes = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&tmp[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) =
+                                            req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let end = pos + 4;
+                                            header_end = Some(end);
+                                            let hdr = String::from_utf8_lossy(&req_bytes[..end]);
+                                            for line in hdr.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                    {
+                                                        content_len =
+                                                            v.trim().parse::<usize>().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(end) = header_end {
+                                        if req_bytes.len() >= end + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let body = r#"{"ok":true,"choice":"fast","label":"fast","confidence":0.99,"scores":{"fast":0.99}}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4230,6 +4497,7 @@ mod tests {
                         );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(std::time::Duration::from_millis(10));
@@ -4469,8 +4737,44 @@ mod tests {
                     Ok((mut s, _)) => {
                         hit_bg.fetch_add(1, Ordering::SeqCst);
                         let _ = s.set_nonblocking(false);
-                        let mut buf = [0u8; 1024];
-                        let _ = s.read(&mut buf);
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut req_bytes = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match s.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&tmp[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) =
+                                            req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let end = pos + 4;
+                                            header_end = Some(end);
+                                            let hdr = String::from_utf8_lossy(&req_bytes[..end]);
+                                            for line in hdr.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                    {
+                                                        content_len =
+                                                            v.trim().parse::<usize>().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(end) = header_end {
+                                        if req_bytes.len() >= end + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let body = "{}";
                         let _ = s.write_all(
                             format!(
@@ -4479,6 +4783,8 @@ mod tests {
                             )
                             .as_bytes(),
                         );
+                        let _ = s.flush();
+                        let _ = s.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(std::time::Duration::from_millis(10));

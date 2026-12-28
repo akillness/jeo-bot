@@ -38,6 +38,7 @@ pub struct SubmitTaskOptions {
     pub mode: Option<ExecutionMode>,
     pub title: Option<String>,
     pub parent_task_id: Option<u64>,
+    pub session_id: Option<String>,
     pub require_confirm: bool,
     pub http_origin: bool,
 }
@@ -636,6 +637,22 @@ impl TaskExecutor {
 
         let db = self.shared.orch.home.open_db()?;
         validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sid) = session_id {
+            let sess = db
+                .get_session(sid)?
+                .ok_or_else(|| BotsError::InvalidArg("session not found".to_string()))?;
+            if sess.bot_slug != bot.slug {
+                return Err(BotsError::InvalidArg(format!(
+                    "session belongs to '@{}', not '@{}'",
+                    sess.bot_slug, bot.slug
+                )));
+            }
+        }
 
         // Hold `claim_gate` so runtime_opts and initial state are visible atomically
         // before any in-process worker can claim this task.
@@ -647,10 +664,15 @@ impl TaskExecutor {
                 .unwrap_or_else(|e| e.into_inner());
             let (task, needs_confirm) = match confirm_spec {
                 Some(spec) => (
-                    db.create_task_needing_confirm(new_input, &spec.question, &spec.options)?,
+                    db.create_task_needing_confirm_in_session(
+                        new_input,
+                        &spec.question,
+                        &spec.options,
+                        session_id,
+                    )?,
                     true,
                 ),
-                None => (db.create_task(new_input)?, false),
+                None => (db.create_task_in_session(new_input, session_id)?, false),
             };
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.runtime_opts.insert(
@@ -1436,11 +1458,30 @@ impl BotOrchestrator {
         };
         let db = self.home.open_db()?;
         validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
-        let task = match confirm_spec {
-            Some(spec) => {
-                db.create_task_needing_confirm(new_input, &spec.question, &spec.options)?
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sid) = session_id {
+            let sess = db
+                .get_session(sid)?
+                .ok_or_else(|| BotsError::InvalidArg("session not found".to_string()))?;
+            if sess.bot_slug != bot.slug {
+                return Err(BotsError::InvalidArg(format!(
+                    "session belongs to '@{}', not '@{}'",
+                    sess.bot_slug, bot.slug
+                )));
             }
-            None => db.create_task(new_input)?,
+        }
+        let task = match confirm_spec {
+            Some(spec) => db.create_task_needing_confirm_in_session(
+                new_input,
+                &spec.question,
+                &spec.options,
+                session_id,
+            )?,
+            None => db.create_task_in_session(new_input, session_id)?,
         };
         Ok(task)
     }

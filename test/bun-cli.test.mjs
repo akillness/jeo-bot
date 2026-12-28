@@ -25,8 +25,8 @@ function resolveNativeBinary() {
     candidates.push(path.resolve(process.env.JEO_BOT_BIN.trim()));
   }
   candidates.push(
-    path.join(root, "target", "release", `jeo-bot${ext}`),
-    path.join(root, "target", "debug", `jeo-bot${ext}`),
+    path.join(root, "target", "release", `jbs${ext}`),
+    path.join(root, "target", "debug", `jbs${ext}`),
   );
   for (const candidate of candidates) {
     try {
@@ -80,7 +80,7 @@ test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
     return;
   }
   const nativeBin = resolveNativeBinary();
-  assert.ok(nativeBin, "native jeo-bot binary must exist or JEO_BOT_BIN must be set");
+  assert.ok(nativeBin, "native JeoBts binary must exist or JEO_BOT_BIN must be set");
 
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-bun-direct-"));
   try {
@@ -88,7 +88,7 @@ test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
 
     const ver = spawnSync(bunBin, [binScript, "--version"], { env, encoding: "utf8" });
     assert.equal(ver.status, 0, ver.stderr);
-    assert.match(ver.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+    assert.match(ver.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
 
     const doc = spawnSync(bunBin, [binScript, "doctor", "--json"], { env, encoding: "utf8" });
     assert.equal(doc.status, 0, doc.stderr);
@@ -124,16 +124,17 @@ test("direct bun execution of bin/jeo-bot.mjs and maintenance scripts", (t) => {
   }
 });
 
-test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpath, fallback)", (t) => {
+test("isolated bun add -g from packed tarball (no --trust, jbs + jeo-bot + jb, realpath, fallback)", (t) => {
   const bunBin = findBunBinary();
   if (!bunBin) {
     t.skip("bun binary not found on PATH");
     return;
   }
   const nativeBin = resolveNativeBinary();
-  assert.ok(nativeBin, "native jeo-bot binary must exist or JEO_BOT_BIN must be set");
+  assert.ok(nativeBin, "native JeoBts binary must exist or JEO_BOT_BIN must be set");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(pkg.bin?.jbs, "bin/jeo-bot.mjs");
   assert.equal(pkg.bin?.["jeo-bot"], "bin/jeo-bot.mjs");
   assert.equal(pkg.bin?.jb, "bin/jeo-bot.mjs");
   for (const hook of ["preinstall", "install", "postinstall"]) {
@@ -178,27 +179,30 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
     });
     assert.equal(installRes.status, 0, `${installRes.stdout}\n${installRes.stderr}`);
 
-    // 3. Verify both jeo-bot and jb exist in <BUN_INSTALL>/bin
+    // 3. Verify jbs plus the jeo-bot and jb aliases exist in <BUN_INSTALL>/bin
     const bunBinDir = path.join(bunInstallDir, "bin");
-    const jeoBotCmd = findInstalledBin(bunBinDir, "jeo-bot");
+    const jbsCmd = findInstalledBin(bunBinDir, "jbs");
+    const legacyCmd = findInstalledBin(bunBinDir, "jeo-bot");
     const jbCmd = findInstalledBin(bunBinDir, "jb");
-    assert.ok(jeoBotCmd, `jeo-bot binary missing in ${bunBinDir}`);
+    assert.ok(jbsCmd, `jbs binary missing in ${bunBinDir}`);
+    assert.ok(legacyCmd, `jeo-bot binary missing in ${bunBinDir}`);
     assert.ok(jbCmd, `jb binary missing in ${bunBinDir}`);
 
     // 4. Resolution via $JEO_BOT_HOME/bin (no JEO_BOT_BIN set)
     const { env: homeBinEnv, botHome } = makeIsolatedEnv(path.join(tmpBase, "case-homebin"));
     const cachedBinDir = path.join(botHome, "bin");
     fs.mkdirSync(cachedBinDir, { recursive: true });
-    const cachedBin = path.join(cachedBinDir, `jeo-bot${ext}`);
+    const cachedBin = path.join(cachedBinDir, `jbs${ext}`);
     fs.copyFileSync(nativeBin, cachedBin);
     if (process.platform !== "win32") {
       fs.chmodSync(cachedBin, 0o755);
     }
 
     for (const [label, cmd, args] of [
-      ["jeo-bot --version", jeoBotCmd, ["--version"]],
+      ["jbs --version", jbsCmd, ["--version"]],
+      ["jeo-bot --version", legacyCmd, ["--version"]],
       ["jb --version", jbCmd, ["--version"]],
-      ["bun jeo-bot doctor --json", bunBin, [jeoBotCmd, "doctor", "--json"]],
+      ["bun jbs doctor --json", bunBin, [jbsCmd, "doctor", "--json"]],
       ["bun jb doctor --json", bunBin, [jbCmd, "doctor", "--json"]],
     ]) {
       const res = spawnSync(cmd, args, { env: homeBinEnv, encoding: "utf8" });
@@ -208,7 +212,7 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
         assert.equal(docJson.standalone, true);
         assert.equal(docJson.policy_all_passed, true);
       } else {
-        assert.match(res.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+        assert.match(res.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
       }
     }
 
@@ -217,12 +221,12 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
       JEO_BOT_BIN: nativeBin,
     });
     for (const [label, cmd] of [
-      ["jeo-bot override", jeoBotCmd],
+      ["jbs override", jbsCmd],
       ["jb override", jbCmd],
     ]) {
       const res = spawnSync(cmd, ["--version"], { env: overrideEnv, encoding: "utf8" });
       assert.equal(res.status, 0, `${label} failed: ${res.stderr}`);
-      assert.match(res.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+      assert.match(res.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
     }
 
     // 6. Symlink realpathSync resolution of pkgRoot/dist/
@@ -236,7 +240,7 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
     assert.equal(fs.existsSync(installedPkgDir), true, `missing ${installedPkgDir}`);
     const distDir = path.join(installedPkgDir, "dist");
     fs.mkdirSync(distDir, { recursive: true });
-    const distBin = path.join(distDir, `jeo-bot-${platArch}${ext}`);
+    const distBin = path.join(distDir, `jbs-${platArch}${ext}`);
     fs.copyFileSync(nativeBin, distBin);
     if (process.platform !== "win32") {
       fs.chmodSync(distBin, 0o755);
@@ -244,22 +248,22 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
 
     const { env: emptyEnv } = makeIsolatedEnv(path.join(tmpBase, "case-realpath"));
     for (const [label, cmd, args] of [
-      ["jeo-bot symlink dist", jeoBotCmd, ["--version"]],
+      ["jbs symlink dist", jbsCmd, ["--version"]],
       ["bun jb symlink dist", bunBin, [jbCmd, "--version"]],
     ]) {
       const res = spawnSync(cmd, args, { env: emptyEnv, encoding: "utf8" });
       assert.equal(res.status, 0, `${label} failed: ${res.stderr}`);
-      assert.match(res.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+      assert.match(res.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
     }
 
     // 7. Missing-binary fallback guidance
     fs.rmSync(distDir, { recursive: true, force: true });
-    const missingRes = spawnSync(bunBin, [jeoBotCmd, "--version"], {
+    const missingRes = spawnSync(bunBin, [jbsCmd, "--version"], {
       env: emptyEnv,
       encoding: "utf8",
     });
     assert.equal(missingRes.status, 1, `expected exit 1, got ${missingRes.status}`);
-    assert.match(missingRes.stderr, /jeo-bot native binary not found/);
+    assert.match(missingRes.stderr, /JeoBts native binary not found/);
     assert.match(missingRes.stderr, /https:\/\/github\.com\/akillness\/jeo-bot\/releases\/latest/);
 
     // 8. Bun-only PATH check (POSIX)
@@ -271,12 +275,12 @@ test("isolated bun add -g from packed tarball (no --trust, jeo-bot + jb, realpat
         PATH: `${bunDir}:/usr/bin:/bin`,
         JEO_BOT_BIN: nativeBin,
       });
-      const bunOnlyRes = spawnSync(bunBin, [jeoBotCmd, "--version"], {
+      const bunOnlyRes = spawnSync(bunBin, [jbsCmd, "--version"], {
         env: bunOnlyEnv,
         encoding: "utf8",
       });
       assert.equal(bunOnlyRes.status, 0, bunOnlyRes.stderr);
-      assert.match(bunOnlyRes.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+      assert.match(bunOnlyRes.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
     }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });

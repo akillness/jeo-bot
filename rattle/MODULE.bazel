@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """
-Outside Bazel module for jeo-bot's Rattle verified policy specifications.
+Outside Bazel module for JeoBts's Rattle verified policy specifications.
 
 Follows upstream anthropics/rattle/tests/outside layout, pinned to:
   repo:   https://github.com/anthropics/rattle

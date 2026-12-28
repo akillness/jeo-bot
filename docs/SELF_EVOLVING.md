@@ -27,15 +27,15 @@ All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`)
 - `JevRuntimeMode::Shadow` logs comparisons into `jev_shadow_log` only and NEVER alters routing, thinking level, tool gates, or `evaluate-run` retry behavior.
 - Thinking precedence preserves `session > bot > global` (`--thinking max` overrides bot `low`); bot `thinking` caps automatic / JEV-selected thinking levels only.
 - Corrupt `jev.json` surfaces an error in `ask`, `complete_chat` (router path), and `authorize_tool_guarded` instead of silently degrading to `off`.
-- `jeo-bot evolve kg|skill|jev|code` commands validate bot existence; `skill approve` verifies live on-disk `content_sha256` (fail-closed if missing); `skill retire` computes quarantine days strictly from DB `quarantined_at`.
+- `jbs evolve kg|skill|jev|code` commands validate bot existence; `skill approve` verifies live on-disk `content_sha256` (fail-closed if missing); `skill retire` computes quarantine days strictly from DB `quarantined_at`.
 
 **Web Dashboard, Gated CUA & Idle P2 Evaluation:**
-- Embedded `jeo-bot ui` Orca 3-zone Web Dashboard featuring 4 dedicated Self-Evolving & JEV views (`Skills HITL`, `Knowledge & Ontology`, `JEV Routing & RTK`, `Browser & CUA Gate`), REST endpoints (`/api/ui/evolve/{overview,jev,ontology,skills,cua}` + CSRF-protected POST `ontology/rollback`, `skills/decision`, `skills/restore`), bot-scoped short-WAL-read SSE (`GET /api/ui/events?bot=<slug>` emitting `snapshot.evolve` / `evolve_update`), `X-Jeo-Csrf-Token` enforced on every mutating `POST /api/ui/*` route, hash-bound confirmation checkboxes, `sanitize_for_storage_and_display` write-boundary & display scrubbing, and `textContent`-only EN/KO dark/light cards.
-- Live-wired `route-model` (P1) and `gate-tool` (P0) `Receipt v2` audit + router snapshot recording through shared per-endpoint `Arc<JevRouter>` instances (preserving circuit-breaker failure counts across turns). `route-model` runs in `bots/src/router.rs` and `orch/src/proxy.rs`. `gate-tool` runs in `jeo-bot mcp call`, `/rpc` `mcp.call` & `tool.gate`, `BotOrchestrator::call_open_ontologies_op`, and CUA `ToolGate` whenever `gate_tool != off` (and `cua.enabled = true`). `JevRuntimeMode::Shadow` never alters routing or gate outcomes.
-- Live-wired gated Browser / CUA policy gate (`jeo-bot evolve cua-eval`, `/rpc` `cua.evaluate`, and `BotOrchestrator::authorize_cua_action`; disabled by default with `cua.enabled = false`) executing in strict fail-closed order: Opt-in -> hardened `CuaRiskEvaluator` (universal `type` scan, sticky dangerous-command & unmodeled terminal key-edit taints) -> live-wired `ToolGate` (per-bot rate budget & risk/taint buffers shared across sessions) -> per-session `LoopGuard` (live config reload) -> Jev `P0 enforce` inspecting every overlapping chunk (`<= 5` chunks, `3584` chars + `512` overlap up to `16_384` hard cap, even when `owner_confirmed: true`) and binding full canonical action payloads into `Receipt v2` (fail closed on shed/timeout/oversized/persistence failure). Honest coverage reports `null` (`0/0 (n/a)`) when `evaluated_count == 0`. **No external OS GUI driver or OS GUI injection is shipped** — only the policy/receipt gate pipeline is wired.
+- Embedded `jbs ui` Orca 3-zone Web Dashboard featuring 4 dedicated Self-Evolving & JEV views (`Skills HITL`, `Knowledge & Ontology`, `JEV Routing & RTK`, `Browser & CUA Gate`), REST endpoints (`/api/ui/evolve/{overview,jev,ontology,skills,cua}` + CSRF-protected POST `ontology/rollback`, `skills/decision`, `skills/restore`), bot-scoped short-WAL-read SSE (`GET /api/ui/events?bot=<slug>` emitting `snapshot.evolve` / `evolve_update`), `X-Jeo-Csrf-Token` enforced on every mutating `POST /api/ui/*` route, hash-bound confirmation checkboxes, `sanitize_for_storage_and_display` write-boundary & display scrubbing, and `textContent`-only EN/KO dark/light cards.
+- Live-wired `route-model` (P1) and `gate-tool` (P0) `Receipt v2` audit + router snapshot recording through shared per-endpoint `Arc<JevRouter>` instances (preserving circuit-breaker failure counts across turns). `route-model` runs in `bots/src/router.rs` and `orch/src/proxy.rs`. `gate-tool` runs in `jbs mcp call`, `/rpc` `mcp.call` & `tool.gate`, `BotOrchestrator::call_open_ontologies_op`, and CUA `ToolGate` whenever `gate_tool != off` (and `cua.enabled = true`). `JevRuntimeMode::Shadow` never alters routing or gate outcomes.
+- Live-wired gated Browser / CUA policy gate (`jbs evolve cua-eval`, `/rpc` `cua.evaluate`, and `BotOrchestrator::authorize_cua_action`; disabled by default with `cua.enabled = false`) executing in strict fail-closed order: Opt-in -> hardened `CuaRiskEvaluator` (universal `type` scan, sticky dangerous-command & unmodeled terminal key-edit taints) -> live-wired `ToolGate` (per-bot rate budget & risk/taint buffers shared across sessions) -> per-session `LoopGuard` (live config reload) -> Jev `P0 enforce` inspecting every overlapping chunk (`<= 5` chunks, `3584` chars + `512` overlap up to `16_384` hard cap, even when `owner_confirmed: true`) and binding full canonical action payloads into `Receipt v2` (fail closed on shed/timeout/oversized/persistence failure). Honest coverage reports `null` (`0/0 (n/a)`) when `evaluated_count == 0`. **No external OS GUI driver or OS GUI injection is shipped** — only the policy/receipt gate pipeline is wired.
 - Idle-only P2 background evaluation runner with a bounded deferred retry queue (`P2_EVAL_QUEUE_CAP = 64`), draining on idle task-executor polls and yielding to both in-process `InteractiveTurnGuard` (`tasks.rs`, `ask`, `POST /v1/bots`, `proxy.rs`, `channels.rs`, CLI `ask`/`chat`, `mcp call`) and cross-process lockfiles under `$JEO_BOT_HOME/runtime/active-turns/` (never reaps live-PID lockfiles regardless of age; reaps dead-PID or malformed files only; zero SQLite schema bump).
 - Token-boundary Hangul handling: Hangul immediately preceding an ASCII alphanumeric key is treated as a left token boundary in `contains_normalized_key_on_token_boundary` (e.g. `비번GIRAFFE77`, `암호는GIRAFFE77입니다` forgotten across all 5 stores while `XGIRAFFE77`, `GIRAFFE778`, and `tea` -> `steak`/`Team`/`# Team`/`Instead` stay intact).
-- Non-echoing forget counts: `jeo-bot memory forget` reports `removed_count` / `additional_removed` for extra matching `state.db` facts without echoing secret plaintext.
+- Non-echoing forget counts: `jbs memory forget` reports `removed_count` / `additional_removed` for extra matching `state.db` facts without echoing secret plaintext.
 
 **Library-ready (follow-ups — no automatic runtime caller yet):**
 - `JevOperation::Moderate` (`P0 moderate`): policy/enum reservation only — no live runtime caller is wired in shipped CLI/server execution yet.
@@ -43,24 +43,24 @@ All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`)
 - Automated skill drafting and sandboxed promotion-proposal generator.
 - Automatic external `open-ontologies` MCP bridge invocation (adapter is implemented and disabled by default).
 
-## CLI (`jeo-bot evolve`)
+## CLI (`jbs evolve`)
 
-- `jeo-bot evolve status [--bot <slug>] [--json]`
-- `jeo-bot evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
-- `jeo-bot evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]`
-- `jeo-bot evolve kg stats [--bot <slug>] [--json]`
-- `jeo-bot evolve kg search <bot> <query> [--budget <chars>] [--json]`
-- `jeo-bot evolve kg ontology <bot> [--json]`
-- `jeo-bot evolve kg rollback <bot> --version <n> [--json]`
-- `jeo-bot evolve kg export-turtle <bot>`
-- `jeo-bot evolve skill list [--bot <slug>] [--json]`
-- `jeo-bot evolve skill quarantine <bot> <skill> [--reason <text>] [--json]`
-- `jeo-bot evolve skill restore <bot> --batch <id> [--json]`
-- `jeo-bot evolve skill approve <bot> <skill> --confirm-owner [--json]`
-- `jeo-bot evolve skill retire <bot> <skill> --confirm-owner [--json]`
-- `jeo-bot evolve jev status [--json]`
-- `jeo-bot evolve jev shadow-report [--json]`
-- `jeo-bot evolve code index <bot> [--json]`
-- `jeo-bot evolve code search <bot> <query> [--limit <n>] [--json]`
+- `jbs evolve status [--bot <slug>] [--json]`
+- `jbs evolve cua-status [--bot <slug>] [--limit <n>] [--json]`
+- `jbs evolve cua-eval <bot> [--action <act> ... | --input-json <json>] [--json]`
+- `jbs evolve kg stats [--bot <slug>] [--json]`
+- `jbs evolve kg search <bot> <query> [--budget <chars>] [--json]`
+- `jbs evolve kg ontology <bot> [--json]`
+- `jbs evolve kg rollback <bot> --version <n> [--json]`
+- `jbs evolve kg export-turtle <bot>`
+- `jbs evolve skill list [--bot <slug>] [--json]`
+- `jbs evolve skill quarantine <bot> <skill> [--reason <text>] [--json]`
+- `jbs evolve skill restore <bot> --batch <id> [--json]`
+- `jbs evolve skill approve <bot> <skill> --confirm-owner [--json]`
+- `jbs evolve skill retire <bot> <skill> --confirm-owner [--json]`
+- `jbs evolve jev status [--json]`
+- `jbs evolve jev shadow-report [--json]`
+- `jbs evolve code index <bot> [--json]`
+- `jbs evolve code search <bot> <query> [--limit <n>] [--json]`
 
 `skill approve` and `skill retire` fail closed without explicit `--confirm-owner`.

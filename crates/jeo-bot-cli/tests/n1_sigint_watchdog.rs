@@ -70,7 +70,7 @@ exit 0
         bin_dir.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
     );
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
     let mut child = Command::new(exe)
         .process_group(0)
         .env_clear()
@@ -90,7 +90,7 @@ exit 0
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn jeo-bot code");
+        .expect("spawn jbs code");
 
     let start = Instant::now();
     while !ready.exists() {
@@ -101,7 +101,7 @@ exit 0
         thread::sleep(Duration::from_millis(25));
     }
 
-    // Simulate terminal Ctrl-C targeting jeo-bot's foreground process group.
+    // Simulate terminal Ctrl-C targeting JeoBts's foreground process group.
     let kill_bin = ["/bin/kill", "/usr/bin/kill"]
         .into_iter()
         .find(|candidate| std::path::Path::new(candidate).is_file())
@@ -122,7 +122,7 @@ exit 0
         String::from_utf8_lossy(&kill_output.stderr).trim()
     );
 
-    let _ = child.wait().expect("wait jeo-bot");
+    let _ = child.wait().expect("wait JeoBts");
     thread::sleep(Duration::from_millis(1800));
 
     assert!(

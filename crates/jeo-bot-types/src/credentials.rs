@@ -3,7 +3,27 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-pub const API_PROVIDER_NAMES: [&str; 5] = ["openai", "anthropic", "gemini", "openrouter", "ollama"];
+pub const API_PROVIDER_NAMES: [&str; 7] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "ollama",
+    "llama-cpp",
+    "vllm",
+];
+
+pub fn is_local_api_provider(provider: &str) -> bool {
+    matches!(provider, "ollama" | "llama-cpp" | "vllm")
+}
+
+pub fn provider_supports_api_key(provider: &str) -> bool {
+    provider != "ollama"
+}
+
+pub fn provider_supports_keyless_local(provider: &str) -> bool {
+    matches!(provider, "ollama" | "llama-cpp" | "vllm")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +164,10 @@ pub struct ApiProviderStatus {
     pub default_model: String,
     pub enabled: bool,
     pub available: bool,
+    #[serde(default)]
+    pub supports_api_key: bool,
+    #[serde(default)]
+    pub supports_keyless_local: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability_reason: Option<String>,
     #[serde(default)]
@@ -159,6 +183,8 @@ pub fn api_provider_display_name(provider: &str) -> &'static str {
         "gemini" => "Google Gemini API",
         "openrouter" => "OpenRouter API",
         "ollama" => "Ollama (Local)",
+        "llama-cpp" => "llama.cpp Server",
+        "vllm" => "vLLM Server",
         _ => "API Provider",
     }
 }
@@ -170,6 +196,8 @@ pub fn api_provider_default_base_url(provider: &str) -> &'static str {
         "gemini" => "https://generativelanguage.googleapis.com",
         "openrouter" => "https://openrouter.ai/api/v1",
         "ollama" => "http://127.0.0.1:11434",
+        "llama-cpp" => "http://127.0.0.1:8080/v1",
+        "vllm" => "http://127.0.0.1:8000/v1",
         _ => "",
     }
 }
@@ -181,6 +209,8 @@ pub fn api_provider_default_model(provider: &str) -> &'static str {
         "gemini" => "gemini-2.5-flash",
         "openrouter" => "anthropic/claude-3.5-sonnet",
         "ollama" => "llama3.2",
+        "llama-cpp" => "local-model",
+        "vllm" => "default",
         _ => "default",
     }
 }
@@ -202,6 +232,13 @@ pub fn curated_models_for_api_provider(provider: &str) -> &'static [&'static str
             "deepseek/deepseek-chat",
         ],
         "ollama" => &["llama3.2", "llama3.3", "qwen2.5-coder", "mistral"],
+        "llama-cpp" => &["local-model", "qwen2.5-coder", "llama3.3", "deepseek-r1"],
+        "vllm" => &[
+            "default",
+            "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "deepseek-ai/DeepSeek-R1",
+        ],
         _ => &[],
     }
 }
@@ -277,5 +314,44 @@ mod tests {
         }
         let err = ApiAuthSource::from_str("sk-secret-value-12345").unwrap_err();
         assert!(!err.contains("sk-secret"));
+    }
+
+    #[test]
+    fn llama_cpp_and_vllm_metadata_and_helpers() {
+        assert_eq!(API_PROVIDER_NAMES.len(), 7);
+        assert!(API_PROVIDER_NAMES.contains(&"llama-cpp"));
+        assert!(API_PROVIDER_NAMES.contains(&"vllm"));
+
+        assert!(is_local_api_provider("ollama"));
+        assert!(is_local_api_provider("llama-cpp"));
+        assert!(is_local_api_provider("vllm"));
+        assert!(!is_local_api_provider("openai"));
+
+        assert!(!provider_supports_api_key("ollama"));
+        assert!(provider_supports_api_key("llama-cpp"));
+        assert!(provider_supports_api_key("vllm"));
+        assert!(provider_supports_api_key("openai"));
+
+        assert!(provider_supports_keyless_local("ollama"));
+        assert!(provider_supports_keyless_local("llama-cpp"));
+        assert!(provider_supports_keyless_local("vllm"));
+        assert!(!provider_supports_keyless_local("anthropic"));
+
+        assert_eq!(api_provider_display_name("llama-cpp"), "llama.cpp Server");
+        assert_eq!(api_provider_display_name("vllm"), "vLLM Server");
+        assert_eq!(
+            api_provider_default_base_url("llama-cpp"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            api_provider_default_base_url("vllm"),
+            "http://127.0.0.1:8000/v1"
+        );
+        assert_eq!(api_provider_default_model("llama-cpp"), "local-model");
+        assert_eq!(api_provider_default_model("vllm"), "default");
+        assert!(curated_models_for_api_provider("llama-cpp").contains(&"qwen2.5-coder"));
+        assert!(
+            curated_models_for_api_provider("vllm").contains(&"Qwen/Qwen2.5-Coder-32B-Instruct")
+        );
     }
 }

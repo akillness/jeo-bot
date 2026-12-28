@@ -37,7 +37,7 @@ function runCli(args, env) {
   return res;
 }
 
-test("jeo-bot npm CLI E2E in isolated standalone temp HOME", () => {
+test("JeoBts npm CLI E2E in isolated standalone temp HOME", () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-e2e-"));
   try {
     const { env, workspace } = makeIsolatedEnv(tmpBase);
@@ -45,7 +45,7 @@ test("jeo-bot npm CLI E2E in isolated standalone temp HOME", () => {
     // 1. version & help
     const ver = runCli(["--version"], env);
     assert.equal(ver.status, 0, ver.stderr);
-    assert.match(ver.stdout.trim(), /^jeo-bot v\d+\.\d+\.\d+$/);
+    assert.match(ver.stdout.trim(), /^JeoBts v\d+\.\d+\.\d+$/);
 
     const help = runCli(["--help"], env);
     assert.equal(help.status, 0, help.stderr);
@@ -537,7 +537,7 @@ exit 2
   }
 });
 
-test("jeo-bot setup wizard, router CLI, SSRF/secret guards, and router_trace E2E", () => {
+test("jbs setup wizard, router CLI, SSRF/secret guards, and router_trace E2E", () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-router-e2e-"));
   try {
     const { env, botHome, workspace } = makeIsolatedEnv(tmpBase);
@@ -1040,7 +1040,7 @@ async function readSseUntil(reader, decoder, acc, needle, timeoutMs = 4000) {
   return text;
 }
 
-test("Stage 2 E2E: jeo-bot ui auth cookie, Origin 403, headers, SSE, task confirm, and guards", async () => {
+test("Stage 2 E2E: jbs ui auth cookie, Origin 403, headers, SSE, task confirm, and guards", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jeo-bot-stage2-ui-"));
   const { env, workspace: ws } = makeIsolatedEnv(tmpBase);
   let child = null;

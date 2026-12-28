@@ -1,10 +1,11 @@
 {
   "name": "jeo-bot",
-  "version": "0.4.0",
-  "description": "Rust SuperAgent secretary bot framework with a Rattle verified policy core and thin cross-platform npm CLI",
+  "version": "0.5.0",
+  "description": "JeoBts: Rust SuperAgent secretary bot framework with a Rattle verified policy core and thin cross-platform npm CLI",
   "license": "MIT",
   "type": "module",
   "bin": {
+    "jbs": "bin/jeo-bot.mjs",
     "jeo-bot": "bin/jeo-bot.mjs",
     "jb": "bin/jeo-bot.mjs"
   },
@@ -36,6 +37,7 @@
     "url": "https://github.com/akillness/jeo-bot/issues"
   },
   "keywords": [
+    "jeobts",
     "rust",
     "ai-agent",
     "secretary-bot",
@@ -51,7 +53,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build:rust": "cargo build --release --bin jeo-bot",
+    "build:rust": "cargo build --release --bin jbs",
     "check:rattle": "node scripts/check-rattle-parity.mjs",
     "check:package": "node scripts/check-package.mjs",
     "test": "node --test test/npm-cli.test.mjs test/bun-cli.test.mjs",

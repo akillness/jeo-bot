@@ -418,7 +418,7 @@ impl BotOrchestrator {
             return Ok(Some(found.id.clone()));
         }
         Err(BotsError::InvalidArg(format!(
-            "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+            "managed account not found for agent '{}'; run `jbs account list --agent {}`",
             agent.as_str(),
             agent.as_str()
         )))
@@ -437,29 +437,28 @@ impl BotOrchestrator {
             .filter(|s| !s.is_empty())
             .or_else(|| bot_pin.map(str::trim).filter(|s| !s.is_empty()))
             .or_else(|| route_pin.map(str::trim).filter(|s| !s.is_empty()));
-        let resolved_id = if let Some(sel) = chosen {
-            if sel.eq_ignore_ascii_case("system") {
-                None
-            } else if let Some(found) = accounts
-                .accounts
-                .iter()
-                .find(|a| a.agent == agent && (a.id == sel || a.label.eq_ignore_ascii_case(sel)))
-            {
-                Some(found.id.clone())
-            } else {
-                return Err(BotsError::InvalidArg(format!(
-                    "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+        let resolved_id =
+            if let Some(sel) = chosen {
+                if sel.eq_ignore_ascii_case("system") {
+                    None
+                } else if let Some(found) = accounts.accounts.iter().find(|a| {
+                    a.agent == agent && (a.id == sel || a.label.eq_ignore_ascii_case(sel))
+                }) {
+                    Some(found.id.clone())
+                } else {
+                    return Err(BotsError::InvalidArg(format!(
+                    "managed account not found for agent '{}'; run `jbs account list --agent {}`",
                     agent.as_str(),
                     agent.as_str()
                 )));
-            }
-        } else {
-            accounts
-                .accounts
-                .iter()
-                .find(|a| a.agent == agent && a.active)
-                .map(|a| a.id.clone())
-        };
+                }
+            } else {
+                accounts
+                    .accounts
+                    .iter()
+                    .find(|a| a.agent == agent && a.active)
+                    .map(|a| a.id.clone())
+            };
         let Some(id) = resolved_id else {
             return Ok((Some("system".to_string()), None));
         };
@@ -707,7 +706,7 @@ impl BotOrchestrator {
             });
             if idx.is_none() {
                 return Err(BotsError::InvalidArg(format!(
-                    "managed account not found for agent '{}'; run `jeo-bot account list --agent {}`",
+                    "managed account not found for agent '{}'; run `jbs account list --agent {}`",
                     params.agent.as_str(),
                     params.agent.as_str()
                 )));
@@ -1179,7 +1178,7 @@ impl BotOrchestrator {
         bins: &AgentBinaryOverrides,
         params: AuthSelectParams,
     ) -> Result<AuthSelectResult, BotsError> {
-        // Unified UX: if `params.account` matches a jeo-bot managed account ID/label
+        // Unified UX: if `params.account` matches a JeoBts managed account ID/label
         // (and isn't an `orca-idx:` host selector), route through managed account selection.
         if let Some(ref acct) = params.account {
             let trimmed = acct.trim();
@@ -1208,7 +1207,7 @@ impl BotOrchestrator {
                         orca_account_selected: Some(sel.selected_account),
                         orca_applies_to_direct_cli: true,
                         orca_note: Some(
-                            "Activated jeo-bot managed account (applies to direct CLI chat and coding runs)."
+                            "Activated JeoBts managed account (applies to direct CLI chat and coding runs)."
                                 .to_string(),
                         ),
                         updated_routes: sel.updated_routes,
@@ -1708,6 +1707,7 @@ impl BotOrchestrator {
                         mode: Some(ExecutionMode::agent(primary_agent, primary_model.clone())),
                         title: Some(format!("code: {}", trimmed_prompt)),
                         parent_task_id: opts.parent_task_id,
+                        session_id: None,
                         require_confirm: true,
                         http_origin: opts.http_origin,
                     },
@@ -1890,7 +1890,7 @@ impl BotOrchestrator {
             if !st.logged_in {
                 return Err(BotsError::InvalidArg(st.remediation.unwrap_or_else(|| {
                     format!(
-                        "agent '{}' is not logged in; run `jeo-bot auth login {}`",
+                        "agent '{}' is not logged in; run `jbs auth login {}`",
                         agent.as_str(),
                         agent.as_str()
                     )
@@ -2027,7 +2027,7 @@ impl BotOrchestrator {
 
         if ordered.is_empty() {
             return Err(BotsError::InvalidArg(
-                "no logged-in coding agent available; run `jeo-bot auth login <agy|claude|codex|jeo>` to sign in"
+                "no logged-in coding agent available; run `jbs auth login <agy|claude|codex|jeo>` to sign in"
                     .to_string(),
             ));
         }

@@ -42,7 +42,7 @@ exit 0
         bin_dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let bin = env!("CARGO_BIN_EXE_jeo-bot");
+    let bin = env!("CARGO_BIN_EXE_jbs");
     let out = Command::new(bin)
         .args([
             "account",
@@ -60,7 +60,7 @@ exit 0
         .env("JEO_BOT_HOME", home_dir.join(".jeo-bot"))
         .env("PATH", &path_env)
         .output()
-        .expect("run jeo-bot account add");
+        .expect("run jbs account add");
 
     assert!(
         out.status.success(),

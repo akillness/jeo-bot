@@ -16,11 +16,12 @@ use jeo_bot_policy::{
     SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
-    redact_workspace_display, AuditEvent, BotConfig, ChannelConfig, ChannelKind, CliAgentKind,
-    DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry, ProviderCredentialEntry,
-    ProviderCredentialsFile, RoomHandoff, RoomMessage, RoomState, RouterAuditRow, RouterConfig,
-    RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun, TaskCounts, TaskEventRecord,
-    TaskExecutionOptions, TaskRecord, TaskState, ThinkingLevel,
+    redact_workspace_display, AuditEvent, BotConfig, BotSessionRecord, ChannelConfig, ChannelKind,
+    CliAgentKind, DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry,
+    ProviderCredentialEntry, ProviderCredentialsFile, RoomHandoff, RoomMessage, RoomState,
+    RouterAuditRow, RouterConfig, RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun,
+    SessionKind, SessionStatus, TaskCounts, TaskEventRecord, TaskExecutionOptions, TaskRecord,
+    TaskState, ThinkingLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -368,7 +369,7 @@ impl BotHome {
         if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
             if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
                 return Err(StoreError::CorruptVault(format!(
-                    "jeo-bot home root must be a regular directory (refusing {label})"
+                    "JeoBts home root must be a regular directory (refusing {label})"
                 )));
             }
         }
@@ -387,7 +388,7 @@ impl BotHome {
         if canon_file.parent() != Some(canon_root.as_path()) || !canon_file.starts_with(&canon_root)
         {
             return Err(StoreError::CorruptVault(format!(
-                "{label} path escapes jeo-bot home directory"
+                "{label} path escapes JeoBts home directory"
             )));
         }
         Ok(true)
@@ -416,7 +417,7 @@ impl BotHome {
         if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
             if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
                 return Err(StoreError::CorruptVault(
-                    "jeo-bot home root must be a regular directory (refusing credentials.lock)"
+                    "JeoBts home root must be a regular directory (refusing credentials.lock)"
                         .to_string(),
                 ));
             }
@@ -586,7 +587,7 @@ impl BotHome {
         if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
             if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
                 return Err(StoreError::InvalidArg(
-                    "jeo-bot home root must be a regular directory (refusing credentials.json)"
+                    "JeoBts home root must be a regular directory (refusing credentials.json)"
                         .to_string(),
                 ));
             }
@@ -1593,7 +1594,7 @@ pub struct SkippedSkill {
 
 fn record_skipped(skipped: &mut Vec<SkippedSkill>, name: &str, reason: impl Into<String>) {
     let reason = reason.into();
-    eprintln!("jeo-bot: skipped skill '{name}': {reason}");
+    eprintln!("JeoBts: skipped skill '{name}': {reason}");
     skipped.push(SkippedSkill {
         name: name.to_string(),
         reason,
@@ -2714,6 +2715,46 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        if version < 6 {
+            self.with_savepoint("sp_migrate_v6", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 6 {
+                    return Ok(());
+                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS bot_sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('direct','room','discord','slack')),
+                        status TEXT NOT NULL CHECK(status IN ('active','paused','archived')),
+                        bot_slug TEXT NOT NULL,
+                        room_id TEXT,
+                        channel_name TEXT,
+                        external_thread_id TEXT,
+                        mode TEXT,
+                        thinking TEXT,
+                        workspace TEXT,
+                        last_task_id INTEGER,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_sessions_status_updated
+                        ON bot_sessions(status, updated_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_bot_sessions_bot
+                        ON bot_sessions(bot_slug);",
+                )?;
+                if table_exists(conn, "tasks")? {
+                    if !table_has_column(conn, "tasks", "session_id")? {
+                        conn.execute_batch("ALTER TABLE tasks ADD COLUMN session_id TEXT;")?;
+                    }
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, id DESC);",
+                    )?;
+                }
+                conn.execute_batch("PRAGMA user_version = 6;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -3327,6 +3368,152 @@ impl StateDb {
         Ok(rooms)
     }
 
+    pub fn update_room(
+        &self,
+        room_id: &str,
+        members: &[String],
+        max_hops: u32,
+        max_turns: u32,
+    ) -> Result<RoomState, StoreError> {
+        let hops = clamp_max_hops(max_hops);
+        let turns = clamp_max_turns(max_turns);
+        let mut clean_members = Vec::new();
+        for m in members {
+            validate_bot_slug(m)?;
+            if !clean_members.contains(m) {
+                clean_members.push(m.clone());
+            }
+        }
+        if clean_members.is_empty() {
+            return Err(StoreError::InvalidArg(
+                "room must have at least one bot member".to_string(),
+            ));
+        }
+        let ts = now_iso();
+        self.with_savepoint("sp_update_room", |conn| {
+            let updated = conn.execute(
+                "UPDATE bot_rooms SET max_hops = ?2, max_turns = ?3 WHERE id = ?1",
+                params![room_id, hops, turns],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::RoomNotFound(room_id.to_string()));
+            }
+            let mut stmt =
+                conn.prepare("SELECT slug FROM bot_room_members WHERE room_id = ?1")?;
+            let existing: Vec<String> = stmt
+                .query_map(params![room_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for old in &existing {
+                if !clean_members.contains(old) {
+                    conn.execute(
+                        "DELETE FROM bot_room_members WHERE room_id = ?1 AND slug = ?2",
+                        params![room_id, old],
+                    )?;
+                }
+            }
+            for slug in &clean_members {
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_room_members(room_id, slug, stopped_through_seq, joined_at)
+                     VALUES (?1, ?2, 0, ?3)",
+                    params![room_id, slug, ts],
+                )?;
+            }
+            Ok(())
+        })?;
+        self.get_room(room_id)
+    }
+
+    pub fn delete_room(&self, room_id: &str) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_delete_room", |conn| {
+            let ref_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM channels WHERE room_id = ?1",
+                params![room_id],
+                |r| r.get(0),
+            )?;
+            if ref_count > 0 {
+                return Err(StoreError::Conflict(format!(
+                    "cannot remove room '{room_id}': still referenced by {ref_count} channel(s)"
+                )));
+            }
+            conn.execute(
+                "DELETE FROM bot_room_handoffs WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_room_messages WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_room_members WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            let count = conn.execute("DELETE FROM bot_rooms WHERE id = ?1", params![room_id])?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn room_summary_counts(&self, room_id: &str) -> Result<(u64, u64, u64), StoreError> {
+        let msg_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_room_messages WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        let handoff_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_room_handoffs WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        let active_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_room_handoffs
+             WHERE room_id = ?1 AND status IN ('queued', 'running')",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        Ok((
+            msg_count.max(0) as u64,
+            handoff_count.max(0) as u64,
+            active_count.max(0) as u64,
+        ))
+    }
+
+    pub fn room_messages_since(
+        &self,
+        room_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<RoomMessage>, StoreError> {
+        let capped = limit.min(500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, room_id, sender, text, root_human_seq, hop, created_at
+             FROM bot_room_messages
+             WHERE room_id = ?1 AND sequence > ?2
+             ORDER BY sequence ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![room_id, after_seq, capped], |r| {
+            Ok(RoomMessage {
+                sequence: r.get(0)?,
+                room_id: r.get(1)?,
+                sender: r.get(2)?,
+                text: r.get(3)?,
+                root_human_seq: r.get(4)?,
+                hop: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn latest_room_sequence(&self) -> Result<i64, StoreError> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM bot_room_messages",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(seq.max(0))
+    }
+
     pub fn post_human_message_and_reserve(
         &self,
         room_id: &str,
@@ -3890,6 +4077,56 @@ impl StateDb {
             .conn
             .execute("DELETE FROM bot_automations WHERE id = ?1", params![id])?;
         Ok(count > 0)
+    }
+
+    pub fn set_schedule_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        pause_reason: Option<&str>,
+    ) -> Result<ScheduleRule, StoreError> {
+        let ts = now_iso();
+        let count = self.conn.execute(
+            "UPDATE bot_automations SET enabled = ?2, pause_reason = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, i32::from(enabled), pause_reason, ts],
+        )?;
+        if count == 0 {
+            return Err(StoreError::RuleNotFound(id.to_string()));
+        }
+        self.get_schedule_rule(id)
+    }
+
+    pub fn list_schedule_runs(
+        &self,
+        rule_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduleRun>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(500) as i64;
+        if let Some(rid) = rule_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rule_id, slug, status, output, output_hash, delivered,
+                        delivery_status, error, matched_due_at, started_at, finished_at
+                 FROM bot_automation_runs
+                 WHERE rule_id = ?1
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![rid, capped], map_schedule_run_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rule_id, slug, status, output, output_hash, delivered,
+                        delivery_status, error, matched_due_at, started_at, finished_at
+                 FROM bot_automation_runs
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![capped], map_schedule_run_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
     }
 
     pub fn set_pending_due_at(&self, id: &str, due_at: Option<&str>) -> Result<(), StoreError> {
@@ -4662,6 +4899,93 @@ impl StateDb {
         })
     }
 
+    /// Update a channel row strictly in place (`UPDATE channels SET ... WHERE name = ?1`),
+    /// never deleting/reinserting so `channel_events` and `channel_cursors` remain intact.
+    pub fn update_channel(&self, cfg: &ChannelConfig) -> Result<bool, StoreError> {
+        validate_channel_name(&cfg.name)?;
+        validate_bot_slug(&cfg.bot_slug)?;
+        if let Some(ref v) = cfg.webhook_env {
+            validate_env_var_name("webhook_env", v)?;
+        }
+        if let Some(ref v) = cfg.token_env {
+            validate_env_var_name("token_env", v)?;
+        }
+        if let Some(ref v) = cfg.signing_secret_env {
+            validate_env_var_name("signing_secret_env", v)?;
+        }
+        if let Some(ref v) = cfg.public_key_env {
+            validate_env_var_name("public_key_env", v)?;
+        }
+        if let Some(ref id) = cfg.channel_id {
+            validate_channel_id(cfg.kind, id)?;
+        }
+        let allowed_channels_json = serde_json::to_string(&cfg.allowed_channels)?;
+        let allowed_users_json = serde_json::to_string(&cfg.allowed_users)?;
+        let ts = now_iso();
+        self.with_savepoint("sp_update_channel", |conn| {
+            let updated = conn.execute(
+                "UPDATE channels
+                 SET bot_slug = ?2, room_id = ?3, webhook_env = ?4, token_env = ?5,
+                     signing_secret_env = ?6, public_key_env = ?7, channel_id = ?8,
+                     allowed_channels_json = ?9, allowed_users_json = ?10,
+                     require_mention = ?11, updated_at = ?12
+                 WHERE name = ?1",
+                params![
+                    cfg.name,
+                    cfg.bot_slug,
+                    cfg.room_id,
+                    cfg.webhook_env,
+                    cfg.token_env,
+                    cfg.signing_secret_env,
+                    cfg.public_key_env,
+                    cfg.channel_id,
+                    allowed_channels_json,
+                    allowed_users_json,
+                    i32::from(cfg.require_mention),
+                    ts,
+                ],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    pub fn reset_channel_cursor(&self, name: &str) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_reset_channel_cursor", |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM channel_cursors WHERE channel_name = ?1",
+                params![name],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn list_channel_events(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, created_at
+             FROM channel_events
+             WHERE channel_name = ?1
+             ORDER BY created_at DESC, event_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![name, capped], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn count_channels(&self) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
     pub fn record_channel_event_if_new(
         &self,
         channel_name: &str,
@@ -5063,7 +5387,18 @@ impl StateDb {
     }
 
     pub fn create_task(&self, input: NewTaskInput) -> Result<TaskRecord, StoreError> {
+        self.create_task_in_session(input, None)
+    }
+
+    pub fn create_task_in_session(
+        &self,
+        input: NewTaskInput,
+        session_id: Option<&str>,
+    ) -> Result<TaskRecord, StoreError> {
         validate_bot_slug(&input.bot_slug)?;
+        if let Some(sid) = session_id {
+            validate_session_id(sid)?;
+        }
         let mode_trimmed = input.mode.trim();
         if mode_trimmed.is_empty() {
             return Err(StoreError::InvalidArg("task mode cannot be empty".into()));
@@ -5097,8 +5432,8 @@ impl StateDb {
                 "INSERT INTO tasks(
                     bot_slug, title, prompt, state, mode,
                     requested_thinking, stage, confirm_options_json,
-                    parent_task_id, options_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, 'queued', '[]', ?6, ?7, ?8, ?8)",
+                    parent_task_id, options_json, session_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, 'queued', '[]', ?6, ?7, ?8, ?9, ?9)",
                 params![
                     input.bot_slug,
                     title,
@@ -5107,10 +5442,17 @@ impl StateDb {
                     requested_thinking,
                     parent_i64,
                     options_json,
+                    session_id,
                     ts
                 ],
             )?;
             let task_id = conn.last_insert_rowid();
+            if let Some(sid) = session_id {
+                conn.execute(
+                    "UPDATE bot_sessions SET last_task_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![sid, task_id, ts],
+                )?;
+            }
             let event_msg = format!("Task queued: {title}");
             insert_task_event_in_conn(
                 conn,
@@ -5503,7 +5845,20 @@ impl StateDb {
         question: &str,
         options: &[String],
     ) -> Result<TaskRecord, StoreError> {
+        self.create_task_needing_confirm_in_session(input, question, options, None)
+    }
+
+    pub fn create_task_needing_confirm_in_session(
+        &self,
+        input: NewTaskInput,
+        question: &str,
+        options: &[String],
+        session_id: Option<&str>,
+    ) -> Result<TaskRecord, StoreError> {
         validate_bot_slug(&input.bot_slug)?;
+        if let Some(sid) = session_id {
+            validate_session_id(sid)?;
+        }
         let mode_trimmed = input.mode.trim();
         if mode_trimmed.is_empty() {
             return Err(StoreError::InvalidArg("task mode cannot be empty".into()));
@@ -5545,8 +5900,8 @@ impl StateDb {
                 "INSERT INTO tasks(
                     bot_slug, title, prompt, state, mode,
                     requested_thinking, stage, confirm_question, confirm_options_json,
-                    parent_task_id, options_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, 'needs_confirm', ?4, ?5, 'awaiting_confirm', ?6, ?7, ?8, ?9, ?10, ?10)",
+                    parent_task_id, options_json, session_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'needs_confirm', ?4, ?5, 'awaiting_confirm', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                 params![
                     input.bot_slug,
                     title,
@@ -5557,10 +5912,17 @@ impl StateDb {
                     options_json,
                     parent_i64,
                     exec_options_json,
+                    session_id,
                     ts
                 ],
             )?;
             let task_id = conn.last_insert_rowid();
+            if let Some(sid) = session_id {
+                conn.execute(
+                    "UPDATE bot_sessions SET last_task_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![sid, task_id, ts],
+                )?;
+            }
             let payload = json!({
                 "question": safe_question,
                 "options": safe_options,
@@ -6017,7 +6379,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json
+                            updated_at, finished_at, options_json, session_id
                      FROM tasks
                      WHERE bot_slug = ?1 AND state = ?2
                      ORDER BY created_at DESC, id DESC
@@ -6033,7 +6395,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json
+                            updated_at, finished_at, options_json, session_id
                      FROM tasks
                      WHERE bot_slug = ?1
                      ORDER BY created_at DESC, id DESC
@@ -6049,7 +6411,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json
+                            updated_at, finished_at, options_json, session_id
                      FROM tasks
                      WHERE state = ?1
                      ORDER BY created_at DESC, id DESC
@@ -6065,7 +6427,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json
+                            updated_at, finished_at, options_json, session_id
                      FROM tasks
                      ORDER BY created_at DESC, id DESC
                      LIMIT ?1",
@@ -6074,6 +6436,250 @@ impl StateDb {
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             }
         }
+    }
+
+    pub fn list_tasks_by_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, bot_slug, title, prompt, state, mode, provider, model,
+                    requested_thinking, effective_thinking, thinking_note, stage,
+                    route_summary, fallback_count, latency_ms, result_text, error_text,
+                    confirm_question, confirm_options_json, confirm_choice_index,
+                    confirm_choice_label, parent_task_id, created_at, started_at,
+                    updated_at, finished_at, options_json, session_id
+             FROM tasks
+             WHERE session_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, capped], map_task_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_task_session(&self, task_id: u64, session_id: &str) -> Result<bool, StoreError> {
+        validate_session_id(session_id)?;
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        let ts = now_iso();
+        self.with_savepoint("sp_set_task_session", |conn| {
+            let updated = conn.execute(
+                "UPDATE tasks SET session_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id_i64, session_id, ts],
+            )?;
+            if updated > 0 {
+                conn.execute(
+                    "UPDATE bot_sessions SET last_task_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![session_id, id_i64, ts],
+                )?;
+            }
+            Ok(updated > 0)
+        })
+    }
+
+    pub fn create_session(&self, rec: &BotSessionRecord) -> Result<BotSessionRecord, StoreError> {
+        validate_session_id(&rec.id)?;
+        validate_bot_slug(&rec.bot_slug)?;
+        let title = redact_secrets(rec.title.trim()).text;
+        let title_chars = title.chars().count();
+        if title_chars == 0 || title_chars > 120 {
+            return Err(StoreError::InvalidArg(
+                "session title must be 1..=120 characters".to_string(),
+            ));
+        }
+        let ts = now_iso();
+        let created_at = if rec.created_at.trim().is_empty() {
+            ts.clone()
+        } else {
+            rec.created_at.clone()
+        };
+        let updated_at = ts;
+        let last_task_i64 = rec
+            .last_task_id
+            .map(|id| {
+                i64::try_from(id)
+                    .map_err(|_| StoreError::InvalidArg("last_task_id out of range".into()))
+            })
+            .transpose()?;
+        self.with_savepoint("sp_create_session", |conn| {
+            conn.execute(
+                "INSERT INTO bot_sessions(
+                    id, title, kind, status, bot_slug, room_id, channel_name,
+                    external_thread_id, mode, thinking, workspace, last_task_id,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    rec.id,
+                    title,
+                    rec.kind.as_str(),
+                    rec.status.as_str(),
+                    rec.bot_slug,
+                    rec.room_id,
+                    rec.channel_name,
+                    rec.external_thread_id,
+                    rec.mode,
+                    rec.thinking.map(ThinkingLevel::as_str),
+                    rec.workspace,
+                    last_task_i64,
+                    created_at,
+                    updated_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        let mut stored = rec.clone();
+        stored.title = title;
+        stored.created_at = created_at;
+        stored.updated_at = updated_at;
+        Ok(stored)
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<BotSessionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, title, kind, status, bot_slug, room_id, channel_name,
+                        external_thread_id, mode, thinking, workspace, last_task_id,
+                        created_at, updated_at
+                 FROM bot_sessions WHERE id = ?1",
+                params![id],
+                map_session_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_sessions(
+        &self,
+        bot_slug: Option<&str>,
+        kind: Option<SessionKind>,
+        include_archived: bool,
+    ) -> Result<Vec<BotSessionRecord>, StoreError> {
+        let mut sql = String::from(
+            "SELECT id, title, kind, status, bot_slug, room_id, channel_name,
+                    external_thread_id, mode, thinking, workspace, last_task_id,
+                    created_at, updated_at
+             FROM bot_sessions WHERE 1 = 1",
+        );
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(slug) = bot_slug {
+            binds.push(slug.to_string());
+            sql.push_str(&format!(" AND bot_slug = ?{}", binds.len()));
+        }
+        if let Some(k) = kind {
+            binds.push(k.as_str().to_string());
+            sql.push_str(&format!(" AND kind = ?{}", binds.len()));
+        }
+        if !include_archived {
+            sql.push_str(" AND status != 'archived'");
+        }
+        sql.push_str(" ORDER BY updated_at DESC, id DESC LIMIT 500");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), map_session_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_session(&self, rec: &BotSessionRecord) -> Result<bool, StoreError> {
+        validate_session_id(&rec.id)?;
+        validate_bot_slug(&rec.bot_slug)?;
+        let title = redact_secrets(rec.title.trim()).text;
+        let title_chars = title.chars().count();
+        if title_chars == 0 || title_chars > 120 {
+            return Err(StoreError::InvalidArg(
+                "session title must be 1..=120 characters".to_string(),
+            ));
+        }
+        let last_task_i64 = rec
+            .last_task_id
+            .map(|id| {
+                i64::try_from(id)
+                    .map_err(|_| StoreError::InvalidArg("last_task_id out of range".into()))
+            })
+            .transpose()?;
+        let ts = now_iso();
+        let updated = self.conn.execute(
+            "UPDATE bot_sessions
+             SET title = ?2, status = ?3, bot_slug = ?4, room_id = ?5, channel_name = ?6,
+                 external_thread_id = ?7, mode = ?8, thinking = ?9, workspace = ?10,
+                 last_task_id = ?11, updated_at = ?12
+             WHERE id = ?1",
+            params![
+                rec.id,
+                title,
+                rec.status.as_str(),
+                rec.bot_slug,
+                rec.room_id,
+                rec.channel_name,
+                rec.external_thread_id,
+                rec.mode,
+                rec.thinking.map(ThinkingLevel::as_str),
+                rec.workspace,
+                last_task_i64,
+                ts,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_delete_session", |conn| {
+            conn.execute(
+                "UPDATE tasks SET session_id = NULL WHERE session_id = ?1",
+                params![id],
+            )?;
+            let count = conn.execute("DELETE FROM bot_sessions WHERE id = ?1", params![id])?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn touch_session_last_task(
+        &self,
+        session_id: &str,
+        task_id: u64,
+    ) -> Result<bool, StoreError> {
+        let task_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        let ts = now_iso();
+        let updated = self.conn.execute(
+            "UPDATE bot_sessions SET last_task_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session_id, task_i64, ts],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn session_task_stats(&self, session_id: &str) -> Result<(u64, u64), StoreError> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        let pending: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE session_id = ?1 AND state = 'needs_confirm'",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok((total.max(0) as u64, pending.max(0) as u64))
+    }
+
+    pub fn count_sessions(&self) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM bot_sessions", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn count_sessions_for_bot(&self, slug: &str) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_sessions WHERE bot_slug = ?1",
+            params![slug],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
     }
 
     pub fn list_task_events(
@@ -6200,6 +6806,75 @@ pub fn redact_json_value(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn validate_session_id(id: &str) -> Result<(), StoreError> {
+    if id.is_empty()
+        || id.len() > 96
+        || id.contains("..")
+        || id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err(StoreError::InvalidArg("invalid session id".to_string()));
+    }
+    Ok(())
+}
+
+fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotSessionRecord> {
+    let kind_s: String = r.get(2)?;
+    let status_s: String = r.get(3)?;
+    let thinking_s: Option<String> = r.get(9)?;
+    let last_task_i64: Option<i64> = r.get(11)?;
+    let kind = SessionKind::from_str(&kind_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let status = SessionStatus::from_str(&status_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    Ok(BotSessionRecord {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        kind,
+        status,
+        bot_slug: r.get(4)?,
+        room_id: r.get(5)?,
+        channel_name: r.get(6)?,
+        external_thread_id: r.get(7)?,
+        mode: r.get(8)?,
+        thinking: thinking_s.and_then(|s| ThinkingLevel::from_str(&s).ok()),
+        workspace: r.get(10)?,
+        last_task_id: last_task_i64.and_then(|v| u64::try_from(v).ok()),
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+fn map_schedule_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
+    let delivered_i: i32 = r.get(6)?;
+    Ok(ScheduleRun {
+        id: r.get(0)?,
+        rule_id: r.get(1)?,
+        slug: r.get(2)?,
+        status: r.get(3)?,
+        output: r.get(4)?,
+        output_hash: r.get(5)?,
+        delivered: delivered_i != 0,
+        delivery_status: r.get(7)?,
+        error: r.get(8)?,
+        matched_due_at: r.get(9)?,
+        started_at: r.get(10)?,
+        finished_at: r.get(11)?,
+        router_trace: None,
+    })
+}
+
 fn fetch_task_in_conn(conn: &Connection, task_id: i64) -> Result<Option<TaskRecord>, StoreError> {
     Ok(conn
         .query_row(
@@ -6208,7 +6883,7 @@ fn fetch_task_in_conn(conn: &Connection, task_id: i64) -> Result<Option<TaskReco
                     route_summary, fallback_count, latency_ms, result_text, error_text,
                     confirm_question, confirm_options_json, confirm_choice_index,
                     confirm_choice_label, parent_task_id, created_at, started_at,
-                    updated_at, finished_at, options_json
+                    updated_at, finished_at, options_json, session_id
              FROM tasks WHERE id = ?1",
             params![task_id],
             map_task_row,
@@ -6254,6 +6929,7 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
     let choice_index: Option<i64> = r.get(19)?;
     let parent_task_id: Option<i64> = r.get(21)?;
     let exec_opts_json: Option<String> = r.get(26)?;
+    let session_id: Option<String> = r.get(27)?;
 
     let confirm_options: Vec<String> = serde_json::from_str(&options_json).unwrap_or_default();
     let execution_options: TaskExecutionOptions = exec_opts_json
@@ -6286,6 +6962,7 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         confirm_choice_index: choice_index.and_then(|v| usize::try_from(v).ok()),
         confirm_choice_label: r.get(20)?,
         parent_task_id: parent_task_id.and_then(|v| u64::try_from(v).ok()),
+        session_id,
         created_at: r.get(22)?,
         started_at: r.get(23)?,
         updated_at: r.get(24)?,
@@ -7426,7 +8103,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
 
         // Existing row preserved with thinking_level = None
         let before = db.list_router_audit(10).unwrap();
@@ -7938,7 +8615,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_ver, 5);
+        assert_eq!(user_ver, SCHEMA_VERSION);
 
         let mut mocks = BTreeMap::new();
         mocks.insert(
@@ -8770,7 +9447,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let task = db.get_task(42).unwrap().expect("stage1 task preserved");
         assert_eq!(task.title, "Stage 1 Task");
@@ -9545,6 +10222,244 @@ mod tests {
             assert_eq!(ok, 42);
             assert!(!lock_path.exists());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v5_to_v6_migration_sessions_channel_update_and_room_delete_guard() {
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-store-v6-mig-{}", random_hex(6).unwrap()));
+        let db_path = base.join("state.db");
+        fs::create_dir_all(&base).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE channels (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (kind IN ('discord', 'slack')),
+                    bot_slug TEXT NOT NULL,
+                    room_id TEXT,
+                    webhook_env TEXT,
+                    token_env TEXT,
+                    signing_secret_env TEXT,
+                    public_key_env TEXT,
+                    channel_id TEXT,
+                    allowed_channels_json TEXT NOT NULL DEFAULT '[]',
+                    allowed_users_json TEXT NOT NULL DEFAULT '[]',
+                    require_mention INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE channel_events (
+                    channel_name TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (channel_name, event_id),
+                    FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                );
+                CREATE TABLE channel_cursors (
+                    channel_name TEXT PRIMARY KEY,
+                    cursor TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (channel_name) REFERENCES channels(name) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_rooms (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                    max_hops INTEGER NOT NULL DEFAULT 4,
+                    max_turns INTEGER NOT NULL DEFAULT 12,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE bot_room_members (
+                    room_id TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    stopped_through_seq INTEGER NOT NULL DEFAULT 0,
+                    joined_at TEXT NOT NULL,
+                    PRIMARY KEY (room_id, slug),
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_room_messages (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    root_human_seq INTEGER,
+                    hop INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE bot_room_handoffs (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    source_seq INTEGER NOT NULL,
+                    to_bot TEXT NOT NULL,
+                    root_human_seq INTEGER NOT NULL,
+                    hop INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    reply_seq INTEGER,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (room_id, source_seq, to_bot),
+                    FOREIGN KEY (room_id) REFERENCES bot_rooms(id) ON DELETE CASCADE
+                );
+                CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bot_slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    requested_thinking TEXT NOT NULL DEFAULT 'auto',
+                    effective_thinking TEXT,
+                    thinking_note TEXT,
+                    stage TEXT NOT NULL DEFAULT '',
+                    route_summary TEXT,
+                    fallback_count INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER,
+                    result_text TEXT,
+                    error_text TEXT,
+                    confirm_question TEXT,
+                    confirm_options_json TEXT NOT NULL DEFAULT '[]',
+                    confirm_choice_index INTEGER,
+                    confirm_choice_label TEXT,
+                    parent_task_id INTEGER,
+                    options_json TEXT,
+                    kg_episode_id TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE TABLE task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    stage TEXT,
+                    message TEXT NOT NULL,
+                    payload_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO tasks(id, bot_slug, title, prompt, state, mode, created_at, updated_at)
+                VALUES (9, 'sec', 'Legacy v5 task', 'hello v5', 'done', 'auto', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&db_path).unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let legacy = db.get_task(9).unwrap().expect("v5 task survived");
+        assert_eq!(legacy.title, "Legacy v5 task");
+        assert_eq!(legacy.session_id, None);
+
+        // Session CRUD + task link + stats
+        let sess = db
+            .create_session(&BotSessionRecord {
+                id: "sess-test1".into(),
+                title: "Direct ops".into(),
+                kind: SessionKind::Direct,
+                status: SessionStatus::Active,
+                bot_slug: "sec".into(),
+                room_id: None,
+                channel_name: None,
+                external_thread_id: None,
+                mode: Some("router:default".into()),
+                thinking: Some(ThinkingLevel::Medium),
+                workspace: None,
+                last_task_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        let t = db
+            .create_task_in_session(
+                NewTaskInput {
+                    bot_slug: "sec".into(),
+                    title: "Linked".into(),
+                    prompt: "hi".into(),
+                    mode: "auto".into(),
+                    requested_thinking: ThinkingLevel::Auto,
+                    parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
+                },
+                Some(&sess.id),
+            )
+            .unwrap();
+        assert_eq!(t.session_id.as_deref(), Some("sess-test1"));
+        assert_eq!(
+            db.get_session("sess-test1").unwrap().unwrap().last_task_id,
+            Some(t.id)
+        );
+        assert_eq!(db.session_task_stats("sess-test1").unwrap(), (1, 0));
+        assert_eq!(db.count_sessions().unwrap(), 1);
+        assert_eq!(db.count_sessions_for_bot("sec").unwrap(), 1);
+
+        // Room delete guard + channel in-place update preserving cursor & events
+        let room = db.create_room("ops", &["sec".into()], 4, 12).unwrap();
+        let mut ch = db
+            .add_channel(&ChannelConfig {
+                name: "slack-ops".into(),
+                kind: ChannelKind::Slack,
+                bot_slug: "sec".into(),
+                room_id: Some(room.id.clone()),
+                webhook_env: None,
+                token_env: Some("SLACK_BOT_TOKEN".into()),
+                signing_secret_env: None,
+                public_key_env: None,
+                channel_id: Some("C123456".into()),
+                allowed_channels: vec![],
+                allowed_users: vec![],
+                require_mention: true,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        db.record_event_and_advance_cursor(
+            "slack-ops",
+            "1700000000.000100",
+            "1700000000.000100",
+            100,
+        )
+        .unwrap();
+
+        // Refuses deleting room while referenced by channel
+        assert!(matches!(
+            db.delete_room(&room.id),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // In-place update preserves cursor and event dedup
+        ch.require_mention = false;
+        assert!(db.update_channel(&ch).unwrap());
+        assert_eq!(
+            db.get_channel_cursor("slack-ops").unwrap().as_deref(),
+            Some("1700000000.000100")
+        );
+        assert_eq!(db.list_channel_events("slack-ops", 10).unwrap().len(), 1);
+        assert!(!db.get_channel("slack-ops").unwrap().require_mention);
+
+        // Reset cursor works
+        assert!(db.reset_channel_cursor("slack-ops").unwrap());
+        assert_eq!(db.get_channel_cursor("slack-ops").unwrap(), None);
+
+        // Delete channel then delete room succeeds
+        assert!(db.remove_channel("slack-ops").unwrap());
+        assert!(db.delete_room(&room.id).unwrap());
+
+        // Delete session unlinks task without deleting task
+        assert!(db.delete_session("sess-test1").unwrap());
+        assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, None);
 
         let _ = fs::remove_dir_all(&base);
     }

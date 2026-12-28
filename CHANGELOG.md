@@ -1,8 +1,15 @@
 # Changelog
 
-All notable changes to `jeo-bot` are documented in this file.
+All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-28
+
+- **Orca Bright Light-First Design System & Density Mode**: Redesigned the embedded Web Dashboard with an Orca-inspired crisp light-first framed shell (`#f5f5f5` outer frame + elevated `#ffffff` workspace card), 3-way Theme Mode (`light` / `dark` / `system`), 2-way Design Mode (`framed` / `compact`), zero muddy ambient glows, restored desktop keyboard shortcut hints (`1`–`8`), and fixed missing `.badge-bot` styling.
+- **Per-Session Bot Orchestrator (`state.db` `SCHEMA_VERSION = 6`)**: Added atomic `v5 -> v6` SQLite migration (`bot_sessions` + `tasks.session_id`), `BotSessionRecord` CRUD (`direct`/`room`/`discord`/`slack`), live orchestrator runtime strip (`tmux` / `headless`), inline per-session Bot/Mode/Thinking overrides, quick dispatch, Bots Fleet (`create` with `full` rejected `403` over HTTP, `pause`/`resume`, `remove` `409` while referenced), and Multi-Bot Rooms UI (`create`, live `@mention` handoffs, hop/turn budget meters, atomic `Stop Room`).
+- **Discord & Slack Web UI Connector & Live Polling Supervisor**: Added `/api/ui/channels*` with env-var-name-only secret safety, live env readiness matrix, dynamic webhook ingress URL display (HMAC-SHA256 / Ed25519 verified), in-place `update_channel` preserving `channel_events`/`channel_cursors`, cancellable background `channel_listen_with_stop` polling bridge (`Start`/`Stop`, live stats, `Reset Cursor`), `Test`, inline `Send Message`, 1-click `Create Session`, and recent events/audit panels.
+- **Live JEV Mode Toggle & Mobile-First Ergonomics**: Added `POST /api/ui/evolve/jev/mode` (`off`/`shadow`/`advisory`/`enforce`) in `Providers & JEV`, fixed `#mobile-bottom-nav` (`5` tabs + safe-area insets), tappable mobile topbar bot/session pill, `16px` inputs (eliminating iOS Safari auto-zoom), `44px` tap targets, non-fighting mobile Chat scroll, and collapsible mobile composer `Options` toggle.
+- **Renamed to JeoBts (Jeo Bots), run as `jbs`**: The native binary and release assets are now `jbs` / `jbs-<platform>-<arch>`, and the npm package registers `jbs`. The npm package name (`jeo-bot`), the `jeo-bot` and `jb` commands, `JEO_BOT_*` variables, and `~/.jeo-bot` data are unchanged. The launcher still finds existing `jeo-bot` binaries, and releases also attach the old asset names.
+- **New branding and live docs visuals**: Added JeoBts hero, character, and icon artwork (the icon is also the Web UI logo and favicon), replaced inline Mermaid with light-themed SVGs (sources in `docs/diagrams/`), and recorded 9 live (non-mock, non-`--dry-run`) bright-mode Orca GIFs including `ui-orchestrator.gif` and `ui-channels.gif`.
 
 ## [0.4.0] - 2026-12-28
 

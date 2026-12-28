@@ -36,21 +36,24 @@ function resolveBinary() {
     console.error(`JEO_BOT_BIN is set to '${explicit}', which is not an executable file.`);
     process.exit(1);
   }
-  if (process.env.JEO_BOT_HOME && process.env.JEO_BOT_HOME.trim()) {
-    const botHome = process.env.JEO_BOT_HOME.trim();
+  const botHome = process.env.JEO_BOT_HOME?.trim();
+  // Prefer JeoBts binaries everywhere, then fall back to pre-rename `jeo-bot` ones.
+  for (const name of ["jbs", "jeo-bot"]) {
+    if (botHome) {
+      candidates.push(
+        path.join(botHome, "bin", `${name}-${platArch}${ext}`),
+        path.join(botHome, "bin", `${name}${ext}`),
+      );
+    }
     candidates.push(
-      path.join(botHome, "bin", `jeo-bot-${platArch}${ext}`),
-      path.join(botHome, "bin", `jeo-bot${ext}`),
+      path.join(pkgRoot, "dist", `${name}-${platArch}${ext}`),
+      path.join(pkgRoot, "dist", `${name}${ext}`),
+      path.join(os.homedir(), ".jeo-bot", "bin", `${name}-${platArch}${ext}`),
+      path.join(os.homedir(), ".jeo-bot", "bin", `${name}${ext}`),
+      path.join(pkgRoot, "target", "release", `${name}${ext}`),
+      path.join(pkgRoot, "target", "debug", `${name}${ext}`),
     );
   }
-  candidates.push(
-    path.join(pkgRoot, "dist", `jeo-bot-${platArch}${ext}`),
-    path.join(pkgRoot, "dist", `jeo-bot${ext}`),
-    path.join(os.homedir(), ".jeo-bot", "bin", `jeo-bot-${platArch}${ext}`),
-    path.join(os.homedir(), ".jeo-bot", "bin", `jeo-bot${ext}`),
-    path.join(pkgRoot, "target", "release", `jeo-bot${ext}`),
-    path.join(pkgRoot, "target", "debug", `jeo-bot${ext}`),
-  );
   for (const candidate of candidates) {
     try {
       const stat = fs.statSync(candidate);
@@ -75,12 +78,12 @@ if (!binary) {
     "linux-x64",
     "win32-x64",
   ]);
-  const assetName = `jeo-bot-${platArch}${ext}`;
+  const assetName = `jbs-${platArch}${ext}`;
   const targetDir = process.env.JEO_BOT_HOME?.trim()
     ? path.join(process.env.JEO_BOT_HOME.trim(), "bin")
     : path.join(os.homedir(), ".jeo-bot", "bin");
-  const targetBin = path.join(targetDir, `jeo-bot${ext}`);
-  console.error(`jeo-bot native binary not found for ${platArch}.`);
+  const targetBin = path.join(targetDir, `jbs${ext}`);
+  console.error(`JeoBts native binary not found for ${platArch}.`);
   console.error("");
   if (SUPPORTED_TARGETS.has(platArch)) {
     console.error("Option 1 — Download prebuilt release binary and verify SHA-256:");
@@ -103,12 +106,12 @@ if (!binary) {
     console.error("");
   }
   console.error("Build from source (Rust >= 1.87):");
-  console.error("  cargo build --release --bin jeo-bot");
+  console.error("  cargo build --release --bin jbs");
   console.error("");
   if (process.platform === "win32") {
-    console.error('Or point directly to an existing binary with $env:JEO_BOT_BIN = "C:\\path\\to\\jeo-bot.exe"');
+    console.error('Or point directly to an existing binary with $env:JEO_BOT_BIN = "C:\\path\\to\\jbs.exe"');
   } else {
-    console.error("Or point directly to an existing binary with JEO_BOT_BIN=/path/to/jeo-bot");
+    console.error("Or point directly to an existing binary with JEO_BOT_BIN=/path/to/jbs");
   }
   process.exit(1);
 }

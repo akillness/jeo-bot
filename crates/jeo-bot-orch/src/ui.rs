@@ -1,4 +1,4 @@
-//! Embedded local Web Dashboard (`jeo-bot ui`) HTTP REST & SSE server.
+//! Embedded local Web Dashboard (`jbs ui`) HTTP REST & SSE server.
 //!
 //! Security contract:
 //! - Loopback-only default (`127.0.0.1:4789`). Non-loopback bind fails closed unless
@@ -15,25 +15,30 @@
 //! - Short WAL reads only: `StateDb` is dropped before writing to sockets or sleeping.
 
 use crate::{
-    parse_content_length, try_acquire_slot, unix_now_secs, ActiveConnGuard, OrchError,
-    RateLimiters, RuntimeIngressConfig, MIN_NON_LOOPBACK_TOKEN_LEN,
+    list_backends, orch_status, parse_content_length, try_acquire_slot, unix_now_secs,
+    ActiveConnGuard, ChannelWorkerPool, OrchError, RateLimiters, RuntimeIngressConfig,
+    MIN_NON_LOOPBACK_TOKEN_LEN,
 };
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
-    AskOptions, AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, CodingTaskOptions,
-    EditBotParams, KgError, ProviderKind, SkillHitlAction, SubmitTaskOptions, TaskExecutor,
+    channel_env_status, dispatch_channel_prompt, AddChannelParams, AskOptions, AuthSelectParams,
+    AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions, CodingTaskOptions,
+    CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind, SkillHitlAction,
+    SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
     constant_time_eq, redact_secrets, redact_secrets_and_pii, validate_agent_model_id,
-    validate_bot_slug, validate_cli_agent_name, validate_coding_workspace_path,
-    validate_orca_account_selector,
+    validate_bot_slug, validate_channel_id, validate_channel_name, validate_cli_agent_name,
+    validate_coding_workspace_path, validate_env_var_name, validate_orca_account_selector,
+    CHANNEL_POLL_MIN_INTERVAL_SECS,
 };
-use jeo_bot_store::{random_hex, BotHome, StoreError, SCHEMA_VERSION};
+use jeo_bot_store::{now_iso, random_hex, BotHome, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
-    AccessMode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, LoginRouterSnapshot,
-    RouterProfile, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
+    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RouterProfile, SessionKind,
+    SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -72,6 +77,7 @@ const EVOLVE_HASH_FIELDS: &[&str] = &[
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
 const UI_APP_JS: &str = include_str!("../assets/app.js");
+const UI_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 const FORBIDDEN_QUERY_TOKEN_KEYS: &[&str] = &[
     "token",
@@ -178,6 +184,12 @@ enum UiAuthKind {
     Cookie(String),
 }
 
+pub(crate) struct ManagedChannelListener {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<ChannelListenerSnapshot>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
 pub(crate) struct UiServerState {
     pub(crate) bound_addr: SocketAddr,
     pub(crate) active_bot: Option<String>,
@@ -189,6 +201,8 @@ pub(crate) struct UiServerState {
     pub(crate) bot_reset_after: Mutex<BTreeMap<String, u64>>,
     pub(crate) bot_state_version: AtomicU64,
     pub(crate) evolve_state_version: AtomicU64,
+    pub(crate) orch_state_version: Arc<AtomicU64>,
+    pub(crate) channel_listeners: Mutex<BTreeMap<String, ManagedChannelListener>>,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
@@ -235,10 +249,112 @@ impl UiServerState {
             bot_reset_after: Mutex::new(BTreeMap::new()),
             bot_state_version: AtomicU64::new(0),
             evolve_state_version: AtomicU64::new(0),
+            orch_state_version: Arc::new(AtomicU64::new(0)),
+            channel_listeners: Mutex::new(BTreeMap::new()),
             shutdown,
             active_token_scrub,
             agent_bins,
         }
+    }
+
+    pub(crate) fn listener_snapshot(&self, name: &str) -> Option<ChannelListenerSnapshot> {
+        let guard = self
+            .channel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(name).map(|entry| {
+            entry
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    pub(crate) fn all_listener_snapshots(&self) -> BTreeMap<String, ChannelListenerSnapshot> {
+        let guard = self
+            .channel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .map(|(k, entry)| {
+                let snap = entry
+                    .status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                (k.clone(), snap)
+            })
+            .collect()
+    }
+
+    pub(crate) fn stop_channel_listener(&self, name: &str) -> Option<ChannelListenerSnapshot> {
+        let entry_opt = {
+            let mut guard = self
+                .channel_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(name)?;
+            entry.stop.store(true, Ordering::Relaxed);
+            let handle = entry.handle.take();
+            let status = Arc::clone(&entry.status);
+            (handle, status)
+        };
+        let (handle, status) = entry_opt;
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        let final_snap = {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.clone()
+        };
+        {
+            let mut guard = self
+                .channel_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(name) {
+                if existing.handle.is_none()
+                    && !existing
+                        .status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .running
+                {
+                    guard.remove(name);
+                }
+            }
+        }
+        self.orch_state_version.fetch_add(1, Ordering::SeqCst);
+        Some(final_snap)
+    }
+
+    pub(crate) fn shutdown_channel_listeners(&self) {
+        let drained: Vec<ManagedChannelListener> = {
+            let mut guard = self
+                .channel_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard.keys().cloned().collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(entry) = guard.remove(&k) {
+                    entry.stop.store(true, Ordering::Relaxed);
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        for mut entry in drained {
+            if let Some(h) = entry.handle.take() {
+                let _ = h.join();
+            }
+            let mut st = entry.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+        }
+        self.orch_state_version.fetch_add(1, Ordering::SeqCst);
     }
 
     fn resolve_expected_csrf(&self, auth: &UiAuthKind) -> Option<String> {
@@ -267,7 +383,12 @@ impl UiServerState {
 pub fn is_ui_route(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/index.html" | "/favicon.ico" | "/assets/app.css" | "/assets/app.js" | "/api/ui"
+        "/" | "/index.html"
+            | "/favicon.ico"
+            | "/assets/app.css"
+            | "/assets/app.js"
+            | "/assets/icon.png"
+            | "/api/ui"
     ) || path.starts_with("/api/ui/")
 }
 
@@ -349,7 +470,7 @@ pub fn bind_ui_server(
     if let Some(ref slug) = cfg.bot {
         if home.load_bot(slug).is_err() {
             return Err(OrchError::InvalidArg(format!(
-                "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
             )));
         }
     }
@@ -367,7 +488,7 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
         IpAddr::V4(v4) => v4.to_string(),
     };
     eprintln!(
-        "jeo-bot ui listening on http://{display_host}:{} (mode={})",
+        "jbs ui listening on http://{display_host}:{} (mode={})",
         addr.port(),
         if cfg.no_executor {
             "observer"
@@ -1812,6 +1933,10 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         path,
         "/api/ui/logout"
             | "/api/ui/tasks"
+            | "/api/ui/bots"
+            | "/api/ui/sessions"
+            | "/api/ui/channels"
+            | "/api/ui/rooms"
             | "/api/ui/agents/refresh"
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
@@ -1819,20 +1944,40 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/providers/configure"
             | "/api/ui/providers/remove"
             | "/api/ui/providers/select"
+            | "/api/ui/providers/test"
             | "/api/ui/code"
+            | "/api/ui/evolve/jev/mode"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
     ) || (path.starts_with("/api/ui/tasks/")
         && (path.ends_with("/confirm") || path.ends_with("/cancel")))
         || (path.starts_with("/api/ui/bots/")
-            && (path.ends_with("/config") || path.ends_with("/reset-chat")))
+            && (path.ends_with("/config")
+                || path.ends_with("/reset-chat")
+                || path.ends_with("/pause")
+                || path.ends_with("/remove")))
+        || (path.starts_with("/api/ui/sessions/")
+            && (path.ends_with("/update")
+                || path.ends_with("/delete")
+                || path.ends_with("/dispatch")))
+        || (path.starts_with("/api/ui/channels/")
+            && (path.ends_with("/update")
+                || path.ends_with("/remove")
+                || path.ends_with("/test")
+                || path.ends_with("/send")
+                || path.ends_with("/listen/start")
+                || path.ends_with("/listen/stop")
+                || path.ends_with("/reset-cursor")))
+        || (path.starts_with("/api/ui/rooms/")
+            && (path.ends_with("/post") || path.ends_with("/stop") || path.ends_with("/remove")))
 }
 
 fn is_post_only_route(path: &str) -> bool {
     matches!(
         path,
         "/api/ui/logout"
+            | "/api/ui/bots"
             | "/api/ui/agents/refresh"
             | "/api/ui/agents/select"
             | "/api/ui/agents/sync-router"
@@ -1840,11 +1985,31 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/providers/configure"
             | "/api/ui/providers/remove"
             | "/api/ui/providers/select"
+            | "/api/ui/providers/test"
             | "/api/ui/code"
+            | "/api/ui/evolve/jev/mode"
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
-    )
+    ) || (path.starts_with("/api/ui/bots/")
+        && (path.ends_with("/config")
+            || path.ends_with("/reset-chat")
+            || path.ends_with("/pause")
+            || path.ends_with("/remove")))
+        || (path.starts_with("/api/ui/sessions/")
+            && (path.ends_with("/update")
+                || path.ends_with("/delete")
+                || path.ends_with("/dispatch")))
+        || (path.starts_with("/api/ui/channels/")
+            && (path.ends_with("/update")
+                || path.ends_with("/remove")
+                || path.ends_with("/test")
+                || path.ends_with("/send")
+                || path.ends_with("/listen/start")
+                || path.ends_with("/listen/stop")
+                || path.ends_with("/reset-cursor")))
+        || (path.starts_with("/api/ui/rooms/")
+            && (path.ends_with("/post") || path.ends_with("/stop") || path.ends_with("/remove")))
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
@@ -1853,12 +2018,31 @@ fn is_get_only_evolve_route(path: &str) -> bool {
         "/api/ui/agents"
             | "/api/ui/accounts"
             | "/api/ui/providers"
+            | "/api/ui/orch"
             | "/api/ui/evolve/overview"
             | "/api/ui/evolve/jev"
             | "/api/ui/evolve/ontology"
             | "/api/ui/evolve/skills"
             | "/api/ui/evolve/cua"
+    ) || path
+        .strip_prefix("/api/ui/rooms/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+fn is_get_or_post_collection_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms"
     )
+}
+
+fn is_safe_path_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 96
+        && !raw.contains("..")
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
 }
 
 fn write_ui_reject_and_drain(
@@ -1982,6 +2166,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     peer_ip: &str,
     server_token: &str,
     limiters: &RateLimiters,
+    pool: &Arc<ChannelWorkerPool>,
     runtime: &RuntimeIngressConfig,
     active_sse: &Arc<Mutex<usize>>,
     conn_guard: &mut ActiveConnGuard,
@@ -2062,8 +2247,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 UI_APP_JS.as_bytes(),
                 &[],
             ),
-            ("GET", "/favicon.ico") => {
-                write_ui_bytes(stream, 204, "No Content", "image/x-icon", &[], &[])
+            ("GET", "/assets/icon.png") | ("GET", "/favicon.ico") => {
+                write_ui_bytes(stream, 200, "OK", "image/png", UI_ICON_PNG, &[])
             }
             _ => write_ui_json(
                 stream,
@@ -2151,6 +2336,16 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             "Method Not Allowed",
             &json!({ "error": "method_not_allowed" }),
             &[("Allow", "GET")],
+            Some(server_token),
+        );
+    }
+    if is_get_or_post_collection_route(path) && !matches!(method, "GET" | "POST") {
+        return write_ui_json_scrub(
+            stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "method_not_allowed" }),
+            &[("Allow", "GET, POST")],
             Some(server_token),
         );
     }
@@ -2294,6 +2489,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", "/api/ui/providers/select") => {
             handle_ui_providers_select(home, stream, ui_state, &body, server_token)
         }
+        ("POST", "/api/ui/providers/test") => {
+            handle_ui_providers_test(home, stream, ui_state, &body, server_token)
+        }
         ("GET", "/api/ui/accounts") => {
             handle_ui_accounts_list(home, stream, ui_state, &query_params, server_token)
         }
@@ -2325,6 +2523,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("GET", "/api/ui/evolve/cua") => {
             handle_ui_evolve_cua(home, stream, &query_params, server_token)
         }
+        ("POST", "/api/ui/evolve/jev/mode") => {
+            handle_ui_evolve_jev_mode(home, stream, ui_state, &body, server_token)
+        }
         ("POST", "/api/ui/evolve/ontology/rollback") => {
             handle_ui_evolve_ontology_rollback(home, stream, ui_state, &body, server_token)
         }
@@ -2333,6 +2534,106 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("POST", "/api/ui/evolve/skills/restore") => {
             handle_ui_evolve_skill_restore(home, stream, ui_state, &body, server_token)
+        }
+        ("GET", "/api/ui/orch") => handle_ui_orch(home, stream, ui_state, server_token),
+        ("POST", "/api/ui/bots") => {
+            handle_ui_bot_create(home, stream, ui_state, &body, server_token)
+        }
+        ("GET", "/api/ui/sessions") => {
+            handle_ui_sessions_list(home, stream, ui_state, &query_params, server_token)
+        }
+        ("POST", "/api/ui/sessions") => {
+            handle_ui_sessions_create(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/sessions/") => {
+            let rest = &p["/api/ui/sessions/".len()..];
+            if let Some(id) = rest.strip_suffix("/update") {
+                handle_ui_sessions_update(home, stream, ui_state, id, &body, server_token)
+            } else if let Some(id) = rest.strip_suffix("/delete") {
+                handle_ui_sessions_delete(home, stream, ui_state, id, server_token)
+            } else if let Some(id) = rest.strip_suffix("/dispatch") {
+                handle_ui_sessions_dispatch(home, stream, ui_state, pool, id, &body, server_token)
+            } else {
+                write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "not_found" }),
+                    &[],
+                    Some(server_token),
+                )
+            }
+        }
+        ("GET", "/api/ui/channels") => {
+            handle_ui_channels_list(home, stream, ui_state, server_token)
+        }
+        ("POST", "/api/ui/channels") => {
+            handle_ui_channels_create(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/channels/") => {
+            let rest = &p["/api/ui/channels/".len()..];
+            if let Some(name) = rest.strip_suffix("/update") {
+                handle_ui_channels_update(home, stream, ui_state, name, &body, server_token)
+            } else if let Some(name) = rest.strip_suffix("/remove") {
+                handle_ui_channels_remove(home, stream, ui_state, name, server_token)
+            } else if let Some(name) = rest.strip_suffix("/test") {
+                handle_ui_channels_test(home, stream, ui_state, name, &body, server_token)
+            } else if let Some(name) = rest.strip_suffix("/send") {
+                handle_ui_channels_send(home, stream, ui_state, name, &body, server_token)
+            } else if let Some(name) = rest.strip_suffix("/listen/start") {
+                handle_ui_channels_listen_start(home, stream, ui_state, name, &body, server_token)
+            } else if let Some(name) = rest.strip_suffix("/listen/stop") {
+                handle_ui_channels_listen_stop(home, stream, ui_state, name, server_token)
+            } else if let Some(name) = rest.strip_suffix("/reset-cursor") {
+                handle_ui_channels_reset_cursor(home, stream, ui_state, name, server_token)
+            } else {
+                write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "not_found" }),
+                    &[],
+                    Some(server_token),
+                )
+            }
+        }
+        ("GET", "/api/ui/rooms") => handle_ui_rooms_list(home, stream, server_token),
+        ("POST", "/api/ui/rooms") => {
+            handle_ui_rooms_create(home, stream, ui_state, &body, server_token)
+        }
+        ("GET", p) if p.starts_with("/api/ui/rooms/") => {
+            let id = &p["/api/ui/rooms/".len()..];
+            if !is_safe_path_id(id) || id.contains('/') {
+                write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_room_id" }),
+                    &[],
+                    Some(server_token),
+                )
+            } else {
+                handle_ui_rooms_get(home, stream, id, server_token)
+            }
+        }
+        ("POST", p) if p.starts_with("/api/ui/rooms/") => {
+            let rest = &p["/api/ui/rooms/".len()..];
+            if let Some(id) = rest.strip_suffix("/post") {
+                handle_ui_rooms_post(home, stream, ui_state, pool, id, &body, server_token)
+            } else if let Some(id) = rest.strip_suffix("/stop") {
+                handle_ui_rooms_stop(home, stream, ui_state, id, server_token)
+            } else if let Some(id) = rest.strip_suffix("/remove") {
+                handle_ui_rooms_remove(home, stream, ui_state, id, server_token)
+            } else {
+                write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "not_found" }),
+                    &[],
+                    Some(server_token),
+                )
+            }
         }
         ("GET", "/api/ui/tasks") => handle_ui_list_tasks(home, stream, &query_params, server_token),
         ("POST", "/api/ui/tasks") => {
@@ -2399,6 +2700,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 handle_ui_bot_config(home, stream, ui_state, slug, &body, server_token)
             } else if let Some(slug) = rest.strip_suffix("/reset-chat") {
                 handle_ui_bot_reset_chat(home, stream, ui_state, slug, server_token)
+            } else if let Some(slug) = rest.strip_suffix("/pause") {
+                handle_ui_bot_pause(home, stream, ui_state, slug, &body, server_token)
+            } else if let Some(slug) = rest.strip_suffix("/remove") {
+                handle_ui_bot_remove(home, stream, ui_state, slug, server_token)
             } else {
                 write_ui_json_scrub(
                     stream,
@@ -2847,12 +3152,9 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
                 None
             };
             let account_add_hint = if st.agent == CliAgentKind::Jeo {
-                "jeo-bot account add --agent jeo --provider anthropic --label work".to_string()
+                "jbs account add --agent jeo --provider anthropic --label work".to_string()
             } else {
-                format!(
-                    "jeo-bot account add --agent {} --label work",
-                    st.agent.as_str()
-                )
+                format!("jbs account add --agent {} --label work", st.agent.as_str())
             };
             let managed_accounts_json: Vec<Value> = st
                 .managed_accounts
@@ -2896,7 +3198,7 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
                 "supports_chat": st.supports_chat,
                 "supports_coding": st.supports_coding,
                 "supports_model_discovery": st.supports_model_discovery,
-                "login_hint": format!("jeo-bot auth login {}", st.agent.as_str()),
+                "login_hint": format!("jbs auth login {}", st.agent.as_str()),
                 "native_login_hint": st.agent.login_hint(),
                 "orca_add_hint": orca_add_hint,
             })
@@ -3221,6 +3523,113 @@ fn handle_ui_providers_configure(
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
             let safe_msg = scrub_submitted_secret(&msg, submitted_key_copy.as_deref());
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": safe_msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_providers_test(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_provider = match parsed.get("provider") {
+        Some(Value::String(s)) => s.trim(),
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_provider_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if contains_active_token(raw_provider, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "active_ui_token_not_allowed" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let timeout_ms = match parsed.get("timeout_ms") {
+        None | Some(Value::Null) => 3000,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(ms) => ms.clamp(100, 10_000),
+            None => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_timeout_ms_field_type" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_timeout_ms_field_type" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
+    let orch = make_orch(home, ui_state);
+    match orch.provider_test(raw_provider, Some(timeout_ms)) {
+        Ok(res) => {
+            let probe_ollama = jeo_bot_types::is_local_api_provider(&res.provider);
+            let providers =
+                try_build_sanitized_providers_payload(home, ui_state, false, probe_ollama)
+                    .unwrap_or_else(
+                        |e| json!({ "error": scrub_submitted_secret(&e.to_string(), None) }),
+                    );
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": res.ok,
+                    "result": res,
+                    "providers": providers,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            let safe_msg = scrub_submitted_secret(&msg, None);
             write_ui_json_scrub(
                 stream,
                 status,
@@ -4107,6 +4516,66 @@ fn handle_ui_code(
         }
     };
 
+    let session_id = match parsed.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if !is_safe_path_id(t) || contains_active_token(t, server_token) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_session_id" }),
+                    &[],
+                    Some(server_token),
+                );
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_session_id" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if let Some(ref sid) = session_id {
+        let valid_sess = home
+            .open_db()
+            .ok()
+            .and_then(|db| db.get_session(sid).ok().flatten());
+        match valid_sess {
+            Some(s) if s.bot_slug == bot_slug => {}
+            Some(_) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "session_bot_mismatch" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            None => {
+                return write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "session_not_found" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+    }
+
     let req_dry_run = parsed
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -4148,6 +4617,12 @@ fn handle_ui_code(
     };
 
     let task_val = if let Some(tid) = res.task_id {
+        if let Some(ref sid) = session_id {
+            if let Ok(db) = home.open_db() {
+                let _ = db.set_task_session(tid, sid);
+            }
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+        }
         home.open_db()
             .ok()
             .and_then(|db| db.get_task(tid).ok().flatten())
@@ -4369,7 +4844,7 @@ fn read_ui_state_payload(
     // Short WAL read block: `db` drops immediately after reading.
     // Query `latest_event_id` FIRST so any task inserted concurrently with `list_tasks`
     // is still delivered on the subsequent `list_all_task_events_since(cursor_id)` poll.
-    let (counts, latest_event_id, tasks_opt) = {
+    let (counts, latest_event_id, tasks_opt, sessions_count, channels_count, rooms_count) = {
         let db = home.open_db().map_err(|e| e.to_string())?;
         let latest_id = db.latest_task_event_id().map_err(|e| e.to_string())?;
         let tasks = if include_tasks {
@@ -4387,7 +4862,10 @@ fn read_ui_state_payload(
             None
         };
         let counts = db.task_counts().map_err(|e| e.to_string())?;
-        (counts, latest_id, tasks)
+        let sc = db.count_sessions().unwrap_or(0);
+        let cc = db.count_channels().unwrap_or(0);
+        let rc = db.list_rooms().map_or(0, |r| r.len() as u64);
+        (counts, latest_id, tasks, sc, cc, rc)
     };
 
     let executor_json = json!({
@@ -4397,6 +4875,9 @@ fn read_ui_state_payload(
     });
     let thinking_levels: Vec<&str> = ThinkingLevel::ALL.iter().map(|t| t.as_str()).collect();
     let profile_names: Vec<&str> = RouterProfile::ALL.iter().map(|p| p.as_str()).collect();
+    let orch_status_val = orch_status(home, None);
+    let backends_val = list_backends();
+    let ingress_paths_val = ui_ingress_paths();
 
     let mut obj = Map::new();
     obj.insert("bots".to_string(), json!(bot_summaries));
@@ -4408,6 +4889,12 @@ fn read_ui_state_payload(
     obj.insert("profiles".to_string(), json!(profile_names));
     obj.insert("schema_version".to_string(), json!(SCHEMA_VERSION));
     obj.insert("latest_event_id".to_string(), json!(latest_event_id));
+    obj.insert("orch".to_string(), json!(orch_status_val));
+    obj.insert("backends".to_string(), json!(backends_val));
+    obj.insert("ingress_paths".to_string(), ingress_paths_val.clone());
+    obj.insert("sessions_count".to_string(), json!(sessions_count));
+    obj.insert("channels_count".to_string(), json!(channels_count));
+    obj.insert("rooms_count".to_string(), json!(rooms_count));
     if let Some(tasks) = tasks_opt {
         let safe_tasks: Vec<Value> = tasks
             .iter()
@@ -4422,6 +4909,14 @@ fn read_ui_state_payload(
             Err(e) => json!({ "bot": effective_evolve_bot, "error": e.to_string() }),
         };
         obj.insert("evolve".to_string(), evolve_val);
+        let orch_payload = build_orch_payload(home, ui_state);
+        if let Some(om) = orch_payload.as_object() {
+            for k in ["sessions", "channels", "rooms"] {
+                if let Some(v) = om.get(k) {
+                    obj.insert(k.to_string(), v.clone());
+                }
+            }
+        }
     }
     Ok(Value::Object(obj))
 }
@@ -4579,6 +5074,26 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         BotsError::Store(StoreError::TaskNotFound(id)) => {
             (404, "Not Found", format!("task not found: {id}"))
         }
+        BotsError::Store(StoreError::ChannelNotFound(s)) => {
+            (404, "Not Found", format!("channel not found: {s}"))
+        }
+        BotsError::Store(StoreError::ChannelExists(s)) => {
+            (409, "Conflict", format!("channel already exists: {s}"))
+        }
+        BotsError::Store(StoreError::RoomNotFound(s)) => {
+            (404, "Not Found", format!("room not found: {s}"))
+        }
+        BotsError::Store(StoreError::BotExists(s)) => {
+            (409, "Conflict", format!("bot already exists: {s}"))
+        }
+        BotsError::Store(StoreError::BotReferencedByChannels { slug, channels }) => (
+            409,
+            "Conflict",
+            format!(
+                "cannot remove bot '{slug}': still referenced by channel(s): {}",
+                channels.join(", ")
+            ),
+        ),
         BotsError::Store(StoreError::Conflict(msg)) => (409, "Conflict", msg),
         BotsError::Store(StoreError::InvalidArg(msg)) => (400, "Bad Request", msg),
         BotsError::Store(StoreError::Policy(e)) => (400, "Bad Request", e.to_string()),
@@ -4590,6 +5105,7 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
             format!("corrupt credentials vault: {msg}"),
         ),
         BotsError::ChannelPolicy(e) => (400, "Bad Request", e.to_string()),
+        BotsError::Channel(msg) => (400, "Bad Request", redact_secrets(&msg).text),
         BotsError::InvalidArg(msg) => (400, "Bad Request", msg),
         BotsError::BotPaused(s) => (400, "Bad Request", format!("bot '{s}' is paused")),
         other => (500, "Internal Server Error", other.to_string()),
@@ -5220,6 +5736,66 @@ fn handle_ui_submit_task(
         }
     };
 
+    let session_id = match parsed.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if !is_safe_path_id(t) || contains_active_token(t, server_token) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_session_id" }),
+                    &[],
+                    Some(server_token),
+                );
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_session_id" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if let Some(ref sid) = session_id {
+        let valid_sess = home
+            .open_db()
+            .ok()
+            .and_then(|db| db.get_session(sid).ok().flatten());
+        match valid_sess {
+            Some(s) if s.bot_slug == bot_slug => {}
+            Some(_) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "session_bot_mismatch" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            None => {
+                return write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "session_not_found" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+    }
+
     let req_dry_run = parsed
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -5438,11 +6014,72 @@ fn handle_ui_submit_task(
         }
     };
 
+    let session_id = match parsed.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if !is_safe_path_id(t) || contains_active_token(t, server_token) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_session_id" }),
+                    &[],
+                    Some(server_token),
+                );
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_session_id" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if let Some(ref sid) = session_id {
+        let valid_sess = home
+            .open_db()
+            .ok()
+            .and_then(|db| db.get_session(sid).ok().flatten());
+        match valid_sess {
+            Some(s) if s.bot_slug == bot_slug => {}
+            Some(_) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "session_bot_mismatch" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            None => {
+                return write_ui_json_scrub(
+                    stream,
+                    404,
+                    "Not Found",
+                    &json!({ "error": "session_not_found" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+    }
+
     let submit_opts = SubmitTaskOptions {
         ask,
         mode: explicit_mode,
         title,
         parent_task_id,
+        session_id: session_id.clone(),
         require_confirm,
         http_origin: true,
     };
@@ -5451,14 +6088,19 @@ fn handle_ui_submit_task(
         None => orch.submit_task_headless(&bot_slug, &prompt, submit_opts),
     };
     match result {
-        Ok(task) => write_ui_json_scrub(
-            stream,
-            201,
-            "Created",
-            &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
-            &[],
-            Some(server_token),
-        ),
+        Ok(task) => {
+            if session_id.is_some() {
+                ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            }
+            write_ui_json_scrub(
+                stream,
+                201,
+                "Created",
+                &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
+                &[],
+                Some(server_token),
+            )
+        }
         Err(err) => {
             let (status, reason, msg) = map_bots_error(err);
             write_ui_json_scrub(
@@ -5807,7 +6449,7 @@ fn handle_ui_bot_config(
             stream,
             403,
             "Forbidden",
-            &json!({ "error": "changing coding_workspace on a full-access bot over HTTP is forbidden; configure via CLI (jeo-bot edit <slug> --coding-workspace <dir>)" }),
+            &json!({ "error": "changing coding_workspace on a full-access bot over HTTP is forbidden; configure via CLI (jbs edit <slug> --coding-workspace <dir>)" }),
             &[],
             Some(server_token),
         );
@@ -6136,6 +6778,3440 @@ fn handle_ui_bot_reset_chat(
     )
 }
 
+fn ui_ingress_paths() -> Value {
+    json!({
+        "slack": "/v1/channels/slack/events",
+        "discord": "/v1/channels/discord/interactions",
+    })
+}
+
+fn parse_json_object(body: &[u8]) -> Result<Value, ()> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => Ok(v),
+        _ => Err(()),
+    }
+}
+
+fn parse_optional_opt_string_field(
+    obj: &Value,
+    field: &str,
+    server_token: &str,
+) -> Result<Option<Option<String>>, String> {
+    let Some(raw) = obj.get(field) else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(Some(None)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if contains_active_token(trimmed, server_token) {
+                return Err("active_ui_token_not_allowed".to_string());
+            }
+            if trimmed.is_empty() {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(trimmed.to_string())))
+            }
+        }
+        _ => Err(format!("invalid_{field}_field_type")),
+    }
+}
+
+fn parse_optional_string_list_field(
+    obj: &Value,
+    field: &str,
+    server_token: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = obj.get(field) else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(Some(Vec::new())),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("invalid_{field}_entry"));
+                };
+                let trimmed = s.trim();
+                if contains_active_token(trimmed, server_token) {
+                    return Err("active_ui_token_not_allowed".to_string());
+                }
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Err(format!("invalid_{field}_field_type")),
+    }
+}
+
+fn parse_non_echo_jev_mode(raw: &str) -> Result<JevRuntimeMode, &'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(JevRuntimeMode::Off),
+        "shadow" => Ok(JevRuntimeMode::Shadow),
+        "advisory" => Ok(JevRuntimeMode::Advisory),
+        "enforce" => Ok(JevRuntimeMode::Enforce),
+        _ => Err("invalid JEV mode (expected: off, shadow, advisory, enforce)"),
+    }
+}
+
+fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
+    let orch = make_orch(home, ui_state);
+    let bots = orch.list_bots().unwrap_or_default();
+    let (has_router, _) = build_router_summary(home);
+    let profiles = ui_state
+        .bot_profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let resets = ui_state
+        .bot_reset_after
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    bots.iter()
+        .map(|b| build_bot_summary(&orch, b, has_router, &profiles, &resets))
+        .collect()
+}
+
+fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u64)) -> Value {
+    json!({
+        "id": room.id,
+        "name": room.name,
+        "members": room.members,
+        "max_hops": room.max_hops,
+        "max_turns": room.max_turns,
+        "stopped_through_seq": room.stopped_through_seq,
+        "created_at": room.created_at,
+        "message_count": counts.0,
+        "handoff_count": counts.1,
+        "active_handoff_count": counts.2,
+    })
+}
+
+fn build_session_enriched_json(
+    session: &BotSessionRecord,
+    stats: (u64, u64),
+    listeners: &BTreeMap<String, ChannelListenerSnapshot>,
+    rooms_by_id: &BTreeMap<String, Value>,
+) -> Value {
+    let listener = session
+        .channel_name
+        .as_deref()
+        .and_then(|n| listeners.get(n))
+        .cloned();
+    let room = session
+        .room_id
+        .as_deref()
+        .and_then(|id| rooms_by_id.get(id))
+        .cloned();
+    let scrubbed_ws = session.workspace.as_deref().map(redact_workspace_display);
+    json!({
+        "id": session.id,
+        "title": session.title,
+        "kind": session.kind.as_str(),
+        "status": session.status.as_str(),
+        "bot_slug": session.bot_slug,
+        "room_id": session.room_id,
+        "channel_name": session.channel_name,
+        "external_thread_id": session.external_thread_id,
+        "mode": session.mode,
+        "thinking": session.thinking.map(|t| t.as_str()),
+        "workspace": scrubbed_ws,
+        "last_task_id": session.last_task_id,
+        "created_at": session.created_at,
+        "updated_at": session.updated_at,
+        "task_count": stats.0,
+        "pending_confirm_count": stats.1,
+        "listener": listener,
+        "room": room,
+    })
+}
+
+fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
+    let Ok(db) = home.open_db() else {
+        return Vec::new();
+    };
+    let rooms = db.list_rooms().unwrap_or_default();
+    rooms
+        .iter()
+        .map(|r| {
+            let counts = db.room_summary_counts(&r.id).unwrap_or((0, 0, 0));
+            build_room_summary_json(r, counts)
+        })
+        .collect()
+}
+
+fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
+    let listeners = ui_state.all_listener_snapshots();
+    let Ok(db) = home.open_db() else {
+        return Vec::new();
+    };
+    let channels = db.list_channels(None).unwrap_or_default();
+    let audits = db
+        .list_audit_events_by_category("channel", None, 40)
+        .unwrap_or_default();
+    channels
+        .into_iter()
+        .map(|ch| {
+            let env_status = channel_env_status(&ch);
+            let cursor = db.get_channel_cursor(&ch.name).ok().flatten();
+            let recent_events: Vec<Value> = db
+                .list_channel_events(&ch.name, 10)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(event_id, created_at)| json!({ "event_id": event_id, "created_at": created_at }))
+                .collect();
+            let recent_audit: Vec<Value> = audits
+                .iter()
+                .filter(|ev| ev.detail.get("channel").and_then(Value::as_str) == Some(ch.name.as_str()))
+                .take(10)
+                .cloned()
+                .map(|ev| json!(ev))
+                .collect();
+            let listener = listeners.get(&ch.name).cloned();
+            json!({
+                "channel": ch,
+                "env_status": env_status,
+                "cursor": cursor,
+                "recent_events": recent_events,
+                "recent_audit": recent_audit,
+                "listener": listener,
+            })
+        })
+        .collect()
+}
+
+fn build_sessions_list_json(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    bot_slug: Option<&str>,
+    kind: Option<SessionKind>,
+    include_archived: bool,
+) -> Vec<Value> {
+    let listeners = ui_state.all_listener_snapshots();
+    let Ok(db) = home.open_db() else {
+        return Vec::new();
+    };
+    let rooms = db.list_rooms().unwrap_or_default();
+    let rooms_by_id: BTreeMap<String, Value> = rooms
+        .iter()
+        .map(|r| {
+            let counts = db.room_summary_counts(&r.id).unwrap_or((0, 0, 0));
+            (r.id.clone(), build_room_summary_json(r, counts))
+        })
+        .collect();
+    let sessions = db
+        .list_sessions(bot_slug, kind, include_archived)
+        .unwrap_or_default();
+    sessions
+        .iter()
+        .map(|s| {
+            let stats = db.session_task_stats(&s.id).unwrap_or((0, 0));
+            build_session_enriched_json(s, stats, &listeners, &rooms_by_id)
+        })
+        .collect()
+}
+
+fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
+    let orch = orch_status(home, None);
+    let backends = list_backends();
+    let sessions = build_sessions_list_json(home, ui_state, None, None, false);
+    let channels = build_channels_list_json(home, ui_state);
+    let rooms = build_rooms_list_json(home);
+    json!({
+        "orch": orch,
+        "backends": backends,
+        "sessions": sessions,
+        "channels": channels,
+        "rooms": rooms,
+        "ingress_paths": ui_ingress_paths(),
+    })
+}
+
+fn handle_ui_orch(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let payload = build_orch_payload(home, ui_state);
+    write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
+}
+
+fn handle_ui_bot_create(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let name_raw = parsed.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = sanitize_and_redact_text(name_raw, Some(server_token))
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "bot_name_cannot_be_empty" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let slug = match parsed.get("slug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if contains_active_token(t, server_token) || validate_bot_slug(t).is_err() {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_bot_slug" }),
+                    &[],
+                    Some(server_token),
+                );
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_bot_slug" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let access_mode = match parsed.get("access_mode").and_then(Value::as_str) {
+        None => AccessMode::Readonly,
+        Some(raw) => match AccessMode::from_str(raw) {
+            Ok(AccessMode::Full) => {
+                return write_ui_json_scrub(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": "creating a full-access bot over HTTP is forbidden; use CLI (jbs create --access full)" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            Ok(m) => m,
+            Err(_) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid access_mode (expected: readonly, worktree-write)" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+    };
+    let description = parsed
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| {
+            sanitize_and_redact_text(s, Some(server_token))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let provider = match parse_optional_opt_string_field(&parsed, "provider", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let model = match parse_optional_opt_string_field(&parsed, "model", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(Some(lvl)) => lvl,
+        Ok(None) => None,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let raw_workspace = match parse_optional_opt_string_field(&parsed, "workspace", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let resolved_slug = slug
+        .clone()
+        .unwrap_or_else(|| jeo_bot_policy::slugify_bot_name(&name));
+    if validate_bot_slug(&resolved_slug).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_bot_slug" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let workspace_path = match raw_workspace {
+        Some(ref ws_str) => {
+            let forbidden = home.forbidden_roots();
+            let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+            match validate_coding_workspace_path(Path::new(ws_str), &forbidden_refs) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_ui_json_scrub(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": sanitize_agent_text(&e.to_string()) }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
+            }
+        }
+        None => {
+            let existing_ws = ui_state
+                .active_bot
+                .as_deref()
+                .and_then(|s| home.load_bot(s).ok())
+                .or_else(|| home.list_bots().ok().and_then(|l| l.into_iter().next()))
+                .map(|b| PathBuf::from(b.workspace))
+                .filter(|p| p.exists() && !p.starts_with(&home.root));
+            if let Some(ws) = existing_ws {
+                ws
+            } else {
+                let sibling_name = format!(
+                    "{}-workspaces",
+                    home.root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("jeo-bot")
+                );
+                let default_ws = home
+                    .root
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(sibling_name)
+                    .join(&resolved_slug);
+                if let Err(e) = std::fs::create_dir_all(&default_ws) {
+                    return write_ui_json_scrub(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({ "error": e.to_string() }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
+                default_ws
+            }
+        }
+    };
+
+    let orch = make_orch(home, ui_state);
+    let created = match orch.create_bot(CreateBotParams {
+        name,
+        slug: Some(resolved_slug),
+        description,
+        access_mode,
+        workspace: workspace_path,
+        model,
+        provider,
+        agent: None,
+        role: None,
+        orca_account: None,
+        managed_account: None,
+        coding_workspace: None,
+        thinking,
+        template_id: None,
+        soul: None,
+        tools_allow: None,
+        skills_allow: None,
+        skills_dirs: None,
+        allow_mcp_in_readonly: false,
+    }) {
+        Ok(b) => b,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    let (has_router, _) = build_router_summary(home);
+    let profiles = ui_state
+        .bot_profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let resets = ui_state
+        .bot_reset_after
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let bot_summary = build_bot_summary(&orch, &created, has_router, &profiles, &resets);
+    let bots = build_bots_list_json(home, ui_state);
+    write_ui_json_scrub(
+        stream,
+        201,
+        "Created",
+        &json!({ "bot": bot_summary, "bots": bots }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_bot_pause(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    slug: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if validate_bot_slug(slug).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_bot_slug" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let Some(paused) = parsed.get("paused").and_then(Value::as_bool) else {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "missing_paused_boolean" }),
+            &[],
+            Some(server_token),
+        );
+    };
+    let orch = make_orch(home, ui_state);
+    let updated = match orch.edit_bot(
+        slug,
+        EditBotParams {
+            paused: Some(paused),
+            ..Default::default()
+        },
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    let (has_router, _) = build_router_summary(home);
+    let profiles = ui_state
+        .bot_profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let resets = ui_state
+        .bot_reset_after
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let bot_summary = build_bot_summary(&orch, &updated, has_router, &profiles, &resets);
+    let bots = build_bots_list_json(home, ui_state);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "bot": bot_summary, "bots": bots }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_bot_remove(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    slug: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if validate_bot_slug(slug).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_bot_slug" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    if home.load_bot(slug).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            404,
+            "Not Found",
+            &json!({ "error": format!("bot not found: {slug}") }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let (ch_refs, sess_count) = match home.open_db() {
+        Ok(db) => (
+            db.list_channels_for_bot(slug).unwrap_or_default(),
+            db.count_sessions_for_bot(slug).unwrap_or(0),
+        ),
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if !ch_refs.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            409,
+            "Conflict",
+            &json!({
+                "error": format!(
+                    "cannot remove bot '{slug}': still referenced by channel(s): {}",
+                    ch_refs.join(", ")
+                )
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
+    if sess_count > 0 {
+        return write_ui_json_scrub(
+            stream,
+            409,
+            "Conflict",
+            &json!({
+                "error": format!(
+                    "cannot remove bot '{slug}': still referenced by {sess_count} session(s)"
+                )
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    if let Err(err) = orch.remove_bot(slug) {
+        let (status, reason, msg) = map_bots_error(err);
+        return write_ui_json_scrub(
+            stream,
+            status,
+            reason,
+            &json!({ "error": msg }),
+            &[],
+            Some(server_token),
+        );
+    }
+    ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    let bots = build_bots_list_json(home, ui_state);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "ok": true, "removed": slug, "bots": bots }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_sessions_list(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    query: &BTreeMap<String, String>,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let bot = query
+        .get("bot")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(slug) = bot {
+        if validate_bot_slug(slug).is_err() {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_bot_slug" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    }
+    let kind = match query.get("kind").filter(|s| !s.trim().is_empty()) {
+        None => None,
+        Some(raw) => match SessionKind::from_str(raw) {
+            Ok(k) => Some(k),
+            Err(msg) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+    };
+    let include_archived = query
+        .get("include_archived")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let sessions = build_sessions_list_json(home, ui_state, bot, kind, include_archived);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "sessions": sessions }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn load_enriched_session_json(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    session: &BotSessionRecord,
+) -> Value {
+    let listeners = ui_state.all_listener_snapshots();
+    let (stats, rooms_by_id) = match home.open_db() {
+        Ok(db) => {
+            let stats = db.session_task_stats(&session.id).unwrap_or((0, 0));
+            let mut map = BTreeMap::new();
+            if let Some(ref rid) = session.room_id {
+                if let Ok(room) = db.get_room(rid) {
+                    let counts = db.room_summary_counts(rid).unwrap_or((0, 0, 0));
+                    map.insert(rid.clone(), build_room_summary_json(&room, counts));
+                }
+            }
+            (stats, map)
+        }
+        Err(_) => ((0, 0), BTreeMap::new()),
+    };
+    build_session_enriched_json(session, stats, &listeners, &rooms_by_id)
+}
+
+fn handle_ui_sessions_create(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let title_raw = parsed.get("title").and_then(Value::as_str).unwrap_or("");
+    let title = sanitize_and_redact_text(title_raw, Some(server_token))
+        .trim()
+        .to_string();
+    let kind_raw = parsed
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("direct");
+    let kind = match SessionKind::from_str(kind_raw) {
+        Ok(k) => k,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let bot_slug = parsed
+        .get("bot_slug")
+        .or_else(|| parsed.get("bot"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if kind == SessionKind::Room {
+                let rid = parsed
+                    .get("room_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let db = home.open_db().ok()?;
+                let room = db.get_room(rid).ok()?;
+                room.members.into_iter().next()
+            } else {
+                None
+            }
+        })
+        .or_else(|| ui_state.active_bot.clone())
+        .unwrap_or_default();
+    if bot_slug.is_empty()
+        || contains_active_token(&bot_slug, server_token)
+        || validate_bot_slug(&bot_slug).is_err()
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_or_missing_bot_slug" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let bot_cfg = match home.load_bot(&bot_slug) {
+        Ok(b) => b,
+        Err(_) => {
+            return write_ui_json_scrub(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": format!("bot not found: {bot_slug}") }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let workspace = match parse_optional_opt_string_field(&parsed, "workspace", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let req_full = parsed
+        .get("access_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("full"));
+    if workspace.is_some() && (req_full || bot_cfg.access_mode == AccessMode::Full) {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let mut room_id = match parse_optional_opt_string_field(&parsed, "room_id", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let channel_name = match parse_optional_opt_string_field(&parsed, "channel_name", server_token)
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let external_thread_id =
+        match parse_optional_opt_string_field(&parsed, "external_thread_id", server_token) {
+            Ok(Some(v)) => v,
+            Ok(None) => None,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let mode = match parse_optional_opt_string_field(&parsed, "mode", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(Some(lvl)) => lvl,
+        Ok(None) => None,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = make_orch(home, ui_state);
+    if kind == SessionKind::Room && room_id.is_none() {
+        let members = match parse_optional_string_list_field(&parsed, "members", server_token) {
+            Ok(Some(m)) => m,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+        if !members.is_empty() {
+            let room_name = parsed
+                .get("room_name")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    sanitize_and_redact_text(s, Some(server_token))
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| title.clone());
+            let max_hops = parsed
+                .get("max_hops")
+                .and_then(Value::as_u64)
+                .map_or(4, |v| v as u32);
+            let max_turns = parsed
+                .get("max_turns")
+                .and_then(Value::as_u64)
+                .map_or(12, |v| v as u32);
+            match orch.room_create(&room_name, &members, max_hops, max_turns) {
+                Ok(room) => room_id = Some(room.id),
+                Err(err) => {
+                    let (status, reason, msg) = map_bots_error(err);
+                    return write_ui_json_scrub(
+                        stream,
+                        status,
+                        reason,
+                        &json!({ "error": msg }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
+            }
+        }
+    }
+    let created = match orch.session_create(CreateSessionParams {
+        title,
+        kind,
+        bot_slug,
+        room_id,
+        channel_name,
+        external_thread_id,
+        mode,
+        thinking,
+        workspace,
+    }) {
+        Ok(s) => s,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    let sess_json = load_enriched_session_json(home, ui_state, &created);
+    write_ui_json_scrub(
+        stream,
+        201,
+        "Created",
+        &json!({ "session": sess_json }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_sessions_update(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    id: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(id) || contains_active_token(id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_session_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = make_orch(home, ui_state);
+    let existing = match orch.session_get(id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return write_ui_json_scrub(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": "session_not_found" }),
+                &[],
+                Some(server_token),
+            );
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let title = parsed.get("title").and_then(Value::as_str).map(|s| {
+        sanitize_and_redact_text(s, Some(server_token))
+            .trim()
+            .to_string()
+    });
+    let status = match parsed.get("status").and_then(Value::as_str) {
+        None => None,
+        Some(raw) => match SessionStatus::from_str(raw) {
+            Ok(st) => Some(st),
+            Err(msg) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+    };
+    let bot_slug = match parse_optional_opt_string_field(&parsed, "bot_slug", server_token) {
+        Ok(Some(Some(s))) => Some(s),
+        Ok(_) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let room_id = match parse_optional_opt_string_field(&parsed, "room_id", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let channel_name = match parse_optional_opt_string_field(&parsed, "channel_name", server_token)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let external_thread_id =
+        match parse_optional_opt_string_field(&parsed, "external_thread_id", server_token) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let mode = match parse_optional_opt_string_field(&parsed, "mode", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let workspace = match parse_optional_opt_string_field(&parsed, "workspace", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if matches!(workspace, Some(Some(_))) {
+        let target_bot = bot_slug.as_deref().unwrap_or(&existing.bot_slug);
+        if home
+            .load_bot(target_bot)
+            .is_ok_and(|b| b.access_mode == AccessMode::Full)
+        {
+            return write_ui_json_scrub(
+                stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    }
+    let updated = match orch.session_update(
+        id,
+        UpdateSessionParams {
+            title,
+            status,
+            bot_slug,
+            room_id,
+            channel_name,
+            external_thread_id,
+            mode,
+            thinking,
+            workspace,
+        },
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    let sess_json = load_enriched_session_json(home, ui_state, &updated);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "session": sess_json }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_sessions_delete(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    id: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(id) || contains_active_token(id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_session_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    match orch.session_delete(id) {
+        Ok(true) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "id": id }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Ok(false) => write_ui_json_scrub(
+            stream,
+            404,
+            "Not Found",
+            &json!({ "error": "session_not_found" }),
+            &[],
+            Some(server_token),
+        ),
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ui_sessions_dispatch(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    pool: &Arc<ChannelWorkerPool>,
+    id: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(id) || contains_active_token(id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_session_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = make_orch(home, ui_state);
+    let session = match orch.session_get(id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return write_ui_json_scrub(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": "session_not_found" }),
+                &[],
+                Some(server_token),
+            );
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+    let prompt_raw = parsed
+        .get("prompt")
+        .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prompt = sanitize_and_redact_text(prompt_raw, Some(server_token))
+        .trim()
+        .to_string();
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(Some(lvl)) => lvl.or(session.thinking),
+        Ok(None) => session.thinking,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    match session.kind {
+        SessionKind::Direct => {
+            if prompt.is_empty() {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "prompt_cannot_be_empty" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            let require_confirm = parsed
+                .get("require_confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let title = parsed
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    sanitize_and_redact_text(s, Some(server_token))
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty());
+            let mode_str = parsed
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(session.mode.as_deref());
+            let explicit_mode = match mode_str {
+                Some(m) => match parse_ui_execution_mode(m) {
+                    Ok(parsed_m) => Some(parsed_m),
+                    Err(msg) => {
+                        return write_ui_json_scrub(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": msg }),
+                            &[],
+                            Some(server_token),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let parent_task_id = session.last_task_id.filter(|pid| {
+                home.open_db()
+                    .ok()
+                    .and_then(|db| db.get_task(*pid).ok().flatten())
+                    .is_some_and(|t| t.bot_slug == session.bot_slug)
+            });
+            let ask = AskOptions {
+                dry_run: effective_dry_run,
+                thinking,
+                confirm_owner: false,
+                http_origin: true,
+                ..Default::default()
+            };
+            let submit_opts = SubmitTaskOptions {
+                ask,
+                mode: explicit_mode,
+                title,
+                parent_task_id,
+                session_id: Some(session.id.clone()),
+                require_confirm,
+                http_origin: true,
+            };
+            let result = match ui_state.executor {
+                Some(ref exec) => exec.submit_task(&session.bot_slug, &prompt, submit_opts),
+                None => orch.submit_task_headless(&session.bot_slug, &prompt, submit_opts),
+            };
+            match result {
+                Ok(task) => {
+                    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+                    let updated_sess = orch
+                        .session_get(&session.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(session);
+                    let sess_json = load_enriched_session_json(home, ui_state, &updated_sess);
+                    write_ui_json_scrub(
+                        stream,
+                        201,
+                        "Created",
+                        &json!({
+                            "kind": "direct",
+                            "session": sess_json,
+                            "task": sanitize_task_for_ui_with_home(home, &task),
+                        }),
+                        &[],
+                        Some(server_token),
+                    )
+                }
+                Err(err) => {
+                    let (status, reason, msg) = map_bots_error(err);
+                    write_ui_json_scrub(
+                        stream,
+                        status,
+                        reason,
+                        &json!({ "error": msg }),
+                        &[],
+                        Some(server_token),
+                    )
+                }
+            }
+        }
+        SessionKind::Room => {
+            if prompt.is_empty() {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "prompt_cannot_be_empty" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            let Some(room_id) = session.room_id.clone() else {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "room session has no bound room_id" }),
+                    &[],
+                    Some(server_token),
+                );
+            };
+            let sender = parsed
+                .get("sender")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    sanitize_and_redact_text(s, Some(server_token))
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "human".to_string());
+            if let Err(e) = home.open_db().and_then(|db| db.get_room(&room_id)) {
+                let (status, reason, msg) = map_bots_error(BotsError::Store(e));
+                return write_ui_json_scrub(
+                    stream,
+                    status,
+                    reason,
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            let home_bg = home.clone();
+            let bins_bg = ui_state.agent_bins.clone();
+            let room_bg = room_id.clone();
+            let orch_ver = Arc::clone(&ui_state.orch_state_version);
+            let ask_opts = AskOptions {
+                dry_run: effective_dry_run,
+                thinking,
+                confirm_owner: false,
+                http_origin: true,
+                ..Default::default()
+            };
+            if pool
+                .try_submit(
+                    Some(room_id.clone()),
+                    Box::new(move || {
+                        let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
+                        let _ = bg_orch.room_post(&room_bg, &sender, &prompt, &ask_opts);
+                        orch_ver.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+                .is_err()
+            {
+                return write_ui_json_scrub(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({ "error": "room_worker_queue_full" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            let sess_json = load_enriched_session_json(home, ui_state, &session);
+            write_ui_json_scrub(
+                stream,
+                202,
+                "Accepted",
+                &json!({
+                    "kind": "room",
+                    "session": sess_json,
+                    "room_id": room_id,
+                    "queued": true,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        SessionKind::Discord | SessionKind::Slack => {
+            let Some(ch_name) = session.channel_name.clone() else {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "channel session has no bound channel_name" }),
+                    &[],
+                    Some(server_token),
+                );
+            };
+            let action = parsed
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "send".to_string());
+            let sess_json = load_enriched_session_json(home, ui_state, &session);
+            match action.as_str() {
+                "send" => {
+                    if prompt.is_empty() {
+                        return write_ui_json_scrub(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": "message_cannot_be_empty" }),
+                            &[],
+                            Some(server_token),
+                        );
+                    }
+                    match orch.channel_send(
+                        &ch_name,
+                        &prompt,
+                        session.external_thread_id.as_deref(),
+                        effective_dry_run,
+                    ) {
+                        Ok(result) => {
+                            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+                            write_ui_json_scrub(
+                                stream,
+                                200,
+                                "OK",
+                                &json!({
+                                    "ok": true,
+                                    "kind": session.kind.as_str(),
+                                    "session": sess_json,
+                                    "result": result,
+                                }),
+                                &[],
+                                Some(server_token),
+                            )
+                        }
+                        Err(err) => {
+                            let (status, reason, msg) = map_bots_error(err);
+                            write_ui_json_scrub(
+                                stream,
+                                status,
+                                reason,
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            )
+                        }
+                    }
+                }
+                "ask_and_send" => {
+                    if prompt.is_empty() {
+                        return write_ui_json_scrub(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": "prompt_cannot_be_empty" }),
+                            &[],
+                            Some(server_token),
+                        );
+                    }
+                    let ch_cfg = match home.open_db().and_then(|db| db.get_channel(&ch_name)) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let (status, reason, msg) = map_bots_error(BotsError::Store(e));
+                            return write_ui_json_scrub(
+                                stream,
+                                status,
+                                reason,
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            );
+                        }
+                    };
+                    let ask_opts = AskOptions {
+                        dry_run: effective_dry_run,
+                        thinking,
+                        confirm_owner: false,
+                        http_origin: true,
+                        ..Default::default()
+                    };
+                    let reply =
+                        match dispatch_channel_prompt(&orch, &ch_cfg, "ui", &prompt, &ask_opts) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let (status, reason, msg) = map_bots_error(err);
+                                return write_ui_json_scrub(
+                                    stream,
+                                    status,
+                                    reason,
+                                    &json!({ "error": msg }),
+                                    &[],
+                                    Some(server_token),
+                                );
+                            }
+                        };
+                    let send_result = if !reply.trim().is_empty() {
+                        match orch.channel_send(
+                            &ch_name,
+                            &reply,
+                            session.external_thread_id.as_deref(),
+                            effective_dry_run,
+                        ) {
+                            Ok(res) => Some(res),
+                            Err(err) => {
+                                let (status, reason, msg) = map_bots_error(err);
+                                return write_ui_json_scrub(
+                                    stream,
+                                    status,
+                                    reason,
+                                    &json!({ "error": msg }),
+                                    &[],
+                                    Some(server_token),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+                    write_ui_json_scrub(
+                        stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "kind": session.kind.as_str(),
+                            "session": sess_json,
+                            "reply": reply,
+                            "send_result": send_result,
+                        }),
+                        &[],
+                        Some(server_token),
+                    )
+                }
+                "poll_once" => {
+                    let opts = ChannelListenOptions {
+                        once: true,
+                        interval_secs: CHANNEL_POLL_MIN_INTERVAL_SECS,
+                        max_polls: Some(1),
+                        dry_run: effective_dry_run,
+                        ask_opts: AskOptions {
+                            dry_run: effective_dry_run,
+                            thinking,
+                            confirm_owner: false,
+                            http_origin: true,
+                            ..Default::default()
+                        },
+                    };
+                    match orch.channel_listen_with_stop(
+                        &ch_name,
+                        opts,
+                        Arc::new(AtomicBool::new(false)),
+                        |_, _| {},
+                    ) {
+                        Ok(report) => {
+                            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+                            write_ui_json_scrub(
+                                stream,
+                                200,
+                                "OK",
+                                &json!({
+                                    "ok": true,
+                                    "kind": session.kind.as_str(),
+                                    "session": sess_json,
+                                    "report": report,
+                                }),
+                                &[],
+                                Some(server_token),
+                            )
+                        }
+                        Err(err) => {
+                            let (status, reason, msg) = map_bots_error(err);
+                            write_ui_json_scrub(
+                                stream,
+                                status,
+                                reason,
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            )
+                        }
+                    }
+                }
+                _ => write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid action (expected: send, ask_and_send, poll_once)" }),
+                    &[],
+                    Some(server_token),
+                ),
+            }
+        }
+    }
+}
+
+fn handle_ui_channels_list(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let channels = build_channels_list_json(home, ui_state);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "channels": channels, "ingress_paths": ui_ingress_paths() }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_channels_create(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let name = match parsed.get("name").and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if contains_active_token(s, server_token) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "active_ui_token_not_allowed" }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+            s.to_string()
+        }
+        _ => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "missing_channel_name" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if let Err(e) = validate_channel_name(&name) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": e.to_string() }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let kind_raw = parsed.get("kind").and_then(Value::as_str).unwrap_or("");
+    let kind = match ChannelKind::from_str(kind_raw) {
+        Ok(k) => k,
+        Err(_) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid channel kind (expected: discord, slack)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let bot_slug = parsed
+        .get("bot_slug")
+        .or_else(|| parsed.get("bot"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if bot_slug.is_empty()
+        || contains_active_token(&bot_slug, server_token)
+        || validate_bot_slug(&bot_slug).is_err()
+    {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_or_missing_bot_slug" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let room_id = match parse_optional_opt_string_field(&parsed, "room_id", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let webhook_env = match parse_optional_opt_string_field(&parsed, "webhook_env", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let token_env = match parse_optional_opt_string_field(&parsed, "token_env", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let signing_secret_env =
+        match parse_optional_opt_string_field(&parsed, "signing_secret_env", server_token) {
+            Ok(Some(v)) => v,
+            Ok(None) => None,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let public_key_env =
+        match parse_optional_opt_string_field(&parsed, "public_key_env", server_token) {
+            Ok(Some(v)) => v,
+            Ok(None) => None,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    // Validate env-var names up front; `validate_env_var_name` never echoes raw rejected secrets.
+    for (field, val) in [
+        ("webhook_env", webhook_env.as_deref()),
+        ("token_env", token_env.as_deref()),
+        ("signing_secret_env", signing_secret_env.as_deref()),
+        ("public_key_env", public_key_env.as_deref()),
+    ] {
+        if let Some(v) = val {
+            if let Err(e) = validate_env_var_name(field, v) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e.to_string() }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+    }
+    let channel_id = match parse_optional_opt_string_field(&parsed, "channel_id", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let allowed_channels =
+        match parse_optional_string_list_field(&parsed, "allowed_channels", server_token) {
+            Ok(Some(v)) => v,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let allowed_users =
+        match parse_optional_string_list_field(&parsed, "allowed_users", server_token) {
+            Ok(Some(v)) => v,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let require_mention = parsed
+        .get("require_mention")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let orch = make_orch(home, ui_state);
+    match orch.channel_add(AddChannelParams {
+        name,
+        kind,
+        bot_slug,
+        room_id,
+        webhook_env,
+        token_env,
+        signing_secret_env,
+        public_key_env,
+        channel_id,
+        allowed_channels,
+        allowed_users,
+        require_mention,
+    }) {
+        Ok(summary) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                201,
+                "Created",
+                &json!({ "channel": summary }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_channels_update(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let bot_slug = match parse_optional_opt_string_field(&parsed, "bot_slug", server_token) {
+        Ok(Some(Some(s))) => Some(s),
+        Ok(_) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let room_id = match parse_optional_opt_string_field(&parsed, "room_id", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let webhook_env = match parse_optional_opt_string_field(&parsed, "webhook_env", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let token_env = match parse_optional_opt_string_field(&parsed, "token_env", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let signing_secret_env =
+        match parse_optional_opt_string_field(&parsed, "signing_secret_env", server_token) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let public_key_env =
+        match parse_optional_opt_string_field(&parsed, "public_key_env", server_token) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    for (field, val) in [
+        (
+            "webhook_env",
+            webhook_env.as_ref().and_then(|o| o.as_deref()),
+        ),
+        ("token_env", token_env.as_ref().and_then(|o| o.as_deref())),
+        (
+            "signing_secret_env",
+            signing_secret_env.as_ref().and_then(|o| o.as_deref()),
+        ),
+        (
+            "public_key_env",
+            public_key_env.as_ref().and_then(|o| o.as_deref()),
+        ),
+    ] {
+        if let Some(v) = val {
+            if let Err(e) = validate_env_var_name(field, v) {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e.to_string() }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+    }
+    let channel_id = match parse_optional_opt_string_field(&parsed, "channel_id", server_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let allowed_channels =
+        match parse_optional_string_list_field(&parsed, "allowed_channels", server_token) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let allowed_users =
+        match parse_optional_string_list_field(&parsed, "allowed_users", server_token) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": e }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+    let require_mention = parsed.get("require_mention").and_then(Value::as_bool);
+    let orch = make_orch(home, ui_state);
+    match orch.channel_update(
+        name,
+        UpdateChannelParams {
+            bot_slug,
+            room_id,
+            webhook_env,
+            token_env,
+            signing_secret_env,
+            public_key_env,
+            channel_id,
+            allowed_channels,
+            allowed_users,
+            require_mention,
+        },
+    ) {
+        Ok(ch) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            let cursor = home
+                .open_db()
+                .ok()
+                .and_then(|db| db.get_channel_cursor(&ch.name).ok().flatten());
+            let env_status = channel_env_status(&ch);
+            let listener = ui_state.listener_snapshot(&ch.name);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "channel": {
+                        "channel": ch,
+                        "env_status": env_status,
+                        "cursor": cursor,
+                        "listener": listener,
+                    }
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_channels_remove(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let _ = ui_state.stop_channel_listener(name);
+    let orch = make_orch(home, ui_state);
+    match orch.channel_remove(name) {
+        Ok(true) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "name": name }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Ok(false) => write_ui_json_scrub(
+            stream,
+            404,
+            "Not Found",
+            &json!({ "error": format!("channel not found: {name}") }),
+            &[],
+            Some(server_token),
+        ),
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_channels_test(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let message = parsed
+        .get("message")
+        .or_else(|| parsed.get("text"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            sanitize_and_redact_text(s, Some(server_token))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+    let orch = make_orch(home, ui_state);
+    match orch.channel_test(name, message.as_deref(), effective_dry_run) {
+        Ok(result) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "result": result }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_channels_send(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let msg_raw = parsed
+        .get("message")
+        .or_else(|| parsed.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let message = sanitize_and_redact_text(msg_raw, Some(server_token))
+        .trim()
+        .to_string();
+    if message.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "message_cannot_be_empty" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let thread_ts = match parse_optional_opt_string_field(&parsed, "thread_ts", server_token) {
+        Ok(Some(v)) => v,
+        Ok(None) => None,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+    let orch = make_orch(home, ui_state);
+    match orch.channel_send(name, &message, thread_ts.as_deref(), effective_dry_run) {
+        Ok(result) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "result": result }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_channels_listen_start(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let interval_secs = parsed
+        .get("interval_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(CHANNEL_POLL_MIN_INTERVAL_SECS);
+    if interval_secs < CHANNEL_POLL_MIN_INTERVAL_SECS {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": format!("interval_secs must be >= {CHANNEL_POLL_MIN_INTERVAL_SECS}") }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+    let ch = match home.open_db().and_then(|db| db.get_channel(name)) {
+        Ok(c) => c,
+        Err(e) => {
+            let (status, reason, msg) = map_bots_error(BotsError::Store(e));
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let Some(ref token_env) = ch.token_env else {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": format!("channel '{}' requires token_env for local polling", ch.name) }),
+            &[],
+            Some(server_token),
+        );
+    };
+    let Some(ref channel_id) = ch.channel_id else {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": format!("channel '{}' requires channel_id for local polling", ch.name) }),
+            &[],
+            Some(server_token),
+        );
+    };
+    if let Err(e) = validate_channel_id(ch.kind, channel_id) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": e.to_string() }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let token_present = std::env::var(token_env)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !token_present {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": format!("environment variable '{token_env}' (for token_env) is not set or empty") }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let snap = ChannelListenerSnapshot {
+        channel_name: ch.name.clone(),
+        running: true,
+        interval_secs,
+        dry_run: effective_dry_run,
+        polls: 0,
+        fetched: 0,
+        dispatched: 0,
+        replied: 0,
+        poll_errors: 0,
+        started_at: Some(now_iso()),
+        last_poll_at: None,
+        last_error: None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let status = Arc::new(Mutex::new(snap.clone()));
+    {
+        let mut guard = ui_state
+            .channel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&ch.name) {
+            let is_running = existing
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running;
+            if is_running {
+                return write_ui_json_scrub(
+                    stream,
+                    409,
+                    "Conflict",
+                    &json!({ "error": format!("listener for channel '{}' is already running", ch.name) }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        }
+        let home_bg = home.clone();
+        let bins_bg = ui_state.agent_bins.clone();
+        let ch_name_bg = ch.name.clone();
+        let stop_bg = Arc::clone(&stop);
+        let status_bg = Arc::clone(&status);
+        let orch_ver_bg = Arc::clone(&ui_state.orch_state_version);
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs,
+            max_polls: None,
+            dry_run: effective_dry_run,
+            ask_opts: AskOptions {
+                dry_run: effective_dry_run,
+                confirm_owner: false,
+                http_origin: true,
+                ..Default::default()
+            },
+        };
+        let handle = match thread::Builder::new()
+            .name(format!("jbs-listen-{}", ch.name))
+            .spawn(move || {
+                let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
+                let res = bg_orch.channel_listen_with_stop(
+                    &ch_name_bg,
+                    opts,
+                    stop_bg,
+                    |report, last_err| {
+                        {
+                            let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            st.polls = report.polls;
+                            st.fetched = report.messages_seen;
+                            st.dispatched = report.messages_processed;
+                            st.replied = report.replies_sent;
+                            st.poll_errors = report.poll_errors;
+                            st.last_poll_at = Some(now_iso());
+                            st.last_error = last_err.map(|e| redact_secrets(e).text);
+                        }
+                        orch_ver_bg.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+                {
+                    let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    if let Err(err) = res {
+                        st.last_error = Some(redact_secrets(&err.to_string()).text);
+                    }
+                }
+                orch_ver_bg.fetch_add(1, Ordering::SeqCst);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                return write_ui_json_scrub(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        };
+        guard.insert(
+            ch.name.clone(),
+            ManagedChannelListener {
+                stop,
+                status,
+                handle: Some(handle),
+            },
+        );
+    }
+    ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "ok": true, "listener": snap }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_channels_listen_stop(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    if let Some(listener) = ui_state.stop_channel_listener(name) {
+        return write_ui_json_scrub(
+            stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "listener": listener }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let exists = home.open_db().is_ok_and(|db| db.get_channel(name).is_ok());
+    if !exists {
+        return write_ui_json_scrub(
+            stream,
+            404,
+            "Not Found",
+            &json!({ "error": format!("channel not found: {name}") }),
+            &[],
+            Some(server_token),
+        );
+    }
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({
+            "ok": true,
+            "listener": ChannelListenerSnapshot {
+                channel_name: name.to_string(),
+                running: false,
+                ..Default::default()
+            }
+        }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_channels_reset_cursor(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    name: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if contains_active_token(name, server_token) || validate_channel_name(name).is_err() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_channel_name" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    match orch.channel_reset_cursor(name) {
+        Ok(()) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "name": name }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_rooms_list(
+    home: &BotHome,
+    stream: &TcpStream,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let rooms = build_rooms_list_json(home);
+    write_ui_json_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "rooms": rooms }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_rooms_create(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let name_raw = parsed.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = sanitize_and_redact_text(name_raw, Some(server_token))
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "room_name_cannot_be_empty" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let members = match parse_optional_string_list_field(&parsed, "members", server_token) {
+        Ok(Some(m)) => m,
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": e }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if members.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "room must have at least one bot member" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    for m in &members {
+        if validate_bot_slug(m).is_err() {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_bot_slug" }),
+                &[],
+                Some(server_token),
+            );
+        }
+        if home.load_bot(m).is_err() {
+            return write_ui_json_scrub(
+                stream,
+                404,
+                "Not Found",
+                &json!({ "error": format!("bot not found: {m}") }),
+                &[],
+                Some(server_token),
+            );
+        }
+    }
+    let max_hops = parsed
+        .get("max_hops")
+        .and_then(Value::as_u64)
+        .map_or(4, |v| v as u32);
+    let max_turns = parsed
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .map_or(12, |v| v as u32);
+    let orch = make_orch(home, ui_state);
+    match orch.room_create(&name, &members, max_hops, max_turns) {
+        Ok(room) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                201,
+                "Created",
+                &json!({ "room": build_room_summary_json(&room, (0, 0, 0)) }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_rooms_get(
+    home: &BotHome,
+    stream: &TcpStream,
+    room_id: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(room_id) || contains_active_token(room_id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_room_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = BotOrchestrator::new(home.clone());
+    match orch.room_history(room_id, 200) {
+        Ok((room, messages, handoffs)) => {
+            let counts = home
+                .open_db()
+                .ok()
+                .and_then(|db| db.room_summary_counts(room_id).ok())
+                .unwrap_or((messages.len() as u64, handoffs.len() as u64, 0));
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "room": build_room_summary_json(&room, counts),
+                    "messages": messages,
+                    "handoffs": handoffs,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ui_rooms_post(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    pool: &Arc<ChannelWorkerPool>,
+    room_id: &str,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(room_id) || contains_active_token(room_id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_room_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let text_raw = parsed
+        .get("text")
+        .or_else(|| parsed.get("prompt"))
+        .or_else(|| parsed.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = sanitize_and_redact_text(text_raw, Some(server_token))
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "message_cannot_be_empty" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let sender = parsed
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(|s| {
+            sanitize_and_redact_text(s, Some(server_token))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "human".to_string());
+    let req_dry_run = parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_dry_run = ui_state.dry_run || req_dry_run;
+    let thinking = match parse_optional_thinking_json(parsed.get("thinking")) {
+        Ok(Some(lvl)) => lvl,
+        Ok(None) => None,
+        Err(()) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid thinking level (expected: auto, off, low, medium, high, max)" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    if let Err(e) = home.open_db().and_then(|db| db.get_room(room_id)) {
+        let (status, reason, msg) = map_bots_error(BotsError::Store(e));
+        return write_ui_json_scrub(
+            stream,
+            status,
+            reason,
+            &json!({ "error": msg }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let home_bg = home.clone();
+    let bins_bg = ui_state.agent_bins.clone();
+    let room_bg = room_id.to_string();
+    let orch_ver = Arc::clone(&ui_state.orch_state_version);
+    let ask_opts = AskOptions {
+        dry_run: effective_dry_run,
+        thinking,
+        confirm_owner: false,
+        http_origin: true,
+        ..Default::default()
+    };
+    if pool
+        .try_submit(
+            Some(room_id.to_string()),
+            Box::new(move || {
+                let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
+                let _ = bg_orch.room_post(&room_bg, &sender, &text, &ask_opts);
+                orch_ver.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .is_err()
+    {
+        return write_ui_json_scrub(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({ "error": "room_worker_queue_full" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    write_ui_json_scrub(
+        stream,
+        202,
+        "Accepted",
+        &json!({ "ok": true, "room_id": room_id, "queued": true }),
+        &[],
+        Some(server_token),
+    )
+}
+
+fn handle_ui_rooms_stop(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    room_id: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(room_id) || contains_active_token(room_id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_room_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    match orch.room_stop(room_id) {
+        Ok(res) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            let room_val = home
+                .open_db()
+                .ok()
+                .and_then(|db| {
+                    let room = db.get_room(room_id).ok()?;
+                    let counts = db.room_summary_counts(room_id).unwrap_or((0, 0, 0));
+                    Some(build_room_summary_json(&room, counts))
+                })
+                .unwrap_or_else(
+                    || json!({ "id": res.room_id, "stopped_through_seq": res.stopped_through_seq }),
+                );
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "room": room_val,
+                    "stopped_through_seq": res.stopped_through_seq,
+                    "cancelled_handoffs": res.cancelled_handoffs,
+                }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_rooms_remove(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    room_id: &str,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    if !is_safe_path_id(room_id) || contains_active_token(room_id, server_token) {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_room_id" }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let orch = make_orch(home, ui_state);
+    match orch.room_remove(room_id) {
+        Ok(true) => {
+            ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "id": room_id }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Ok(false) => write_ui_json_scrub(
+            stream,
+            404,
+            "Not Found",
+            &json!({ "error": format!("room not found: {room_id}") }),
+            &[],
+            Some(server_token),
+        ),
+        Err(err) => {
+            let (status, reason, msg) = map_bots_error(err);
+            write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            )
+        }
+    }
+}
+
+fn handle_ui_evolve_jev_mode(
+    home: &BotHome,
+    stream: &TcpStream,
+    ui_state: &UiServerState,
+    body: &[u8],
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    let parsed = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_json_body" }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let mode_raw = parsed.get("mode").and_then(Value::as_str).unwrap_or("");
+    let mode = match parse_non_echo_jev_mode(mode_raw) {
+        Ok(m) => m,
+        Err(msg) => {
+            return write_ui_json_evolve_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let orch = BotOrchestrator::new(home.clone());
+    let mut cfg = match orch.load_jev_config() {
+        Ok(c) => c,
+        Err(err) => {
+            let (status, reason, msg) = map_evolve_error(err);
+            return write_ui_json_evolve_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    cfg.mode = mode;
+    if let Err(err) = orch.save_jev_config(&cfg) {
+        let (status, reason, msg) = map_evolve_error(err);
+        return write_ui_json_evolve_scrub(
+            stream,
+            status,
+            reason,
+            &json!({ "error": msg }),
+            &[],
+            Some(server_token),
+        );
+    }
+    ui_state.evolve_state_version.fetch_add(1, Ordering::SeqCst);
+    let jev_val = orch
+        .evolve_overview(ui_state.active_bot.as_deref())
+        .map(|ov| json!(ov.jev))
+        .unwrap_or_else(|_| json!({ "mode": mode.as_str() }));
+    write_ui_json_evolve_scrub(
+        stream,
+        200,
+        "OK",
+        &json!({ "ok": true, "mode": mode.as_str(), "jev": jev_val }),
+        &[],
+        Some(server_token),
+    )
+}
+
 fn is_stream_disconnected(stream: &TcpStream) -> bool {
     let _ = stream.set_nonblocking(true);
     let mut probe = [0u8; 1];
@@ -6261,6 +10337,13 @@ fn handle_ui_sse(
     let mut last_evolve_ver = ui_state.evolve_state_version.load(Ordering::SeqCst);
     let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
     let mut last_evolve_scan = Instant::now();
+    let mut last_orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
+    let mut last_room_seq = home
+        .open_db()
+        .ok()
+        .and_then(|db| db.latest_room_sequence().ok())
+        .unwrap_or(0);
+    let mut last_orch_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
@@ -6387,6 +10470,28 @@ fn handle_ui_sse(
                 if write_ui_sse_frame_evolve(stream, "evolve_update", None, &evolve_payload, scrub)
                     .is_err()
                 {
+                    return Ok(());
+                }
+            }
+        }
+
+        let orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
+        if orch_ver != last_orch_ver || last_orch_scan.elapsed() >= Duration::from_secs(1) {
+            last_orch_scan = Instant::now();
+            let cur_room_seq = home
+                .open_db()
+                .ok()
+                .and_then(|db| db.latest_room_sequence().ok())
+                .unwrap_or(last_room_seq);
+            if orch_ver != last_orch_ver || cur_room_seq != last_room_seq {
+                last_orch_ver = orch_ver;
+                last_room_seq = cur_room_seq;
+                if !ui_state.is_sse_auth_still_valid(&auth) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                let orch_payload = build_orch_payload(home, ui_state);
+                if write_ui_sse_frame(stream, "orch_update", None, &orch_payload, scrub).is_err() {
                     return Ok(());
                 }
             }
@@ -9976,10 +14081,7 @@ esac"#,
             claude_entry["orca_accounts"][0]["selector"],
             json!("orca-idx:0")
         );
-        assert_eq!(
-            claude_entry["login_hint"],
-            json!("jeo-bot auth login claude")
-        );
+        assert_eq!(claude_entry["login_hint"], json!("jbs auth login claude"));
 
         // L6: Selecting email-based Orca account by opaque selector succeeds without leaking raw email.
         let orca_sel_body = r#"{"agent":"claude","account":"orca-idx:0","role":"coding"}"#;
@@ -10713,6 +14815,7 @@ exit 0
             started_at: None,
             finished_at: None,
             parent_task_id: None,
+            session_id: None,
             execution_options: jeo_bot_types::TaskExecutionOptions::default(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -11299,6 +15402,301 @@ exit 0
     }
 
     #[test]
+    fn ui_providers_local_servers_test_endpoint_and_ssrf() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ui-local-prov-test-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let home_dir = base.join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let home = BotHome::new(home_dir);
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        mock_listener.set_nonblocking(true).unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_stop = Arc::new(AtomicBool::new(false));
+        let mock_stop_c = Arc::clone(&mock_stop);
+        let saw_vllm_bearer = Arc::new(AtomicBool::new(false));
+        let saw_vllm_bearer_c = Arc::clone(&saw_vllm_bearer);
+        let vllm_secret = "sk-vllm-UILOCALTESTSECRET998877";
+        let expected_auth = format!("authorization: bearer {vllm_secret}").to_ascii_lowercase();
+        let mock_thread = thread::spawn(move || {
+            while !mock_stop_c.load(Ordering::SeqCst) {
+                match mock_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_bytes = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&tmp[..n]);
+                                    if req_bytes.len() > 16_384 {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req_bytes).to_ascii_lowercase();
+                        if req.contains(&expected_auth) {
+                            saw_vllm_bearer_c.store(true, Ordering::SeqCst);
+                        }
+                        if req.starts_with("get /v1/models") {
+                            let body = r#"{"object":"list","data":[{"id":"qwen2.5-coder-32b"},{"id":"llama-3.3-70b"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        }
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let token = random_hex(24).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h_c = home.clone();
+        let t_c = token.clone();
+        let s_c = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
+                addr,
+                None,
+                true,
+                None,
+                Arc::clone(&s_c),
+                Some(t_c.clone()),
+                jeo_bot_ai::AgentBinaryOverrides::default(),
+            ));
+            let runtime = RuntimeIngressConfig {
+                sse_poll_interval: Duration::from_millis(40),
+                sse_ping_interval: Duration::from_secs(10),
+                ui: Some(ui_state),
+                shutdown: Some(s_c),
+                ..Default::default()
+            };
+            let _ = crate::serve_with_runtime(h_c, listener, t_c, 120, Some(40), runtime);
+        });
+
+        // 1. Auth, method, and CSRF enforcement on /api/ui/providers/test
+        let test_llama_body = json!({ "provider": "llama-cpp", "timeout_ms": 2000 }).to_string();
+        let r_unauth = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{test_llama_body}",
+                test_llama_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_unauth), 401, "{r_unauth}");
+
+        let r_get = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_get), 405, "{r_get}");
+
+        let r_nocsrf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{test_llama_body}",
+                test_llama_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_nocsrf), 403, "{r_nocsrf}");
+
+        let r_state = send_http(
+            addr,
+            &format!(
+                "GET /api/ui/state HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(http_status(&r_state), 200);
+        let csrf = serde_json::from_str::<Value>(http_body(&r_state)).unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Reject active UI token in provider field and invalid timeout_ms type
+        let r_tok_in_prov = json!({ "provider": token }).to_string();
+        let r_tok = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{r_tok_in_prov}",
+                r_tok_in_prov.len()
+            ),
+        );
+        assert_eq!(http_status(&r_tok), 400, "{r_tok}");
+
+        // 2. Configure llama-cpp as keyless local and test against loopback mock /v1/models
+        let llama_cfg = json!({
+            "provider": "llama-cpp",
+            "model": "qwen2.5-coder-32b",
+            "auth_source": "local",
+            "base_url": format!("http://127.0.0.1:{mock_port}/v1"),
+            "sync_router": false
+        })
+        .to_string();
+        let r_llama_cfg = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{llama_cfg}",
+                llama_cfg.len()
+            ),
+        );
+        assert_eq!(http_status(&r_llama_cfg), 200, "{r_llama_cfg}");
+        let llama_cfg_json: Value = serde_json::from_str(http_body(&r_llama_cfg)).unwrap();
+        assert_eq!(llama_cfg_json["provider"]["auth_source"], "local");
+        assert_eq!(llama_cfg_json["provider"]["supports_api_key"], true);
+        assert_eq!(llama_cfg_json["provider"]["supports_keyless_local"], true);
+
+        let r_llama_test = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{test_llama_body}",
+                test_llama_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_llama_test), 200, "{r_llama_test}");
+        let llama_test_json: Value = serde_json::from_str(http_body(&r_llama_test)).unwrap();
+        assert_eq!(llama_test_json["ok"], true, "{llama_test_json}");
+        assert_eq!(llama_test_json["result"]["ok"], true, "{llama_test_json}");
+        assert_eq!(
+            llama_test_json["result"]["discovered_models"],
+            json!(["qwen2.5-coder-32b", "llama-3.3-70b"])
+        );
+        assert!(llama_test_json["providers"]["api_providers"].is_array());
+
+        // 3. Configure vllm with stored_key, verify zero secret leak and Bearer sent on test
+        let vllm_key_cfg = json!({
+            "provider": "vllm",
+            "model": "qwen2.5-coder-32b",
+            "auth_source": "stored_key",
+            "api_key": vllm_secret,
+            "base_url": format!("http://127.0.0.1:{mock_port}/v1"),
+            "sync_router": false
+        })
+        .to_string();
+        let r_vllm_key = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{vllm_key_cfg}",
+                vllm_key_cfg.len()
+            ),
+        );
+        assert_eq!(http_status(&r_vllm_key), 200, "{r_vllm_key}");
+        assert!(!r_vllm_key.contains(vllm_secret), "{r_vllm_key}");
+        assert!(!r_vllm_key.contains("UILOCALTESTSECRET"), "{r_vllm_key}");
+        let vllm_key_json: Value = serde_json::from_str(http_body(&r_vllm_key)).unwrap();
+        assert_eq!(vllm_key_json["provider"]["auth_source"], "stored_key");
+        assert_eq!(vllm_key_json["provider"]["has_stored_key"], true);
+
+        let test_vllm_body = json!({ "provider": "vllm", "timeout_ms": 2000 }).to_string();
+        let r_vllm_test = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/test HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{test_vllm_body}",
+                test_vllm_body.len()
+            ),
+        );
+        assert_eq!(http_status(&r_vllm_test), 200, "{r_vllm_test}");
+        assert!(!r_vllm_test.contains(vllm_secret), "{r_vllm_test}");
+        assert!(!r_vllm_test.contains("UILOCALTESTSECRET"), "{r_vllm_test}");
+        assert!(
+            saw_vllm_bearer.load(Ordering::SeqCst),
+            "mock /v1/models server must receive Authorization: Bearer header for vllm stored_key"
+        );
+        let vllm_test_json: Value = serde_json::from_str(http_body(&r_vllm_test)).unwrap();
+        assert_eq!(vllm_test_json["ok"], true, "{vllm_test_json}");
+        assert_eq!(
+            vllm_test_json["result"]["discovered_models"],
+            json!(["qwen2.5-coder-32b", "llama-3.3-70b"])
+        );
+
+        // 4. Configure vllm with env_var mode
+        let vllm_env_cfg = json!({
+            "provider": "vllm",
+            "model": "qwen2.5-coder-32b",
+            "auth_source": "env_var",
+            "api_key_env": "VLLM_API_KEY",
+            "base_url": format!("http://127.0.0.1:{mock_port}/v1"),
+            "sync_router": false
+        })
+        .to_string();
+        let r_vllm_env = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{vllm_env_cfg}",
+                vllm_env_cfg.len()
+            ),
+        );
+        assert_eq!(http_status(&r_vllm_env), 200, "{r_vllm_env}");
+        assert!(!r_vllm_env.contains(vllm_secret), "{r_vllm_env}");
+        let vllm_env_json: Value = serde_json::from_str(http_body(&r_vllm_env)).unwrap();
+        assert_eq!(vllm_env_json["provider"]["auth_source"], "env_var");
+        assert_eq!(vllm_env_json["provider"]["api_key_env"], "VLLM_API_KEY");
+        assert_eq!(vllm_env_json["provider"]["has_stored_key"], false);
+
+        // 5. Reject SSRF URLs for llama-cpp and vllm without echoing secrets
+        for (prov, bad_url) in [
+            ("vllm", "http://169.254.169.254:8000/v1"),
+            ("vllm", "http://remote.example/v1"),
+            ("llama-cpp", "http://169.254.169.254:8080/v1"),
+            ("llama-cpp", "http://remote.example/v1"),
+        ] {
+            let bad_cfg = json!({
+                "provider": prov,
+                "auth_source": "stored_key",
+                "api_key": vllm_secret,
+                "base_url": bad_url,
+            })
+            .to_string();
+            let r_bad = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/providers/configure HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_cfg}",
+                    bad_cfg.len()
+                ),
+            );
+            assert_eq!(
+                http_status(&r_bad),
+                400,
+                "prov={prov} url={bad_url} resp={r_bad}"
+            );
+            assert!(!r_bad.contains(vllm_secret), "{r_bad}");
+            assert!(!r_bad.contains("UILOCALTESTSECRET"), "{r_bad}");
+        }
+
+        mock_stop.store(true, Ordering::SeqCst);
+        let _ = mock_thread.join();
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn ui_i18n_en_and_ko_have_exact_key_parity_and_no_forbidden_urls() {
         let extract_keys = |block: &str| -> BTreeSet<String> {
             let mut set = BTreeSet::new();
@@ -11333,5 +15731,392 @@ exit 0
         assert!(!checked_js.contains("https://"));
         assert!(!UI_APP_CSS.contains("http://"));
         assert!(!UI_APP_CSS.contains("https://"));
+    }
+
+    fn post_json_with_csrf(
+        addr: SocketAddr,
+        path: &str,
+        token: &str,
+        csrf: &str,
+        body: &Value,
+    ) -> String {
+        let host = format!("127.0.0.1:{}", addr.port());
+        let b = body.to_string();
+        send_http(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            ),
+        )
+    }
+
+    fn get_with_bearer(addr: SocketAddr, path: &str, token: &str) -> String {
+        let host = format!("127.0.0.1:{}", addr.port());
+        send_http(
+            addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+    }
+
+    fn http_json_body(resp: &str) -> Value {
+        serde_json::from_str(http_body(resp))
+            .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {resp}"))
+    }
+
+    #[test]
+    fn v05_orch_sessions_channels_rooms_bots_and_jev_mode() {
+        let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home("v05-orch");
+        let host = format!("127.0.0.1:{}", addr.port());
+        let st_resp = get_with_bearer(addr, "/api/ui/state", &token);
+        assert_eq!(http_status(&st_resp), 200, "{st_resp}");
+        let st_json = http_json_body(&st_resp);
+        let csrf = st_json["csrf_token"].as_str().unwrap().to_string();
+        assert!(st_json.get("orch").is_some());
+        assert!(st_json.get("backends").is_some());
+        assert_eq!(
+            st_json["ingress_paths"]["slack"],
+            "/v1/channels/slack/events"
+        );
+        assert_eq!(
+            st_json["ingress_paths"]["discord"],
+            "/v1/channels/discord/interactions"
+        );
+
+        // CSRF guard on new mutating routes
+        let no_csrf = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/sessions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert_eq!(http_status(&no_csrf), 403, "{no_csrf}");
+        let no_csrf_jev = send_http(
+            addr,
+            &format!(
+                "POST /api/ui/evolve/jev/mode HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"mode\":\"off\"}}"
+            ),
+        );
+        assert_eq!(http_status(&no_csrf_jev), 403, "{no_csrf_jev}");
+
+        // Bot create: full -> 403, readonly -> 201, pause/resume -> 200
+        let r_full = post_json_with_csrf(
+            addr,
+            "/api/ui/bots",
+            &token,
+            &csrf,
+            &json!({ "name": "Danger", "access_mode": "full" }),
+        );
+        assert_eq!(http_status(&r_full), 403, "{r_full}");
+
+        let r_bot = post_json_with_csrf(
+            addr,
+            "/api/ui/bots",
+            &token,
+            &csrf,
+            &json!({ "name": "Helper", "slug": "helper", "access_mode": "readonly", "provider": "mock" }),
+        );
+        assert_eq!(http_status(&r_bot), 201, "{r_bot}");
+        let r_pause = post_json_with_csrf(
+            addr,
+            "/api/ui/bots/helper/pause",
+            &token,
+            &csrf,
+            &json!({ "paused": true }),
+        );
+        assert_eq!(http_status(&r_pause), 200, "{r_pause}");
+        assert_eq!(http_json_body(&r_pause)["bot"]["paused"], true);
+        let r_resume = post_json_with_csrf(
+            addr,
+            "/api/ui/bots/helper/pause",
+            &token,
+            &csrf,
+            &json!({ "paused": false }),
+        );
+        assert_eq!(http_status(&r_resume), 200, "{r_resume}");
+        assert_eq!(http_json_body(&r_resume)["bot"]["paused"], false);
+
+        // Session CRUD + task link + bot remove 409 while referenced
+        let r_sess = post_json_with_csrf(
+            addr,
+            "/api/ui/sessions",
+            &token,
+            &csrf,
+            &json!({ "title": "Helper chat", "kind": "direct", "bot_slug": "helper" }),
+        );
+        assert_eq!(http_status(&r_sess), 201, "{r_sess}");
+        let sess_id = http_json_body(&r_sess)["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let r_rm_busy = post_json_with_csrf(
+            addr,
+            "/api/ui/bots/helper/remove",
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_rm_busy), 409, "{r_rm_busy}");
+
+        let r_disp = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/dispatch"),
+            &token,
+            &csrf,
+            &json!({ "prompt": "hello session", "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_disp), 201, "{r_disp}");
+        let disp_json = http_json_body(&r_disp);
+        assert_eq!(disp_json["task"]["session_id"], sess_id);
+        let tid = disp_json["task"]["id"].as_u64().unwrap();
+        assert_eq!(disp_json["session"]["last_task_id"], tid);
+
+        let r_task_link = post_json_with_csrf(
+            addr,
+            "/api/ui/tasks",
+            &token,
+            &csrf,
+            &json!({ "bot": "helper", "prompt": "second", "session_id": sess_id, "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_task_link), 201, "{r_task_link}");
+        assert_eq!(http_json_body(&r_task_link)["task"]["session_id"], sess_id);
+
+        let r_sess_upd = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/update"),
+            &token,
+            &csrf,
+            &json!({ "title": "Renamed helper chat", "status": "paused" }),
+        );
+        assert_eq!(http_status(&r_sess_upd), 200, "{r_sess_upd}");
+        assert_eq!(
+            http_json_body(&r_sess_upd)["session"]["title"],
+            "Renamed helper chat"
+        );
+
+        let r_sess_list = get_with_bearer(addr, "/api/ui/sessions?bot=helper", &token);
+        assert_eq!(http_status(&r_sess_list), 200, "{r_sess_list}");
+        assert_eq!(http_json_body(&r_sess_list)["sessions"][0]["task_count"], 2);
+
+        // Channel CRUD + raw secret rejection without echo + in-place update preserving cursor
+        let raw_secret = "xoxb-SUPERSECRETRAWTOKEN123456";
+        let r_bad_ch = post_json_with_csrf(
+            addr,
+            "/api/ui/channels",
+            &token,
+            &csrf,
+            &json!({
+                "name": "bad-ch",
+                "kind": "slack",
+                "bot_slug": "helper",
+                "token_env": raw_secret,
+            }),
+        );
+        assert_eq!(http_status(&r_bad_ch), 400, "{r_bad_ch}");
+        assert!(!r_bad_ch.contains(raw_secret), "{r_bad_ch}");
+
+        let r_room = post_json_with_csrf(
+            addr,
+            "/api/ui/rooms",
+            &token,
+            &csrf,
+            &json!({ "name": "Ops Room", "members": ["sec", "helper"] }),
+        );
+        assert_eq!(http_status(&r_room), 201, "{r_room}");
+        let room_id = http_json_body(&r_room)["room"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let r_ch = post_json_with_csrf(
+            addr,
+            "/api/ui/channels",
+            &token,
+            &csrf,
+            &json!({
+                "name": "ops-slack",
+                "kind": "slack",
+                "bot_slug": "helper",
+                "room_id": room_id,
+                "token_env": "JEO_TEST_UNUSED_SLACK_TOKEN",
+                "channel_id": "C12345678",
+                "require_mention": true,
+            }),
+        );
+        assert_eq!(http_status(&r_ch), 201, "{r_ch}");
+        {
+            let db = home.open_db().unwrap();
+            db.record_event_and_advance_cursor(
+                "ops-slack",
+                "1700000001.0001",
+                "1700000001.0001",
+                10,
+            )
+            .unwrap();
+        }
+        let r_ch_upd = post_json_with_csrf(
+            addr,
+            "/api/ui/channels/ops-slack/update",
+            &token,
+            &csrf,
+            &json!({ "require_mention": false }),
+        );
+        assert_eq!(http_status(&r_ch_upd), 200, "{r_ch_upd}");
+        let ch_upd_json = http_json_body(&r_ch_upd);
+        assert_eq!(ch_upd_json["channel"]["cursor"], "1700000001.0001");
+        assert_eq!(ch_upd_json["channel"]["channel"]["require_mention"], false);
+
+        // Room remove blocked while referenced by channel -> 409
+        let r_room_busy = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/rooms/{room_id}/remove"),
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_room_busy), 409, "{r_room_busy}");
+
+        // Room post -> 202 queued, history -> 200, stop -> 200
+        let r_post = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/rooms/{room_id}/post"),
+            &token,
+            &csrf,
+            &json!({ "text": "hello @sec", "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_post), 202, "{r_post}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r_hist = get_with_bearer(addr, &format!("/api/ui/rooms/{room_id}"), &token);
+            assert_eq!(http_status(&r_hist), 200, "{r_hist}");
+            let h_json = http_json_body(&r_hist);
+            if h_json["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "room post never appeared in history"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let r_stop = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/rooms/{room_id}/stop"),
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_stop), 200, "{r_stop}");
+
+        // Clean up channel -> room -> session -> bot
+        let r_ch_rm = post_json_with_csrf(
+            addr,
+            "/api/ui/channels/ops-slack/remove",
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_ch_rm), 200, "{r_ch_rm}");
+        let r_room_rm = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/rooms/{room_id}/remove"),
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_room_rm), 200, "{r_room_rm}");
+        let r_sess_del = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/delete"),
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_sess_del), 200, "{r_sess_del}");
+        let r_bot_rm = post_json_with_csrf(
+            addr,
+            "/api/ui/bots/helper/remove",
+            &token,
+            &csrf,
+            &json!({}),
+        );
+        assert_eq!(http_status(&r_bot_rm), 200, "{r_bot_rm}");
+
+        // JEV mode toggle off -> advisory -> off
+        let r_adv = post_json_with_csrf(
+            addr,
+            "/api/ui/evolve/jev/mode",
+            &token,
+            &csrf,
+            &json!({ "mode": "advisory" }),
+        );
+        assert_eq!(http_status(&r_adv), 200, "{r_adv}");
+        assert_eq!(http_json_body(&r_adv)["mode"], "advisory");
+        let r_off = post_json_with_csrf(
+            addr,
+            "/api/ui/evolve/jev/mode",
+            &token,
+            &csrf,
+            &json!({ "mode": "off" }),
+        );
+        assert_eq!(http_status(&r_off), 200, "{r_off}");
+        assert_eq!(http_json_body(&r_off)["mode"], "off");
+
+        // SSE snapshot includes orch fields & emits orch_update when a room is created
+        let mut sse_stream = TcpStream::connect(addr).unwrap();
+        sse_stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        sse_stream
+            .write_all(
+                format!(
+                    "GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut sse_reader = std::io::BufReader::new(sse_stream);
+        let mut saw_snapshot = false;
+        let mut saw_orch_update = false;
+        let mut triggered = false;
+        let sse_deadline = Instant::now() + Duration::from_secs(6);
+        let mut line = String::new();
+        while Instant::now() < sse_deadline {
+            line.clear();
+            match sse_reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.contains("event: snapshot") {
+                        saw_snapshot = true;
+                    }
+                    if saw_snapshot && !triggered && line.contains("\"ingress_paths\"") {
+                        triggered = true;
+                        let r_new_room = post_json_with_csrf(
+                            addr,
+                            "/api/ui/rooms",
+                            &token,
+                            &csrf,
+                            &json!({ "name": "SSE Room", "members": ["sec"] }),
+                        );
+                        assert_eq!(http_status(&r_new_room), 201, "{r_new_room}");
+                    }
+                    if line.contains("event: orch_update") {
+                        saw_orch_update = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(saw_snapshot, "SSE must emit snapshot");
+        assert!(saw_orch_update, "SSE must emit orch_update");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
     }
 }

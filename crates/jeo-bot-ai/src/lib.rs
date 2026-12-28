@@ -63,6 +63,10 @@ pub enum ProviderKind {
     Gemini,
     OpenRouter,
     Ollama,
+    #[serde(rename = "llama-cpp")]
+    LlamaCpp,
+    #[serde(rename = "vllm")]
+    Vllm,
     Router,
 }
 
@@ -82,6 +86,8 @@ impl ProviderKind {
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
             Self::Ollama => "ollama",
+            Self::LlamaCpp => "llama-cpp",
+            Self::Vllm => "vllm",
             Self::Router => "router",
         }
     }
@@ -130,10 +136,14 @@ impl FromStr for ProviderKind {
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
             "ollama" | "local" => Ok(Self::Ollama),
+            "llama-cpp" | "llamacpp" | "llama.cpp" | "llama_cpp" | "llama-server" => {
+                Ok(Self::LlamaCpp)
+            }
+            "vllm" | "vllm-server" | "vllm_server" => Ok(Self::Vllm),
             "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => {
                 let _ = other;
-                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, router)".to_string())
+                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, llama-cpp, vllm, router)".to_string())
             }
         }
     }
@@ -143,7 +153,7 @@ impl FromStr for ProviderKind {
 pub enum AiError {
     #[error("missing API key env var '{0}' for provider '{1}'")]
     MissingApiKey(&'static str, &'static str),
-    #[error("no LLM provider configured for bot '{0}': run `jeo-bot auth login <agent>` (OAuth) or `jeo-bot provider set <provider> ...` (API), or set --provider on the bot")]
+    #[error("no LLM provider configured for bot '{0}': run `jbs auth login <agent>` (OAuth) or `jbs provider set <provider> ...` (API), or set --provider on the bot")]
     NoProviderConfigured(String),
     #[error("http error from provider '{provider}': {message}")]
     Http {
@@ -766,20 +776,101 @@ impl AiRouter {
             .and_then(|f| f.providers.get(provider).cloned())
             .filter(|e| e.enabled);
 
-        let key = if provider == "ollama" {
+        let env_base = match provider {
+            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
+            "openai" => self.read_env("OPENAI_BASE_URL"),
+            "ollama" => self
+                .read_env("OLLAMA_HOST")
+                .map(|h| normalize_ollama_host(&h)),
+            "llama-cpp" => self
+                .read_env("LLAMA_CPP_BASE_URL")
+                .map(|u| normalize_openai_compat_base_url(&u)),
+            "vllm" => self
+                .read_env("VLLM_BASE_URL")
+                .map(|u| normalize_openai_compat_base_url(&u)),
+            _ => None,
+        };
+        let base_url = explicit_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| match provider {
+                "ollama" => normalize_ollama_host(s),
+                "llama-cpp" | "vllm" => normalize_openai_compat_base_url(s),
+                _ => s.to_string(),
+            })
+            .or_else(|| {
+                cred_entry
+                    .as_ref()
+                    .and_then(|e| e.base_url.clone())
+                    .map(|s| match provider {
+                        "ollama" => normalize_ollama_host(&s),
+                        "llama-cpp" | "vllm" => normalize_openai_compat_base_url(&s),
+                        _ => s,
+                    })
+            })
+            .or(env_base)
+            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
+
+        let is_local_compat = matches!(provider, "llama-cpp" | "vllm");
+        let is_remote_compat = is_local_compat
+            && jeo_bot_policy::parse_http_url_host(&base_url)
+                .is_some_and(|(_, h, _)| !jeo_bot_policy::is_exact_loopback_host(&h));
+        let origin_matches_cred = !is_local_compat
+            || cred_entry.as_ref().is_none_or(|entry| {
+                jeo_bot_policy::base_url_origin_key(
+                    api_provider_default_base_url(provider),
+                    Some(&base_url),
+                ) == jeo_bot_policy::base_url_origin_key(
+                    api_provider_default_base_url(provider),
+                    entry.base_url.as_deref(),
+                )
+            });
+
+        if is_remote_compat {
+            if let Some(env_name) = explicit_api_key_env
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !jeo_bot_policy::is_allowed_remote_env_var(provider, env_name) {
+                    return Err(AiError::Router(format!(
+                        "non-loopback {provider} endpoint cannot use env var '{env_name}'"
+                    )));
+                }
+            }
+            if let Some(env_name) = cred_entry
+                .as_ref()
+                .filter(|e| e.auth_source == jeo_bot_types::ApiAuthSource::EnvVar)
+                .and_then(|e| e.api_key_env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !jeo_bot_policy::is_allowed_remote_env_var(provider, env_name) {
+                    return Err(AiError::Router(format!(
+                        "non-loopback {provider} endpoint cannot use env var '{env_name}'"
+                    )));
+                }
+            }
+        }
+
+        let key = if provider == "ollama"
+            || (explicit_api_key_env.is_none()
+                && cred_entry
+                    .as_ref()
+                    .is_some_and(|e| e.auth_source == jeo_bot_types::ApiAuthSource::Local))
+        {
             None
         } else {
             // 1. Explicit route api_key_env
             explicit_api_key_env
                 .and_then(|env_name| self.read_env(env_name))
-                // 2. Secure local credentials.json stored key (or entry api_key_env)
+                // 2. Secure local credentials.json stored key (only when origin matches) or entry api_key_env
                 .or_else(|| {
                     cred_entry.as_ref().and_then(|entry| {
                         entry
                             .api_key
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && origin_matches_cred)
                             .map(str::to_string)
                             .or_else(|| {
                                 entry
@@ -803,39 +894,6 @@ impl AiRouter {
                 })
         };
 
-        let env_base = match provider {
-            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
-            "openai" => self.read_env("OPENAI_BASE_URL"),
-            "ollama" => self
-                .read_env("OLLAMA_HOST")
-                .map(|h| normalize_ollama_host(&h)),
-            _ => None,
-        };
-        let base_url = explicit_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if provider == "ollama" {
-                    normalize_ollama_host(s)
-                } else {
-                    s.to_string()
-                }
-            })
-            .or_else(|| {
-                cred_entry
-                    .as_ref()
-                    .and_then(|e| e.base_url.clone())
-                    .map(|s| {
-                        if provider == "ollama" {
-                            normalize_ollama_host(&s)
-                        } else {
-                            s
-                        }
-                    })
-            })
-            .or(env_base)
-            .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
-
         let default_model = cred_entry
             .as_ref()
             .map(|e| e.default_model.trim().to_string())
@@ -852,6 +910,83 @@ impl AiRouter {
         Ok(probe_ollama_reachable(&host, 250))
     }
 
+    pub fn has_configured_local_api_provider(&self) -> Result<bool, AiError> {
+        if self.has_configured_ollama()? {
+            return Ok(true);
+        }
+        if self.read_env("LLAMA_CPP_BASE_URL").is_some() || self.read_env("VLLM_BASE_URL").is_some()
+        {
+            return Ok(true);
+        }
+        if let Some(ref home) = self.home {
+            let file = home.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?;
+            for name in ["llama-cpp", "vllm"] {
+                if file.providers.get(name).is_some_and(|e| e.enabled) {
+                    return Ok(true);
+                }
+            }
+            if home.load_router_config().ok().flatten().is_some_and(|cfg| {
+                cfg.routes
+                    .iter()
+                    .any(|r| r.enabled && matches!(r.provider.as_str(), "llama-cpp" | "vllm"))
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn first_reachable_local_api_provider_for_auto(
+        &self,
+    ) -> Result<Option<ProviderKind>, AiError> {
+        if self.has_configured_ollama()? && self.is_ollama_reachable_for_auto()? {
+            return Ok(Some(ProviderKind::Ollama));
+        }
+        let cred_file = match self.home.as_ref() {
+            Some(h) => Some(h.load_provider_credentials().map_err(|e| {
+                AiError::Router(format!(
+                    "failed to load credentials.json: {}",
+                    redact_secrets(&e.to_string()).text
+                ))
+            })?),
+            None => None,
+        };
+        let router_cfg = self
+            .home
+            .as_ref()
+            .and_then(|h| h.load_router_config().ok().flatten());
+        for (name, env_var, kind) in [
+            ("llama-cpp", "LLAMA_CPP_BASE_URL", ProviderKind::LlamaCpp),
+            ("vllm", "VLLM_BASE_URL", ProviderKind::Vllm),
+        ] {
+            let configured = self.read_env(env_var).is_some()
+                || cred_file
+                    .as_ref()
+                    .and_then(|f| f.providers.get(name))
+                    .is_some_and(|e| e.enabled)
+                || router_cfg
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.routes.iter().any(|r| r.enabled && r.provider == name));
+            if !configured {
+                continue;
+            }
+            let (key_opt, base, _) = self.resolve_direct_api_provider(name, None)?;
+            if self.verify_api_url(name, &base).is_err() {
+                continue;
+            }
+            let (ok, _) = probe_openai_compat_models(name, &base, key_opt.as_deref(), 250);
+            if ok {
+                return Ok(Some(kind));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn has_any_ready_cloud_api_provider(&self) -> Result<bool, AiError> {
         if let Some(ref home) = self.home {
             let file = home.load_provider_credentials().map_err(|e| {
@@ -861,7 +996,7 @@ impl AiRouter {
                 ))
             })?;
             for e in file.providers.values() {
-                if !e.enabled || e.provider == "ollama" {
+                if !e.enabled || jeo_bot_types::is_local_api_provider(&e.provider) {
                     continue;
                 }
                 if e.has_stored_key()
@@ -926,7 +1061,7 @@ impl AiRouter {
         if let Some(p) = req.provider {
             return Ok(p);
         }
-        let mut ollama_configured = false;
+        let mut local_configured: Vec<ProviderKind> = Vec::new();
         if let Some(ref home) = self.home {
             let file = home.load_provider_credentials().map_err(|e| {
                 AiError::Router(format!(
@@ -934,13 +1069,23 @@ impl AiRouter {
                     redact_secrets(&e.to_string()).text
                 ))
             })?;
-            for name in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
+            for name in [
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "ollama",
+                "llama-cpp",
+                "vllm",
+            ] {
                 if let Some(entry) = file.providers.get(name) {
                     if !entry.enabled {
                         continue;
                     }
-                    if name == "ollama" {
-                        ollama_configured = true;
+                    if jeo_bot_types::is_local_api_provider(name) {
+                        if let Ok(k) = ProviderKind::from_str(name) {
+                            local_configured.push(k);
+                        }
                         continue;
                     }
                     let ready = entry.has_stored_key()
@@ -966,10 +1111,44 @@ impl AiRouter {
         if self.read_env("OPENROUTER_API_KEY").is_some() {
             return Ok(ProviderKind::OpenRouter);
         }
-        // N2: When Ollama is configured and no other real provider was selected,
-        // call Ollama directly instead of silently falling back to Mock.
-        if ollama_configured || self.read_env("OLLAMA_HOST").is_some() {
+        // N2: When a local/self-hosted provider is configured and no cloud provider was selected,
+        // call it directly (or probe if multiple are configured) instead of silently falling back to Mock.
+        if local_configured.len() == 1 {
+            return Ok(local_configured[0]);
+        }
+        if local_configured.len() > 1 {
+            for kind in &local_configured {
+                let name = kind.as_str();
+                if let Ok((key_opt, base, _)) = self.resolve_direct_api_provider(name, None) {
+                    if self.verify_api_url(name, &base).is_err() {
+                        continue;
+                    }
+                    let ok = if name == "ollama" {
+                        probe_ollama_reachable(&base, crate::router::DEFAULT_LOCAL_PROBE_TIMEOUT_MS)
+                    } else {
+                        probe_openai_compat_models(
+                            name,
+                            &base,
+                            key_opt.as_deref(),
+                            crate::router::DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
+                        )
+                        .0
+                    };
+                    if ok {
+                        return Ok(*kind);
+                    }
+                }
+            }
+            return Ok(local_configured[0]);
+        }
+        if self.read_env("OLLAMA_HOST").is_some() {
             return Ok(ProviderKind::Ollama);
+        }
+        if self.read_env("LLAMA_CPP_BASE_URL").is_some() {
+            return Ok(ProviderKind::LlamaCpp);
+        }
+        if self.read_env("VLLM_BASE_URL").is_some() {
+            return Ok(ProviderKind::Vllm);
         }
         if req.fail_on_unconfigured_provider {
             return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
@@ -999,6 +1178,8 @@ impl AiRouter {
             || has_env("GOOGLE_API_KEY")
             || has_env("OPENROUTER_API_KEY")
             || has_env("OLLAMA_HOST")
+            || has_env("LLAMA_CPP_BASE_URL")
+            || has_env("VLLM_BASE_URL")
     }
 
     pub fn resolve_provider_checked(req: &ChatRequest) -> Result<ProviderKind, AiError> {
@@ -1030,6 +1211,12 @@ impl AiRouter {
         if check_env("OLLAMA_HOST") {
             return Ok(ProviderKind::Ollama);
         }
+        if check_env("LLAMA_CPP_BASE_URL") {
+            return Ok(ProviderKind::LlamaCpp);
+        }
+        if check_env("VLLM_BASE_URL") {
+            return Ok(ProviderKind::Vllm);
+        }
         if req.fail_on_unconfigured_provider {
             return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
         }
@@ -1051,7 +1238,7 @@ impl AiRouter {
                 if !st.logged_in {
                     let message = st.remediation.unwrap_or_else(|| {
                         format!(
-                            "agent '{}' is not logged in; run `jeo-bot auth login {}`",
+                            "agent '{}' is not logged in; run `jbs auth login {}`",
                             kind.as_str(),
                             kind.as_str()
                         )
@@ -1094,6 +1281,8 @@ impl AiRouter {
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::OpenRouter => self.complete_openrouter(req),
             ProviderKind::Ollama => self.complete_ollama(req),
+            ProviderKind::LlamaCpp => self.complete_llama_cpp(req),
+            ProviderKind::Vllm => self.complete_vllm(req),
             ProviderKind::Router => Err(AiError::Router(
                 "provider 'router' requires SmartRouterProvider with BotHome".to_string(),
             )),
@@ -1732,7 +1921,7 @@ impl AiRouter {
             .post(&url)
             .set("authorization", &format!("Bearer {key}"))
             .set("http-referer", "https://github.com/akillness/jeo-bot")
-            .set("x-title", "jeo-bot")
+            .set("x-title", "JeoBts")
             .set("content-type", "application/json")
             .send_json(body)
             .map_err(|e| map_ureq_err("openrouter", e, Some(key), req.timeout_secs))?;
@@ -1960,6 +2149,196 @@ impl AiRouter {
             .to_string();
         Ok(ChatResponse {
             provider: ProviderKind::Ollama,
+            model,
+            text,
+            dry_run: false,
+            budget: None,
+            router_trace: None,
+            thinking_level: Some(effective_thinking),
+            thinking_note,
+        })
+    }
+
+    fn complete_llama_cpp(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let (key_opt, base, cred_model) =
+            self.resolve_direct_api_provider("llama-cpp", req.model.as_deref())?;
+        self.verify_api_url("llama-cpp", &base)?;
+        let is_loopback = jeo_bot_policy::parse_http_url_host(&base)
+            .is_some_and(|(_, h, _)| jeo_bot_policy::is_exact_loopback_host(&h));
+        let eff_key = key_opt;
+        let safe_agent = crate::router::build_ssrf_safe_agent(
+            Duration::from_secs(
+                req.timeout_secs
+                    .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
+            ),
+            is_loopback,
+        );
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model =
+                cred_model.or_else(|| Some(api_provider_default_model("llama-cpp").to_string()));
+        }
+        self.complete_llama_cpp_with_target(&safe_agent, &eff_req, &base, eff_key.as_deref())
+    }
+
+    pub(crate) fn complete_llama_cpp_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: Option<&str>,
+    ) -> Result<ChatResponse, AiError> {
+        self.complete_openai_compat_server_with_target(
+            ProviderKind::LlamaCpp,
+            "llama-cpp",
+            api_provider_default_model("llama-cpp"),
+            agent,
+            req,
+            base,
+            key,
+        )
+    }
+
+    fn complete_vllm(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        let (key_opt, base, cred_model) =
+            self.resolve_direct_api_provider("vllm", req.model.as_deref())?;
+        self.verify_api_url("vllm", &base)?;
+        let is_loopback = jeo_bot_policy::parse_http_url_host(&base)
+            .is_some_and(|(_, h, _)| jeo_bot_policy::is_exact_loopback_host(&h));
+        let eff_key = key_opt;
+        let safe_agent = crate::router::build_ssrf_safe_agent(
+            Duration::from_secs(
+                req.timeout_secs
+                    .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
+            ),
+            is_loopback,
+        );
+        let mut eff_req = req.clone();
+        if eff_req.model.is_none() {
+            eff_req.model =
+                cred_model.or_else(|| Some(api_provider_default_model("vllm").to_string()));
+        }
+        self.complete_vllm_with_target(&safe_agent, &eff_req, &base, eff_key.as_deref())
+    }
+
+    pub(crate) fn complete_vllm_with_target(
+        &self,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: Option<&str>,
+    ) -> Result<ChatResponse, AiError> {
+        self.complete_openai_compat_server_with_target(
+            ProviderKind::Vllm,
+            "vllm",
+            api_provider_default_model("vllm"),
+            agent,
+            req,
+            base,
+            key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_openai_compat_server_with_target(
+        &self,
+        provider_kind: ProviderKind,
+        provider_label: &'static str,
+        default_model: &'static str,
+        agent: &ureq::Agent,
+        req: &ChatRequest,
+        base: &str,
+        key: Option<&str>,
+    ) -> Result<ChatResponse, AiError> {
+        let norm_base = normalize_openai_compat_base_url(base);
+        let trimmed = norm_base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else if trimmed.ends_with("/v1") || trimmed.ends_with("/api/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
+        let model = req
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| default_model.to_string());
+        emit_progress(
+            req,
+            TaskProgressSignal::Stage {
+                stage: "calling_provider".to_string(),
+                message: format!("calling {provider_label} ({model})"),
+            },
+        );
+        let mut body = json!({
+            "model": model,
+            "messages": build_openai_messages(req),
+        });
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(temp) = req.temperature {
+            if temp.is_finite() {
+                body["temperature"] = json!(temp);
+            }
+        }
+        let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
+        let (effective_thinking, thinking_note) = if requested_thinking == ThinkingLevel::Auto {
+            (ThinkingLevel::Auto, None)
+        } else {
+            (
+                ThinkingLevel::Auto,
+                Some(format!(
+                    "{provider_label} /v1/chat/completions uses server/model default thinking (requested '{}'; effective: auto)",
+                    requested_thinking.as_str()
+                )),
+            )
+        };
+        let clean_key = key.map(str::trim).filter(|s| !s.is_empty());
+        let mut http_req = agent.post(&url).set("content-type", "application/json");
+        if let Some(k) = clean_key {
+            http_req = http_req.set("authorization", &format!("Bearer {k}"));
+        }
+        let resp = http_req
+            .send_json(body)
+            .map_err(|e| map_ureq_err(provider_label, e, clean_key, req.timeout_secs))?;
+        let parsed: serde_json::Value = resp.into_json().map_err(|e| {
+            let raw = e.to_string();
+            let scrubbed = match clean_key {
+                Some(k) => scrub_key(&raw, k),
+                None => raw,
+            };
+            AiError::BadResponse {
+                provider: provider_label,
+                message: redact_secrets(&scrubbed).text,
+            }
+        })?;
+        let msg = &parsed["choices"][0]["message"];
+        let text = msg["content"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                msg["reasoning_content"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                msg["reasoning"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .ok_or_else(|| AiError::BadResponse {
+                provider: provider_label,
+                message: "missing choices[0].message.content".to_string(),
+            })?;
+        Ok(ChatResponse {
+            provider: provider_kind,
             model,
             text,
             dry_run: false,
@@ -2402,7 +2781,7 @@ fn spawn_pgid_watchdog(child_pgid: u32) -> Option<(Child, Option<std::process::C
         return None;
     }
     let mut cmd = Command::new("/bin/sh");
-    // Own process group so terminal SIGINT on jeo-bot's foreground group does not kill
+    // Own process group so terminal SIGINT on JeoBts's foreground group does not kill
     // the watchdog before it sees pipe EOF and terminates -<child_pgid>.
     cmd.process_group(0)
         .env_clear()
@@ -4210,12 +4589,46 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         );
 
         // 3. 400ms slow loopback Ollama -> returns real reply (not Mock, not timed out by 250ms probe!)
-        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = srv.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = srv.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_bytes.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) =
+                                    req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let hdr = String::from_utf8_lossy(&req_bytes[..end]);
+                                    for line in hdr.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len =
+                                                    v.trim().parse::<usize>().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if req_bytes.len() >= end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 thread::sleep(Duration::from_millis(400));
                 let body = r#"{"choices":[{"message":{"content":"slow-ollama-real-reply"}}]}"#;
                 let resp = format!(
@@ -4225,6 +4638,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         let mut env_slow = BTreeMap::new();
@@ -4244,5 +4658,118 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert_eq!(resp_slow.provider, ProviderKind::Ollama);
         assert_eq!(resp_slow.text, "slow-ollama-real-reply");
         assert!(!resp_slow.dry_run);
+    }
+
+    #[test]
+    fn llama_cpp_and_vllm_completion_auth_and_reasoning_fallback() {
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let seen_reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_reqs);
+        let handle = thread::spawn(move || {
+            let responses = [
+                r#"{"choices":[{"message":{"content":"llama-keyless-ok"}}]}"#,
+                r#"{"choices":[{"message":{"content":"","reasoning_content":"vllm-reasoning-ok"}}]}"#,
+            ];
+            for body in responses {
+                if let Ok((mut stream, _)) = srv.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_bytes = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) =
+                                        req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdr = String::from_utf8_lossy(&req_bytes[..end]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len =
+                                                        v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if req_bytes.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    seen_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&req_bytes).to_string());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+
+        // 1. Keyless llama-cpp with scheme-less base URL auto-normalizes /v1/chat/completions
+        let mut env_llama = BTreeMap::new();
+        env_llama.insert("LLAMA_CPP_BASE_URL".into(), format!("127.0.0.1:{port}"));
+        let ai_llama = AiRouter::with_timeout(5)
+            .with_test_loopback(true)
+            .with_test_env(env_llama);
+        let r1 = ai_llama
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r1.provider, ProviderKind::LlamaCpp);
+        assert_eq!(r1.text, "llama-keyless-ok");
+
+        // 2. vLLM with VLLM_API_KEY and reasoning_content fallback
+        let mut env_vllm = BTreeMap::new();
+        env_vllm.insert(
+            "VLLM_BASE_URL".into(),
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        env_vllm.insert("VLLM_API_KEY".into(), "vllm-test-token-999".into());
+        let ai_vllm = AiRouter::with_timeout(5)
+            .with_test_loopback(true)
+            .with_test_env(env_vllm);
+        let r2 = ai_vllm
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "think".into(),
+                provider: Some(ProviderKind::Vllm),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.provider, ProviderKind::Vllm);
+        assert_eq!(r2.text, "vllm-reasoning-ok");
+
+        handle.join().unwrap();
+        let reqs = seen_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("POST /v1/chat/completions "));
+        assert!(!reqs[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(reqs[1].starts_with("POST /v1/chat/completions "));
+        assert!(reqs[1].contains("vllm-test-token-999"));
     }
 }

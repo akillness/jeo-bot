@@ -1,6 +1,6 @@
 # npm Release & OIDC Trusted Publishing Guide
 
-`jeo-bot` publishes to `https://registry.npmjs.org/` via **GitHub Actions OIDC Trusted Publishing** (`.github/workflows/npm-publish.yml`), with an optional `NPM_TOKEN` secret fallback only if explicitly configured.
+`JeoBts` publishes as the npm package `jeo-bot` (npm does not allow uppercase package names) to `https://registry.npmjs.org/` via **GitHub Actions OIDC Trusted Publishing** (`.github/workflows/npm-publish.yml`), with an optional `NPM_TOKEN` secret fallback only if explicitly configured.
 
 ## One-Time Initial Registration on `npmjs.com`
 

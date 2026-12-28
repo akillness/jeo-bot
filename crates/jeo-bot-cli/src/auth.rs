@@ -1,4 +1,4 @@
-//! CLI handlers for `jeo-bot auth` (alias `jeo-bot agents`) and `jeo-bot code`.
+//! CLI handlers for `jbs auth` (alias `jbs agents`) and `jbs code`.
 
 use jeo_bot_bots::{
     AccountAddParams, AccountSelectParams, AuthSelectParams, AuthSelectRole, BotOrchestrator,
@@ -98,7 +98,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 &[],
             )?;
             let agent_raw = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi> [--via-orca] [--device-auth] [--no-sync] [--json]"
+                "usage: jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi> [--via-orca] [--device-auth] [--no-sync] [--json]"
                     .to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -145,7 +145,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         "logout" => {
             validate_flags(rest, &["--json"], &[])?;
             let agent_raw = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot auth logout <agy|claude|codex|jeo|opencode> [--json]".to_string()
+                "usage: jbs auth logout <agy|claude|codex|jeo|opencode> [--json]".to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
             let json_mode = has_flag(rest, "--json");
@@ -200,7 +200,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     println!("No models registered.");
                 } else {
                     println!(
-                        "No logged-in models available. Run `jeo-bot auth login <agy|claude|codex|jeo>` or pass `--all` to view locked models."
+                        "No logged-in models available. Run `jbs auth login <agy|claude|codex|jeo>` or pass `--all` to view locked models."
                     );
                 }
             } else {
@@ -235,7 +235,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 &["--agent", "--account", "--model", "--role", "--claude-config-dir"],
             )?;
             let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
-                "usage: jeo-bot auth select --agent <agy|claude|codex|jeo> [--account <id|email|label|system>] [--model <id>] [--role <chat|coding|both>] [--json]"
+                "usage: jbs auth select --agent <agy|claude|codex|jeo> [--account <id|email|label|system>] [--model <id>] [--role <chat|coding|both>] [--json]"
                     .to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -321,7 +321,7 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
             let agent_raw = flag_value(rest, "--agent")
                 .or_else(|| first_positional(rest))
                 .ok_or_else(|| {
-                    "usage: jeo-bot account add --agent <agy|claude|codex|jeo|gemini|opencode|pi> [--label <name>] [--provider <anthropic|openai|gemini|antigravity|ollama>] [--device-auth] [--select] [--no-sync] [--json]"
+                    "usage: jbs account add --agent <agy|claude|codex|jeo|gemini|opencode|pi> [--label <name>] [--provider <anthropic|openai|gemini|antigravity|ollama>] [--device-auth] [--select] [--no-sync] [--json]"
                         .to_string()
                 })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -438,11 +438,11 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
                 ],
             )?;
             let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
-                "usage: jeo-bot account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
+                "usage: jbs account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
                     .to_string()
             })?;
             let account = flag_value(rest, "--account").ok_or_else(|| {
-                "usage: jeo-bot account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
+                "usage: jbs account select --agent <id> --account <id|label|system> [--model <m>] [--role <chat|coding|both>] [--json]"
                     .to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -485,11 +485,11 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
                 &["--agent", "--account"],
             )?;
             let agent_raw = flag_value(rest, "--agent").ok_or_else(|| {
-                "usage: jeo-bot account rm --agent <id> --account <id|label> --confirm-owner [--json]"
+                "usage: jbs account rm --agent <id> --account <id|label> --confirm-owner [--json]"
                     .to_string()
             })?;
             let account = flag_value(rest, "--account").ok_or_else(|| {
-                "usage: jeo-bot account rm --agent <id> --account <id|label> --confirm-owner [--json]"
+                "usage: jbs account rm --agent <id> --account <id|label> --confirm-owner [--json]"
                     .to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -538,7 +538,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let pos = positionals(args);
     if pos.is_empty() {
         return Err(
-            "usage: jeo-bot code \"<prompt>\" [--agent <agy|claude|codex|jeo>] [--model <id>] [--account <id|label|system>] [--workspace <dir>] [--bot <slug>] [--thinking <lvl>] [--dry-run] [--confirm-owner] [--json]"
+            "usage: jbs code \"<prompt>\" [--agent <agy|claude|codex|jeo>] [--model <id>] [--account <id|label|system>] [--workspace <dir>] [--bot <slug>] [--thinking <lvl>] [--dry-run] [--confirm-owner] [--json]"
                 .to_string(),
         );
     }
@@ -605,7 +605,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             redact_workspace_display(&res.plan.workspace)
         );
         if let Some(tid) = res.task_id {
-            println!("Created NeedsConfirm task #{tid} (confirm via `jeo-bot tasks confirm {tid} 1` or re-run with --confirm-owner)");
+            println!("Created NeedsConfirm task #{tid} (confirm via `jbs tasks confirm {tid} 1` or re-run with --confirm-owner)");
         } else {
             println!("Re-run with --confirm-owner to execute, or --dry-run to preview.");
         }

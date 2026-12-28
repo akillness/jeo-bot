@@ -1,0 +1,34 @@
+sequenceDiagram
+    participant Platform as Discord or Slack
+    participant Serve as jbs serve
+    participant DB as SQLite WAL (BEGIN IMMEDIATE)
+    participant Pool as Bounded Worker Pool (8 / 64)
+    participant Bot as Bot or Room
+
+    Platform->>Serve: POST /v1/channels/... (raw body + signature headers, 10s read deadline)
+    Serve->>Serve: Check Origin, Transfer-Encoding, Content-Length <= 256 KiB (slot-released 1s drain on 413/501)
+    Serve->>Serve: Verify HMAC-SHA256 (ct_eq) or Ed25519 + +-300s window BEFORE JSON parse
+    alt Signature invalid, expired, missing, or unconfigured
+        Serve-->>Platform: 401 (isolated unauth rate-limit bucket)
+    else Valid Slack url_verification or Discord PING (type 1)
+        Serve-->>Platform: 200 challenge or type 1
+    else Valid message / app_mention / interaction event
+        Serve->>Serve: Check channel_id / allowed_channels, allowed_users, require_mention, bot skip, live provider (503)
+        Serve->>Serve: Validate Discord application_id + token (400 if malformed)
+        Serve->>DB: Atomic dedupe claim (Discord interaction.id, Slack event_id + slack_msg:channel:ts)
+        alt Duplicate event
+            Serve-->>Platform: 200 duplicate ack (no re-run)
+        else New event
+            Serve->>Pool: Enqueue gated turn (per-room FIFO, 503 + release claim if queue full)
+            Serve-->>Platform: Flush immediate ACK (< 3s): Discord type 5 or Slack ok+accepted
+            Serve->>Pool: Release worker gate after ACK flush
+            Pool->>Bot: ask(bot) or room_post(room) (panic-guarded, serialized per room)
+            alt Dispatch error (e.g. paused bot)
+                Pool->>DB: Release channel_events claim + redacted audit log
+                Pool->>Platform: Post sanitized failure notice (Discord PATCH @original or Slack chat.postMessage)
+            else Reply ready
+                Pool->>Pool: redact_secrets (incl. webhook URL variants) + mention neutralize + UTF-8 chunk
+                Pool->>Platform: Discord PATCH @original / overflow POST / DELETE on NO_REPLY, Slack chat.postMessage
+            end
+        end
+    end

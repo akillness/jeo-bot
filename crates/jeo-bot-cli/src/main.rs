@@ -94,7 +94,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     match cmd {
         "-v" | "--version" | "version" => {
-            println!("jeo-bot v{VERSION}");
+            println!("JeoBts v{VERSION}");
             Ok(())
         }
         "-h" | "--help" | "help" => {
@@ -112,7 +112,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(ref slug) = explicit_bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
-                        "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                        "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
                     ));
                 }
             }
@@ -268,7 +268,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!("jeo-bot v{VERSION} doctor");
+                println!("JeoBts v{VERSION} doctor");
                 println!("  Home:           {}", home.root.display());
                 println!("  SQLite WAL DB:  {}", home.db_path().display());
                 println!("  Bots:           {}", bots.len());
@@ -373,7 +373,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!("Initialized jeo-bot home at {}", home.root.display());
+                println!("Initialized JeoBts home at {}", home.root.display());
             }
             Ok(())
         }
@@ -398,6 +398,8 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "auth" | "agents" => auth::handle_auth(&orch, rest),
         "provider" | "providers" => provider::handle_provider(&orch, rest),
+        "login" => provider::handle_login(&orch, rest),
+        "logout" => provider::handle_logout(&orch, rest),
         "account" | "accounts" => auth::handle_account(&orch, rest),
         "code" => auth::handle_code(&orch, rest),
         "ask" => {
@@ -421,7 +423,7 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let pos = positionals(rest);
             if pos.len() < 2 {
-                return Err("usage: jeo-bot ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
+                return Err("usage: jbs ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
             }
             let opts = parse_ask_options(rest)?;
             let _turn_guard = orch.enter_interactive_turn_guard();
@@ -467,7 +469,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(ref slug) = bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
-                        "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                        "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
                     ));
                 }
             }
@@ -584,7 +586,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown command '{other}'. Run `jeo-bot --help` for usage."
+            "unknown command '{other}'. Run `jbs --help` for usage."
         )),
     }
 }
@@ -611,7 +613,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 ],
             )?;
             let name = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot channel add <name> --kind discord|slack --bot <slug> [options]"
+                "usage: jbs channel add <name> --kind discord|slack --bot <slug> [options]"
                     .to_string()
             })?;
             let kind_s = flag_value(rest, "--kind")
@@ -693,7 +695,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
         "show" => {
             validate_flags(rest, &["--json"], &[])?;
             let name = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot channel show <name> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs channel show <name> [--json]".to_string())?;
             let summary = orch.channel_show(&name).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -719,7 +721,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
         "remove" | "rm" => {
             validate_flags(rest, &["--json"], &[])?;
             let name = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot channel remove <name> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs channel remove <name> [--json]".to_string())?;
             let removed = orch.channel_remove(&name).map_err(|e| e.to_string())?;
             if !removed {
                 return Err(format!("channel '{name}' not found"));
@@ -737,8 +739,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
         "test" => {
             validate_flags(rest, &["--dry-run", "--json"], &["--message"])?;
             let name = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot channel test <name> [--message '...'] [--dry-run] [--json]"
-                    .to_string()
+                "usage: jbs channel test <name> [--message '...'] [--dry-run] [--json]".to_string()
             })?;
             let msg = flag_value(rest, "--message");
             let res = orch
@@ -767,7 +768,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 &["--message", "--thread-ts"],
             )?;
             let name = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]"
+                "usage: jbs channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]"
                     .to_string()
             })?;
             let message = flag_value(rest, "--message")
@@ -814,7 +815,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 ],
             )?;
             let name = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot channel listen <name> [--once] [--interval-secs N] [--max-polls N] [--dry-run] [--provider ...] [--model ...] [--json]"
+                "usage: jbs channel listen <name> [--once] [--interval-secs N] [--max-polls N] [--dry-run] [--provider ...] [--model ...] [--json]"
                     .to_string()
             })?;
             let interval_secs = flag_value(rest, "--interval-secs")
@@ -917,7 +918,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 &["--members", "--max-hops", "--max-turns"],
             )?;
             let name = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot room create <name> --members a,b [--max-hops 4] [--max-turns 12] [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs room create <name> --members a,b [--max-hops 4] [--max-turns 12] [--json]".to_string())?;
             let members: Vec<String> = flag_value(rest, "--members")
                 .map(|s| {
                     s.split(',')
@@ -995,7 +996,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             )?;
             let pos = positionals(rest);
             if pos.len() < 2 {
-                return Err("usage: jeo-bot room post <room_id> <message> [--sender human] [--dry-run] [--mock-reply bot=text] [--json]".to_string());
+                return Err("usage: jbs room post <room_id> <message> [--sender human] [--dry-run] [--mock-reply bot=text] [--json]".to_string());
             }
             let sender = flag_value(rest, "--sender").unwrap_or_else(|| "human".to_string());
             let opts = parse_ask_options(rest)?;
@@ -1028,7 +1029,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "history" => {
             validate_flags(rest, &["--json"], &["--limit"])?;
             let room_id = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot room history <room_id> [--limit 50] [--json]".to_string()
+                "usage: jbs room history <room_id> [--limit 50] [--json]".to_string()
             })?;
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
@@ -1064,7 +1065,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "stop" => {
             validate_flags(rest, &["--json"], &[])?;
             let room_id = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot room stop <room_id> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs room stop <room_id> [--json]".to_string())?;
             let stopped = orch.room_stop(&room_id).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&stopped).unwrap());
@@ -1102,7 +1103,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 ],
             )?;
             let slug = flag_value(rest, "--bot")
-                .ok_or_else(|| "usage: jeo-bot schedule add --bot <slug> --name <n> --prompt <p> [--cron <expr> | --every-ms <ms> | --once-at <iso>]".to_string())?;
+                .ok_or_else(|| "usage: jbs schedule add --bot <slug> --name <n> --prompt <p> [--cron <expr> | --every-ms <ms> | --once-at <iso>]".to_string())?;
             let name = flag_value(rest, "--name").unwrap_or_else(|| "scheduled-task".to_string());
             let prompt = flag_value(rest, "--prompt")
                 .ok_or_else(|| "schedule add requires --prompt".to_string())?;
@@ -1206,7 +1207,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         "remove" | "rm" => {
             validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot schedule remove <id>".to_string())?;
+                .ok_or_else(|| "usage: jbs schedule remove <id>".to_string())?;
             let removed = orch.schedule_remove(&id).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1237,7 +1238,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             validate_flags(rest, &["--force", "--json"], &["--source", "--tags"])?;
             let pos = positionals(rest);
             if pos.len() < 2 {
-                return Err("usage: jeo-bot memory add <bot> <fact...> [--source user] [--tags a,b] [--force] [--json]".to_string());
+                return Err("usage: jbs memory add <bot> <fact...> [--source user] [--tags a,b] [--force] [--json]".to_string());
             }
             let source = flag_value(rest, "--source").unwrap_or_else(|| "user".to_string());
             let tags: Vec<String> = flag_value(rest, "--tags")
@@ -1292,7 +1293,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         "search" => {
             validate_flags(rest, &["--json"], &["--bot", "--limit"])?;
             let query = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot memory search <query> [--bot <slug>] [--json]".to_string()
+                "usage: jbs memory search <query> [--bot <slug>] [--json]".to_string()
             })?;
             let bot = flag_value(rest, "--bot");
             let limit: usize = flag_value(rest, "--limit")
@@ -1320,7 +1321,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         "forget" => {
             validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot memory forget <id>".to_string())?;
+                .ok_or_else(|| "usage: jbs memory forget <id>".to_string())?;
             let report = orch.memory_forget_report(&id).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1351,7 +1352,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         "stats" => {
             validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot memory stats <bot> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs memory stats <bot> [--json]".to_string())?;
             let stats = orch.memory_stats(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&stats).unwrap());
@@ -1387,7 +1388,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         "compact" => {
             validate_flags(rest, &["--json"], &["--keep"])?;
             let slug = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot memory compact <bot> [--keep <n>] [--json]".to_string()
+                "usage: jbs memory compact <bot> [--keep <n>] [--json]".to_string()
             })?;
             let keep = flag_value(rest, "--keep")
                 .map(|s| {
@@ -1425,7 +1426,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "list" => {
             validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot mcp list <bot> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs mcp list <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1447,7 +1448,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "check" => {
             validate_flags(rest, &["--json"], &[])?;
             let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot mcp check <bot> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs mcp check <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1470,7 +1471,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let pos = positionals(rest);
             if pos.len() != 3 {
                 return Err(
-                    "usage: jeo-bot mcp call <bot> <server> <tool> [--args-json <json>] [--confirm-owner] [--json]"
+                    "usage: jbs mcp call <bot> <server> <tool> [--args-json <json>] [--confirm-owner] [--json]"
                         .to_string(),
                 );
             }
@@ -1519,7 +1520,7 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&status).unwrap());
             } else {
-                println!("=== jeo-bot Orchestrator ===");
+                println!("=== JeoBts Orchestrator ===");
                 println!("Home: {}", status.home);
                 println!("Backend: {} -> {}", status.configured, status.resolved);
                 println!(
@@ -1560,7 +1561,7 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Bot and options for a bare `jeo-bot`: live chat with the default secretary when it is
+/// Bot and options for a bare `jbs`: live chat with the default secretary when it is
 /// registered, otherwise a dry-run REPL with no bot selected.
 fn default_repl_target(orch: &BotOrchestrator) -> (Option<&'static str>, AskOptions) {
     let bot = orch
@@ -1689,7 +1690,7 @@ fn launch_interactive(
         match bot {
             Some(slug) => println!("Chatting live with @{slug}"),
             None => println!(
-                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}` to create one."
+                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jbs setup --default-bot {DEFAULT_REPL_BOT}` to create one."
             ),
         }
         run_repl(orch, bot, opts)
@@ -1746,7 +1747,7 @@ fn run_tui_session(
     if let Some(slug) = default_bot {
         if orch.show_bot(slug).is_err() {
             return Err(format!(
-                "bot '@{slug}' not found; run `jeo-bot list` to see available bots or `jeo-bot setup --default-bot {slug}` to create it"
+                "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
             ));
         }
     }
@@ -1801,7 +1802,7 @@ fn run_tui_session(
     refresh_tui_memory(orch, &mut app);
     if !bot_exists {
         app.notice = Some(format!(
-            "No '@{active_bot}' bot yet (dry-run). Run `jeo-bot setup --default-bot {DEFAULT_REPL_BOT}`."
+            "No '@{active_bot}' bot yet (dry-run). Run `jbs setup --default-bot {DEFAULT_REPL_BOT}`."
         ));
     }
 
@@ -1832,11 +1833,11 @@ fn run_tui_session(
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
     let mut history_parent: Option<u64> = None;
-    let res = tui::run_tui_loop(&mut app, ev_rx, |action, app| match action {
+    let res = tui::run_tui_loop_with_term(&mut app, ev_rx, |action, app, term| match action {
         tui::TuiAction::SubmitPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jeo-bot setup --default-bot {}` first",
+                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
                     app.active_bot, app.active_bot
                 ));
                 return Ok(());
@@ -1859,6 +1860,7 @@ fn run_tui_session(
                         mode: Some(app.mode.clone()),
                         title: None,
                         parent_task_id: history_parent,
+                        session_id: None,
                         require_confirm: false,
                         http_origin: false,
                     },
@@ -1884,6 +1886,7 @@ fn run_tui_session(
                         mode: Some(app.mode.clone()),
                         title: None,
                         parent_task_id: Some(task_id),
+                        session_id: None,
                         require_confirm: false,
                         http_origin: false,
                     },
@@ -2164,7 +2167,7 @@ fn run_tui_session(
         tui::TuiAction::SubmitCodingPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jeo-bot setup --default-bot {}` first",
+                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
                     app.active_bot, app.active_bot
                 ));
                 return Ok(());
@@ -2189,6 +2192,7 @@ fn run_tui_session(
                         mode: Some(app.mode.clone()),
                         title: Some(format!("code: {prompt}")),
                         parent_task_id: history_parent,
+                        session_id: None,
                         require_confirm: !default_opts.dry_run,
                         http_origin: false,
                     },
@@ -2286,9 +2290,182 @@ fn run_tui_session(
             }
             Ok(())
         }
+        tui::TuiAction::LoginAgent { agent, device_auth } => {
+            let claude_cfg = default_opts.claude_config_dir.clone();
+            let login_res =
+                term.suspend(|| orch.auth_login_with_stdio(agent, false, device_auth, true, false));
+            match login_res {
+                Ok(Ok(res)) => {
+                    let snap = orch.auth_status(true, claude_cfg.as_deref());
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.notice = Some(if res.exit_code == 0 && res.status.logged_in {
+                        format!("Logged in to {} (router synced)", agent.as_str())
+                    } else if res.exit_code == 0 {
+                        format!("{} login finished (logged_in=false)", agent.as_str())
+                    } else {
+                        format!(
+                            "{} login exited with code {}",
+                            agent.as_str(),
+                            res.exit_code
+                        )
+                    });
+                }
+                Ok(Err(e)) => {
+                    app.notice = Some(format!(
+                        "Login failed: {}",
+                        jeo_bot_policy::redact_secrets(&e.to_string()).text
+                    ));
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::LogoutAgent { agent } => {
+            let claude_cfg = default_opts.claude_config_dir.clone();
+            let logout_res = term.suspend(|| orch.auth_logout_with_stdio(agent, false));
+            match logout_res {
+                Ok(Ok(res)) => {
+                    let snap = orch.auth_status(true, claude_cfg.as_deref());
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.notice = Some(format!(
+                        "Logged out {} (logged_in={})",
+                        agent.as_str(),
+                        res.status.logged_in
+                    ));
+                }
+                Ok(Err(e)) => {
+                    app.notice = Some(format!(
+                        "Logout failed: {}",
+                        jeo_bot_policy::redact_secrets(&e.to_string()).text
+                    ));
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::ConfigureProvider {
+            provider,
+            model,
+            auth_source,
+            api_key,
+            api_key_env,
+            base_url,
+            sync_router,
+        } => {
+            let key_copy = api_key.clone();
+            match orch.provider_set(jeo_bot_bots::ProviderSetParams {
+                provider: provider.clone(),
+                model,
+                auth_source,
+                api_key,
+                api_key_env,
+                base_url,
+                enabled: Some(true),
+                sync_router,
+            }) {
+                Ok(res) => {
+                    if matches!(app.modal, tui::state::ActiveModal::ProviderConfig(_)) {
+                        app.modal = tui::state::ActiveModal::None;
+                    }
+                    let probe_local = jeo_bot_types::is_local_api_provider(&res.provider.provider);
+                    let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+                    let api_p = orch.list_api_providers(probe_local);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.notice = Some(format!(
+                        "Configured '{}' (auth={}, model={}, synced={})",
+                        res.provider.provider,
+                        res.provider.auth_source,
+                        res.provider.default_model,
+                        res.synced_router
+                    ));
+                }
+                Err(e) => {
+                    let mut safe_msg = jeo_bot_policy::redact_secrets(&e.to_string()).text;
+                    if let Some(ref k) = key_copy {
+                        if !k.trim().is_empty() {
+                            safe_msg = safe_msg.replace(k.trim(), "[REDACTED]");
+                        }
+                    }
+                    if let tui::state::ActiveModal::ProviderConfig(ref mut cfg) = app.modal {
+                        cfg.error_msg = Some(safe_msg.clone());
+                    }
+                    app.notice = Some(format!("Provider config error: {safe_msg}"));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::UnsetProvider {
+            provider,
+            sync_router,
+        } => {
+            match orch.provider_unset(&provider, sync_router) {
+                Ok(res) => {
+                    let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+                    let api_p = orch.list_api_providers(false);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    app.notice = Some(format!(
+                        "Removed provider '{}' (creds={}, routes={})",
+                        res.provider, res.removed_credentials, res.removed_routes
+                    ));
+                }
+                Err(e) => {
+                    app.notice = Some(format!(
+                        "Provider remove failed: {}",
+                        jeo_bot_policy::redact_secrets(&e.to_string()).text
+                    ));
+                }
+            }
+            Ok(())
+        }
+        tui::TuiAction::TestProvider { provider } => {
+            match orch.provider_test(&provider, Some(3000)) {
+                Ok(res) => {
+                    let probe_local = jeo_bot_types::is_local_api_provider(&res.provider);
+                    let snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
+                    let api_p = orch.list_api_providers(probe_local);
+                    let rcfg = orch.home.load_router_config().ok().flatten();
+                    app.apply_providers_snapshot(snap, api_p, rcfg.as_ref());
+                    let msg = format!(
+                        "Test {} [{}]: {} ({}ms)",
+                        res.provider,
+                        if res.ok { "OK" } else { "FAIL" },
+                        res.message,
+                        res.latency_ms
+                    );
+                    if let tui::state::ActiveModal::ProviderConfig(ref mut cfg) = app.modal {
+                        if cfg.provider == res.provider {
+                            cfg.error_msg = if res.ok {
+                                None
+                            } else {
+                                Some(res.message.clone())
+                            };
+                        }
+                    }
+                    app.notice = Some(msg);
+                }
+                Err(e) => {
+                    let safe = jeo_bot_policy::redact_secrets(&e.to_string()).text;
+                    if let tui::state::ActiveModal::ProviderConfig(ref mut cfg) = app.modal {
+                        cfg.error_msg = Some(safe.clone());
+                    }
+                    app.notice = Some(format!("Test failed: {safe}"));
+                }
+            }
+            Ok(())
+        }
         tui::TuiAction::ShowHelp => {
             app.notice = Some(
-                "Alt+1..6/F1..F6 Views | Ctrl+B Bot | Ctrl+M Mode | Ctrl+T Think | /lang ko | /account | /quit"
+                "Alt+1..6/F1..F6 Views | /login | /api | /logout | Ctrl+M Mode | Ctrl+T Think | /lang ko | /quit"
                     .to_string(),
             );
             Ok(())
@@ -2369,7 +2546,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "show" => {
             validate_flags(rest, &["--json"], &["--events-limit"])?;
             let raw_id = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot tasks show <id> [--events-limit <n>] [--json]".to_string()
+                "usage: jbs tasks show <id> [--events-limit <n>] [--json]".to_string()
             })?;
             let id = raw_id
                 .trim_start_matches('#')
@@ -2464,7 +2641,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let pos = positionals(rest);
             if pos.len() < 2 {
                 return Err(
-                    "usage: jeo-bot tasks submit <bot> <prompt...> [--thinking <lvl>] [--title <t>] [--followup <id>] [--require-confirm] [--dry-run] [--json]"
+                    "usage: jbs tasks submit <bot> <prompt...> [--thinking <lvl>] [--title <t>] [--followup <id>] [--require-confirm] [--dry-run] [--json]"
                         .to_string(),
                 );
             }
@@ -2485,6 +2662,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         mode: None,
                         title: flag_value(rest, "--title"),
                         parent_task_id,
+                        session_id: None,
                         require_confirm: has_flag(rest, "--require-confirm"),
                         http_origin: false,
                     },
@@ -2500,7 +2678,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         "cancel" => {
             validate_flags(rest, &["--json"], &["--reason"])?;
             let raw_id = first_positional(rest)
-                .ok_or_else(|| "usage: jeo-bot tasks cancel <id> [--json]".to_string())?;
+                .ok_or_else(|| "usage: jbs tasks cancel <id> [--json]".to_string())?;
             let id = raw_id
                 .trim_start_matches('#')
                 .parse::<u64>()
@@ -2519,9 +2697,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             validate_flags(rest, &["--json"], &[])?;
             let pos = positionals(rest);
             if pos.len() < 2 {
-                return Err(
-                    "usage: jeo-bot tasks confirm <id> <choice_1_based> [--json]".to_string(),
-                );
+                return Err("usage: jbs tasks confirm <id> <choice_1_based> [--json]".to_string());
             }
             let id = pos[0]
                 .trim_start_matches('#')
@@ -2584,25 +2760,46 @@ fn repl_ask(
 fn run_repl(
     orch: &BotOrchestrator,
     default_bot: Option<&str>,
+    default_opts: AskOptions,
+) -> Result<(), String> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    run_repl_io(
+        orch,
+        default_bot,
+        default_opts,
+        is_tty,
+        &mut reader,
+        &mut stdout,
+    )
+}
+
+fn run_repl_io<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    default_bot: Option<&str>,
     mut default_opts: AskOptions,
+    stdin_is_tty: bool,
+    reader: &mut R,
+    writer: &mut W,
 ) -> Result<(), String> {
     let mut active_bot = default_bot.map(str::to_string);
-    println!(
-        "jeo-bot v{VERSION} Secretary REPL (plain mode; type /help for commands, /quit to exit)"
-    );
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut reader = stdin.lock();
+    writeln!(
+        writer,
+        "JeoBts v{VERSION} Secretary REPL (plain mode; type /help for commands, /quit to exit)"
+    )
+    .map_err(|e| e.to_string())?;
     let mut history = ReplHistory::default();
     let mut last_task_id: Option<u64> = None;
     loop {
         if let Some(ref slug) = active_bot {
             let (mode, th, _) = compute_mode_and_thinking(orch, slug, &default_opts);
-            print!("jeo-bot [@{slug} | {mode} | think:{th}]> ");
+            let _ = write!(writer, "jbs [@{slug} | {mode} | think:{th}]> ");
         } else {
-            print!("jeo-bot> ");
+            let _ = write!(writer, "jbs> ");
         }
-        let _ = stdout.flush();
+        let _ = writer.flush();
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -2623,9 +2820,37 @@ fn run_repl(
             match cmd {
                 "/help" => {
                     println!(
-                        "Slash commands: /provider /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
+                        "Slash commands: /login /api /logout /provider /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
                     );
                     println!("Route message:  @<bot> <message>");
+                }
+                "/login" => {
+                    let args: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+                    if let Err(e) =
+                        provider::handle_login_io(orch, &args, stdin_is_tty, reader, writer)
+                    {
+                        let _ = writeln!(writer, "  error: {e}");
+                    }
+                }
+                "/logout" => {
+                    let args: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+                    if let Err(e) = provider::handle_logout(orch, &args) {
+                        let _ = writeln!(writer, "  error: {e}");
+                    }
+                }
+                "/api" => {
+                    let mut args = vec!["set".to_string()];
+                    args.extend(arg.split_whitespace().map(str::to_string));
+                    if args.len() == 1 {
+                        let _ = writeln!(
+                            writer,
+                            "  usage: /api <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> [--model <id>] [--base-url <url>] [--api-key-env <VAR> | --local]"
+                        );
+                    } else if let Err(e) =
+                        provider::handle_provider_io(orch, &args, stdin_is_tty, reader, writer)
+                    {
+                        let _ = writeln!(writer, "  error: {e}");
+                    }
                 }
                 "/provider" | "/providers" => {
                     let parts: Vec<&str> = arg.split_whitespace().collect();
@@ -2671,6 +2896,26 @@ fn run_repl(
                                 println!("  error: {e}");
                             }
                         }
+                    } else if parts[0].eq_ignore_ascii_case("set")
+                        || parts[0].eq_ignore_ascii_case("config")
+                        || parts[0].eq_ignore_ascii_case("unset")
+                        || parts[0].eq_ignore_ascii_case("rm")
+                        || parts[0].eq_ignore_ascii_case("remove")
+                        || parts[0].eq_ignore_ascii_case("test")
+                        || parts[0].eq_ignore_ascii_case("probe")
+                    {
+                        let mapped_sub = if parts[0].eq_ignore_ascii_case("config") {
+                            "set"
+                        } else {
+                            parts[0]
+                        };
+                        let mut fwd = vec![mapped_sub.to_string()];
+                        fwd.extend(parts[1..].iter().map(|s| (*s).to_string()));
+                        if let Err(e) =
+                            provider::handle_provider_io(orch, &fwd, stdin_is_tty, reader, writer)
+                        {
+                            let _ = writeln!(writer, "  error: {e}");
+                        }
                     } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 2 {
                         let prov = parts[1].to_string();
                         let model = parts.get(2).map(|s| (*s).to_string());
@@ -2695,7 +2940,9 @@ fn run_repl(
                             Err(e) => println!("error: {e}"),
                         }
                     } else {
-                        println!("  usage: /provider [list|select <provider> [model]]");
+                        println!(
+                            "  usage: /provider [list|set <p> ...|unset <p>|test <p>|select <provider> [model]]"
+                        );
                     }
                 }
                 "/new" => {
@@ -2989,9 +3236,9 @@ fn unknown_option_error(tok: &str) -> String {
         || body.starts_with("AIza")
         || body.starts_with("AKIA");
     if looks_secret {
-        "unknown option (redacted). Run `jeo-bot --help` for usage.".to_string()
+        "unknown option (redacted). Run `jbs --help` for usage.".to_string()
     } else {
-        format!("unknown option '{tok}'. Run `jeo-bot --help` for usage.")
+        format!("unknown option '{tok}'. Run `jbs --help` for usage.")
     }
 }
 
@@ -3153,7 +3400,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         ],
     )?;
     let positional = first_positional(rest)
-        .ok_or_else(|| "usage: jeo-bot create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
+        .ok_or_else(|| "usage: jbs create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
     let explicit_name = flag_value(rest, "--name");
     let explicit_slug = flag_value(rest, "--slug");
     let (name, slug) = match (explicit_name, explicit_slug) {
@@ -3240,7 +3487,7 @@ fn handle_bot_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             serde_json::to_string_pretty(&json!({ "bots": bots })).unwrap()
         );
     } else if bots.is_empty() {
-        println!("No bots configured. Run `jeo-bot create <name>` to add one.");
+        println!("No bots configured. Run `jbs create <name>` to add one.");
     } else {
         for b in bots {
             println!(
@@ -3258,7 +3505,7 @@ fn handle_bot_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
 fn handle_bot_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(rest, &["--json"], &[])?;
     let slug =
-        first_positional(rest).ok_or_else(|| "usage: jeo-bot show <slug> [--json]".to_string())?;
+        first_positional(rest).ok_or_else(|| "usage: jbs show <slug> [--json]".to_string())?;
     let mut bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
     if let Some(ref acct) = bot.orca_account {
         if acct.contains('@') {
@@ -3292,7 +3539,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
         ],
     )?;
     let slug = first_positional(rest).ok_or_else(|| {
-        "usage: jeo-bot edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>]"
+        "usage: jbs edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>]"
             .to_string()
     })?;
     let paused = if has_flag(rest, "--pause") {
@@ -3381,7 +3628,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
 
 fn handle_bot_rm(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(rest, &["--json"], &[])?;
-    let slug = first_positional(rest).ok_or_else(|| "usage: jeo-bot rm <slug>".to_string())?;
+    let slug = first_positional(rest).ok_or_else(|| "usage: jbs rm <slug>".to_string())?;
     orch.remove_bot(&slug).map_err(|e| e.to_string())?;
     if has_flag(rest, "--json") {
         println!(
@@ -3420,6 +3667,7 @@ fn is_value_flag(arg: &str) -> bool {
             | "--providers"
             | "--default-bot"
             | "--priority"
+            | "--timeout-ms"
             | "--cost"
             | "--api-key-env"
             | "--base-url"
@@ -3576,11 +3824,11 @@ fn first_positional(args: &[String]) -> Option<String> {
 
 fn print_help() {
     println!(
-        "jeo-bot v{VERSION} — Rust SuperAgent Secretary Bot Framework + Rattle Verified Core
+        "JeoBts v{VERSION} — Rust SuperAgent Secretary Bot Framework + Rattle Verified Core
 
 USAGE:
-  jeo-bot [COMMAND] [OPTIONS]
-  jeo-bot [--plain|--no-tui]                 Launch ratatui TUI (auto-falls back to plain REPL on non-TTY)
+  jbs [COMMAND] [OPTIONS]
+  jbs [--plain|--no-tui]                 Launch ratatui TUI (auto-falls back to plain REPL on non-TTY)
 
 COMMANDS:
   tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
@@ -3590,7 +3838,9 @@ COMMANDS:
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
   auth status|login|logout|models|select|sync-router Manage OAuth CLI agents (agy|claude|codex|jeo|gemini|opencode|pi), Orca accounts & models (alias: agents)
-  provider list|set|unset|select|models      Manage unified OAuth + API/local providers & 0600 credentials vault (alias: providers)
+  login [provider] [options]                 Unified OAuth login or API/local provider configuration (gemini=API, gemini-cli=OAuth)
+  logout <agent|provider> [--json]           Log out OAuth CLI agent or remove API/local provider credentials
+  provider list|set|unset|select|models|test Manage unified OAuth + API/local providers (incl. llama-cpp, vllm) & 0600 vault (alias: providers)
   account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
   code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
@@ -3600,7 +3850,7 @@ COMMANDS:
   show <slug>                                Show bot config JSON
   edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume
   rm <slug>                                  Remove a bot
-  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|router)
+  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
                                              [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
@@ -3620,10 +3870,10 @@ COMMANDS:
 
 fn format_tui_help() -> String {
     format!(
-        "jeo-bot tui v{VERSION} — Interactive 6-View Terminal UI
+        "jbs tui v{VERSION} — Interactive 6-View Terminal UI
 
 USAGE:
-  jeo-bot tui [OPTIONS]
+  jbs tui [OPTIONS]
 
 OPTIONS:
   --bot <slug>               Active bot persona slug (must exist if specified)
@@ -3660,7 +3910,7 @@ VIEWS & KEYBINDINGS:
   Ctrl+C                     Quit cleanly and restore terminal state
 
 SLASH COMMANDS:
-  /provider, /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill,
+  /login, /api, /logout, /provider, /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill,
   /ontology, /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
   /confirm, /cancel, /followup, /new, /bot, /help, /quit"
     )
@@ -3772,13 +4022,13 @@ fn handle_setup_io<R: BufRead, W: Write>(
         providers = detection.suggested_providers.clone();
     }
 
-    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`.";
+    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
         writeln!(
             writer,
-            "jeo-bot v{VERSION} guided setup (0600 credentials vault / env vars; values never printed)"
+            "JeoBts v{VERSION} guided setup (0600 credentials vault / env vars; values never printed)"
         )
         .map_err(|e| e.to_string())?;
         writeln!(
@@ -4084,11 +4334,10 @@ fn handle_setup_io<R: BufRead, W: Write>(
         let ask_target = default_bot_slug.unwrap_or("secretary");
         writeln!(
             writer,
-            "  jeo-bot ask {ask_target} \"Summarize today's tasks\" --provider router --profile coding --dry-run"
+            "  jbs ask {ask_target} \"Summarize today's tasks\" --provider router --profile coding --dry-run"
         )
         .map_err(|e| e.to_string())?;
-        writeln!(writer, "  jeo-bot serve --host 127.0.0.1 --port 7878")
-            .map_err(|e| e.to_string())?;
+        writeln!(writer, "  jbs serve --host 127.0.0.1 --port 7878").map_err(|e| e.to_string())?;
         writeln!(writer, "  export OPENAI_BASE_URL=http://127.0.0.1:7878/v1")
             .map_err(|e| e.to_string())?;
         writeln!(
@@ -4146,7 +4395,7 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                     providers = det.suggested_providers;
                 } else {
                     return Err(
-                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`."
+                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`."
                             .to_string(),
                     );
                 }
@@ -4340,7 +4589,7 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&status).unwrap());
             } else if !status.configured {
-                println!("Router not configured. Run `jeo-bot setup` or `jeo-bot router init`.");
+                println!("Router not configured. Run `jbs setup` or `jbs router init`.");
             } else {
                 println!(
                     "Router status: strategy={} routes={}/{} available max_hops={}",
@@ -5022,18 +5271,8 @@ exit 0"#,
 
         let text = format_tui_help();
         for needle in [
-            "USAGE:",
-            "jeo-bot tui",
-            "--plain",
-            "--no-tui",
-            "--bot",
-            "Alt+1..6",
-            "Ctrl+M",
-            "Ctrl+T",
-            "Ctrl+B",
-            "Ctrl+C",
-            "/help",
-            "/quit",
+            "USAGE:", "jbs tui", "--plain", "--no-tui", "--bot", "Alt+1..6", "Ctrl+M", "Ctrl+T",
+            "Ctrl+B", "Ctrl+C", "/help", "/quit",
         ] {
             assert!(
                 text.contains(needle),
@@ -5160,6 +5399,36 @@ exit 0"#,
             .iter()
             .any(|r| r["provider"] == "openai" && r["model"] == "gpt-neutral-test"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_repl_api_command_does_not_deadlock_stdin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-repl-api-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        let mut input = io::Cursor::new("/api llama-cpp --local --model local-qwen\n/quit\n");
+        let mut output = Vec::new();
+        run_repl_io(
+            &orch,
+            None,
+            AskOptions::default(),
+            false,
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+        let creds = home.load_provider_credentials().unwrap();
+        let entry = creds
+            .providers
+            .get("llama-cpp")
+            .expect("llama-cpp saved by REPL");
+        assert_eq!(entry.auth_source, jeo_bot_types::ApiAuthSource::Local);
+        assert_eq!(entry.default_model, "local-qwen");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

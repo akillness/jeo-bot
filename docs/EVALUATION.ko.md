@@ -2,7 +2,7 @@
 
 [English](./EVALUATION.md) · [한국어](./EVALUATION.ko.md)
 
-이 문서는 `jeo-bot`의 실동작 검증 결과, 토큰 최적화 측정치, 멀티 프로세스 SQLite 동시성 벤치마크, 그리고 독립 Claude 교차 리뷰 지적사항 조치 현황을 기록합니다.
+이 문서는 `JeoBts`의 실동작 검증 결과, 토큰 최적화 측정치, 멀티 프로세스 SQLite 동시성 벤치마크, 그리고 독립 Claude 교차 리뷰 지적사항 조치 현황을 기록합니다.
 
 - **Round 1 실동작 평가 대상**: 커밋 `f7766c5` (`claude-opus-5-6`, 로컬 `claude-cli` + `CLAUDE_CONFIG_DIR`) — **FAIL**
 - **Pass 1 수정 대상**: 커밋 `e972c6c` (`H1`, `H2`, `M2`–`M6`, `L1`–`L9` 조치) 및 커밋 `652910d` (독립 실행 런타임 분리)
@@ -22,12 +22,12 @@
 
 | 점검 항목 | 명령 / 범위 | 결과 | 핵심 근거 |
 |---|---|---|---|
-| 환경 진단 | `jeo-bot doctor --json` | PASS | `claude_cli_available: true`, `claude_cli_logged_in: true`, `authMethod: claude.ai`, `policy_all_passed: true` |
+| 환경 진단 | `jbs doctor --json` | PASS | `claude_cli_available: true`, `claude_cli_logged_in: true`, `authMethod: claude.ai`, `policy_all_passed: true` |
 | 단건 실질의 | `ask --provider claude-cli --json` | PASS | `dry_run: false`, 모델 `claude-opus-5-6`, **2.2초**, 응답에 `5` 포함 |
 | 2-봇 룸 실연동 | `room post` (`@mention` 핸드오프) | PASS | **10.9초**, 봇 응답 3건, 핸드오프 4건 (3 `done`, 1 `quiet`), 최대 hop 2 |
 | 3계층 메모리 | `memory compact --keep 1` + `memory stats` | PASS | Core 1줄 유지, 2줄 아카이브, Recall FTS5 3건, `archive.md` 2줄 |
 | 룸 제어 | `room history` + `room stop` | PASS | 시퀀스 4까지 펜스 중단 확인 |
-| 정책 미러 | `jeo-bot policy verify --json` | PASS | **5/5** 통과 (`rattle_compiler_executed: false`) |
+| 정책 미러 | `jbs policy verify --json` | PASS | **5/5** 통과 (`rattle_compiler_executed: false`) |
 | 환경 변수 격리 | `claude-cli` 자식 환경 화이트리스트 | PASS | 외부 하네스·미등록 호스트 키 제거, `CLAUDE_CONFIG_DIR`만 전달 |
 | 프롬프트 인젝션 | XML 펜스 및 데이터 전용 메모리 태그 | PASS | 닫힘 태그 이스케이프 적용, 메모리는 데이터 전용으로 표기 |
 | 타임아웃 가드 | `ask --provider claude-cli --timeout-secs 1` | PASS | **1.04초** 내 종료 |
@@ -39,7 +39,7 @@
 
 | 점검 항목 | 명령 / 범위 | 결과 | 핵심 근거 |
 |---|---|---|---|
-| 환경 진단 | `jeo-bot doctor --json` | PASS | `claude_cli_logged_in: true`, `rattle_compiler_executed: false`, 외부 오케스트레이터 필드 0건 |
+| 환경 진단 | `jbs doctor --json` | PASS | `claude_cli_logged_in: true`, `rattle_compiler_executed: false`, 외부 오케스트레이터 필드 0건 |
 | 단건 실질의 | `ask --provider claude-cli --json` | PASS | `dry_run: false`, 모델 `claude-opus-5-6`, **2.62초**, 정답 확인 |
 | 프롬프트 예산 | `PromptBudgetStats` (합성 스킬) | PASS | `3,829 → 88` 토큰 (**3,741 절감 / 97%**), `toon_skills_used: 1` |
 | 2-봇 룸 실연동 | `room post` (`@mention` 핸드오프) | PASS | **8.99초**, 봇 응답 2건, 핸드오프 3건 (2 `done`, 1 `quiet`), 최대 hop 2, `room stop` exit 0 |
@@ -62,7 +62,7 @@
 
 ## 표 3 — 멀티 프로세스 SQLite 동시성 벤치마크 (H2 수정 전후 비교)
 
-격리된 임시 `JEO_BOT_HOME` 내 단일 `state.db`에 대해 병렬 `jeo-bot room post ... --dry-run --json` OS 프로세스를 동시 실행해 측정했습니다.
+격리된 임시 `JEO_BOT_HOME` 내 단일 `state.db`에 대해 병렬 `jbs room post ... --dry-run --json` OS 프로세스를 동시 실행해 측정했습니다.
 
 | 워크로드 | 총 요청 수 | Round 1 (`f7766c5`, 지연 `SAVEPOINT`) 실패 | Pass 1 (`652910d`, `BEGIN IMMEDIATE` + WAL + `busy_timeout=10000`) 실패 | `locked` 오류 (Pass 1) | 소요 시간 (Pass 1) | `running` 고착 (수정 후) |
 |---|---|---|---|---|---|---|
@@ -192,9 +192,9 @@ Round 2 독립 검증 시 커밋 `b969aa2` 릴리스 바이너리(`sha256: 4622b
 
 ## 정직한 검증 경계
 
-- **Rattle / AnTT 증명 실행 여부**: `rattle`/`antt` 컴파일러는 x86-64 Linux, AVX2, 32 GiB RAM, Bazel이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **실행하지 않았습니다**(`rattleCompilerExecuted: false`). 정적 패리티 검증(`node scripts/check-rattle-parity.mjs`)과 Rust 미러 런타임 테스트(`cargo test --workspace`, `jeo-bot policy verify`)만 통과한 상태입니다.
+- **Rattle / AnTT 증명 실행 여부**: `rattle`/`antt` 컴파일러는 x86-64 Linux, AVX2, 32 GiB RAM, Bazel이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **실행하지 않았습니다**(`rattleCompilerExecuted: false`). 정적 패리티 검증(`node scripts/check-rattle-parity.mjs`)과 Rust 미러 런타임 테스트(`cargo test --workspace`, `jbs policy verify`)만 통과한 상태입니다.
 - **목 서버 테스트 vs 외부 실제 Discord/Slack API 전달**: Round 3 및 Pass 2c 검증은 로컬 루프백 목 HTTP 서버(및 외부 전송 없는 라이브 `claude-cli` 턴)를 대상으로 수행했으며 실제 외부 Discord/Slack 서버로는 요청을 보내지 않았습니다.
-- **갑작스러운 서버 종료 (`R3-L3`)**: `200` ACK 이후 백그라운드 턴이 실행 중인 상태에서 `jeo-bot serve`가 중단되면 해당 턴은 유실되며 `channel_events` 기록이 남아 재시작 후 동일 이벤트 재전송은 중복으로 처리됩니다.
+- **갑작스러운 서버 종료 (`R3-L3`)**: `200` ACK 이후 백그라운드 턴이 실행 중인 상태에서 `jbs serve`가 중단되면 해당 턴은 유실되며 `channel_events` 기록이 남아 재시작 후 동일 이벤트 재전송은 중복으로 처리됩니다.
 - **릴리스 드리프트 (`M1`) — `v0.2.0`에서 종결 (Closed in `v0.2.0`)**: `v0.2.0` 릴리스(`release/v0.2.0`, 태그 `v0.2.0`, 4-OS GitHub Release 바이너리, npm `jeo-bot@0.2.0` 라이브 배포)로 기존 `v0.1.0`(`43bf048`) 드리프트를 해소했습니다.
-- **외부 오케스트레이터 완전 분리**: `652910d` 기준으로 `jeo-bot`은 외부 오케스트레이터 백엔드 결합이 없습니다(`orch backends`는 `tmux`와 `headless`만 제공, `import --source <dir>`는 범용 이식형 가져오기).
+- **외부 오케스트레이터 완전 분리**: `652910d` 기준으로 `JeoBts`는 외부 오케스트레이터 백엔드 결합이 없습니다(`orch backends`는 `tmux`와 `headless`만 제공, `import --source <dir>`는 범용 이식형 가져오기).
 - **Zero-`unsafe` 타임아웃 정책 (`L4`)**: 11개 전체 크레이트의 `#![forbid(unsafe_code)]`를 지키기 위해 원시 libc `killpg` 대신 직접 자식 종료·회수와 500 ms 파이프 드레인 상한을 사용합니다.

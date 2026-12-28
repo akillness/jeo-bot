@@ -7,7 +7,7 @@ use std::process::Command;
 use std::thread;
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_jeo-bot"))
+    PathBuf::from(env!("CARGO_BIN_EXE_jbs"))
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> std::process::Output {
@@ -15,7 +15,7 @@ fn run_cli(home: &Path, args: &[&str]) -> std::process::Output {
         .env("JEO_BOT_HOME", home)
         .args(args)
         .output()
-        .expect("spawn jeo-bot binary")
+        .expect("spawn JeoBts binary")
 }
 
 #[test]

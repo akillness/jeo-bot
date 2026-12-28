@@ -326,13 +326,13 @@ impl Drop for RoomCompletionGuard {
     }
 }
 
-struct ChannelWorkerPool {
+pub(crate) struct ChannelWorkerPool {
     shared: Arc<(Mutex<PoolState>, Condvar)>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl ChannelWorkerPool {
-    fn new(worker_count: usize, queue_cap: usize) -> Self {
+    pub(crate) fn new(worker_count: usize, queue_cap: usize) -> Self {
         let shared = Arc::new((
             Mutex::new(PoolState {
                 closed: false,
@@ -374,7 +374,7 @@ impl ChannelWorkerPool {
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("unknown panic payload");
                     eprintln!(
-                        "jeo-bot serve channel worker caught panic: {}",
+                        "jbs serve channel worker caught panic: {}",
                         redact_secrets(msg).text
                     );
                 }
@@ -385,7 +385,7 @@ impl ChannelWorkerPool {
 
     /// Submit a job. Jobs sharing the same `room_key` execute strictly FIFO (serialized per room);
     /// lock ordering invariant: `PoolState` is never held while invoking a job, and workers never submit.
-    fn try_submit(&self, room_key: Option<String>, job: ChannelJob) -> Result<(), ()> {
+    pub(crate) fn try_submit(&self, room_key: Option<String>, job: ChannelJob) -> Result<(), ()> {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.queued_total >= state.queue_cap {
@@ -566,7 +566,7 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(
-            "jeo-bot serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
+            "jbs serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
             home.token_path().display()
         );
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -587,7 +587,7 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     }
     let (listener, addr, token) = bind_server(home.clone(), &cfg)?;
     eprintln!(
-        "jeo-bot serve listening on http://{addr} (bearer token stored at {})",
+        "jbs serve listening on http://{addr} (bearer token stored at {})",
         home.token_path().display()
     );
     serve_with_listener(home, listener, token, cfg.rate_limit_per_min, None)
@@ -749,6 +749,9 @@ fn serve_with_runtime(
     for handle in conn_handles {
         let _ = handle.join();
     }
+    if let Some(ref ui_state) = runtime.ui {
+        ui_state.shutdown_channel_listeners();
+    }
     // Dropping `pool` closes the bounded queue and joins all background channel workers.
     drop(pool);
     Ok(())
@@ -813,7 +816,7 @@ fn handle_connection(
     stream: TcpStream,
     token: &str,
     limiters: &RateLimiters,
-    pool: &ChannelWorkerPool,
+    pool: &Arc<ChannelWorkerPool>,
     runtime: &RuntimeIngressConfig,
     active_proxy: &Arc<Mutex<usize>>,
     active_sse: &Arc<Mutex<usize>>,
@@ -1025,7 +1028,7 @@ fn handle_connection(
         );
     }
 
-    // Embedded local Web Dashboard routes (opt-in via `jeo-bot ui` or `serve --ui`)
+    // Embedded local Web Dashboard routes (opt-in via `jbs ui` or `serve --ui`)
     if let Some(ref ui_state) = runtime.ui {
         if ui::is_ui_route(path) {
             return ui::handle_ui_connection(
@@ -1040,6 +1043,7 @@ fn handle_connection(
                 &peer_ip,
                 token,
                 limiters,
+                pool,
                 runtime,
                 active_sse,
                 &mut conn_guard,

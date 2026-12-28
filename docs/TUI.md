@@ -1,17 +1,19 @@
-# `jeo-bot` Terminal TUI & ThinkingLevel Guide
+# `JeoBts` Terminal TUI & ThinkingLevel Guide
 
-`jeo-bot` (and `jeo-bot tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
+`jbs` (and `jbs tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
+
+![JeoBts terminal UI recording: chat, six views, and switching to Korean](./assets/tui-workflow.gif)
 
 ## Layout (6-View Dashboard Parity)
 
-`jeo-bot tui` provides full 1:1 parity with the 6-view Web Dashboard (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) plus live EN/KO switching (`/lang en|ko`):
+`jbs tui` provides full 1:1 parity with the 6-view Web Dashboard (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) plus live EN/KO switching (`/lang en|ko`):
 
 - **Top status header & 6-view tab strip**: active `@bot` (`[dry-run]` / `[code]`), mode, `think:<level>`, live task counters, memory/savings summary, and a compact tab bar (`[1] Chat  [2] Tasks  [3] Skills  [4] Ontology  [5] Agents·JEV  [6] CUA`).
 - **View 1 — Chat & Coding Agent (`대화`)**: dual-pane `Tasks & Inbox` sidebar + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), inline `[1]/[2]/[3]` confirm banner, and non-clobbering UTF-8/CJK input bar.
 - **View 2 — Tasks & Queue (`작업·확인함`)**: filter bar (`f` cycles `All | Needs Confirm | Running | Done`), task list, detail inspector, `1`/`2`/`3` confirm, and `x` cancel.
 - **View 3 — Skills HITL (`스킬 승인`)**: pending approval queue (`skill_name`, SHA-256 verification badge, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) + quarantined list with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
 - **View 4 — Knowledge & Ontology (`지식·온톨로지`)**: KG counts, drift vs threshold, storage budget, violations, snapshots `v1..vN`, and **two-step confirmed rollback** (`r` arms rollback; `y` executes; `n`/`Esc` cancels).
-- **View 5 — OAuth & API Providers / JEV (`에이전트·계정·JEV`)**: all 7 CLI agents tagged `[OAuth]` with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` + `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 5 API/local providers tagged `[API]` / `[Local]` (`auth_source`, `ON`/`CFG`/`OFF` state, default/custom model), and JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
+- **View 5 — OAuth & API Providers / JEV (`에이전트·계정·JEV`)**: all 7 CLI agents tagged `[OAuth]` with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` or `h`/`l`, then `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 7 API/local providers tagged `[API]` / `[Local]` (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` with `auth_source`, `ON`/`CFG`/`OFF` state, default/custom model), `/login` menu, `[c]`/`[e]` (or `[l]` on API rows) provider config modal, `[t]` live connectivity test, and JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
 - **View 6 — Browser & CUA Gate (`브라우저·CUA`)**: opt-in status (`DISABLED (Opt-in Required)` / `ENABLED`), rate/step/repeat limits, Receipt v2 coverage %, counts, and recent allow/deny audit entries.
 - **Privacy parity**: every rendered task result, error, workspace, account label, and audit row passes through ANSI/BiDi stripping, secret redaction, email masking (`a***@example.test`), and host-path scrubbing (`~/...` / `.../<basename>`).
 
@@ -33,10 +35,11 @@
 
 ## Slash Commands
 
-`/provider [list|refresh|select <provider> [model]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode` is an alias of `/model`, and the `Ctrl+M` picker dynamically includes logged-in OAuth models (`agent:<kind>/<model>` tagged `[OAuth]`) AND configured API/local provider models (`pinned:<provider>/<model>` tagged `[API]`/`[Local]`, including custom model IDs) alongside `router:<profile>`.
-- `/provider [list|refresh|select <provider> [model]]` opens View 5, refreshes both OAuth and API/local status, or switches to any ready OAuth/API/local provider + model without leaving the terminal (also works in plain REPL; `/model <provider>` accepts a single provider token).
+- `/login [provider]` opens the unified `LoginMenu` modal (or targets a specific OAuth CLI agent or API/local provider; `gemini` configures the Gemini API provider while `gemini-cli` runs CLI OAuth). `/api [provider]` opens the `ProviderConfig` modal directly with masked `*` API key input, `Ctrl+S` save, auth-mode toggle (`local`/`stored_key`/`env_var` for `llama-cpp` and `vllm`), base URL, and live test; secret flags on slash lines are rejected. `/logout <agent|provider>` logs out an OAuth agent or removes a stored API/local provider entry.
+- `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]` opens View 5, refreshes both OAuth and API/local status, opens the config modal, probes connectivity, removes credentials, or switches to any ready OAuth/API/local provider + model without leaving the terminal (also works in plain REPL; `/model <provider>` accepts a single provider token).
 - `/agents [refresh]` displays installed/logged-in CLI agents and available model counts, syncing the model picker in place; `/role [chat|coding]` toggles plain prompt submission between chat and workspace-scoped coding runs, and `/code <prompt>` submits a coding-agent task directly (with 1-based HITL confirmation).
 - `/confirm <id> <n>` uses **1-based** numbering matching the confirmation card options and is executed atomically under SQLite `BEGIN IMMEDIATE` so wrong-task or duplicate approvals are rejected.
 
@@ -46,7 +49,7 @@ Precedence (highest to lowest):
 
 1. **Session / request override**: `--thinking <level>`, `/thinking <level>`, or `Ctrl+T` (`session`).
 2. **Per-bot default**: `bot.json` `thinking` (also accepts `thinking_level` alias) via `create`/`edit --thinking <level>` (`bot`). Pass `--thinking ""` on `edit` to clear.
-3. **Global default**: `router.json` `default_thinking` via `jeo-bot setup` or `jeo-bot router init --thinking <level>` (`global`, defaults to `auto`).
+3. **Global default**: `router.json` `default_thinking` via `jbs setup` or `jbs router init --thinking <level>` (`global`, defaults to `auto`).
 
 | Provider | Mapping |
 |---|---|
@@ -55,20 +58,21 @@ Precedence (highest to lowest):
 | `openai` | Reasoning models (`o1`, `o3`, `o4`, `gpt-5` excl. `gpt-5-chat`, `codex-*`): `reasoning_effort` (`max` clamped → `high` with note), uses `max_completion_tokens`, omits `temperature`; `off` omits `reasoning_effort` and reports effective `auto` with note. Standard models omit `reasoning_effort` and report effective `off` with note when `low..max` is requested. |
 | `gemini` | `generationConfig.thinkingConfig.thinkingBudget` (`off=0`, `low=1024`, `medium=4096`, `high=8192`, `max=24576`, skips `thought: true` parts). |
 | `ollama` | Calls `/v1/chat/completions`, which does not support Ollama's native `/api/chat` `think` toggle; `think` is omitted and effective `auto` is reported (with `thinking_note` when non-`auto` is requested). |
+| `llama-cpp` / `vllm` | Calls `/v1/chat/completions` with optional `Authorization: Bearer` header and `reasoning_content`/`reasoning` fallback when `content` is empty; uses server/model default thinking and reports effective `auto` (with `thinking_note` when non-`auto` is requested). |
 | `router` (`auto`) | Keeps `anthropic` routes on `auto` (no forced `thinking` payload on current models); non-Anthropic routes map `cheap`/`fast` → `low`; `balanced` → `medium`; `coding`/`reasoning` → `high`. |
 
 ## Headless Parity & Plain Fallback
 
-> **Queue execution model**: Headless `jeo-bot tasks submit` enqueues tasks into SQLite v5 (`tasks` / `task_events`; `kg.db` v1 is stored separately) without executing them in the submit process. Queued tasks are claimed and executed when `jeo-bot` / `jeo-bot tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
+> **Queue execution model**: Headless `jbs tasks submit` enqueues tasks into SQLite v5 (`tasks` / `task_events`; `kg.db` v1 is stored separately) without executing them in the submit process. Queued tasks are claimed and executed when `jbs` / `jbs tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
 
 ```bash
-jeo-bot --plain
-jeo-bot tui --no-tui --bot secretary
-jeo-bot tasks list [--bot <slug>] [--state <state>] [--json]
-jeo-bot tasks submit <bot> <prompt...> [--thinking <level>] [--followup <id>] [--require-confirm] [--dry-run] [--json]
-jeo-bot tasks show <id> [--events-limit <n>] [--json]
-jeo-bot tasks confirm <id> <choice_1_based> [--json]
-jeo-bot tasks cancel <id> [--reason <text>] [--json]
+jbs --plain
+jbs tui --no-tui --bot secretary
+jbs tasks list [--bot <slug>] [--state <state>] [--json]
+jbs tasks submit <bot> <prompt...> [--thinking <level>] [--followup <id>] [--require-confirm] [--dry-run] [--json]
+jbs tasks show <id> [--events-limit <n>] [--json]
+jbs tasks confirm <id> <choice_1_based> [--json]
+jbs tasks cancel <id> [--reason <text>] [--json]
 ```
 
-Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, shared live via SSE with `jeo-bot ui`).
+Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, shared live via SSE with `jbs ui`).

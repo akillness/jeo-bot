@@ -6,7 +6,7 @@
 //! Security invariants:
 //! - Sanctioned official CLI subcommands only (zero token/cookie/keychain scraping).
 //! - Direct `Command::new(bin).args(&argv)` spawns — never `sh -c`.
-//! - Scrubbed child environments stripped of unrelated secrets & `jeo-bot` tokens.
+//! - Scrubbed child environments stripped of unrelated secrets & `JeoBts` tokens.
 //! - ANSI/C1/BiDi stripping + secret redaction on all captured output/errors.
 //! - Strict input validation for model IDs, workspace paths, and leading-dash prompts.
 
@@ -2836,7 +2836,7 @@ impl CliAgentAdapter for OpenCodeAdapter {
     fn chat(&self, _bin: &str, _req: &ChatRequest) -> Result<ChatResponse, AiError> {
         Err(AiError::Cli {
             provider: "opencode-cli",
-            message: "opencode CLI does not provide a verified read-only / no-shell chat flag; use Coding role (`jeo-bot code --agent opencode`) with owner confirmation instead".to_string(),
+            message: "opencode CLI does not provide a verified read-only / no-shell chat flag; use Coding role (`jbs code --agent opencode`) with owner confirmation instead".to_string(),
             retryable: false,
         })
     }
@@ -3742,7 +3742,7 @@ fn merge_probe_and_orca(
 ) -> AgentAuthStatus {
     let orca_accounts = orca_entry.map(|e| e.accounts.clone()).unwrap_or_default();
     let orca_active_account = orca_entry.and_then(|e| e.active_label.clone());
-    // Direct CLI execution by jeo-bot uses the CLI's own login session — NEVER fake logged_in=true
+    // Direct CLI execution by JeoBts uses the CLI's own login session — NEVER fake logged_in=true
     // when Orca holds a managed account but direct CLI status reports signed out.
     let logged_in = probe.installed && probe.cli_session_logged_in;
     let mut auth_note = probe.auth_note;
@@ -3754,7 +3754,7 @@ fn merge_probe_and_orca(
     } else if !probe.cli_session_logged_in {
         if !orca_accounts.is_empty() {
             let extra = format!(
-                "Orca has {} managed account(s) for '{}', but direct `{}` CLI session is not logged in. Orca account selection applies to Orca launches, not direct jeo-bot CLI spawns.",
+                "Orca has {} managed account(s) for '{}', but direct `{}` CLI session is not logged in. Orca account selection applies to Orca launches, not direct JeoBts CLI spawns.",
                 orca_accounts.len(),
                 kind.as_str(),
                 kind.as_str()
@@ -3765,7 +3765,7 @@ fn merge_probe_and_orca(
             });
         }
         Some(format!(
-            "Run `jeo-bot auth login {}` (or `{}`).",
+            "Run `jbs auth login {}` (or `{}`).",
             kind.as_str(),
             kind.login_hint()
         ))

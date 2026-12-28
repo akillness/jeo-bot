@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository instructions for AI agents working on `jeo-bot`:
+Repository instructions for AI agents working on `JeoBts`:
 
 1. Keep `#![forbid(unsafe_code)]` enabled across all 11 crates under `crates/` (including `jeo-bot-jev` and `jeo-bot-kg`).
 2. Keep Cargo dependencies lean (no `tokio`, `reqwest`, `hyper`/`axum`, or `clap`).
@@ -11,7 +11,7 @@ Repository instructions for AI agents working on `jeo-bot`:
    - `cargo fmt --all -- --check`
    - `cargo clippy --workspace --all-targets -- -D warnings`
    - `cargo test --workspace`
-   - `cargo build --release --bin jeo-bot`
+   - `cargo build --release --bin jbs`
    - `node scripts/check-rattle-parity.mjs`
    - `node scripts/check-package.mjs`
    - `node --test test/npm-cli.test.mjs`

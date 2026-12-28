@@ -1,10 +1,10 @@
-# `jeo-bot` Rattle Verified Policy Core
+# `JeoBts` Rattle Verified Policy Core
 
 > **Honest verification status**: These Rattle crates were authored on Apple
 > Silicon (`arm64`) macOS and **have NOT been compiled or machine-checked by
 > the `rattle` or `antt` compilers**. Parity against `crates/jeo-bot-policy` is
 > checked statically by `node scripts/check-rattle-parity.mjs` and at runtime
-> by `cargo test --workspace` and `jeo-bot policy verify`.
+> by `cargo test --workspace` and `jbs policy verify`.
 
 ## Upstream Provenance & Boundaries
 

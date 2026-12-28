@@ -1,24 +1,12 @@
-# 스마트 라우터, 자동 폴백, `jeo-bot setup` 마법사 및 호환 프록시
+# 스마트 라우터, 자동 폴백, `jbs setup` 마법사 및 호환 프록시
 
-`jeo-bot`은 zero-`unsafe` 및 환경 변수 전용 시크릿 정책을 유지하는 **스마트 라우터**(`provider = "router"`), 대화형/비대화형 **`jeo-bot setup`** 마법사, 서킷 브레이커 기반 자동 폴백 엔진, 그리고 `jeo-bot serve`에서 제공되는 **OpenAI / Anthropic 호환 HTTP 프록시**를 포함합니다.
+`JeoBts`는 zero-`unsafe` 및 환경 변수 전용 시크릿 정책을 유지하는 **스마트 라우터**(`provider = "router"`), 대화형/비대화형 **`jbs setup`** 마법사, 서킷 브레이커 기반 자동 폴백 엔진, 그리고 `jbs serve`에서 제공되는 **OpenAI / Anthropic 호환 HTTP 프록시**를 포함합니다.
 
 [English](./ROUTER.md) · [한국어](./ROUTER.ko.md)
 
 ## 아키텍처
 
-```mermaid
-flowchart TD
-    Clients["CLI / 룸 / 스케줄러 / 채널 / OpenAI & Anthropic SDK (텍스트 채팅)"] --> Entry["ask|room|schedule|channel 또는 /v1/chat/completions /v1/messages"]
-    Entry --> Auth["Bearer / x-api-key ct_eq + Origin CSRF + 레이트 리밋 + 1 MiB + 프록시 16슬롯 제한"]
-    Auth --> Classify["Zero-LLM 작업 분류기 (Fast | Balanced | Coding | Reasoning)"]
-    Classify --> Rank["전략 정렬기 (task_auto | priority | cost | local_first)"]
-    Rank --> CB["서킷 브레이커 (router_health, threshold=3, cooldown=60s)"]
-    CB --> Chain["폴백 체인 (max_fallback_hops=5, 기본 120s + 홉별 예산)"]
-    Chain --> P1["claude-cli / anthropic"]
-    Chain --> P2["openai / gemini / openrouter"]
-    Chain --> P3["ollama (루프백 전용)"]
-    Chain --> Audit["메타데이터 전용 router_audit (BEGIN IMMEDIATE, 시크릿 없음)"]
-```
+![클라이언트 요청부터 분류, 정렬, 서킷 브레이커, 폴백 체인까지의 스마트 라우터 흐름](./assets/diagram-router-flow.ko.svg)
 
 ## 정책 상수 (Rattle 명세 1:1 미러)
 
@@ -32,12 +20,12 @@ flowchart TD
 
 > 참고: 정적 패리티는 `node scripts/check-rattle-parity.mjs`로 검증하며, 실제 `rattle`/`antt` 컴파일러 증명 실행은 x86-64 Linux + Bazel 환경이 필요합니다(`arm64`에서는 `rattleCompilerExecuted: false`).
 
-## `jeo-bot setup` 빠른 시작
+## `jbs setup` 빠른 시작
 
 ### 대화형 마법사 (TTY)
 
 ```bash
-jeo-bot setup
+jbs setup
 ```
 
 마법사는 시크릿 값을 절대 출력하지 않고 불리언 상태만 탐지(`claude auth status`, `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`GEMINI_API_KEY`/`OPENROUTER_API_KEY` 존재 여부, 선택적 Ollama 루프백 점검, Discord/Slack 환경 변수 존재 여부)한 뒤 아래 단계를 안내합니다.
@@ -50,47 +38,47 @@ jeo-bot setup
 
 ### 비대화형 및 읽기 전용 드라이런
 
-> 참고: `jeo-bot setup`은 stdin이 TTY가 아닐 때 `--yes` / `--non-interactive`(또는 미리보기용 `--dry-run`)를 요구하며, 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다.
+> 참고: `jbs setup`은 stdin이 TTY가 아닐 때 `--yes` / `--non-interactive`(또는 미리보기용 `--dry-run`)를 요구하며, 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다.
 
 ```bash
 # 파일 생성 없이 탐지 결과 및 예정 설정만 확인
-jeo-bot setup --non-interactive --dry-run --json
+jbs setup --non-interactive --dry-run --json
 
 # 스크립트/CI 환경 적용
-jeo-bot setup --non-interactive --yes \
+jbs setup --non-interactive --yes \
   --strategy task_auto \
   --providers claude-cli,anthropic,openai,gemini \
   --default-bot secretary \
   --json
 ```
 
-## `jeo-bot router` 서브커맨드
+## `jbs router` 서브커맨드
 
 ```bash
-jeo-bot router init --strategy task_auto --providers claude-cli,openai,gemini --force
-jeo-bot router show --json
+jbs router init --strategy task_auto --providers claude-cli,openai,gemini --force
+jbs router show --json
 
 # 라우트 추가 (환경 변수 이름만 허용, 공식 HTTPS 호스트 또는 루프백 Ollama만 허용)
-jeo-bot router add --provider openai --model gpt-4o-mini \
+jbs router add --provider openai --model gpt-4o-mini \
   --profile fast --profile cheap --priority 20 --cost low \
   --api-key-env OPENAI_API_KEY --max-context 128000 --cooldown-secs 60
 
 # 상태/감사 테이블을 변경하지 않는 라우팅 시뮬레이션
-jeo-bot router test --prompt "이 Rust 함수를 리팩토링해줘" --profile coding --dry-run --json
+jbs router test --prompt "이 Rust 함수를 리팩토링해줘" --profile coding --dry-run --json
 
 # 가용성, 서킷 브레이커 쿨다운, 폴백 통계 조회
-jeo-bot router status --json
+jbs router status --json
 
 # 헬스 / 쿨다운 초기화
-jeo-bot router reset-health --provider openai
-jeo-bot router remove --provider openai --model gpt-4o-mini
+jbs router reset-health --provider openai
+jbs router remove --provider openai --model gpt-4o-mini
 ```
 
 ### CLI, 룸, 스케줄러, 채널 연동
 
 ```bash
-jeo-bot ask secretary "파서를 리팩토링해줘" --provider router --profile coding --dry-run --json
-jeo-bot doctor --json   # router_configured 및 router_available_routes 포함
+jbs ask secretary "파서를 리팩토링해줘" --provider router --profile coding --dry-run --json
+jbs doctor --json   # router_configured 및 router_available_routes 포함
 ```
 
 > 참고: `--model`은 `--provider router`와 함께 사용할 수 없습니다. `--profile <default|fast|coding|reasoning|cheap|local>`을 선택하거나 명시적 `--provider <name> --model <model>`을 사용하세요. `claude-cli` 어댑터는 `max_tokens` 및 `temperature`를 무시합니다.
@@ -112,12 +100,12 @@ jeo-bot doctor --json   # router_configured 및 router_available_routes 포함
 - **프록시 인증 격리**: `Authorization: Bearer <token>` 또는 `x-api-key: <token>`을 상수 시간(`ct_eq`)으로 검증하며, 두 헤더가 불일치하면 `401`로 차단합니다. 프록시 토큰은 업스트림으로 **절대** 전달되지 않습니다.
 - **오류 마스킹**: 모든 오류 응답과 감사 로그는 `env_filter::redact_secrets`를 거칩니다.
 
-## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jeo-bot serve`)
+## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jbs serve`)
 
 > **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 LLM 완료 요청이 `GET /v1/models`, `GET /v1/router/status`, `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 완료 요청(`POST /v1/chat/completions`, `POST /v1/messages`)은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 슬롯 선반환 `1초` 드레인과 함께 `503`을 반환합니다.
 
 ```bash
-jeo-bot serve --host 127.0.0.1 --port 7878
+jbs serve --host 127.0.0.1 --port 7878
 TOKEN="$(cat ~/.jeo-bot/daemon.token)"
 ```
 
@@ -182,4 +170,4 @@ msg = client.messages.create(
 print(msg.content[0].text)
 ```
 
-> `tools` 기반 파일 읽기/수정 등 도구 호출형 코딩 에이전트 워크플로는 이 텍스트 전용 프록시에서 지원하지 않으며 HTTP `400`(`unsupported_feature`)으로 거부됩니다. 도구 호출이 필요한 작업은 `jeo-bot`을 직접 사용하거나 도구 지원 엔드포인트를 사용하세요.
+> `tools` 기반 파일 읽기/수정 등 도구 호출형 코딩 에이전트 워크플로는 이 텍스트 전용 프록시에서 지원하지 않으며 HTTP `400`(`unsupported_feature`)으로 거부됩니다. 도구 호출이 필요한 작업은 `JeoBts`를 직접 사용하거나 도구 지원 엔드포인트를 사용하세요.

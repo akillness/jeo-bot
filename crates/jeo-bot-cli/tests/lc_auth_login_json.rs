@@ -41,7 +41,7 @@ fn lc_auth_login_json_emits_pure_json_stdout_and_le_coding_workspace_and_ld_opaq
         bin_dir.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
     );
-    let exe = env!("CARGO_BIN_EXE_jeo-bot");
+    let exe = env!("CARGO_BIN_EXE_jbs");
 
     // L-c: auth login --json stdout must be pure JSON with no leading native CLI text.
     let login_out = Command::new(exe)
@@ -132,5 +132,57 @@ fn lc_auth_login_json_emits_pure_json_stdout_and_le_coding_workspace_and_ld_opaq
         .expect("run bad edit");
     assert!(!bad_edit.status.success());
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn plain_repl_piped_stdin_api_command_exits_without_deadlock() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let base = temp_dir("repl-piped-stdin");
+    let home = base.join("home");
+    let jeo_home = base.join("jeo-bot-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&jeo_home).unwrap();
+    let exe = env!("CARGO_BIN_EXE_jbs");
+
+    let mut child = Command::new(exe)
+        .env_clear()
+        .env("HOME", &home)
+        .env("JEO_BOT_HOME", &jeo_home)
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--plain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jbs --plain");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"/api llama-cpp --local --model local-qwen\n/quit\n")
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("jbs --plain deadlocked on piped stdin /api");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(status.success(), "exit status: {status:?}");
+    let creds_raw = fs::read_to_string(jeo_home.join("credentials.json")).unwrap();
+    let creds: Value = serde_json::from_str(&creds_raw).unwrap();
+    assert_eq!(creds["providers"]["llama-cpp"]["auth_source"], "local");
+    assert_eq!(
+        creds["providers"]["llama-cpp"]["default_model"],
+        "local-qwen"
+    );
     let _ = fs::remove_dir_all(&base);
 }

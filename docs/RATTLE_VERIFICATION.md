@@ -6,7 +6,7 @@
 - **Pinned commit**: `3237c1496bb7566637d2bacf51c67d8c984d4e56`
 - **License**: Apache-2.0 (`Copyright 2026 Anthropic PBC`; see [`NOTICE`](../NOTICE))
 - **Research-preview boundary**: Upstream Rattle is unmaintained and **not security audited**. Do not treat it as a production security audit, and isolate `x86-run` inside a VM if ever running untrusted binaries.
-- **Executed on this host?**: **NO.** On Apple Silicon (`arm64`) macOS (~19 GiB free disk, 16 GiB RAM), neither `rattle` nor `antt` proof checking was executed. Only static parity (`scripts/check-rattle-parity.mjs`) and Rust mirror unit/runtime tests (`cargo test --workspace`, `jeo-bot policy verify`) were executed.
+- **Executed on this host?**: **NO.** On Apple Silicon (`arm64`) macOS (~19 GiB free disk, 16 GiB RAM), neither `rattle` nor `antt` proof checking was executed. Only static parity (`scripts/check-rattle-parity.mjs`) and Rust mirror unit/runtime tests (`cargo test --workspace`, `jbs policy verify`) were executed.
 
 ## Contract Parity Matrix
 

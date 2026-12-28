@@ -47,23 +47,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cargo build --release --locked --bin jeo-bot --target aarch64-apple-darwin
-          cp target/aarch64-apple-darwin/release/jeo-bot dist/jeo-bot-darwin-arm64
-          cargo build --release --locked --bin jeo-bot --target x86_64-apple-darwin
-          cp target/x86_64-apple-darwin/release/jeo-bot dist/jeo-bot-darwin-x64
+          cargo build --release --locked --bin jbs --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/jbs dist/jbs-darwin-arm64
+          cargo build --release --locked --bin jbs --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/jbs dist/jbs-darwin-x64
 
       - name: Upload darwin-arm64 binary artifact
         uses: actions/upload-artifact@v7
         with:
-          name: jeo-bot-darwin-arm64
-          path: dist/jeo-bot-darwin-arm64
+          name: jbs-darwin-arm64
+          path: dist/jbs-darwin-arm64
           if-no-files-found: error
 
       - name: Upload darwin-x64 binary artifact
         uses: actions/upload-artifact@v7
         with:
-          name: jeo-bot-darwin-x64
-          path: dist/jeo-bot-darwin-x64
+          name: jbs-darwin-x64
+          path: dist/jbs-darwin-x64
           if-no-files-found: error
 
   build-binaries:
@@ -102,15 +102,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin jeo-bot --target "${{ matrix.target }}"
+          cargo build --release --locked --bin jbs --target "${{ matrix.target }}"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/jeo-bot${{ matrix.ext }}" "dist/jeo-bot-${{ matrix.target_name }}${{ matrix.ext }}"
+          cp "target/${{ matrix.target }}/release/jbs${{ matrix.ext }}" "dist/jbs-${{ matrix.target_name }}${{ matrix.ext }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
-          name: jeo-bot-${{ matrix.target_name }}
-          path: dist/jeo-bot-${{ matrix.target_name }}${{ matrix.ext }}
+          name: jbs-${{ matrix.target_name }}
+          path: dist/jbs-${{ matrix.target_name }}${{ matrix.ext }}
           if-no-files-found: error
 
   attach-release-binaries:
@@ -153,22 +153,29 @@ jobs:
         run: |
           set -euo pipefail
           for f in \
-            dist/jeo-bot-darwin-arm64 \
-            dist/jeo-bot-darwin-x64 \
-            dist/jeo-bot-linux-x64 \
-            dist/jeo-bot-win32-x64.exe; do
+            dist/jbs-darwin-arm64 \
+            dist/jbs-darwin-x64 \
+            dist/jbs-linux-x64 \
+            dist/jbs-win32-x64.exe; do
             if [ ! -s "$f" ]; then
               echo "::error::Missing or empty release binary artifact: ${f}"
               exit 1
             fi
           done
-          ls -lh dist/jeo-bot-*
+          ls -lh dist/jbs-*
+
+      - name: Add legacy asset names used by the jeo-bot <= 0.4.0 launcher
+        run: |
+          set -euo pipefail
+          for f in dist/jbs-*; do
+            cp "$f" "dist/jeo-bot-${f#dist/jbs-}"
+          done
 
       - name: Attach binaries to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/jeo-bot-* --clobber
+        run: gh release upload "$RELEASE_TAG" dist/jbs-* dist/jeo-bot-* --clobber
 
   publish:
     name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN)
@@ -226,7 +233,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked --no-fail-fast
-          cargo build --release --locked --bin jeo-bot
+          cargo build --release --locked --bin jbs
           node scripts/check-rattle-parity.mjs
           node scripts/check-package.mjs
           node --test test/npm-cli.test.mjs

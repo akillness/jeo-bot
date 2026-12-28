@@ -1,6 +1,6 @@
 # Discord 및 Slack 채널 연동
 
-`jeo-bot`은 `#![forbid(unsafe_code)]`, 경량 블로킹 의존성, 환경 변수 이름 전용 시크릿 정책을 유지하면서 **Discord** 및 **Slack** 채널의 아웃바운드 전송, 로컬 폴링 브리지, 스케줄러 전달, 서명 검증 HTTP 웹훅 인그레스(`jeo-bot serve`)를 지원합니다.
+`JeoBts`는 `#![forbid(unsafe_code)]`, 경량 블로킹 의존성, 환경 변수 이름 전용 시크릿 정책을 유지하면서 **Discord** 및 **Slack** 채널의 아웃바운드 전송, 로컬 폴링 브리지, 스케줄러 전달, 서명 검증 HTTP 웹훅 인그레스(`jbs serve`)를 지원합니다.
 
 [English](./CHANNELS.md) · [한국어](./CHANNELS.ko.md)
 
@@ -11,12 +11,12 @@
 | 아웃바운드 웹훅 | `https://discord.com/api/webhooks/...` 또는 `discordapp.com` | `https://hooks.slack.com/services/...` |
 | 아웃바운드 Bot / Web API | `POST /api/v10/channels/{channel_id}/messages` (`Authorization: Bot`) | `POST /api/chat.postMessage` (`Authorization: Bearer`, `"ok": true` 엄격 확인) |
 | 로컬 폴링 (`channel listen`) | `GET /api/v10/channels/{channel_id}/messages?after={cursor}` | `GET /api/conversations.history?channel={channel_id}&oldest={cursor}` |
-| 서명 검증 HTTP 인그레스 (`jeo-bot serve`) | `POST /v1/channels/discord/interactions` (Ed25519) | `POST /v1/channels/slack/events` (HMAC-SHA256) |
+| 서명 검증 HTTP 인그레스 (`jbs serve`) | `POST /v1/channels/discord/interactions` (Ed25519) | `POST /v1/channels/slack/events` (HMAC-SHA256) |
 | 스케줄러 전달 | `--delivery discord --channel <name>` 또는 `--webhook-env ENV` | `--delivery slack --channel <name>` 또는 `--webhook-env ENV` |
 
 ## 시크릿 모델: 환경 변수 이름만 저장
 
-`jeo-bot`은 평문 토큰, 웹훅 URL, 사이닝 시크릿, Ed25519 키를 SQLite나 JSON에 **절대 저장하지 않습니다**. 모든 시크릿 인자는 `^[A-Z][A-Z0-9_]{1,63}$` 패턴의 환경 변수 이름만 허용하며, `xoxb-...`, `https://...`, Discord 토큰, 64자 hex 키 같은 원시 값은 즉시 거부됩니다.
+`JeoBts`는 평문 토큰, 웹훅 URL, 사이닝 시크릿, Ed25519 키를 SQLite나 JSON에 **절대 저장하지 않습니다**. 모든 시크릿 인자는 `^[A-Z][A-Z0-9_]{1,63}$` 패턴의 환경 변수 이름만 허용하며, `xoxb-...`, `https://...`, Discord 토큰, 64자 hex 키 같은 원시 값은 즉시 거부됩니다.
 
 `channel list`와 `channel show`는 환경 변수 **이름**과 불리언 상태(`set` / `missing`)만 출력하며 실제 값은 절대 노출하지 않습니다.
 
@@ -31,7 +31,7 @@ export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/<id>/<token>"
 export DISCORD_BOT_TOKEN="<bot-token>"
 export DISCORD_PUBLIC_KEY="<64-hex-ed25519-public-key>"
 
-jeo-bot channel add ops-discord \
+jbs channel add ops-discord \
   --kind discord \
   --bot secretary \
   --webhook-env DISCORD_WEBHOOK_URL \
@@ -42,9 +42,9 @@ jeo-bot channel add ops-discord \
   --allowed-users 987654321098765432 \
   --require-mention
 
-jeo-bot channel show ops-discord
-jeo-bot channel test ops-discord --dry-run --json
-jeo-bot channel send ops-discord --message "릴리스 체크리스트 준비 완료"
+jbs channel show ops-discord
+jbs channel test ops-discord --dry-run --json
+jbs channel send ops-discord --message "릴리스 체크리스트 준비 완료"
 ```
 
 ### Slack (웹훅 + Web API 폴링 + Events 인그레스)
@@ -54,7 +54,7 @@ export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/<T>/<B>/<X>"
 export SLACK_BOT_TOKEN="xoxb-<token>"
 export SLACK_SIGNING_SECRET="<signing-secret>"
 
-jeo-bot channel add ops-slack \
+jbs channel add ops-slack \
   --kind slack \
   --bot secretary \
   --webhook-env SLACK_WEBHOOK_URL \
@@ -65,16 +65,16 @@ jeo-bot channel add ops-slack \
   --allowed-users U01234567 \
   --require-mention
 
-jeo-bot channel show ops-slack
-jeo-bot channel test ops-slack --dry-run --json
-jeo-bot channel send ops-slack --message "일일 브리핑" --thread-ts 1700000000.000100
+jbs channel show ops-slack
+jbs channel test ops-slack --dry-run --json
+jbs channel send ops-slack --message "일일 브리핑" --thread-ts 1700000000.000100
 ```
 
 ## 로컬 폴링 vs 서명 검증 웹훅 인그레스
 
-외부에 열린 공개 엔드포인트 없이 로컬/방화벽 환경에서 운영할 때는 **로컬 폴링**(`jeo-bot channel listen`)을 사용하세요. TLS 리버스 프록시 또는 터널 뒤에 `jeo-bot serve`를 배치할 수 있다면 **서명 검증 HTTP 인그레스**를 사용하세요.
+외부에 열린 공개 엔드포인트 없이 로컬/방화벽 환경에서 운영할 때는 **로컬 폴링**(`jbs channel listen`)을 사용하세요. TLS 리버스 프록시 또는 터널 뒤에 `jbs serve`를 배치할 수 있다면 **서명 검증 HTTP 인그레스**를 사용하세요.
 
-| 항목 | 로컬 폴링 (`channel listen`) | 서명 검증 HTTP 인그레스 (`jeo-bot serve`) |
+| 항목 | 로컬 폴링 (`channel listen`) | 서명 검증 HTTP 인그레스 (`jbs serve`) |
 |---|---|---|
 | 공개 엔드포인트 필요 여부 | 불필요 | 필요 (TLS 종단 권장) |
 | 재전송/중복 방지 | `channel_cursors`(빈 채널은 센티널 `"0"`/`"0.0"` 시드로 첫 신규 메시지 응답, 비어있지 않으면 최신 ID/ts 시드) + `channel_events`(`BEGIN IMMEDIATE`, 턴+응답 성공 후에만 커서 전진하여 실패 건 재시도, `--dry-run` 읽기 전용) | `±300s` 타임스탬프 윈도우 + `channel_events` 중복 제거 (Slack `event_id` + `slack_msg:{channel}:{ts}` 이중 키) |
@@ -85,54 +85,19 @@ jeo-bot channel send ops-slack --message "일일 브리핑" --thread-ts 17000000
 
 ```bash
 # 로컬 폴링 브리지 (단발 dry-run 또는 연속 루프)
-jeo-bot channel listen ops-discord --once --interval-secs 5 --dry-run --json
-jeo-bot channel listen ops-slack --interval-secs 10 --max-polls 12 --provider claude-cli
+jbs channel listen ops-discord --once --interval-secs 5 --dry-run --json
+jbs channel listen ops-slack --interval-secs 10 --max-polls 12 --provider claude-cli
 
 # 스케줄러 전달 (채널 이름 또는 환경 변수 이름)
-jeo-bot schedule add --bot secretary --name daily-slack --cron "0 9 * * 1-5" \
+jbs schedule add --bot secretary --name daily-slack --cron "0 9 * * 1-5" \
   --prompt "아침 브리핑" --delivery slack --channel ops-slack
-jeo-bot schedule add --bot secretary --name daily-discord --every-ms 60000 \
+jbs schedule add --bot secretary --name daily-discord --every-ms 60000 \
   --prompt "상태 요약" --delivery discord --webhook-env DISCORD_WEBHOOK_URL
 ```
 
 ## 인바운드 및 아웃바운드 시퀀스
 
-```mermaid
-sequenceDiagram
-    participant Platform as Discord 또는 Slack
-    participant Serve as jeo-bot serve
-    participant DB as SQLite WAL (BEGIN IMMEDIATE)
-    participant Pool as 제한 워커 풀 (8 / 64)
-    participant Bot as 봇 또는 룸
-
-    Platform->>Serve: POST /v1/channels/... (원문 바디 + 서명 헤더, 읽기 데드라인 10초)
-    Serve->>Serve: Origin, Transfer-Encoding, Content-Length <= 256 KiB (413/501 슬롯 반환 + 1초 드레인)
-    Serve->>Serve: JSON 파싱 전 HMAC-SHA256 (ct_eq) 또는 Ed25519 + +-300s 검증
-    alt 서명 누락, 만료, 위조 또는 미설정
-        Serve-->>Platform: 401 (분리된 미인증 레이트 리미트 버킷)
-    else 유효한 Slack url_verification 또는 Discord PING (type 1)
-        Serve-->>Platform: 200 challenge 또는 type 1
-    else 유효한 message / app_mention / interaction 이벤트
-        Serve->>Serve: channel_id/allowed_channels, allowed_users, require_mention, 봇 제외, 프로바이더(503) 확인
-        Serve->>Serve: Discord application_id + token 형식 검증 (오류 시 400)
-        Serve->>DB: 원자적 중복 선점 (Discord interaction.id, Slack event_id + slack_msg:channel:ts)
-        alt 중복 이벤트
-            Serve-->>Platform: 200 duplicate 응답 (재실행 안 함)
-        else 신규 이벤트
-            Serve->>Pool: 게이트 대기 작업 등록 (룸별 FIFO, 포화 시 선점 해제 + 503)
-            Serve-->>Platform: 즉시 ACK (< 3초) flush: Discord type 5 또는 Slack ok+accepted
-            Serve->>Pool: ACK flush 완료 후 워커 게이트 해제
-            Pool->>Bot: ask(bot) 또는 room_post(room) (패닉 가드, 룸별 직렬 실행)
-            alt 실행 실패 (예: 일시 정지된 봇)
-                Pool->>DB: channel_events 선점 해제 + 마스킹 감사 로그
-                Pool->>Platform: 살균된 실패 안내 전송 (Discord PATCH @original 또는 Slack chat.postMessage)
-            else 응답 준비 완료
-                Pool->>Pool: redact_secrets (웹훅 URL 변형 포함) + 멘션 무력화 + UTF-8 분할
-                Pool->>Platform: Discord PATCH @original / 초과 POST / NO_REPLY 시 DELETE, Slack chat.postMessage
-            end
-        end
-    end
-```
+![Discord·Slack 인바운드 웹훅 검증, 중복 제거, 응답 순서도](./assets/diagram-channel-webhook-flow.ko.svg)
 
 ## 보안 모델
 
@@ -159,33 +124,33 @@ sequenceDiagram
    - Fail-closed 채널 매칭: `--channel-id`만 지정되고 `allowed_channels`가 비어 있으면 해당 `channel_id`만 허용하며 다른 채널 설정으로 폴백하지 않습니다. 프로바이더가 미설정된 라이브 인그레스는 `503 no_provider_configured`로 실패합니다.
    - 환경 변수 이름 검증 오류 메시지에 거부된 시크릿 유사 값을 절대 되돌려 출력하지 않습니다.
 5. **3초 응답 데드라인 준수, 룸별 직렬화 및 패닉 안전성 (Discord & Slack)**:
-   - 두 플랫폼 모두 **3초 이내** HTTP ACK를 요구합니다. `jeo-bot serve`는 서명·허용 목록·프로바이더·중복을 동기 검증한 뒤 제한된 백그라운드 워커 풀(`8` 워커, 큐 `64`; 포화 시 선점 해제 후 `503`)에 작업을 등록합니다.
+   - 두 플랫폼 모두 **3초 이내** HTTP ACK를 요구합니다. `jbs serve`는 서명·허용 목록·프로바이더·중복을 동기 검증한 뒤 제한된 백그라운드 워커 풀(`8` 워커, 큐 `64`; 포화 시 선점 해제 후 `503`)에 작업을 등록합니다.
    - 동일 `room_id`의 작업은 워커 풀 내부에서 **엄격한 FIFO(룸별 직렬 실행)**로 처리되어 버스트 요청 시 리스 타임아웃 유실을 방지하며, 모든 워커 작업은 `std::panic::catch_unwind`로 감싸 패닉 발생 시 마스킹 로그만 남기고 워커 스레드와 룸 큐를 보호합니다.
    - 즉시 HTTP `200` ACK(Discord `type: 5`, Slack `{"ok": true, "accepted": true}`)를 **소켓에 기록·flush한 뒤에야 백그라운드 워커 게이트를 해제**하므로 후속 `PATCH`/`POST`/`DELETE` 콜백이 `type: 5`보다 앞서지 않습니다.
    - **Discord**: `application_id`(`^[0-9]{1,32}$`)와 `token`(`^[A-Za-z0-9._-]{1,256}$`)을 검증한 뒤 `200 {"type": 5}`를 flush하고, 백그라운드에서 `PATCH /api/v10/webhooks/{application_id}/{token}/messages/@original`(2,000자 초과분 `POST`, `NO_REPLY` 시 `DELETE`)로 응답합니다.
    - **Slack**: `url_verification`은 동기 처리하고, `event_callback`은 `event_id`와 `slack_msg:{channel}:{ts}` 이중 키로 중복 제거한 뒤 `200 {"ok": true, "accepted": true}`를 flush하고 백그라운드에서 `chat.postMessage` 스레드 답장을 보냅니다.
-   - 플랫폼은 이미 HTTP `200`을 받았으므로 이후 백그라운드에서 실패한 턴을 재시도하지 **않습니다**. 대신 `jeo-bot serve`는 로컬 `channel_events` 선점을 해제하고 마스킹된 `ingress_error` 감사 로그를 기록한 뒤 **짧은 살균 실패 안내**를 사용자에게 전송합니다(Discord `PATCH .../messages/@original`, Slack 스레드 `chat.postMessage`).
-   - **정상 종료 한계 (`R3-L3`)**: ACK 이후 진행 중인 턴 도중 `jeo-bot serve`가 갑작스럽게 종료되면 해당 턴은 유실되며, `channel_events` 기록이 남아 재시작 후 동일 이벤트 재전송은 중복으로 처리됩니다.
+   - 플랫폼은 이미 HTTP `200`을 받았으므로 이후 백그라운드에서 실패한 턴을 재시도하지 **않습니다**. 대신 `jbs serve`는 로컬 `channel_events` 선점을 해제하고 마스킹된 `ingress_error` 감사 로그를 기록한 뒤 **짧은 살균 실패 안내**를 사용자에게 전송합니다(Discord `PATCH .../messages/@original`, Slack 스레드 `chat.postMessage`).
+   - **정상 종료 한계 (`R3-L3`)**: ACK 이후 진행 중인 턴 도중 `jbs serve`가 갑작스럽게 종료되면 해당 턴은 유실되며, `channel_events` 기록이 남아 재시작 후 동일 이벤트 재전송은 중복으로 처리됩니다.
 6. **참조 채널 존재 시 봇 삭제 차단 및 스케줄 검증 (fail-closed)**:
-   - `jeo-bot rm <bot>`은 해당 봇을 참조하는 채널이 남아 있으면 삭제를 거부합니다. 먼저 `jeo-bot channel remove <name>`으로 채널을 제거하세요.
-   - `jeo-bot schedule add --delivery discord|slack`은 대상/채널이 없으면 CLI/저장소 검증 단계에서 즉시 거부합니다.
+   - `jbs rm <bot>`은 해당 봇을 참조하는 채널이 남아 있으면 삭제를 거부합니다. 먼저 `jbs channel remove <name>`으로 채널을 제거하세요.
+   - `jbs schedule add --delivery discord|slack`은 대상/채널이 없으면 CLI/저장소 검증 단계에서 즉시 거부합니다.
 7. **Rattle 정책 패리티**:
    - 5개 채널 정책 상수(`DISCORD_MAX_MESSAGE_CHARS`, `SLACK_MAX_MESSAGE_CHARS`, `WEBHOOK_REPLAY_WINDOW_SECS`, `CHANNEL_POLL_MIN_INTERVAL_SECS`, `MAX_CHANNEL_WEBHOOK_BODY_BYTES`)를 `rattle/crates/policy_gate`와 `crates/jeo-bot-policy`에 1:1 미러링하고 `node scripts/check-rattle-parity.mjs`로 정적 검증합니다. Apple Silicon(`arm64`) 환경에서는 `rattle`/`antt` 형식 증명 컴파일러를 실행하지 않았습니다(`rattleCompilerExecuted: false`).
 
 ## CLI 명령 요약
 
 ```text
-jeo-bot channel add <name> --kind discord|slack --bot <slug>
+jbs channel add <name> --kind discord|slack --bot <slug>
   [--room <room-id>] [--webhook-env ENV] [--token-env ENV]
   [--signing-secret-env ENV] [--public-key-env ENV] [--channel-id ID]
   [--allowed-channels CSV] [--allowed-users CSV]
   [--require-mention | --no-require-mention] [--json]
-jeo-bot channel list [--json]
-jeo-bot channel show <name> [--json]
-jeo-bot channel remove <name> [--json]
-jeo-bot channel test <name> [--message '...'] [--dry-run] [--json]
-jeo-bot channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]
-jeo-bot channel listen <name> [--once] [--interval-secs N] [--max-polls N]
+jbs channel list [--json]
+jbs channel show <name> [--json]
+jbs channel remove <name> [--json]
+jbs channel test <name> [--message '...'] [--dry-run] [--json]
+jbs channel send <name> --message '...' [--thread-ts TS] [--dry-run] [--json]
+jbs channel listen <name> [--once] [--interval-secs N] [--max-polls N]
   [--dry-run] [--provider ...] [--model ...] [--json]
 ```
 

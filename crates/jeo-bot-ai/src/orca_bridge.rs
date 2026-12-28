@@ -159,7 +159,7 @@ impl OrcaAccountBridge {
         if agent == CliAgentKind::Agy && clean_sel.eq_ignore_ascii_case("system") {
             return Err(AiError::Cli {
                 provider: "orca",
-                message: "Orca Antigravity accounts do not have a 'system' default; pass an account id or email from `jeo-bot auth status`".to_string(),
+                message: "Orca Antigravity accounts do not have a 'system' default; pass an account id or email from `jbs auth status`".to_string(),
                 retryable: false,
             });
         }
@@ -214,7 +214,7 @@ impl OrcaAccountBridge {
         }
         let active_account = Some(clean_sel.clone());
         let note = format!(
-            "Selected '{orca_id}' account in Orca for new Orca-launched sessions. Direct CLI execution by jeo-bot uses each CLI's own login session (run `{}` if direct CLI status is signed out).",
+            "Selected '{orca_id}' account in Orca for new Orca-launched sessions. Direct CLI execution by JeoBts uses each CLI's own login session (run `{}` if direct CLI status is signed out).",
             agent.login_hint()
         );
         Ok(OrcaSelectResult {
@@ -240,7 +240,7 @@ impl OrcaAccountBridge {
         if agent == CliAgentKind::Agy {
             return Err(AiError::Cli {
                 provider: "orca",
-                message: "Orca does not support `orca account add --agent antigravity`; run `jeo-bot auth login agy` (official `agy login`) and save it in Orca Settings > AI Provider Accounts".to_string(),
+                message: "Orca does not support `orca account add --agent antigravity`; run `jbs auth login agy` (official `agy login`) and save it in Orca Settings > AI Provider Accounts".to_string(),
                 retryable: false,
             });
         }

@@ -1,11 +1,14 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
-    parse_execution_mode, AgentRole, ApiProviderStatus, CliAgentKind, ExecutionMode,
-    LoginRouterSnapshot, RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts,
-    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    api_provider_default_base_url, api_provider_default_model, api_provider_display_name,
+    is_local_api_provider, parse_execution_mode, provider_supports_api_key,
+    provider_supports_keyless_local, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
+    ExecutionMode, LoginRouterSnapshot, RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts,
+    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel, API_PROVIDER_NAMES,
 };
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
 const MAX_EVENTS_PER_TASK: usize = 200;
@@ -35,9 +38,24 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Show logged-in CLI agents and sync model picker",
     },
     SlashCommandSpec {
+        name: "/login",
+        args: "[provider]",
+        summary: "Login to OAuth agent or configure API/local provider",
+    },
+    SlashCommandSpec {
+        name: "/api",
+        args: "[provider]",
+        summary: "Configure API & local provider keys, endpoints, and models",
+    },
+    SlashCommandSpec {
+        name: "/logout",
+        args: "<agent|provider>",
+        summary: "Log out OAuth agent or remove API provider credentials",
+    },
+    SlashCommandSpec {
         name: "/provider",
-        args: "[list|refresh|select <provider> [model]]",
-        summary: "Inspect or switch OAuth & API providers/models",
+        args: "[list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]",
+        summary: "Inspect, configure, test, or switch OAuth & API/local providers",
     },
     SlashCommandSpec {
         name: "/role",
@@ -117,7 +135,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/account",
         args: "[list|select <agent> <id|label|system>]",
-        summary: "List or switch jeo-bot managed CLI accounts",
+        summary: "List or switch JeoBts managed CLI accounts",
     },
     SlashCommandSpec {
         name: "/skill",
@@ -204,6 +222,135 @@ pub struct ModelPickerItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginTargetKind {
+    OAuth(CliAgentKind),
+    ApiLocal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginMenuItem {
+    pub kind: LoginTargetKind,
+    pub id: String,
+    pub display_name: String,
+    pub badge: String,
+    pub status_text: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderConfigField {
+    AuthSource,
+    ApiKey,
+    ApiKeyEnv,
+    BaseUrl,
+    DefaultModel,
+    SyncRouter,
+    Actions,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderConfigModal {
+    pub provider: String,
+    pub display_name: String,
+    pub supports_api_key: bool,
+    pub supports_keyless_local: bool,
+    pub has_stored_key: bool,
+    pub auth_source: ApiAuthSource,
+    pub api_key_buf: String,
+    pub api_key_env: String,
+    pub base_url: String,
+    pub default_base_url: String,
+    pub default_model: String,
+    pub sync_router: bool,
+    pub focused_field: usize,
+    pub action_cursor: usize,
+    pub error_msg: Option<String>,
+}
+
+impl fmt::Debug for ProviderConfigModal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_repr = if self.api_key_buf.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("ProviderConfigModal")
+            .field("provider", &self.provider)
+            .field("display_name", &self.display_name)
+            .field("supports_api_key", &self.supports_api_key)
+            .field("supports_keyless_local", &self.supports_keyless_local)
+            .field("has_stored_key", &self.has_stored_key)
+            .field("auth_source", &self.auth_source)
+            .field("api_key_buf", &key_repr)
+            .field("api_key_env", &self.api_key_env)
+            .field("base_url", &self.base_url)
+            .field("default_base_url", &self.default_base_url)
+            .field("default_model", &self.default_model)
+            .field("sync_router", &self.sync_router)
+            .field("focused_field", &self.focused_field)
+            .field("action_cursor", &self.action_cursor)
+            .field("error_msg", &self.error_msg)
+            .finish()
+    }
+}
+
+impl ProviderConfigModal {
+    pub fn allowed_auth_sources(&self) -> Vec<ApiAuthSource> {
+        if !self.supports_api_key {
+            vec![ApiAuthSource::Local]
+        } else if self.supports_keyless_local {
+            vec![
+                ApiAuthSource::Local,
+                ApiAuthSource::StoredKey,
+                ApiAuthSource::EnvVar,
+            ]
+        } else {
+            vec![ApiAuthSource::StoredKey, ApiAuthSource::EnvVar]
+        }
+    }
+
+    pub fn fields(&self) -> Vec<ProviderConfigField> {
+        let mut fields = vec![ProviderConfigField::AuthSource];
+        match self.auth_source {
+            ApiAuthSource::StoredKey if self.supports_api_key => {
+                fields.push(ProviderConfigField::ApiKey);
+            }
+            ApiAuthSource::EnvVar if self.supports_api_key => {
+                fields.push(ProviderConfigField::ApiKeyEnv);
+            }
+            _ => {}
+        }
+        fields.push(ProviderConfigField::BaseUrl);
+        fields.push(ProviderConfigField::DefaultModel);
+        fields.push(ProviderConfigField::SyncRouter);
+        fields.push(ProviderConfigField::Actions);
+        fields
+    }
+
+    pub fn cycle_auth_source(&mut self, dir: isize) {
+        let allowed = self.allowed_auth_sources();
+        if allowed.len() <= 1 {
+            return;
+        }
+        let cur = allowed
+            .iter()
+            .position(|s| *s == self.auth_source)
+            .unwrap_or(0) as isize;
+        let next = (cur + dir).rem_euclid(allowed.len() as isize) as usize;
+        self.auth_source = allowed[next];
+        if self.auth_source != ApiAuthSource::StoredKey {
+            self.api_key_buf.clear();
+        }
+        let len = self.fields().len();
+        self.focused_field = self.focused_field.min(len.saturating_sub(1));
+    }
+
+    pub fn clear_secret(&mut self) {
+        self.api_key_buf.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     ModelPicker {
@@ -213,6 +360,11 @@ pub enum ActiveModal {
     ThinkingPicker {
         selected: usize,
     },
+    LoginMenu {
+        items: Vec<LoginMenuItem>,
+        selected: usize,
+    },
+    ProviderConfig(ProviderConfigModal),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -376,7 +528,7 @@ impl TaskFilter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TuiAction {
     SubmitPrompt {
         prompt: String,
@@ -408,6 +560,29 @@ pub enum TuiAction {
         provider: String,
         model: Option<String>,
     },
+    LoginAgent {
+        agent: CliAgentKind,
+        device_auth: bool,
+    },
+    LogoutAgent {
+        agent: CliAgentKind,
+    },
+    ConfigureProvider {
+        provider: String,
+        model: Option<String>,
+        auth_source: Option<ApiAuthSource>,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+        base_url: Option<String>,
+        sync_router: bool,
+    },
+    UnsetProvider {
+        provider: String,
+        sync_router: bool,
+    },
+    TestProvider {
+        provider: String,
+    },
     SwitchBot(Option<String>),
     NewConversation,
     RefreshTasks,
@@ -435,6 +610,137 @@ pub enum TuiAction {
     ShowStatus,
     ShowHelp,
     Quit,
+}
+
+impl fmt::Debug for TuiAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPrompt { prompt } => f
+                .debug_struct("SubmitPrompt")
+                .field("prompt", prompt)
+                .finish(),
+            Self::SubmitCodingPrompt { prompt } => f
+                .debug_struct("SubmitCodingPrompt")
+                .field("prompt", prompt)
+                .finish(),
+            Self::FollowUp { task_id, prompt } => f
+                .debug_struct("FollowUp")
+                .field("task_id", task_id)
+                .field("prompt", prompt)
+                .finish(),
+            Self::ConfirmTask {
+                task_id,
+                choice_index,
+            } => f
+                .debug_struct("ConfirmTask")
+                .field("task_id", task_id)
+                .field("choice_index", choice_index)
+                .finish(),
+            Self::CancelTask { task_id } => f
+                .debug_struct("CancelTask")
+                .field("task_id", task_id)
+                .finish(),
+            Self::SetMode(m) => f.debug_tuple("SetMode").field(m).finish(),
+            Self::SetRole(r) => f.debug_tuple("SetRole").field(r).finish(),
+            Self::SetThinking(t) => f.debug_tuple("SetThinking").field(t).finish(),
+            Self::ShowAgents { refresh } => f
+                .debug_struct("ShowAgents")
+                .field("refresh", refresh)
+                .finish(),
+            Self::ShowProviders { refresh } => f
+                .debug_struct("ShowProviders")
+                .field("refresh", refresh)
+                .finish(),
+            Self::SelectProvider { provider, model } => f
+                .debug_struct("SelectProvider")
+                .field("provider", provider)
+                .field("model", model)
+                .finish(),
+            Self::LoginAgent { agent, device_auth } => f
+                .debug_struct("LoginAgent")
+                .field("agent", agent)
+                .field("device_auth", device_auth)
+                .finish(),
+            Self::LogoutAgent { agent } => {
+                f.debug_struct("LogoutAgent").field("agent", agent).finish()
+            }
+            Self::ConfigureProvider {
+                provider,
+                model,
+                auth_source,
+                api_key,
+                api_key_env,
+                base_url,
+                sync_router,
+            } => f
+                .debug_struct("ConfigureProvider")
+                .field("provider", provider)
+                .field("model", model)
+                .field("auth_source", auth_source)
+                .field(
+                    "api_key",
+                    &if api_key.is_some() {
+                        "[REDACTED]"
+                    } else {
+                        "None"
+                    },
+                )
+                .field("api_key_env", api_key_env)
+                .field("base_url", base_url)
+                .field("sync_router", sync_router)
+                .finish(),
+            Self::UnsetProvider {
+                provider,
+                sync_router,
+            } => f
+                .debug_struct("UnsetProvider")
+                .field("provider", provider)
+                .field("sync_router", sync_router)
+                .finish(),
+            Self::TestProvider { provider } => f
+                .debug_struct("TestProvider")
+                .field("provider", provider)
+                .finish(),
+            Self::SwitchBot(s) => f.debug_tuple("SwitchBot").field(s).finish(),
+            Self::NewConversation => f.write_str("NewConversation"),
+            Self::RefreshTasks => f.write_str("RefreshTasks"),
+            Self::RefreshEvolve => f.write_str("RefreshEvolve"),
+            Self::ToggleDryRun => f.write_str("ToggleDryRun"),
+            Self::SetWorkspace(w) => f.debug_tuple("SetWorkspace").field(w).finish(),
+            Self::SelectManagedAccount { agent, account } => f
+                .debug_struct("SelectManagedAccount")
+                .field("agent", agent)
+                .field("account", account)
+                .finish(),
+            Self::SyncRouter => f.write_str("SyncRouter"),
+            Self::SkillDecision {
+                skill_name,
+                action,
+                expected_sha256,
+            } => f
+                .debug_struct("SkillDecision")
+                .field("skill_name", skill_name)
+                .field("action", action)
+                .field("expected_sha256", expected_sha256)
+                .finish(),
+            Self::SkillRestore {
+                batch_id,
+                expected_sha256,
+            } => f
+                .debug_struct("SkillRestore")
+                .field("batch_id", batch_id)
+                .field("expected_sha256", expected_sha256)
+                .finish(),
+            Self::RollbackOntology { target_version } => f
+                .debug_struct("RollbackOntology")
+                .field("target_version", target_version)
+                .finish(),
+            Self::SyncExternal => f.write_str("SyncExternal"),
+            Self::ShowStatus => f.write_str("ShowStatus"),
+            Self::ShowHelp => f.write_str("ShowHelp"),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 pub struct TuiApp {
@@ -775,6 +1081,212 @@ impl TuiApp {
         self.modal = ActiveModal::ThinkingPicker { selected };
     }
 
+    fn parse_provider_set_slash(&mut self, norm: String, flag_parts: &[&str]) -> Vec<TuiAction> {
+        let mut model: Option<String> = None;
+        let mut base_url: Option<String> = None;
+        let mut api_key_env: Option<String> = None;
+        let mut use_local = false;
+        let mut sync_router = false;
+        let mut i = 0usize;
+        while i < flag_parts.len() {
+            match flag_parts[i] {
+                "--local" => {
+                    use_local = true;
+                    i += 1;
+                }
+                "--sync-router" => {
+                    sync_router = true;
+                    i += 1;
+                }
+                "--model" if i + 1 < flag_parts.len() => {
+                    model = Some(flag_parts[i + 1].to_string());
+                    i += 2;
+                }
+                "--base-url" if i + 1 < flag_parts.len() => {
+                    base_url = Some(flag_parts[i + 1].to_string());
+                    i += 2;
+                }
+                "--api-key-env" if i + 1 < flag_parts.len() => {
+                    api_key_env = Some(flag_parts[i + 1].to_string());
+                    i += 2;
+                }
+                other => {
+                    if jeo_bot_policy::redact_secrets(other).text != other {
+                        self.set_notice(
+                            "Raw API keys are forbidden in /provider set; use /login <provider>",
+                        );
+                    } else {
+                        self.set_notice(
+                            "Usage: /provider set <p> [--model <m>] [--base-url <url>] [--api-key-env <VAR>] [--local] [--sync-router]",
+                        );
+                    }
+                    return Vec::new();
+                }
+            }
+        }
+        let auth_source = if use_local {
+            Some(ApiAuthSource::Local)
+        } else if api_key_env.is_some() {
+            Some(ApiAuthSource::EnvVar)
+        } else {
+            None
+        };
+        vec![TuiAction::ConfigureProvider {
+            provider: norm,
+            model,
+            auth_source,
+            api_key: None,
+            api_key_env,
+            base_url,
+            sync_router,
+        }]
+    }
+
+    pub fn open_login_menu(&mut self, focus_api: bool) {
+        let mut items = Vec::with_capacity(CliAgentKind::ALL.len() + API_PROVIDER_NAMES.len());
+        for kind in CliAgentKind::ALL {
+            let st = self
+                .agents_snapshot
+                .as_ref()
+                .and_then(|s| s.agents.iter().find(|a| a.agent == kind));
+            let (status_text, detail) = if let Some(a) = st {
+                let st_txt = if a.logged_in {
+                    "ON"
+                } else if a.installed {
+                    "OUT"
+                } else {
+                    "NO"
+                };
+                let avail = a.models.iter().filter(|m| m.available).count();
+                let det = if a.logged_in {
+                    format!("{avail} model(s)")
+                } else if a.installed {
+                    "press Enter to login".to_string()
+                } else {
+                    "CLI not installed".to_string()
+                };
+                (st_txt.to_string(), det)
+            } else {
+                ("?".to_string(), "press Enter to login".to_string())
+            };
+            items.push(LoginMenuItem {
+                kind: LoginTargetKind::OAuth(kind),
+                id: kind.as_str().to_string(),
+                display_name: kind.display_name().to_string(),
+                badge: "[OAuth]".to_string(),
+                status_text,
+                detail,
+            });
+        }
+        let first_api_idx = items.len();
+        for &prov in &API_PROVIDER_NAMES {
+            let ap = self.api_providers.iter().find(|p| p.provider == prov);
+            let is_local = is_local_api_provider(prov);
+            let (status_text, detail) = if let Some(p) = ap {
+                let st_txt = if p.available {
+                    "ON"
+                } else if p.configured {
+                    "CFG"
+                } else {
+                    "OFF"
+                };
+                let det = p
+                    .base_url
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&p.default_base_url)
+                    .to_string();
+                (st_txt.to_string(), det)
+            } else {
+                (
+                    "OFF".to_string(),
+                    api_provider_default_base_url(prov).to_string(),
+                )
+            };
+            items.push(LoginMenuItem {
+                kind: LoginTargetKind::ApiLocal(prov.to_string()),
+                id: prov.to_string(),
+                display_name: api_provider_display_name(prov).to_string(),
+                badge: if is_local {
+                    "[Local]".to_string()
+                } else {
+                    "[API]".to_string()
+                },
+                status_text,
+                detail,
+            });
+        }
+        let selected = if focus_api {
+            first_api_idx.min(items.len().saturating_sub(1))
+        } else {
+            0
+        };
+        self.modal = ActiveModal::LoginMenu { items, selected };
+    }
+
+    pub fn open_provider_config(&mut self, provider: &str) {
+        let Ok(norm) = jeo_bot_policy::validate_api_vault_provider_name(provider) else {
+            self.set_notice("Unsupported API/local provider");
+            return;
+        };
+        let ap = self.api_providers.iter().find(|p| p.provider == norm);
+        let supports_api_key = provider_supports_api_key(&norm);
+        let supports_keyless_local = provider_supports_keyless_local(&norm);
+        let default_base_url = ap
+            .map(|p| p.default_base_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| api_provider_default_base_url(&norm).to_string());
+        let base_url = ap
+            .and_then(|p| p.base_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_base_url.clone());
+        let default_model = ap
+            .map(|p| p.default_model.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| api_provider_default_model(&norm).to_string());
+        let has_stored_key = ap.is_some_and(|p| p.has_stored_key);
+        let env_key_present = ap.is_some_and(|p| p.env_key_present);
+        let auth_source = if !supports_api_key {
+            ApiAuthSource::Local
+        } else if supports_keyless_local {
+            if has_stored_key {
+                ApiAuthSource::StoredKey
+            } else if ap.is_some_and(|p| p.auth_source == "env_var") || env_key_present {
+                ApiAuthSource::EnvVar
+            } else {
+                ApiAuthSource::Local
+            }
+        } else if has_stored_key {
+            ApiAuthSource::StoredKey
+        } else if env_key_present {
+            ApiAuthSource::EnvVar
+        } else {
+            ApiAuthSource::StoredKey
+        };
+        let api_key_env = ap
+            .and_then(|p| p.api_key_env.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| jeo_bot_policy::default_api_key_env_for_provider(&norm).map(str::to_string))
+            .unwrap_or_default();
+        self.modal = ActiveModal::ProviderConfig(ProviderConfigModal {
+            provider: norm.clone(),
+            display_name: api_provider_display_name(&norm).to_string(),
+            supports_api_key,
+            supports_keyless_local,
+            has_stored_key,
+            auth_source,
+            api_key_buf: String::new(),
+            api_key_env,
+            base_url,
+            default_base_url,
+            default_model,
+            sync_router: true,
+            focused_field: 0,
+            action_cursor: 0,
+            error_msg: None,
+        });
+    }
+
     pub fn input_before_cursor(&self) -> &str {
         let end = char_to_byte_idx(&self.input, self.cursor_chars);
         &self.input[..end]
@@ -794,6 +1306,9 @@ impl TuiApp {
         }
 
         if ctrl && matches!(key.code, KeyCode::Char('m' | 'M')) {
+            if let ActiveModal::ProviderConfig(ref mut cfg) = self.modal {
+                cfg.clear_secret();
+            }
             if matches!(self.modal, ActiveModal::ModelPicker { .. }) {
                 self.modal = ActiveModal::None;
             } else {
@@ -803,6 +1318,9 @@ impl TuiApp {
         }
 
         if ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
+            if let ActiveModal::ProviderConfig(ref mut cfg) = self.modal {
+                cfg.clear_secret();
+            }
             if matches!(self.modal, ActiveModal::ThinkingPicker { .. }) {
                 self.modal = ActiveModal::None;
             } else {
@@ -873,6 +1391,161 @@ impl TuiApp {
                         return vec![TuiAction::SetThinking(lvl)];
                     }
                     _ => {}
+                }
+                return Vec::new();
+            }
+            ActiveModal::LoginMenu { items, selected } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = ActiveModal::None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !items.is_empty() {
+                            *selected = (*selected + 1).min(items.len() - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(choice) = items.get(*selected).cloned() {
+                            match choice.kind {
+                                LoginTargetKind::OAuth(agent) => {
+                                    self.modal = ActiveModal::None;
+                                    return vec![TuiAction::LoginAgent {
+                                        agent,
+                                        device_auth: false,
+                                    }];
+                                }
+                                LoginTargetKind::ApiLocal(provider) => {
+                                    self.open_provider_config(&provider);
+                                }
+                            }
+                        } else {
+                            self.modal = ActiveModal::None;
+                        }
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+            ActiveModal::ProviderConfig(cfg) => {
+                if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) {
+                    let action = build_configure_action_from_modal(cfg);
+                    return vec![action];
+                }
+                let fields = cfg.fields();
+                let flen = fields.len();
+                let cur_idx = cfg.focused_field.min(flen.saturating_sub(1));
+                let cur_field = fields[cur_idx];
+                match key.code {
+                    KeyCode::Esc => {
+                        cfg.clear_secret();
+                        self.modal = ActiveModal::None;
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        cfg.focused_field = (cur_idx + 1) % flen;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        cfg.focused_field = if cur_idx == 0 { flen - 1 } else { cur_idx - 1 };
+                    }
+                    _ => match cur_field {
+                        ProviderConfigField::AuthSource => match key.code {
+                            KeyCode::Left | KeyCode::Char('h') => cfg.cycle_auth_source(-1),
+                            KeyCode::Right | KeyCode::Char('l' | ' ') => cfg.cycle_auth_source(1),
+                            KeyCode::Enter => cfg.focused_field = (cur_idx + 1) % flen,
+                            _ => {}
+                        },
+                        ProviderConfigField::ApiKey => match key.code {
+                            KeyCode::Backspace => {
+                                cfg.api_key_buf.pop();
+                            }
+                            KeyCode::Enter => {
+                                cfg.focused_field = (cur_idx + 1) % flen;
+                            }
+                            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                                cfg.api_key_buf.push(c);
+                            }
+                            _ => {}
+                        },
+                        ProviderConfigField::ApiKeyEnv => match key.code {
+                            KeyCode::Backspace => {
+                                cfg.api_key_env.pop();
+                            }
+                            KeyCode::Enter => {
+                                cfg.focused_field = (cur_idx + 1) % flen;
+                            }
+                            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                                cfg.api_key_env.push(c);
+                            }
+                            _ => {}
+                        },
+                        ProviderConfigField::BaseUrl => match key.code {
+                            KeyCode::Backspace => {
+                                cfg.base_url.pop();
+                            }
+                            KeyCode::Enter => {
+                                cfg.focused_field = (cur_idx + 1) % flen;
+                            }
+                            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                                cfg.base_url.push(c);
+                            }
+                            _ => {}
+                        },
+                        ProviderConfigField::DefaultModel => match key.code {
+                            KeyCode::Backspace => {
+                                cfg.default_model.pop();
+                            }
+                            KeyCode::Enter => {
+                                cfg.focused_field = (cur_idx + 1) % flen;
+                            }
+                            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                                cfg.default_model.push(c);
+                            }
+                            _ => {}
+                        },
+                        ProviderConfigField::SyncRouter => match key.code {
+                            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                                cfg.sync_router = !cfg.sync_router;
+                            }
+                            KeyCode::Enter => {
+                                cfg.focused_field = (cur_idx + 1) % flen;
+                            }
+                            _ => {}
+                        },
+                        ProviderConfigField::Actions => match key.code {
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                cfg.action_cursor = cfg.action_cursor.saturating_sub(1);
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                cfg.action_cursor = (cfg.action_cursor + 1).min(3);
+                            }
+                            KeyCode::Enter => match cfg.action_cursor {
+                                0 => {
+                                    let action = build_configure_action_from_modal(cfg);
+                                    return vec![action];
+                                }
+                                1 => {
+                                    let prov = cfg.provider.clone();
+                                    return vec![TuiAction::TestProvider { provider: prov }];
+                                }
+                                2 => {
+                                    let prov = cfg.provider.clone();
+                                    cfg.clear_secret();
+                                    self.modal = ActiveModal::None;
+                                    return vec![TuiAction::UnsetProvider {
+                                        provider: prov,
+                                        sync_router: true,
+                                    }];
+                                }
+                                _ => {
+                                    cfg.clear_secret();
+                                    self.modal = ActiveModal::None;
+                                }
+                            },
+                            _ => {}
+                        },
+                    },
                 }
                 return Vec::new();
             }
@@ -1210,19 +1883,23 @@ impl TuiApp {
                     self.account_cursor = self.account_cursor.saturating_sub(1);
                 }
             }
-            KeyCode::Right | KeyCode::Char('l') => {
-                if self.agent_cursor < oauth_len {
-                    if let Some(ag) = agents.get(self.agent_cursor) {
-                        if !ag.managed_accounts.is_empty() {
-                            self.account_cursor =
-                                (self.account_cursor + 1).min(ag.managed_accounts.len() - 1);
-                        }
+            KeyCode::Right | KeyCode::Char('l') if self.agent_cursor < oauth_len => {
+                if let Some(ag) = agents.get(self.agent_cursor) {
+                    if !ag.managed_accounts.is_empty() {
+                        self.account_cursor =
+                            (self.account_cursor + 1).min(ag.managed_accounts.len() - 1);
                     }
                 }
             }
             KeyCode::Enter => {
                 if self.agent_cursor < oauth_len {
                     if let Some(ag) = agents.get(self.agent_cursor) {
+                        if !ag.logged_in {
+                            return vec![TuiAction::LoginAgent {
+                                agent: ag.agent,
+                                device_auth: false,
+                            }];
+                        }
                         if let Some(acct) = ag.managed_accounts.get(self.account_cursor) {
                             return vec![TuiAction::SelectManagedAccount {
                                 agent: ag.agent,
@@ -1237,16 +1914,37 @@ impl TuiApp {
                             model: Some(ap.default_model.clone()),
                         }];
                     }
-                    if ap.provider == "ollama" {
-                        self.set_notice(
-                            "Configure: jeo-bot provider set ollama --base-url http://127.0.0.1:11434",
-                        );
-                    } else {
-                        self.set_notice(format!(
-                            "Configure: jeo-bot provider set {} --api-key-stdin",
-                            ap.provider
-                        ));
+                    let prov = ap.provider.clone();
+                    self.open_provider_config(&prov);
+                }
+            }
+            KeyCode::Char('l' | 'L') if self.agent_cursor >= oauth_len => {
+                if let Some(ap) = self.api_providers.get(self.agent_cursor - oauth_len) {
+                    let prov = ap.provider.clone();
+                    self.open_provider_config(&prov);
+                }
+            }
+            KeyCode::Char('c' | 'C' | 'e' | 'E') => {
+                if let Some(ap) = self
+                    .agent_cursor
+                    .checked_sub(oauth_len)
+                    .and_then(|i| self.api_providers.get(i))
+                {
+                    let prov = ap.provider.clone();
+                    self.open_provider_config(&prov);
+                }
+            }
+            KeyCode::Char('t' | 'T') => {
+                if self.agent_cursor < oauth_len {
+                    if let Some(ag) = agents.get(self.agent_cursor) {
+                        return vec![TuiAction::TestProvider {
+                            provider: ag.agent.provider_name().to_string(),
+                        }];
                     }
+                } else if let Some(ap) = self.api_providers.get(self.agent_cursor - oauth_len) {
+                    return vec![TuiAction::TestProvider {
+                        provider: ap.provider.clone(),
+                    }];
                 }
             }
             KeyCode::Char('r' | 'R') => return vec![TuiAction::ShowAgents { refresh: true }],
@@ -1370,6 +2068,88 @@ impl TuiApp {
                     }
                 }
             }
+            "/login" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    self.open_login_menu(false);
+                    return Vec::new();
+                }
+                if contains_forbidden_secret_flag(&parts) {
+                    self.set_notice(
+                        "Do not pass raw API keys in /login; use /login <provider> for the masked modal",
+                    );
+                    return Vec::new();
+                }
+                let device_auth = parts.contains(&"--device-auth");
+                let Some(target_raw) = parts.iter().copied().find(|p| !p.starts_with('-')) else {
+                    self.open_login_menu(false);
+                    return Vec::new();
+                };
+                match classify_tui_login_target(target_raw) {
+                    Some(TuiLoginTarget::ApiLocal(norm)) => {
+                        self.open_provider_config(&norm);
+                        Vec::new()
+                    }
+                    Some(TuiLoginTarget::OAuth(agent)) => {
+                        vec![TuiAction::LoginAgent { agent, device_auth }]
+                    }
+                    None => {
+                        self.set_notice(
+                            "Usage: /login [agy|claude|codex|jeo|gemini-cli|opencode|pi|openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm]",
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            "/api" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.is_empty() {
+                    self.open_login_menu(true);
+                    return Vec::new();
+                }
+                if contains_forbidden_secret_flag(&parts) {
+                    self.set_notice(
+                        "Do not pass raw API keys in /api; use /api <provider> for the masked modal",
+                    );
+                    return Vec::new();
+                }
+                match jeo_bot_policy::validate_api_vault_provider_name(parts[0]) {
+                    Ok(norm) => {
+                        if parts.len() == 1 {
+                            self.open_provider_config(&norm);
+                            Vec::new()
+                        } else {
+                            self.parse_provider_set_slash(norm, &parts[1..])
+                        }
+                    }
+                    Err(_) => {
+                        self.set_notice(
+                            "Usage: /api [openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm] [--model <m>] [--base-url <url>] [--api-key-env <VAR>] [--local] [--sync-router]",
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            "/logout" => {
+                let parts: Vec<&str> = rest_raw.split_whitespace().collect();
+                if parts.len() != 1 {
+                    self.set_notice(
+                        "Usage: /logout <agy|claude|codex|jeo|gemini-cli|opencode|pi|openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm>",
+                    );
+                    return Vec::new();
+                }
+                match classify_tui_login_target(parts[0]) {
+                    Some(TuiLoginTarget::OAuth(agent)) => vec![TuiAction::LogoutAgent { agent }],
+                    Some(TuiLoginTarget::ApiLocal(norm)) => vec![TuiAction::UnsetProvider {
+                        provider: norm,
+                        sync_router: true,
+                    }],
+                    None => {
+                        self.set_notice("Unknown logout target — run /login to inspect providers");
+                        Vec::new()
+                    }
+                }
+            }
             "/provider" | "/providers" => {
                 let parts: Vec<&str> = rest_raw.split_whitespace().collect();
                 if parts.is_empty() || parts[0].eq_ignore_ascii_case("list") {
@@ -1380,6 +2160,73 @@ impl TuiApp {
                     || parts[0].eq_ignore_ascii_case("reload")
                 {
                     vec![TuiAction::ShowProviders { refresh: true }]
+                } else if (parts[0].eq_ignore_ascii_case("config")
+                    || parts[0].eq_ignore_ascii_case("setup"))
+                    && parts.len() >= 2
+                {
+                    match jeo_bot_policy::validate_api_vault_provider_name(parts[1]) {
+                        Ok(norm) => self.open_provider_config(&norm),
+                        Err(_) => {
+                            self.set_notice(
+                                "Usage: /provider config <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm>",
+                            );
+                        }
+                    }
+                    Vec::new()
+                } else if parts[0].eq_ignore_ascii_case("set") {
+                    if contains_forbidden_secret_flag(&parts[1..]) {
+                        self.set_notice(
+                            "Raw API keys are forbidden in /provider set; use /login <provider> for the masked modal",
+                        );
+                        return Vec::new();
+                    }
+                    if parts.len() < 2 {
+                        self.open_login_menu(true);
+                        return Vec::new();
+                    }
+                    let Ok(norm) = jeo_bot_policy::validate_api_vault_provider_name(parts[1])
+                    else {
+                        self.set_notice(
+                            "Usage: /provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> [--model <m>] [--base-url <url>] [--api-key-env <VAR>] [--local] [--sync-router]",
+                        );
+                        return Vec::new();
+                    };
+                    if parts.len() == 2 {
+                        self.open_provider_config(&norm);
+                        return Vec::new();
+                    }
+                    self.parse_provider_set_slash(norm, &parts[2..])
+                } else if (parts[0].eq_ignore_ascii_case("unset")
+                    || parts[0].eq_ignore_ascii_case("rm")
+                    || parts[0].eq_ignore_ascii_case("remove"))
+                    && parts.len() >= 2
+                {
+                    match jeo_bot_policy::validate_api_vault_provider_name(parts[1]) {
+                        Ok(norm) => vec![TuiAction::UnsetProvider {
+                            provider: norm,
+                            sync_router: true,
+                        }],
+                        Err(_) => {
+                            self.set_notice("Usage: /provider unset <provider>");
+                            Vec::new()
+                        }
+                    }
+                } else if (parts[0].eq_ignore_ascii_case("test")
+                    || parts[0].eq_ignore_ascii_case("probe"))
+                    && parts.len() >= 2
+                {
+                    let resolved = match classify_tui_login_target(parts[1]) {
+                        Some(TuiLoginTarget::OAuth(agent)) => Ok(agent.provider_name().to_string()),
+                        Some(TuiLoginTarget::ApiLocal(norm)) => Ok(norm),
+                        None => jeo_bot_policy::validate_router_provider_name(parts[1]),
+                    };
+                    match resolved {
+                        Ok(norm) => vec![TuiAction::TestProvider { provider: norm }],
+                        Err(_) => {
+                            self.set_notice("Usage: /provider test <provider>");
+                            Vec::new()
+                        }
+                    }
                 } else if parts[0].eq_ignore_ascii_case("select") && parts.len() >= 2 {
                     vec![TuiAction::SelectProvider {
                         provider: parts[1].to_string(),
@@ -1391,7 +2238,9 @@ impl TuiApp {
                         model: parts.get(1).map(|s| (*s).to_string()),
                     }]
                 } else {
-                    self.set_notice("Usage: /provider [list|refresh|select <provider> [model]]");
+                    self.set_notice(
+                        "Usage: /provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]",
+                    );
                     Vec::new()
                 }
             }
@@ -1953,7 +2802,7 @@ pub fn build_picker_items_unified(
             }
             let label = format!("pinned:{}/{}", r.provider, r.model);
             if seen.insert(label.clone()) {
-                let tag = if r.provider == "ollama" {
+                let tag = if is_local_api_provider(&r.provider) {
                     "[Local]"
                 } else {
                     "[API]"
@@ -1999,4 +2848,99 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
 
 fn single_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
+}
+
+enum TuiLoginTarget {
+    ApiLocal(String),
+    OAuth(CliAgentKind),
+}
+
+fn classify_tui_login_target(raw: &str) -> Option<TuiLoginTarget> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "openai"
+            | "codex-api"
+            | "openai-compat"
+            | "anthropic"
+            | "gemini"
+            | "google"
+            | "openrouter"
+            | "ollama"
+            | "local"
+            | "llama-cpp"
+            | "llamacpp"
+            | "llama.cpp"
+            | "llama_cpp"
+            | "llama-server"
+            | "vllm"
+            | "vllm-server"
+            | "vllm_server"
+    ) {
+        let mapped = if lower == "codex-api" {
+            "openai"
+        } else {
+            lower.as_str()
+        };
+        return jeo_bot_policy::validate_api_vault_provider_name(mapped)
+            .ok()
+            .map(TuiLoginTarget::ApiLocal);
+    }
+    jeo_bot_policy::validate_cli_agent_name(&lower)
+        .ok()
+        .map(TuiLoginTarget::OAuth)
+}
+
+fn contains_forbidden_secret_flag(tokens: &[&str]) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "--api-key",
+        "--key",
+        "--token",
+        "--secret",
+        "--apikey",
+        "--password",
+    ];
+    for t in tokens {
+        let lower = t.to_ascii_lowercase();
+        for f in FORBIDDEN {
+            if lower == *f || lower.starts_with(&format!("{f}=")) {
+                return true;
+            }
+        }
+        if jeo_bot_policy::redact_secrets(t).text != *t {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_configure_action_from_modal(cfg: &mut ProviderConfigModal) -> TuiAction {
+    let key_raw = std::mem::take(&mut cfg.api_key_buf);
+    let api_key = if cfg.auth_source == ApiAuthSource::StoredKey {
+        let t = key_raw.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    } else {
+        None
+    };
+    let api_key_env = if cfg.auth_source == ApiAuthSource::EnvVar {
+        let t = cfg.api_key_env.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    } else {
+        None
+    };
+    let model = {
+        let t = cfg.default_model.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    };
+    let base_url = Some(cfg.base_url.trim().to_string());
+    cfg.error_msg = None;
+    TuiAction::ConfigureProvider {
+        provider: cfg.provider.clone(),
+        model,
+        auth_source: Some(cfg.auth_source),
+        api_key,
+        api_key_env,
+        base_url,
+        sync_router: cfg.sync_router,
+    }
 }

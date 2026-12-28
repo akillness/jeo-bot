@@ -19,6 +19,8 @@ use jeo_bot_types::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
@@ -40,6 +42,20 @@ pub struct AddChannelParams {
     pub allowed_channels: Vec<String>,
     pub allowed_users: Vec<String>,
     pub require_mention: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateChannelParams {
+    pub bot_slug: Option<String>,
+    pub room_id: Option<Option<String>>,
+    pub webhook_env: Option<Option<String>>,
+    pub token_env: Option<Option<String>>,
+    pub signing_secret_env: Option<Option<String>>,
+    pub public_key_env: Option<Option<String>>,
+    pub channel_id: Option<Option<String>>,
+    pub allowed_channels: Option<Vec<String>>,
+    pub allowed_users: Option<Vec<String>>,
+    pub require_mention: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -882,13 +898,114 @@ impl BotOrchestrator {
         Ok(removed)
     }
 
+    pub fn channel_update(
+        &self,
+        name: &str,
+        params: UpdateChannelParams,
+    ) -> Result<ChannelConfig, BotsError> {
+        validate_channel_name(name)?;
+        let db = self.home.open_db()?;
+        let mut cfg = db.get_channel(name)?;
+        if let Some(slug) = params.bot_slug {
+            let _ = self.home.load_bot(&slug)?;
+            cfg.bot_slug = slug;
+        }
+        if let Some(room_opt) = params.room_id {
+            if let Some(ref room_id) = room_opt {
+                let _ = db.get_room(room_id)?;
+            }
+            cfg.room_id = room_opt;
+        }
+        if let Some(webhook_opt) = params.webhook_env {
+            if let Some(ref v) = webhook_opt {
+                validate_env_var_name("webhook_env", v)?;
+            }
+            cfg.webhook_env = webhook_opt;
+        }
+        if let Some(token_opt) = params.token_env {
+            if let Some(ref v) = token_opt {
+                validate_env_var_name("token_env", v)?;
+            }
+            cfg.token_env = token_opt;
+        }
+        if let Some(signing_opt) = params.signing_secret_env {
+            if cfg.kind == ChannelKind::Discord && signing_opt.is_some() {
+                return Err(BotsError::InvalidArg(
+                    "--signing-secret-env is only valid for slack channels; use --public-key-env for discord"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref v) = signing_opt {
+                validate_env_var_name("signing_secret_env", v)?;
+            }
+            cfg.signing_secret_env = signing_opt;
+        }
+        if let Some(pk_opt) = params.public_key_env {
+            if cfg.kind == ChannelKind::Slack && pk_opt.is_some() {
+                return Err(BotsError::InvalidArg(
+                    "--public-key-env is only valid for discord channels; use --signing-secret-env for slack"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref v) = pk_opt {
+                validate_env_var_name("public_key_env", v)?;
+            }
+            cfg.public_key_env = pk_opt;
+        }
+        if let Some(cid_opt) = params.channel_id {
+            if let Some(ref id) = cid_opt {
+                validate_channel_id(cfg.kind, id)?;
+            }
+            cfg.channel_id = cid_opt;
+        }
+        if let Some(ac) = params.allowed_channels {
+            cfg.allowed_channels = normalize_allowlist(ac);
+        }
+        if let Some(au) = params.allowed_users {
+            cfg.allowed_users = normalize_allowlist(au);
+        }
+        if let Some(rm) = params.require_mention {
+            cfg.require_mention = rm;
+        }
+        let updated = db.update_channel(&cfg)?;
+        if !updated {
+            return Err(BotsError::Store(
+                jeo_bot_store::StoreError::ChannelNotFound(name.to_string()),
+            ));
+        }
+        let stored = db.get_channel(name)?;
+        let _ = db.append_audit_event(
+            "channel",
+            "update",
+            Some(&stored.bot_slug),
+            stored.room_id.as_deref(),
+            json!({ "channel": stored.name, "kind": stored.kind.as_str() }),
+        );
+        Ok(stored)
+    }
+
+    pub fn channel_reset_cursor(&self, name: &str) -> Result<(), BotsError> {
+        validate_channel_name(name)?;
+        let db = self.home.open_db()?;
+        let cfg = db.get_channel(name)?;
+        let _ = db.reset_channel_cursor(&cfg.name)?;
+        let _ = db.append_audit_event(
+            "channel",
+            "reset_cursor",
+            Some(&cfg.bot_slug),
+            cfg.room_id.as_deref(),
+            json!({ "channel": cfg.name, "kind": cfg.kind.as_str() }),
+        );
+        Ok(())
+    }
+
     pub fn channel_test(
         &self,
         name: &str,
         message: Option<&str>,
         dry_run: bool,
     ) -> Result<ChannelSendResult, BotsError> {
-        let text = message.unwrap_or("jeo-bot channel connectivity test");
+        let text = message.unwrap_or("jbs channel connectivity test");
         self.channel_send(name, text, None, dry_run)
     }
 
@@ -1140,16 +1257,55 @@ impl BotOrchestrator {
         name: &str,
         opts: &ChannelListenOptions,
     ) -> Result<ChannelListenReport, BotsError> {
-        let transport = ChannelTransport::production();
-        self.channel_listen_with_transport(name, opts, &transport)
+        self.channel_listen_with_stop(
+            name,
+            opts.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
     }
 
+    pub fn channel_listen_with_stop<F>(
+        &self,
+        name: &str,
+        opts: ChannelListenOptions,
+        stop: Arc<AtomicBool>,
+        on_report: F,
+    ) -> Result<ChannelListenReport, BotsError>
+    where
+        F: FnMut(&ChannelListenReport, Option<&str>),
+    {
+        let transport = ChannelTransport::production();
+        self.channel_listen_with_transport_and_stop(name, &opts, &transport, stop, on_report)
+    }
+
+    #[cfg(test)]
     pub(crate) fn channel_listen_with_transport(
         &self,
         name: &str,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
     ) -> Result<ChannelListenReport, BotsError> {
+        self.channel_listen_with_transport_and_stop(
+            name,
+            opts,
+            transport,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
+    }
+
+    pub(crate) fn channel_listen_with_transport_and_stop<F>(
+        &self,
+        name: &str,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+        stop: Arc<AtomicBool>,
+        mut on_report: F,
+    ) -> Result<ChannelListenReport, BotsError>
+    where
+        F: FnMut(&ChannelListenReport, Option<&str>),
+    {
         if opts.interval_secs < CHANNEL_POLL_MIN_INTERVAL_SECS {
             return Err(BotsError::InvalidArg(format!(
                 "--interval-secs must be >= {CHANNEL_POLL_MIN_INTERVAL_SECS}"
@@ -1160,8 +1316,12 @@ impl BotOrchestrator {
                 "--max-polls must be >= 1".to_string(),
             ));
         }
-        let db = self.home.open_db()?;
-        let cfg = db.get_channel(name)?;
+        let (cfg, mut cursor) = {
+            let db = self.home.open_db()?;
+            let cfg = db.get_channel(name)?;
+            let cursor = db.get_channel_cursor(&cfg.name)?;
+            (cfg, cursor)
+        };
         let token_env = cfg.token_env.as_deref().ok_or_else(|| {
             BotsError::Channel(format!(
                 "channel '{}' requires token_env for local polling",
@@ -1178,7 +1338,6 @@ impl BotOrchestrator {
         let token = resolve_required_env("token_env", token_env)?;
 
         let total_polls = if opts.once { Some(1) } else { opts.max_polls };
-        let mut cursor = db.get_channel_cursor(&cfg.name)?;
         let mut dry_run_seen = BTreeSet::<String>::new();
         let mut report = ChannelListenReport {
             channel: cfg.name.clone(),
@@ -1194,50 +1353,66 @@ impl BotOrchestrator {
         };
 
         loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             report.polls += 1;
-            let poll_res = match cfg.kind {
-                ChannelKind::Discord => self.poll_discord_once(
-                    &db,
-                    &cfg,
-                    channel_id,
-                    &token,
-                    &mut cursor,
-                    &mut dry_run_seen,
-                    opts,
-                    transport,
-                    &mut report,
-                ),
-                ChannelKind::Slack => self.poll_slack_once(
-                    &db,
-                    &cfg,
-                    channel_id,
-                    &token,
-                    &mut cursor,
-                    &mut dry_run_seen,
-                    opts,
-                    transport,
-                    &mut report,
-                ),
+            let poll_res = {
+                let db = self.home.open_db()?;
+                match cfg.kind {
+                    ChannelKind::Discord => self.poll_discord_once(
+                        &db,
+                        &cfg,
+                        channel_id,
+                        &token,
+                        &mut cursor,
+                        &mut dry_run_seen,
+                        opts,
+                        transport,
+                        &mut report,
+                    ),
+                    ChannelKind::Slack => self.poll_slack_once(
+                        &db,
+                        &cfg,
+                        channel_id,
+                        &token,
+                        &mut cursor,
+                        &mut dry_run_seen,
+                        opts,
+                        transport,
+                        &mut report,
+                    ),
+                }
             };
+            let mut last_err: Option<String> = None;
             if let Err(err) = poll_res {
                 if opts.once {
                     return Err(err);
                 }
                 report.poll_errors += 1;
+                let redacted = redact_secrets(&err.to_string()).text;
                 eprintln!(
                     "warning: channel '{}' poll #{} failed (retrying): {}",
-                    cfg.name,
-                    report.polls,
-                    redact_secrets(&err.to_string()).text
+                    cfg.name, report.polls, redacted
                 );
+                last_err = Some(redacted);
             }
             report.cursor = cursor.clone();
+            on_report(&report, last_err.as_deref());
             if let Some(limit) = total_polls {
                 if report.polls >= limit {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_secs(opts.interval_secs));
+            let mut remaining = Duration::from_secs(opts.interval_secs);
+            while !remaining.is_zero() {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(report);
+                }
+                let slice = remaining.min(Duration::from_millis(250));
+                std::thread::sleep(slice);
+                remaining = remaining.saturating_sub(slice);
+            }
         }
 
         Ok(report)

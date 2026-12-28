@@ -59,7 +59,7 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
-        run: cargo build --release --locked --bin jeo-bot
+        run: cargo build --release --locked --bin jbs
 
       - name: Check Rattle parity
         run: node scripts/check-rattle-parity.mjs
@@ -117,7 +117,7 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
-        run: cargo build --release --locked --bin jeo-bot
+        run: cargo build --release --locked --bin jbs
 
       - name: Check Rattle parity
         run: node scripts/check-rattle-parity.mjs
