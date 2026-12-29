@@ -21,6 +21,7 @@ use jeo_bot_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderListResult {
@@ -1221,6 +1222,65 @@ impl BotOrchestrator {
             count: models.len(),
             models,
         })
+    }
+
+    /// Per-bot independent multi-provider targeting (`agy`, `codex`, `claude`, `jeo`, `gemini`,
+    /// `opencode`, `pi`, all 11 ACP agents, all 10 API/local providers, or `router`).
+    /// Atomically persists to `bots/<slug>/bot.json` (`0600`) and appends an audit event.
+    pub fn bot_set_provider(
+        &self,
+        slug: &str,
+        provider: &str,
+        model: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<jeo_bot_types::BotConfig, BotsError> {
+        let canonical = crate::sessions::canonicalize_session_provider(provider)?;
+        let clean_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_acct = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref m) = clean_model {
+            validate_router_model_name(m).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        }
+        let (agent_opt, provider_opt) = if canonical == "router" {
+            (None, Some("router".to_string()))
+        } else if let Ok(agent) = CliAgentKind::from_str(&canonical) {
+            (Some(agent), Some(agent.provider_name().to_string()))
+        } else {
+            (None, Some(canonical.clone()))
+        };
+
+        let mut params = EditBotParams {
+            model: clean_model,
+            provider: provider_opt,
+            agent: agent_opt,
+            managed_account: clean_acct,
+            clear_agent: agent_opt.is_none(),
+            ..Default::default()
+        };
+        if canonical == "router" {
+            params.model = None;
+        }
+        let updated = self.edit_bot(slug, params)?;
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "provider",
+                "bot_set_provider",
+                Some(slug),
+                None,
+                serde_json::json!({
+                    "provider": canonical,
+                    "agent": updated.agent.map(|a| a.as_str()),
+                    "model": updated.model,
+                    "account": updated.managed_account,
+                }),
+            );
+        }
+        Ok(updated)
     }
 }
 

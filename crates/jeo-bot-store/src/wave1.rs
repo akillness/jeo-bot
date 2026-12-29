@@ -2624,7 +2624,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, crate::SCHEMA_VERSION);
         assert_eq!(db.list_rooms().unwrap().len(), 1);
         assert_eq!(db.list_tasks(None, None, 10).unwrap().len(), 1);
 
@@ -2648,7 +2648,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver2, 6);
+        assert_eq!(ver2, crate::SCHEMA_VERSION);
         assert_eq!(db2.list_items(None, None, 10).unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2810,7 +2810,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, crate::SCHEMA_VERSION);
         let integrity: String = db
             .conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))

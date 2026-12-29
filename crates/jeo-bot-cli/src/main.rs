@@ -5,6 +5,7 @@ mod evolve;
 mod provider;
 mod tui;
 mod wave1;
+mod wave3;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -392,8 +393,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 "show" => handle_bot_show(&orch, sub_rest),
                 "edit" => handle_bot_edit(&orch, sub_rest),
                 "rm" | "remove" => handle_bot_rm(&orch, sub_rest),
+                "tools" => wave3::handle_bot_tools(&home, sub_rest),
+                "set-provider" => wave3::handle_bot_set_provider(&orch, sub_rest),
                 other => Err(format!(
-                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm)"
+                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm, tools, set-provider)"
                 )),
             }
         }
@@ -447,6 +450,9 @@ fn run(args: &[String]) -> Result<(), String> {
         "worktree" => wave1::handle_worktree(&home, rest),
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
+        "plugin" | "plugins" => wave3::handle_plugin(&home, rest),
+        "skills" | "skill" => wave3::handle_skills(&home, rest),
+        "session" | "sessions" => wave3::handle_session(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
@@ -1516,6 +1522,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "serve" => wave3::handle_mcp_serve(&orch.home, rest),
         other => Err(format!("unknown mcp subcommand '{other}'")),
     }
 }
@@ -2059,6 +2066,30 @@ fn run_tui_session(
                 .orch_mail_list(None, None, false, 50)
                 .unwrap_or_default();
             app.automations = orch.automation_list(None, None).unwrap_or_default();
+            Ok(())
+        }
+        tui::TuiAction::RefreshWave3 => {
+            app.sessions = orch.session_list(None, None, 100).unwrap_or_default();
+            app.plugins = jeo_bot_plugins::PluginHost::new(orch.home.clone())
+                .list()
+                .unwrap_or_default();
+            app.bot_tools = jeo_bot_mcp::bot_tools_list(&orch.home, None).unwrap_or_default();
+            app.standalone_skills =
+                jeo_bot_kg::list_standalone_skills(&orch.home, None, None).unwrap_or_default();
+            Ok(())
+        }
+        tui::TuiAction::SetBotProviderQuick { provider, model } => {
+            let slug = app.active_bot.clone();
+            match orch.bot_set_provider(&slug, &provider, model.as_deref(), None) {
+                Ok(updated) => app.set_notice(format!(
+                    "Bot @{slug} provider -> {:?}",
+                    updated
+                        .agent
+                        .map(|a| a.as_str())
+                        .or(updated.provider.as_deref())
+                )),
+                Err(e) => app.set_notice(format!("set-provider failed: {e}")),
+            }
             Ok(())
         }
         tui::TuiAction::AnswerItemQuestion {
@@ -3828,6 +3859,12 @@ COMMANDS:
   worktree create|list|ps|rm|prune [--json]  Managed git worktrees & fail-closed jeo.yaml/orca.yaml hooks
   item add|list|show|set|comment|link|answer|done|cancel [--json] 6-state Items FSM & Needs-you decision cards
   automation create|list|show|pause|resume|remove|trigger-options|watch-pr|watch-workflow|tick [--json] Daemon automations & waits
+  plugin list|install|inspect|enable|disable|revoke|remove|doctor|hook [--json] Plugins v2 engine & SHA-256 lockfile
+  mcp serve (--stdio | --http 127.0.0.1:<port> --token|--token-env) [--allow-writes] MCP JSON-RPC 2.0 server mode
+  bot tools list|add|rm|connect|revoke [--bot <slug>] [--json] Dynamic per-bot MCP tools & keychain secret relay
+  bot set-provider <bot> --provider <p> [--model <m>] [--account <a>] [--json] Independent per-bot provider targeting
+  skills list|get|sync|unsync [--targets ...] [--mode symlink|copy] Standalone skills registry & managed fan-out
+  session list|start|send|show|resume|fork|compact|stop [--json] Persistent multi-turn provider sessions
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)

@@ -19,7 +19,7 @@
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
   const TOAST_TTL_MS = 4200;
-  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua", "items", "orch", "automations"];
+  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua", "items", "orch", "automations", "sessions", "plugins", "tools"];
 
   const I18N = {
     en: {
@@ -439,7 +439,42 @@
       w2JevOpRouteSkills: "RouteSkills",
       w2JevOpPruneContext: "PruneContext",
       w2JevOpReview: "Review",
-      w2JevNoOpTraces: "No traces recorded yet."
+      w2JevNoOpTraces: "No traces recorded yet.",
+      groupW3: "Sessions & Extensions",
+      navSessions: "Sessions",
+      navPlugins: "Plugins v2",
+      navTools: "Tools & Skills",
+      viewSessionsSubtitle: "Persistent multi-turn provider sessions with resume, fork, and pinned-invariant compaction.",
+      viewPluginsSubtitle: "Content-addressed SHA-256 plugins, 4-tier execution ladder, kill-list, and 8 lifecycle hooks.",
+      viewToolsSubtitle: "Per-bot provider selector, dynamic MCP bot tools with secret relay, and standalone skills.",
+      w3StartSession: "Start Session",
+      w3PromptPlaceholder: "Enter prompt…",
+      w3SendTurn: "Send",
+      w3Fork: "Fork",
+      w3Compact: "Compact",
+      w3Resume: "Resume",
+      w3Stop: "Stop",
+      w3Turns: "turns",
+      w3Enable: "Enable",
+      w3Disable: "Disable",
+      w3Revoke: "Revoke",
+      w3Remove: "Remove",
+      w3NoSessions: "No persistent sessions yet.",
+      w3NoPlugins: "No plugins installed yet.",
+      w3NoTools: "No dynamic bot MCP tools configured.",
+      w3NoSkills: "No standalone skills found.",
+      w3ProviderTitle: "Per-Bot Provider Target",
+      w3ProviderLabel: "Provider",
+      w3ModelPlaceholder: "Optional model ID",
+      w3SetProviderBtn: "Apply Provider",
+      w3BotToolsTitle: "Dynamic Bot MCP Tools",
+      w3ToolNamePlaceholder: "server-name",
+      w3ToolUrlPlaceholder: "endpoint URL",
+      w3AddToolBtn: "Add Tool",
+      w3SkillsTitle: "Standalone Skills",
+      w3SyncDryRunBtn: "Preview Sync",
+      w3UnsyncBtn: "Unsync",
+      w3Saved: "Updated."
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -858,7 +893,42 @@
       w2JevOpRouteSkills: "RouteSkills",
       w2JevOpPruneContext: "PruneContext",
       w2JevOpReview: "Review",
-      w2JevNoOpTraces: "아직 기록된 추적이 없습니다."
+      w2JevNoOpTraces: "아직 기록된 추적이 없습니다.",
+      groupW3: "세션·확장",
+      navSessions: "세션",
+      navPlugins: "플러그인 v2",
+      navTools: "도구·스킬",
+      viewSessionsSubtitle: "재개·포크·고정 불변조건 압축을 지원하는 지속형 멀티턴 프로바이더 세션.",
+      viewPluginsSubtitle: "SHA-256 콘텐츠 주소 플러그인, 4단계 실행 사다리, kill-list 및 8개 라이프사이클 훅.",
+      viewToolsSubtitle: "봇별 프로바이더 선택기, 시크릿 릴레이 기반 동적 MCP 도구 및 독립형 스킬.",
+      w3StartSession: "세션 시작",
+      w3PromptPlaceholder: "프롬프트 입력…",
+      w3SendTurn: "전송",
+      w3Fork: "포크",
+      w3Compact: "압축",
+      w3Resume: "재개",
+      w3Stop: "중지",
+      w3Turns: "턴",
+      w3Enable: "활성화",
+      w3Disable: "비활성화",
+      w3Revoke: "폐기",
+      w3Remove: "제거",
+      w3NoSessions: "아직 생성된 지속형 세션이 없습니다.",
+      w3NoPlugins: "설치된 플러그인이 없습니다.",
+      w3NoTools: "설정된 동적 봇 MCP 도구가 없습니다.",
+      w3NoSkills: "독립형 스킬이 없습니다.",
+      w3ProviderTitle: "봇별 프로바이더 지정",
+      w3ProviderLabel: "프로바이더",
+      w3ModelPlaceholder: "선택 사항 모델 ID",
+      w3SetProviderBtn: "프로바이더 적용",
+      w3BotToolsTitle: "동적 봇 MCP 도구",
+      w3ToolNamePlaceholder: "서버 이름",
+      w3ToolUrlPlaceholder: "엔드포인트 URL",
+      w3AddToolBtn: "도구 추가",
+      w3SkillsTitle: "독립형 스킬",
+      w3SyncDryRunBtn: "동기화 미리보기",
+      w3UnsyncBtn: "동기화 해제",
+      w3Saved: "업데이트되었습니다."
     }
   };
 
@@ -905,6 +975,10 @@
     agentMail: [],
     mailDraft: { to: "@all", subject: "", body: "" },
     automations: [],
+    sessions: [],
+    plugins: [],
+    botTools: [],
+    standaloneSkills: [],
     activeView: "chat",
     filter: "all",
     searchQuery: "",
@@ -981,6 +1055,31 @@
     navAutomations: document.getElementById("nav-automations"),
     navAutomationsLabel: document.getElementById("nav-automations-label"),
     navAutomationsBadge: document.getElementById("nav-automations-badge"),
+    navGroupW3Label: document.getElementById("nav-group-w3-label"),
+    navSessions: document.getElementById("nav-sessions"),
+    navSessionsLabel: document.getElementById("nav-sessions-label"),
+    navSessionsBadge: document.getElementById("nav-sessions-badge"),
+    navPlugins: document.getElementById("nav-plugins"),
+    navPluginsLabel: document.getElementById("nav-plugins-label"),
+    navPluginsBadge: document.getElementById("nav-plugins-badge"),
+    navTools: document.getElementById("nav-tools"),
+    navToolsLabel: document.getElementById("nav-tools-label"),
+    navToolsBadge: document.getElementById("nav-tools-badge"),
+    viewSessions: document.getElementById("view-sessions"),
+    sessionsViewTitle: document.getElementById("sessions-view-title"),
+    sessionsViewSubtitle: document.getElementById("sessions-view-subtitle"),
+    sessionsTotalPill: document.getElementById("sessions-total-pill"),
+    sessionsContent: document.getElementById("sessions-content"),
+    viewPlugins: document.getElementById("view-plugins"),
+    pluginsViewTitle: document.getElementById("plugins-view-title"),
+    pluginsViewSubtitle: document.getElementById("plugins-view-subtitle"),
+    pluginsTotalPill: document.getElementById("plugins-total-pill"),
+    pluginsContent: document.getElementById("plugins-content"),
+    viewTools: document.getElementById("view-tools"),
+    toolsViewTitle: document.getElementById("tools-view-title"),
+    toolsViewSubtitle: document.getElementById("tools-view-subtitle"),
+    toolsTotalPill: document.getElementById("tools-total-pill"),
+    toolsContent: document.getElementById("tools-content"),
     viewItems: document.getElementById("view-items"),
     itemsViewTitle: document.getElementById("items-view-title"),
     itemsViewSubtitle: document.getElementById("items-view-subtitle"),
@@ -1457,6 +1556,9 @@
     if (view === "items") return "navItems";
     if (view === "orch") return "navOrch";
     if (view === "automations") return "navAutomations";
+    if (view === "sessions") return "navSessions";
+    if (view === "plugins") return "navPlugins";
+    if (view === "tools") return "navTools";
     return "navChat";
   }
 
@@ -1487,6 +1589,16 @@
     if (dom.orchViewSubtitle) dom.orchViewSubtitle.textContent = t("viewOrchSubtitle");
     if (dom.automationsViewTitle) dom.automationsViewTitle.textContent = t("navAutomations");
     if (dom.automationsViewSubtitle) dom.automationsViewSubtitle.textContent = t("viewAutomationsSubtitle");
+    if (dom.navGroupW3Label) dom.navGroupW3Label.textContent = t("groupW3");
+    if (dom.navSessionsLabel) dom.navSessionsLabel.textContent = t("navSessions");
+    if (dom.navPluginsLabel) dom.navPluginsLabel.textContent = t("navPlugins");
+    if (dom.navToolsLabel) dom.navToolsLabel.textContent = t("navTools");
+    if (dom.sessionsViewTitle) dom.sessionsViewTitle.textContent = t("navSessions");
+    if (dom.sessionsViewSubtitle) dom.sessionsViewSubtitle.textContent = t("viewSessionsSubtitle");
+    if (dom.pluginsViewTitle) dom.pluginsViewTitle.textContent = t("navPlugins");
+    if (dom.pluginsViewSubtitle) dom.pluginsViewSubtitle.textContent = t("viewPluginsSubtitle");
+    if (dom.toolsViewTitle) dom.toolsViewTitle.textContent = t("navTools");
+    if (dom.toolsViewSubtitle) dom.toolsViewSubtitle.textContent = t("viewToolsSubtitle");
     dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
     dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
     dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
@@ -2193,7 +2305,10 @@
       cua: dom.viewCua,
       items: dom.viewItems,
       orch: dom.viewOrch,
-      automations: dom.viewAutomations
+      automations: dom.viewAutomations,
+      sessions: dom.viewSessions,
+      plugins: dom.viewPlugins,
+      tools: dom.viewTools
     };
     const navMap = {
       chat: dom.navChat,
@@ -2204,7 +2319,10 @@
       cua: dom.navCua,
       items: dom.navItems,
       orch: dom.navOrch,
-      automations: dom.navAutomations
+      automations: dom.navAutomations,
+      sessions: dom.navSessions,
+      plugins: dom.navPlugins,
+      tools: dom.navTools
     };
 
     for (let i = 0; i < VIEWS.length; i += 1) {
@@ -2236,6 +2354,15 @@
     }
     if (next === "automations" && state.authenticated) {
       loadAutomationsView();
+    }
+    if (next === "sessions" && state.authenticated) {
+      loadSessionsView();
+    }
+    if (next === "plugins" && state.authenticated) {
+      loadPluginsView();
+    }
+    if (next === "tools" && state.authenticated) {
+      loadToolsSkillsView();
     }
   }
 
@@ -5891,7 +6018,10 @@
       dom.navCua,
       dom.navItems,
       dom.navOrch,
-      dom.navAutomations
+      dom.navAutomations,
+      dom.navSessions,
+      dom.navPlugins,
+      dom.navTools
     ];
     for (let i = 0; i < navButtons.length; i += 1) {
       const btn = navButtons[i];
@@ -5988,6 +6118,9 @@
       renderItemsView();
       renderOrchView();
       renderAutomationsView();
+      renderSessionsView();
+      renderPluginsView();
+      renderToolsSkillsView();
     });
 
     dom.themeToggle.addEventListener("click", function () {
@@ -6708,6 +6841,371 @@
       card.appendChild(el("div", "w1-meta-row", a.prompt));
       dom.automationsContent.appendChild(card);
     }
+  }
+
+  async function loadSessionsView() {
+    const res = await apiFetch("/api/ui/sessions");
+    state.sessions = (res.ok && res.data && Array.isArray(res.data.sessions)) ? res.data.sessions : [];
+    renderSessionsView();
+  }
+
+  function renderSessionsView() {
+    if (!dom.sessionsContent) return;
+    clearNode(dom.sessionsContent);
+    if (dom.sessionsTotalPill) dom.sessionsTotalPill.textContent = String(state.sessions.length);
+    if (dom.navSessionsBadge) {
+      const act = state.sessions.filter(function (s) { return s.state === "active"; }).length;
+      dom.navSessionsBadge.hidden = act === 0;
+      dom.navSessionsBadge.textContent = String(act);
+    }
+
+    const panel = el("div", "w1-panel");
+    const head = el("div", "w1-panel-head");
+    head.appendChild(el("h3", "w1-panel-title", t("navSessions")));
+    panel.appendChild(head);
+
+    const form = el("form", "w1-form-row");
+    const provSel = el("select", "text-input");
+    const providers = ["agy", "codex", "claude", "jeo", "gemini", "opencode", "pi", "kimi", "cursor", "copilot", "grok", "openai", "anthropic", "ollama", "lmstudio", "vllm", "router"];
+    for (let i = 0; i < providers.length; i += 1) {
+      const opt = el("option", "", providers[i]);
+      opt.value = providers[i];
+      provSel.appendChild(opt);
+    }
+    const promptInp = el("input", "text-input");
+    promptInp.placeholder = t("w3PromptPlaceholder");
+    const startBtn = el("button", "btn btn-primary btn-sm", t("w3StartSession"));
+    startBtn.type = "submit";
+    form.appendChild(provSel);
+    form.appendChild(promptInp);
+    form.appendChild(startBtn);
+    form.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      const res = await apiFetch("/api/ui/sessions/start", {
+        method: "POST",
+        body: {
+          bot: state.selectedBot || "secretary",
+          provider: provSel.value,
+          prompt: promptInp.value.trim(),
+          dry_run: true
+        }
+      });
+      if (res.ok) {
+        promptInp.value = "";
+        showToast(t("w3Saved"), "ok");
+        await loadSessionsView();
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
+    });
+    panel.appendChild(form);
+    dom.sessionsContent.appendChild(panel);
+
+    if (state.sessions.length === 0) {
+      dom.sessionsContent.appendChild(el("div", "empty-state", t("w3NoSessions")));
+      return;
+    }
+
+    for (let i = 0; i < state.sessions.length; i += 1) {
+      const s = state.sessions[i];
+      const card = el("div", "w1-card");
+      const h = el("div", "w1-card-head");
+      const meta = el("div", "w1-meta-row");
+      meta.appendChild(el("span", "w1-badge" + (s.state === "active" ? " is-live" : ""), s.state));
+      meta.appendChild(el("span", "w1-badge", s.provider));
+      meta.appendChild(el("strong", "", s.id));
+      meta.appendChild(el("span", "w1-mono", "@" + s.bot_slug + " · " + String(s.turn_count) + " " + t("w3Turns")));
+      h.appendChild(meta);
+
+      const actions = el("div", "w1-meta-row");
+      const forkBtn = el("button", "btn btn-ghost btn-xs", t("w3Fork"));
+      forkBtn.type = "button";
+      forkBtn.addEventListener("click", async function () {
+        await apiFetch("/api/ui/sessions/fork", { method: "POST", body: { session_id: s.id, dry_run: true } });
+        await loadSessionsView();
+      });
+      const compactBtn = el("button", "btn btn-ghost btn-xs", t("w3Compact"));
+      compactBtn.type = "button";
+      compactBtn.addEventListener("click", async function () {
+        await apiFetch("/api/ui/sessions/compact", { method: "POST", body: { session_id: s.id, keep: 2 } });
+        await loadSessionsView();
+      });
+      actions.appendChild(forkBtn);
+      actions.appendChild(compactBtn);
+      if (s.state === "stopped") {
+        const resBtn = el("button", "btn btn-ghost btn-xs", t("w3Resume"));
+        resBtn.type = "button";
+        resBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/sessions/resume", { method: "POST", body: { session_id: s.id } });
+          await loadSessionsView();
+        });
+        actions.appendChild(resBtn);
+      } else {
+        const stopBtn = el("button", "btn btn-ghost btn-xs", t("w3Stop"));
+        stopBtn.type = "button";
+        stopBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/sessions/stop", { method: "POST", body: { session_id: s.id } });
+          await loadSessionsView();
+        });
+        actions.appendChild(stopBtn);
+      }
+      h.appendChild(actions);
+      card.appendChild(h);
+      if (s.native_session_id) {
+        card.appendChild(el("div", "w1-mono", "native=" + s.native_session_id + (s.parent_session_id ? " parent=" + s.parent_session_id : "")));
+      }
+      const sendForm = el("form", "w1-form-row");
+      const inp = el("input", "text-input");
+      inp.placeholder = t("w3PromptPlaceholder");
+      const btn = el("button", "btn btn-ghost btn-xs", t("w3SendTurn"));
+      btn.type = "submit";
+      sendForm.appendChild(inp);
+      sendForm.appendChild(btn);
+      sendForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (!inp.value.trim()) return;
+        const r = await apiFetch("/api/ui/sessions/send", {
+          method: "POST",
+          body: { session_id: s.id, prompt: inp.value.trim(), dry_run: true }
+        });
+        if (r.ok) {
+          inp.value = "";
+          await loadSessionsView();
+        } else {
+          showToast(extractErrMsg(r.data, r.status), "error");
+        }
+      });
+      card.appendChild(sendForm);
+      dom.sessionsContent.appendChild(card);
+    }
+  }
+
+  async function loadPluginsView() {
+    const res = await apiFetch("/api/ui/plugins");
+    state.plugins = (res.ok && res.data && Array.isArray(res.data.plugins)) ? res.data.plugins : [];
+    renderPluginsView();
+  }
+
+  function renderPluginsView() {
+    if (!dom.pluginsContent) return;
+    clearNode(dom.pluginsContent);
+    if (dom.pluginsTotalPill) dom.pluginsTotalPill.textContent = String(state.plugins.length);
+    if (dom.navPluginsBadge) {
+      dom.navPluginsBadge.hidden = state.plugins.length === 0;
+      dom.navPluginsBadge.textContent = String(state.plugins.length);
+    }
+    if (state.plugins.length === 0) {
+      dom.pluginsContent.appendChild(el("div", "empty-state", t("w3NoPlugins")));
+      return;
+    }
+    for (let i = 0; i < state.plugins.length; i += 1) {
+      const p = state.plugins[i];
+      const card = el("div", "w1-card");
+      const h = el("div", "w1-card-head");
+      const meta = el("div", "w1-meta-row");
+      meta.appendChild(el("span", "w1-badge" + (p.state === "enabled" || p.state === "active" ? " is-live" : ""), p.state));
+      meta.appendChild(el("span", "w1-badge", p.execution_tier));
+      meta.appendChild(el("strong", "", p.plugin_key + " v" + p.version));
+      h.appendChild(meta);
+
+      const actions = el("div", "w1-meta-row");
+      if (p.state !== "revoked") {
+        const toggleBtn = el("button", "btn btn-ghost btn-xs", p.state === "enabled" ? t("w3Disable") : t("w3Enable"));
+        toggleBtn.type = "button";
+        toggleBtn.addEventListener("click", async function () {
+          const ep = p.state === "enabled" ? "/api/ui/plugins/disable" : "/api/ui/plugins/enable";
+          await apiFetch(ep, { method: "POST", body: { plugin_key: p.plugin_key } });
+          await loadPluginsView();
+        });
+        actions.appendChild(toggleBtn);
+        const revBtn = el("button", "btn btn-ghost btn-xs", t("w3Revoke"));
+        revBtn.type = "button";
+        revBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/plugins/revoke", { method: "POST", body: { plugin_key: p.plugin_key, reason: "ui" } });
+          await loadPluginsView();
+        });
+        actions.appendChild(revBtn);
+      }
+      const rmBtn = el("button", "btn btn-ghost btn-xs", t("w3Remove"));
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", async function () {
+        await apiFetch("/api/ui/plugins/remove", { method: "POST", body: { plugin_key: p.plugin_key } });
+        await loadPluginsView();
+      });
+      actions.appendChild(rmBtn);
+      h.appendChild(actions);
+      card.appendChild(h);
+      card.appendChild(el("div", "w1-mono", "sha256=" + String(p.content_sha256 || "").slice(0, 16) + "…"));
+      dom.pluginsContent.appendChild(card);
+    }
+  }
+
+  async function loadToolsSkillsView() {
+    const botQ = state.selectedBot ? ("?bot=" + encodeURIComponent(state.selectedBot)) : "";
+    const [tRes, sRes] = await Promise.all([
+      apiFetch("/api/ui/bot-tools" + botQ),
+      apiFetch("/api/ui/skills/standalone" + botQ)
+    ]);
+    state.botTools = (tRes.ok && tRes.data && Array.isArray(tRes.data.tools)) ? tRes.data.tools : [];
+    state.standaloneSkills = (sRes.ok && sRes.data && Array.isArray(sRes.data.skills)) ? sRes.data.skills : [];
+    renderToolsSkillsView();
+  }
+
+  function renderToolsSkillsView() {
+    if (!dom.toolsContent) return;
+    clearNode(dom.toolsContent);
+    const total = state.botTools.length + state.standaloneSkills.length;
+    if (dom.toolsTotalPill) dom.toolsTotalPill.textContent = String(total);
+    if (dom.navToolsBadge) {
+      dom.navToolsBadge.hidden = total === 0;
+      dom.navToolsBadge.textContent = String(total);
+    }
+
+    // Per-bot multi-provider selector panel
+    const provPanel = el("div", "w1-panel");
+    const pHead = el("div", "w1-panel-head");
+    pHead.appendChild(el("h3", "w1-panel-title", t("w3ProviderTitle") + " (@" + (state.selectedBot || "secretary") + ")"));
+    provPanel.appendChild(pHead);
+    const pForm = el("form", "w1-form-row");
+    const pSel = el("select", "text-input");
+    const allProvs = ["agy", "codex", "claude", "jeo", "gemini", "opencode", "pi", "grok", "cursor", "copilot", "kimi", "kiro", "goose", "hermes", "qwen-code", "cline", "droid", "devin", "openai", "anthropic", "openrouter", "deepseek", "ollama", "lmstudio", "llama-cpp", "vllm", "openai-compat", "router"];
+    for (let i = 0; i < allProvs.length; i += 1) {
+      const o = el("option", "", allProvs[i]);
+      o.value = allProvs[i];
+      pSel.appendChild(o);
+    }
+    const mInp = el("input", "text-input");
+    mInp.placeholder = t("w3ModelPlaceholder");
+    const pBtn = el("button", "btn btn-primary btn-sm", t("w3SetProviderBtn"));
+    pBtn.type = "submit";
+    pForm.appendChild(pSel);
+    pForm.appendChild(mInp);
+    pForm.appendChild(pBtn);
+    pForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      const res = await apiFetch("/api/ui/bots/set-provider", {
+        method: "POST",
+        body: {
+          bot: state.selectedBot || "secretary",
+          provider: pSel.value,
+          model: mInp.value.trim()
+        }
+      });
+      if (res.ok) {
+        showToast(t("w3Saved"), "ok");
+      } else {
+        showToast(extractErrMsg(res.data, res.status), "error");
+      }
+    });
+    provPanel.appendChild(pForm);
+    dom.toolsContent.appendChild(provPanel);
+
+    // Bot MCP tools panel
+    const toolPanel = el("div", "w1-panel");
+    const tHead = el("div", "w1-panel-head");
+    tHead.appendChild(el("h3", "w1-panel-title", t("w3BotToolsTitle")));
+    toolPanel.appendChild(tHead);
+    const tForm = el("form", "w1-form-row");
+    const nameInp = el("input", "text-input");
+    nameInp.placeholder = t("w3ToolNamePlaceholder");
+    const urlInp = el("input", "text-input");
+    urlInp.placeholder = t("w3ToolUrlPlaceholder");
+    const addBtn = el("button", "btn btn-ghost btn-sm", t("w3AddToolBtn"));
+    addBtn.type = "submit";
+    tForm.appendChild(nameInp);
+    tForm.appendChild(urlInp);
+    tForm.appendChild(addBtn);
+    tForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      if (!nameInp.value.trim() || !urlInp.value.trim()) return;
+      const r = await apiFetch("/api/ui/bot-tools/add", {
+        method: "POST",
+        body: {
+          bot: state.selectedBot || "secretary",
+          server_name: nameInp.value.trim(),
+          url: urlInp.value.trim()
+        }
+      });
+      if (r.ok) {
+        nameInp.value = "";
+        urlInp.value = "";
+        await loadToolsSkillsView();
+      } else {
+        showToast(extractErrMsg(r.data, r.status), "error");
+      }
+    });
+    toolPanel.appendChild(tForm);
+    if (state.botTools.length === 0) {
+      toolPanel.appendChild(el("div", "w1-meta-row", t("w3NoTools")));
+    } else {
+      for (let i = 0; i < state.botTools.length; i += 1) {
+        const bt = state.botTools[i];
+        const card = el("div", "w1-card");
+        const ch = el("div", "w1-card-head");
+        const cm = el("div", "w1-meta-row");
+        cm.appendChild(el("span", "w1-badge", bt.transport));
+        cm.appendChild(el("strong", "", bt.server_name));
+        cm.appendChild(el("span", "w1-mono", "gen=" + String(bt.revocation_generation)));
+        ch.appendChild(cm);
+        const ca = el("div", "w1-meta-row");
+        const revB = el("button", "btn btn-ghost btn-xs", t("w3Revoke"));
+        revB.type = "button";
+        revB.addEventListener("click", async function () {
+          await apiFetch("/api/ui/bot-tools/revoke", { method: "POST", body: { bot: bt.bot_slug, server_name: bt.server_name } });
+          await loadToolsSkillsView();
+        });
+        const rmB = el("button", "btn btn-ghost btn-xs", t("w3Remove"));
+        rmB.type = "button";
+        rmB.addEventListener("click", async function () {
+          await apiFetch("/api/ui/bot-tools/rm", { method: "POST", body: { bot: bt.bot_slug, server_name: bt.server_name } });
+          await loadToolsSkillsView();
+        });
+        ca.appendChild(revB);
+        ca.appendChild(rmB);
+        ch.appendChild(ca);
+        card.appendChild(ch);
+        toolPanel.appendChild(card);
+      }
+    }
+    dom.toolsContent.appendChild(toolPanel);
+
+    // Standalone skills panel
+    const skPanel = el("div", "w1-panel");
+    const sHead = el("div", "w1-panel-head");
+    sHead.appendChild(el("h3", "w1-panel-title", t("w3SkillsTitle")));
+    const sBtns = el("div", "w1-meta-row");
+    const syncBtn = el("button", "btn btn-ghost btn-xs", t("w3SyncDryRunBtn"));
+    syncBtn.type = "button";
+    syncBtn.addEventListener("click", async function () {
+      const r = await apiFetch("/api/ui/skills/sync", { method: "POST", body: { targets: ["agents", "claude"], mode: "symlink", dry_run: true } });
+      showToast(r.ok ? ("dry-run: " + String((r.data.synced || []).length)) : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+    });
+    const unsyncBtn = el("button", "btn btn-ghost btn-xs", t("w3UnsyncBtn"));
+    unsyncBtn.type = "button";
+    unsyncBtn.addEventListener("click", async function () {
+      await apiFetch("/api/ui/skills/unsync", { method: "POST", body: {} });
+      showToast(t("w3Saved"), "ok");
+    });
+    sBtns.appendChild(syncBtn);
+    sBtns.appendChild(unsyncBtn);
+    sHead.appendChild(sBtns);
+    skPanel.appendChild(sHead);
+    if (state.standaloneSkills.length === 0) {
+      skPanel.appendChild(el("div", "w1-meta-row", t("w3NoSkills")));
+    } else {
+      for (let i = 0; i < state.standaloneSkills.length; i += 1) {
+        const sk = state.standaloneSkills[i];
+        const card = el("div", "w1-card");
+        const cm = el("div", "w1-meta-row");
+        cm.appendChild(el("span", "w1-badge is-live", sk.source));
+        cm.appendChild(el("strong", "", sk.name));
+        cm.appendChild(el("span", "w1-mono", "toon=" + String(sk.toon_bytes) + "B"));
+        card.appendChild(cm);
+        if (sk.description) card.appendChild(el("div", "w1-meta-row", sk.description));
+        skPanel.appendChild(card);
+      }
+    }
+    dom.toolsContent.appendChild(skPanel);
   }
 
   mountStaticIcons();

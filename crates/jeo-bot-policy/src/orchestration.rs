@@ -58,6 +58,13 @@ pub fn parse_mail_target(raw: &str) -> Result<MailTarget, OrchestrationPolicyErr
         }
         return Ok(MailTarget::Worktree(wt_id.to_string()));
     }
+    if let Some(session_id) = trimmed.strip_prefix("session:") {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(OrchestrationPolicyError::InvalidMailTarget(raw.to_string()));
+        }
+        return Ok(MailTarget::Session(session_id.to_string()));
+    }
     Ok(MailTarget::Direct(trimmed.to_string()))
 }
 
@@ -158,6 +165,11 @@ mod tests {
             parse_mail_target("bot:alpha").unwrap(),
             MailTarget::Direct("bot:alpha".to_string())
         );
+        assert_eq!(
+            parse_mail_target("session:sess_abc123").unwrap(),
+            MailTarget::Session("sess_abc123".to_string())
+        );
+        assert!(parse_mail_target("session:   ").is_err());
         assert!(parse_mail_target("@worktree:   ").is_err());
         assert!(parse_mail_target("").is_err());
         assert!(parse_mail_target("bad\naddr").is_err());

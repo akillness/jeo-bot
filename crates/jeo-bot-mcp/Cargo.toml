@@ -11,6 +11,7 @@ description = "Per-bot scoped MCP config validation, JSON-RPC 2.0 stdio transpor
 workspace = true
 
 [dependencies]
+jeo-bot-kg.workspace = true
 jeo-bot-policy.workspace = true
 jeo-bot-store.workspace = true
 jeo-bot-types.workspace = true

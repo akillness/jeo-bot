@@ -10,6 +10,7 @@ pub mod jev_policy;
 pub mod kg_policy;
 pub mod orchestration;
 pub mod output_compress;
+pub mod plugin_lifecycle_fsm;
 pub mod policy_gate;
 pub mod room_fsm;
 pub mod router;
@@ -37,6 +38,13 @@ pub use jev_policy::*;
 pub use kg_policy::*;
 pub use orchestration::*;
 pub use output_compress::*;
+pub use plugin_lifecycle_fsm::{
+    can_acquire_worker_slot, can_activate_plugin, can_transition as can_transition_plugin,
+    check_plugin_transition, is_killlist_cache_fresh, is_sandboxed_ui_size_allowed,
+    is_terminal_plugin_state, PluginPolicyError, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES,
+    MAX_SANDBOXED_UI_BYTES, PLUGIN_HOOK_TIMEOUT_MS, PLUGIN_KILLLIST_TTL_SECS,
+    PLUGIN_MANIFEST_VERSION, PLUGIN_WORKER_MAX_ACTIVE,
+};
 pub use policy_gate::*;
 pub use room_fsm::*;
 pub use router::*;

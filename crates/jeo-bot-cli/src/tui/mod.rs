@@ -1768,6 +1768,24 @@ mod tests {
             app.lang = state::TuiLang::En;
         }
 
+        // Wave 3 views: /session, /plugin, /tools in EN & KO at 120x32 and 80x24
+        for cmd in ["/session", "/plugin", "/tools"] {
+            app.focus = state::FocusPane::Input;
+            for ch in cmd.chars() {
+                app.handle_key(key(KeyCode::Char(ch)));
+            }
+            let acts = app.handle_key(key(KeyCode::Enter));
+            assert!(acts.contains(&TuiAction::RefreshWave3), "{cmd} -> {acts:?}");
+            for (w, h) in [(120, 32), (80, 24)] {
+                let en_screen = render_to_string(&app, w, h);
+                assert!(!en_screen.trim().is_empty());
+                app.lang = state::TuiLang::Ko;
+                let ko_screen = render_to_string(&app, w, h);
+                assert!(!ko_screen.trim().is_empty());
+                app.lang = state::TuiLang::En;
+            }
+        }
+
         // /watch-pr emits WatchPrQuick
         app.focus = state::FocusPane::Input;
         for ch in "/watch-pr org/repo#42".chars() {

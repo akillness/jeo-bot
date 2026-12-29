@@ -17,6 +17,10 @@ pub mod jev;
 pub use jev::*;
 pub mod orchestration;
 pub use orchestration::*;
+pub mod plugins;
+pub use plugins::*;
+pub mod sessions;
+pub use sessions::*;
 pub mod worktree;
 pub use worktree::*;
 

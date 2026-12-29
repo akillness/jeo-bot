@@ -4,6 +4,7 @@ pub mod daemon_scheduler;
 mod proxy;
 mod ui;
 mod wave1_api;
+mod wave3_api;
 pub mod worktree;
 
 pub use daemon_scheduler::{DaemonScheduler, DEFAULT_SCHEDULER_TICK_SECS};
@@ -1616,6 +1617,12 @@ fn handle_connection(
             runtime.ui.as_ref(),
             runtime.dry_run,
         );
+        return write_http_json(&stream, status, reason, &payload, None);
+    }
+    if wave3_api::is_wave3_route(path) {
+        let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let (status, reason, payload) =
+            wave3_api::handle_wave3_request(home, method, path, &qmap, &body, runtime.dry_run);
         return write_http_json(&stream, status, reason, &payload, None);
     }
     match (method, path) {

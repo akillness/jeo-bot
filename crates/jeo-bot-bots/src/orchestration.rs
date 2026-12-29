@@ -36,7 +36,7 @@ fn is_stale_starting(started_at: &str, max_age_secs: i64) -> bool {
     age_secs >= max_age_secs
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkerStartRequest {
     pub run_id: Option<String>,
     pub task_id: Option<String>,
@@ -48,6 +48,8 @@ pub struct WorkerStartRequest {
     pub worktree_path: String,
     pub item_id: Option<u64>,
     pub prompt: Option<String>,
+    pub session_id: Option<String>,
+    pub dry_run: bool,
     pub wait: bool,
     pub force_supersede: bool,
     pub force_spawn_fail_for_test: bool,
@@ -856,6 +858,134 @@ impl BotOrchestrator {
         spawn_reaper: bool,
         on_finish: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<WorkerDispatch, BotsError> {
+        // Wave 3: execute directly inside an existing persistent provider session when --session is set.
+        if let Some(ref sid) = req.session_id {
+            let prompt_text = req
+                .prompt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&req.command);
+            let db = self.home.open_db()?;
+            let sess = db
+                .get_provider_session(sid)?
+                .ok_or_else(|| BotsError::InvalidArg(format!("session '{sid}' not found")))?;
+            let run_id = if let Some(ref rid) = req.run_id {
+                rid.clone()
+            } else {
+                let ts = now_iso();
+                let rid = format!("run_{}", &random_hex(6)?);
+                db.insert_orch_run(&OrchRun {
+                    id: rid.clone(),
+                    objective: prompt_text.chars().take(80).collect(),
+                    bot_slug: Some(sess.bot_slug.clone()),
+                    coordinator_id: Some(format!("session:{sid}")),
+                    status: OrchRunStatus::Active,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                })?;
+                rid
+            };
+            let task_id = if let Some(ref tid) = req.task_id {
+                tid.clone()
+            } else {
+                let ts = now_iso();
+                let tid = format!("task_{}", &random_hex(6)?);
+                db.insert_orch_task(&OrchTask {
+                    id: tid.clone(),
+                    run_id: run_id.clone(),
+                    title: prompt_text.chars().take(80).collect(),
+                    prompt: prompt_text.to_string(),
+                    deps: Vec::new(),
+                    status: OrchTaskStatus::Dispatched,
+                    delegation_depth: 0,
+                    consecutive_start_failures: 0,
+                    item_id: req.item_id,
+                    worktree_id: req.worktree_id.clone(),
+                    result_summary: None,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                })?;
+                tid
+            };
+            let dispatch_id = format!("wrk_{}", &random_hex(6)?);
+            let ts = now_iso();
+            let mut dispatch = WorkerDispatch {
+                id: dispatch_id.clone(),
+                run_id: run_id.clone(),
+                task_id: task_id.clone(),
+                parent_dispatch_id: req.parent_dispatch_id.clone(),
+                delegation_depth: 0,
+                bot_slug: sess.bot_slug.clone(),
+                agent: Some(sess.provider.clone()),
+                command: format!("session:{sid}"),
+                worktree_id: req.worktree_id.clone(),
+                worktree_path: sess.worktree_path.clone(),
+                item_id: req.item_id,
+                pid: None,
+                pgid: None,
+                proc_start_time: None,
+                state: WorkerDispatchState::Running,
+                liveness: LivenessVerdict::Live,
+                liveness_reason: Some(format!("session:{sid}")),
+                exit_code: None,
+                stdout_preview: None,
+                stderr_preview: None,
+                started_at: ts.clone(),
+                updated_at: ts,
+                finished_at: None,
+            };
+            db.insert_worker_dispatch(&dispatch)?;
+            drop(db);
+
+            match self.session_send(&crate::sessions::SessionSendRequest {
+                session_id: sid.clone(),
+                prompt: prompt_text.to_string(),
+                pinned: false,
+                dispatch_id: Some(dispatch_id.clone()),
+                dry_run: req.dry_run,
+            }) {
+                Ok(res) => {
+                    let prev: String = res
+                        .reply_text
+                        .chars()
+                        .take(WORKER_PREVIEW_MAX_BYTES)
+                        .collect();
+                    let (st, fin_ts, _) = finalize_worker_completion(
+                        &self.home,
+                        &dispatch,
+                        Some(0),
+                        "session_turn_completed",
+                        Some(&prev),
+                        None,
+                    )?;
+                    dispatch.state = st;
+                    dispatch.liveness = LivenessVerdict::Exited;
+                    dispatch.liveness_reason = Some("session_turn_completed".to_string());
+                    dispatch.exit_code = Some(0);
+                    dispatch.stdout_preview = Some(prev);
+                    dispatch.finished_at = Some(fin_ts);
+                    if let Some(cb) = on_finish {
+                        cb();
+                    }
+                    return Ok(dispatch);
+                }
+                Err(err) => {
+                    let emsg = redact_secrets_and_pii(&err.to_string()).text;
+                    let _ = finalize_worker_completion(
+                        &self.home,
+                        &dispatch,
+                        Some(1),
+                        "session_turn_failed",
+                        None,
+                        Some(&emsg),
+                    );
+                    if let Some(cb) = on_finish {
+                        cb();
+                    }
+                    return Err(err);
+                }
+            }
+        }
         if req.command.trim().is_empty() {
             return Err(BotsError::InvalidArg(
                 "worker command must not be empty".into(),
@@ -1717,6 +1847,7 @@ impl BotOrchestrator {
         let target =
             parse_mail_target(&req.to_addr).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let db = self.home.open_db()?;
+        let mut session_delivery_id: Option<String> = None;
         let resolved_targets: Vec<String> = match target {
             MailTarget::Direct(addr) => vec![addr],
             MailTarget::All => {
@@ -1770,7 +1901,65 @@ impl BotOrchestrator {
                 }
                 targets
             }
+            MailTarget::Session(sid) => {
+                let formatted = format!("session:{sid}");
+                session_delivery_id = Some(sid);
+                vec![formatted]
+            }
         };
+
+        let mut payload_json = req.payload_json.clone();
+        if let Some(sid) = session_delivery_id {
+            drop(db);
+            let prompt_body = if req.body.trim().is_empty() {
+                req.subject.trim()
+            } else {
+                req.body.trim()
+            };
+            let dry_run = payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("dry_run").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            let send_res = self.session_send(&crate::sessions::SessionSendRequest {
+                session_id: sid.clone(),
+                prompt: prompt_body.to_string(),
+                pinned: false,
+                dispatch_id: req.dispatch_id.clone(),
+                dry_run,
+            })?;
+            payload_json = Some(
+                serde_json::json!({
+                    "session_id": send_res.session.id,
+                    "native_session_id": send_res.session.native_session_id,
+                    "turn_count": send_res.session.turn_count,
+                    "reply_preview": send_res.reply_text.chars().take(512).collect::<String>(),
+                    "dry_run": send_res.dry_run,
+                })
+                .to_string(),
+            );
+            let db = self.home.open_db()?;
+            let mail = db.insert_agent_mail(&NewAgentMailInput {
+                run_id: req.run_id.clone(),
+                task_id: req.task_id.clone(),
+                dispatch_id: req.dispatch_id.clone(),
+                item_id: req.item_id,
+                thread_id: req
+                    .thread_id
+                    .clone()
+                    .or_else(|| Some(format!("session:{sid}"))),
+                reply_to_id: req.reply_to_id,
+                from_addr: req.from_addr.trim().to_string(),
+                to_addr: req.to_addr.trim().to_string(),
+                resolved_targets,
+                kind: req.kind,
+                priority: req.priority,
+                subject: redact_secrets(req.subject.trim()).text,
+                body: redact_secrets(req.body.trim()).text,
+                payload_json,
+            })?;
+            return Ok(mail);
+        }
 
         let mail = db.insert_agent_mail(&NewAgentMailInput {
             run_id: req.run_id.clone(),
@@ -1893,6 +2082,8 @@ mod tests {
                     wait: true,
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
+                    session_id: None,
+                    dry_run: false,
                 })
                 .unwrap();
             assert_eq!(w.delegation_depth, depth);
@@ -1914,6 +2105,8 @@ mod tests {
                 wait: true,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap_err();
         assert!(err.to_string().contains("MAX_DELEGATION_DEPTH"), "{err}");
@@ -1937,6 +2130,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: true,
+                session_id: None,
+                dry_run: false,
             });
             assert!(res.is_err());
         }
@@ -1959,6 +2154,8 @@ mod tests {
             wait: false,
             force_supersede: false,
             force_spawn_fail_for_test: false,
+            session_id: None,
+            dry_run: false,
         });
         assert!(blocked.unwrap_err().to_string().contains("circuit breaker"));
 
@@ -1981,6 +2178,8 @@ mod tests {
                 wait: true,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             });
         }
         let db = orch.home.open_db().unwrap();
@@ -2060,6 +2259,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap();
         assert_eq!(w.liveness, LivenessVerdict::Live);
@@ -2082,6 +2283,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap_err();
         assert!(dup_err.to_string().contains("already has active worker"));
@@ -2107,6 +2310,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap();
         let mut final_w7 = w7.clone();
@@ -2201,6 +2406,8 @@ mod tests {
                     wait: false,
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
+                    session_id: None,
+                    dry_run: false,
                 },
                 true,
                 None,
@@ -2256,6 +2463,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap();
         for _ in 0..25 {
@@ -2294,6 +2503,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap();
         for _ in 0..30 {
@@ -2359,6 +2570,8 @@ mod tests {
                     wait: false,
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
+                    session_id: None,
+                    dry_run: false,
                 })
             }));
         }
@@ -2415,6 +2628,8 @@ mod tests {
                 wait: false,
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
+                session_id: None,
+                dry_run: false,
             })
             .unwrap();
         assert_eq!(w_p3.run_id, run.id);
@@ -2433,6 +2648,8 @@ mod tests {
             wait: false,
             force_supersede: false,
             force_spawn_fail_for_test: false,
+            session_id: None,
+            dry_run: false,
         });
         assert!(matches!(conflict, Err(BotsError::Conflict(_))));
         assert_eq!(orch.orch_run_list(20).unwrap().len(), 1);

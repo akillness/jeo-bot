@@ -596,6 +596,14 @@ pub(crate) fn handle_wave1_v1_request(
                     prompt: v.get("prompt").and_then(Value::as_str).map(str::to_string),
                     wait,
                     force_supersede: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+                    session_id: v
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    dry_run: v
+                        .get("dry_run")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_dry_run),
                     force_spawn_fail_for_test: false,
                 };
                 // H4: daemon-started workers always run with a reaper thread owning `Child`.

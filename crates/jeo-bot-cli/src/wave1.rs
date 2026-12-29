@@ -217,7 +217,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
         "worker-start" => {
             validate_flags(
                 rest,
-                &["--wait", "--force", "--json"],
+                &["--wait", "--force", "--dry-run", "--json"],
                 &[
                     "--run",
                     "--task",
@@ -228,10 +228,16 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     "--worktree",
                     "--item",
                     "--prompt",
+                    "--session",
                 ],
             )?;
+            let session_arg = flag_value(rest, "--session");
             let cmd = flag_value(rest, "--cmd")
-                .ok_or_else(|| "worker-start requires --cmd <shell-command>".to_string())?;
+                .or_else(|| session_arg.as_ref().map(|s| format!("session:{s}")))
+                .ok_or_else(|| {
+                    "worker-start requires --cmd <shell-command> or --session <session_id>"
+                        .to_string()
+                })?;
             let bot = flag_value(rest, "--bot").unwrap_or_else(|| "secretary".to_string());
             let wt_arg = flag_value(rest, "--worktree");
             let (wt_id, wt_path) = if let Some(sel) = wt_arg {
@@ -280,6 +286,8 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     prompt: flag_value(rest, "--prompt"),
                     wait: has_flag(rest, "--wait"),
                     force_supersede: has_flag(rest, "--force"),
+                    session_id: session_arg,
+                    dry_run: has_flag(rest, "--dry-run"),
                     force_spawn_fail_for_test: false,
                 })
                 .map_err(|e| e.to_string())?;
@@ -362,7 +370,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
         "send" => {
             validate_flags(
                 rest,
-                &["--json"],
+                &["--dry-run", "--json"],
                 &[
                     "--to",
                     "--from",
@@ -396,6 +404,8 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                         .map_err(|_| format!("invalid --item '{s}'"))
                 })
                 .transpose()?;
+            let payload_json =
+                has_flag(rest, "--dry-run").then(|| r#"{"dry_run":true}"#.to_string());
             let mail = orch
                 .orch_mail_send(&MailSendRequest {
                     run_id: flag_value(rest, "--run"),
@@ -410,7 +420,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     priority,
                     subject,
                     body,
-                    payload_json: None,
+                    payload_json,
                 })
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {

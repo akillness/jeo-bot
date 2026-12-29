@@ -680,6 +680,7 @@ dependencies = [
  "jeo-bot-jev",
  "jeo-bot-kg",
  "jeo-bot-mcp",
+ "jeo-bot-plugins",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -697,7 +698,9 @@ dependencies = [
  "jeo-bot-bots",
  "jeo-bot-jev",
  "jeo-bot-kg",
+ "jeo-bot-mcp",
  "jeo-bot-orch",
+ "jeo-bot-plugins",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -737,6 +740,7 @@ dependencies = [
 name = "jeo-bot-mcp"
 version = "0.4.0"
 dependencies = [
+ "jeo-bot-kg",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -753,6 +757,22 @@ dependencies = [
  "ed25519-dalek",
  "jeo-bot-ai",
  "jeo-bot-bots",
+ "jeo-bot-kg",
+ "jeo-bot-mcp",
+ "jeo-bot-plugins",
+ "jeo-bot-policy",
+ "jeo-bot-store",
+ "jeo-bot-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "jeo-bot-plugins"
+version = "0.4.0"
+dependencies = [
+ "chrono",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",

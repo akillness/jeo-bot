@@ -6,6 +6,7 @@ pub mod graph;
 pub mod ontology;
 pub mod retrieval;
 pub mod skills;
+pub mod standalone_skills;
 pub mod vectors;
 
 pub use cache_recall::*;
@@ -14,6 +15,7 @@ pub use graph::*;
 pub use ontology::*;
 pub use retrieval::*;
 pub use skills::*;
+pub use standalone_skills::*;
 pub use vectors::*;
 
 use jeo_bot_policy::sha256_hex;

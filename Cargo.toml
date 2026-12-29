@@ -9,6 +9,7 @@ members = [
     "crates/jeo-bot-ai",
     "crates/jeo-bot-mcp",
     "crates/jeo-bot-agent",
+    "crates/jeo-bot-plugins",
     "crates/jeo-bot-bots",
     "crates/jeo-bot-orch",
     "crates/jeo-bot-cli",
@@ -41,6 +42,7 @@ jeo-bot-store = { path = "crates/jeo-bot-store" }
 jeo-bot-ai = { path = "crates/jeo-bot-ai" }
 jeo-bot-mcp = { path = "crates/jeo-bot-mcp" }
 jeo-bot-agent = { path = "crates/jeo-bot-agent" }
+jeo-bot-plugins = { path = "crates/jeo-bot-plugins" }
 jeo-bot-bots = { path = "crates/jeo-bot-bots" }
 jeo-bot-orch = { path = "crates/jeo-bot-orch" }
 

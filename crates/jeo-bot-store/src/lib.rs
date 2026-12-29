@@ -2,6 +2,7 @@
 
 mod wave1;
 pub use wave1::*;
+mod wave3;
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -36,7 +37,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -406,6 +407,14 @@ impl BotHome {
 
     pub fn workers_dir(&self) -> PathBuf {
         self.root.join("workers")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    pub fn skills_dir(&self) -> PathBuf {
+        self.root.join("skills")
     }
 
     pub fn router_config_path(&self) -> PathBuf {
@@ -2905,6 +2914,16 @@ impl StateDb {
             })?;
         }
         self.ensure_v6_enhancements()?;
+        if version < 7 {
+            self.with_savepoint("sp_migrate_v7", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 7 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave3::SCHEMA_V7_SQL)?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 

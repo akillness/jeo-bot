@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot plugin_lifecycle_fsm (mirrors crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, not, true, ◌&&◌
+from Rattle.plugin_lifecycle_fsm.types use Active, Allow, Disabled, Discovered, Enabled, PluginLifecycleState, PluginTransitionDecision, Quarantined, RejectInvalidTransition, RejectTerminal, Revoked, Verified
+
+abbrev pub plugin_manifest_version : ℕ
+plugin_manifest_version = 2
+
+abbrev pub max_plugin_capabilities : ℕ
+max_plugin_capabilities = 15
+
+abbrev pub max_sandboxed_ui_bytes : ℕ
+max_sandboxed_ui_bytes = 131072
+
+abbrev pub plugin_hook_timeout_ms : ℕ
+plugin_hook_timeout_ms = 2000
+
+abbrev pub plugin_killlist_ttl_secs : ℕ
+plugin_killlist_ttl_secs = 21600
+
+abbrev pub plugin_worker_max_active : ℕ
+plugin_worker_max_active = 5
+
+abbrev pub is_terminal_plugin_state_spec : PluginLifecycleState → Bool
+is_terminal_plugin_state_spec Revoked = true
+is_terminal_plugin_state_spec Discovered = false
+is_terminal_plugin_state_spec Verified = false
+is_terminal_plugin_state_spec Enabled = false
+is_terminal_plugin_state_spec Active = false
+is_terminal_plugin_state_spec Disabled = false
+is_terminal_plugin_state_spec Quarantined = false
+
+abbrev pub can_transition_spec : PluginLifecycleState → PluginLifecycleState → Bool
+can_transition_spec Discovered Verified = true
+can_transition_spec Discovered Quarantined = true
+can_transition_spec Discovered Revoked = true
+can_transition_spec Verified Enabled = true
+can_transition_spec Verified Disabled = true
+can_transition_spec Verified Quarantined = true
+can_transition_spec Verified Revoked = true
+can_transition_spec Enabled Active = true
+can_transition_spec Enabled Disabled = true
+can_transition_spec Enabled Quarantined = true
+can_transition_spec Enabled Revoked = true
+can_transition_spec Active Enabled = true
+can_transition_spec Active Disabled = true
+can_transition_spec Active Quarantined = true
+can_transition_spec Active Revoked = true
+can_transition_spec Disabled Enabled = true
+can_transition_spec Disabled Quarantined = true
+can_transition_spec Disabled Revoked = true
+can_transition_spec Quarantined Verified = true
+can_transition_spec Quarantined Disabled = true
+can_transition_spec Quarantined Revoked = true
+can_transition_spec _ _ = false
+
+abbrev pub check_plugin_transition_spec : PluginLifecycleState → PluginLifecycleState → PluginTransitionDecision
+check_plugin_transition_spec from to =
+  cond (is_terminal_plugin_state_spec from)
+    RejectTerminal
+    (cond (can_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub can_activate_plugin_spec : PluginLifecycleState → Bool → Bool → Bool
+can_activate_plugin_spec Enabled hash_verified on_killlist = hash_verified && not on_killlist
+can_activate_plugin_spec Active hash_verified on_killlist = hash_verified && not on_killlist
+can_activate_plugin_spec _ _ _ = false
+
+abbrev pub is_sandboxed_ui_size_allowed_spec : ℕ → Bool
+is_sandboxed_ui_size_allowed_spec bytes = ltb bytes max_sandboxed_ui_bytes
+
+abbrev pub is_killlist_cache_fresh_spec : ℕ → Bool
+is_killlist_cache_fresh_spec elapsed_secs = leb elapsed_secs plugin_killlist_ttl_secs
+
+abbrev pub can_acquire_worker_slot_spec : ℕ → Bool
+can_acquire_worker_slot_spec active_workers = ltb active_workers plugin_worker_max_active

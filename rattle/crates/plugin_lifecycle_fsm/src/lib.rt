@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const PLUGIN_MANIFEST_VERSION: u32 = 2;
+pub const MAX_PLUGIN_CAPABILITIES: u32 = 15;
+pub const MAX_SANDBOXED_UI_BYTES: u32 = 131072;
+pub const PLUGIN_HOOK_TIMEOUT_MS: u64 = 2000;
+pub const PLUGIN_KILLLIST_TTL_SECS: u64 = 21600;
+pub const PLUGIN_WORKER_MAX_ACTIVE: u32 = 5;
+
+#[derive(Drop, Copy)]
+pub enum PluginLifecycleState {
+    Discovered,
+    Verified,
+    Enabled,
+    Active,
+    Disabled,
+    Quarantined,
+    Revoked,
+}
+
+#[derive(Drop, Copy)]
+pub enum PluginTransitionDecision {
+    Allow,
+    RejectTerminal,
+    RejectInvalidTransition,
+}
+
+#[total]
+pub fn is_terminal_plugin_state(state: PluginLifecycleState) -> bool
+    ensures {
+        result ≡ specs.is_terminal_plugin_state_spec state
+    }
+{
+    match state {
+        PluginLifecycleState::Revoked => true,
+        PluginLifecycleState::Discovered => false,
+        PluginLifecycleState::Verified => false,
+        PluginLifecycleState::Enabled => false,
+        PluginLifecycleState::Active => false,
+        PluginLifecycleState::Disabled => false,
+        PluginLifecycleState::Quarantined => false,
+    }
+}
+
+#[total]
+pub fn can_transition(from: PluginLifecycleState, to: PluginLifecycleState) -> bool
+    ensures {
+        result ≡ specs.can_transition_spec from to
+    }
+{
+    match from {
+        PluginLifecycleState::Discovered => match to {
+            PluginLifecycleState::Verified => true,
+            PluginLifecycleState::Quarantined => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Enabled => false,
+            PluginLifecycleState::Active => false,
+            PluginLifecycleState::Disabled => false,
+        },
+        PluginLifecycleState::Verified => match to {
+            PluginLifecycleState::Enabled => true,
+            PluginLifecycleState::Disabled => true,
+            PluginLifecycleState::Quarantined => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Verified => false,
+            PluginLifecycleState::Active => false,
+        },
+        PluginLifecycleState::Enabled => match to {
+            PluginLifecycleState::Active => true,
+            PluginLifecycleState::Disabled => true,
+            PluginLifecycleState::Quarantined => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Verified => false,
+            PluginLifecycleState::Enabled => false,
+        },
+        PluginLifecycleState::Active => match to {
+            PluginLifecycleState::Enabled => true,
+            PluginLifecycleState::Disabled => true,
+            PluginLifecycleState::Quarantined => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Verified => false,
+            PluginLifecycleState::Active => false,
+        },
+        PluginLifecycleState::Disabled => match to {
+            PluginLifecycleState::Enabled => true,
+            PluginLifecycleState::Quarantined => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Verified => false,
+            PluginLifecycleState::Active => false,
+            PluginLifecycleState::Disabled => false,
+        },
+        PluginLifecycleState::Quarantined => match to {
+            PluginLifecycleState::Verified => true,
+            PluginLifecycleState::Disabled => true,
+            PluginLifecycleState::Revoked => true,
+            PluginLifecycleState::Discovered => false,
+            PluginLifecycleState::Enabled => false,
+            PluginLifecycleState::Active => false,
+            PluginLifecycleState::Quarantined => false,
+        },
+        PluginLifecycleState::Revoked => false,
+    }
+}
+
+#[total]
+pub fn check_plugin_transition(
+    from: PluginLifecycleState,
+    to: PluginLifecycleState,
+) -> PluginTransitionDecision
+    ensures {
+        result ≡ specs.check_plugin_transition_spec from to
+    }
+{
+    if is_terminal_plugin_state(from) {
+        return PluginTransitionDecision::RejectTerminal;
+    }
+    if can_transition(from, to) {
+        PluginTransitionDecision::Allow
+    } else {
+        PluginTransitionDecision::RejectInvalidTransition
+    }
+}
+
+#[total]
+pub fn can_activate_plugin(
+    state: PluginLifecycleState,
+    hash_verified: bool,
+    on_killlist: bool,
+) -> bool
+    ensures {
+        result ≡ specs.can_activate_plugin_spec state hash_verified on_killlist
+    }
+{
+    hash_verified && !on_killlist && match state {
+        PluginLifecycleState::Enabled => true,
+        PluginLifecycleState::Active => true,
+        PluginLifecycleState::Discovered => false,
+        PluginLifecycleState::Verified => false,
+        PluginLifecycleState::Disabled => false,
+        PluginLifecycleState::Quarantined => false,
+        PluginLifecycleState::Revoked => false,
+    }
+}
+
+#[total]
+pub fn is_sandboxed_ui_size_allowed(bytes: u32) -> bool
+    ensures {
+        result ≡ specs.is_sandboxed_ui_size_allowed_spec bytes
+    }
+{
+    bytes < MAX_SANDBOXED_UI_BYTES
+}
+
+#[total]
+pub fn is_killlist_cache_fresh(elapsed_secs: u64) -> bool
+    ensures {
+        result ≡ specs.is_killlist_cache_fresh_spec elapsed_secs
+    }
+{
+    elapsed_secs <= PLUGIN_KILLLIST_TTL_SECS
+}
+
+#[total]
+pub fn can_acquire_worker_slot(active_workers: u32) -> bool
+    ensures {
+        result ≡ specs.can_acquire_worker_slot_spec active_workers
+    }
+{
+    active_workers < PLUGIN_WORKER_MAX_ACTIVE
+}

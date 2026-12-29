@@ -388,6 +388,7 @@ pub enum MailTarget {
     All,
     Idle,
     Worktree(String),
+    Session(String),
 }
 
 impl MailTarget {
@@ -397,6 +398,7 @@ impl MailTarget {
             Self::All => "@all".to_string(),
             Self::Idle => "@idle".to_string(),
             Self::Worktree(id) => format!("@worktree:{id}"),
+            Self::Session(id) => format!("session:{id}"),
         }
     }
 }

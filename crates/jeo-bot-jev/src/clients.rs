@@ -2095,6 +2095,12 @@ fn execute_jev_ureq_with_deadline(
     }
 }
 
+fn compute_per_addr_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
+    let div = addrs_left.max(1) as u32;
+    let fair = (remaining / div).max(Duration::from_millis(500));
+    remaining.min(fair)
+}
+
 /// Whole-request wall-clock deadline HTTP executor for JEV/BGE without `ureq::AgentBuilder::timeout()`
 /// (avoids Darwin `DeadlineStream` EINVAL while bounding connect, write, headers, and body strictly).
 fn execute_jev_http_with_deadline(
@@ -2122,11 +2128,13 @@ fn execute_jev_http_with_deadline(
         }
         let mut last_err: Option<std::io::Error> = None;
         let mut connected: Option<TcpStream> = None;
-        for addr in &addrs {
-            let conn_timeout = deadline.saturating_duration_since(Instant::now());
-            if conn_timeout.is_zero() {
+        let total_addrs = addrs.len();
+        for (idx, addr) in addrs.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(JevError::DeadlineExceeded { timeout_ms });
             }
+            let conn_timeout = compute_per_addr_connect_timeout(remaining, total_addrs - idx);
             match TcpStream::connect_timeout(addr, conn_timeout) {
                 Ok(s) => {
                     connected = Some(s);
@@ -3226,5 +3234,29 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, br#"{"family":"v4"}"#);
         let _ = h4.join();
+    }
+
+    #[test]
+    fn d0_jev_per_addr_connect_timeout_balances_remaining_budget() {
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 1),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 2),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 4),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_millis(800), 4),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_millis(300), 4),
+            Duration::from_millis(300)
+        );
     }
 }

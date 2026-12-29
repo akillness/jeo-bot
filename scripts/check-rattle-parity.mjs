@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm"];
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm", "plugin_lifecycle_fsm"];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -247,6 +247,34 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_propose_retire(", "can_propose_retire"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn can_permanently_retire(", "can_permanently_retire"],
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_permanently_retire(", "can_permanently_retire"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_CAPABILITIES: u32 = 15;", "MAX_PLUGIN_CAPABILITIES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_CAPABILITIES: u32 = 15;", "MAX_PLUGIN_CAPABILITIES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_SANDBOXED_UI_BYTES: u32 = 131072;", "MAX_SANDBOXED_UI_BYTES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_SANDBOXED_UI_BYTES: u32 = 131072;", "MAX_SANDBOXED_UI_BYTES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_HOOK_TIMEOUT_MS: u64 = 2000;", "PLUGIN_HOOK_TIMEOUT_MS"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_HOOK_TIMEOUT_MS: u64 = 2000;", "PLUGIN_HOOK_TIMEOUT_MS"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_KILLLIST_TTL_SECS: u64 = 21600;", "PLUGIN_KILLLIST_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_KILLLIST_TTL_SECS: u64 = 21600;", "PLUGIN_KILLLIST_TTL_SECS"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_WORKER_MAX_ACTIVE: u32 = 5;", "PLUGIN_WORKER_MAX_ACTIVE"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_WORKER_MAX_ACTIVE: u32 = 5;", "PLUGIN_WORKER_MAX_ACTIVE"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["crates/jeo-bot-types/src/plugins.rs", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn is_terminal_plugin_state(", "is_terminal_plugin_state"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn is_terminal_plugin_state(", "is_terminal_plugin_state"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_transition(from: PluginLifecycleState, to: PluginLifecycleState) -> bool", "plugin_lifecycle_fsm can_transition"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_transition(from: PluginLifecycleState, to: PluginLifecycleState) -> bool", "plugin_lifecycle_fsm can_transition"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn check_plugin_transition(", "check_plugin_transition"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn check_plugin_transition(", "check_plugin_transition"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn is_sandboxed_ui_size_allowed(", "is_sandboxed_ui_size_allowed"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn is_sandboxed_ui_size_allowed(", "is_sandboxed_ui_size_allowed"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn is_killlist_cache_fresh(", "is_killlist_cache_fresh"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn is_killlist_cache_fresh(", "is_killlist_cache_fresh"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_acquire_worker_slot(", "can_acquire_worker_slot"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_acquire_worker_slot(", "can_acquire_worker_slot"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -277,8 +305,9 @@ function parseCanTransitionMap(relPath, enumName, states) {
       }
     }
   }
-  if (map.size !== 36) {
-    errors.push(`${relPath}: expected 36 can_transition pairs, parsed ${map.size}`);
+  const expectedPairs = states.length * states.length;
+  if (map.size !== expectedPairs) {
+    errors.push(`${relPath}: expected ${expectedPairs} can_transition pairs, parsed ${map.size}`);
     return null;
   }
   return map;
@@ -298,6 +327,13 @@ const transitionSpecs = [
     rs: "crates/jeo-bot-policy/src/items_fsm.rs",
     enumName: "ItemState",
     states: ["Planned", "Working", "Waiting", "NeedsYou", "Done", "Canceled"],
+  },
+  {
+    name: "plugin_lifecycle_fsm",
+    rt: "rattle/crates/plugin_lifecycle_fsm/src/lib.rt",
+    rs: "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs",
+    enumName: "PluginLifecycleState",
+    states: ["Discovered", "Verified", "Enabled", "Active", "Disabled", "Quarantined", "Revoked"],
   },
 ];
 
@@ -436,6 +472,36 @@ for (const [label, sig] of bodyParityChecks) {
 const anttCloseSrc = read("rattle/crates/items_fsm/specs/ItemsFsm.antt");
 if (!/can_close_item_spec\s+active_workers\s+pending_waits\s+open_prs\s+force_with_reason\s*=\s*\n\s*force_with_reason\s*\|\|\s*\(leb\s+active_workers\s+0\s*&&\s*leb\s+pending_waits\s+0\s*&&\s*leb\s+open_prs\s+0\)/.test(anttCloseSrc)) {
   errors.push("rattle/crates/items_fsm/specs/ItemsFsm.antt: can_close_item_spec body mismatch");
+}
+
+// 4c. Cross-check `plugin_lifecycle_fsm` `.antt` spec transitions and body logic against `.rt` and `.rs`
+const pluginStates = ["Discovered", "Verified", "Enabled", "Active", "Disabled", "Quarantined", "Revoked"];
+const anttPluginMap = parseItemsAnttTransitions("rattle/crates/plugin_lifecycle_fsm/specs/PluginLifecycleFsm.antt", pluginStates);
+const rtPluginMap = parseCanTransitionMap("rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PluginLifecycleState", pluginStates);
+const rsPluginMap = parseCanTransitionMap("crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PluginLifecycleState", pluginStates);
+if (anttPluginMap && rtPluginMap && rsPluginMap) {
+  for (const [edge, anttVal] of anttPluginMap.entries()) {
+    const rtVal = rtPluginMap.get(edge);
+    const rsVal = rsPluginMap.get(edge);
+    if (anttVal !== rtVal || anttVal !== rsVal) {
+      errors.push(`plugin_lifecycle_fsm .antt parity mismatch on ${edge}: .antt=${anttVal} .rt=${rtVal} .rs=${rsVal}`);
+    }
+  }
+}
+
+const pluginBodyParityChecks = [
+  ["is_terminal_plugin_state", "pub fn is_terminal_plugin_state("],
+  ["can_activate_plugin", "pub fn can_activate_plugin("],
+  ["is_sandboxed_ui_size_allowed", "pub fn is_sandboxed_ui_size_allowed("],
+  ["is_killlist_cache_fresh", "pub fn is_killlist_cache_fresh("],
+  ["can_acquire_worker_slot", "pub fn can_acquire_worker_slot("],
+];
+for (const [label, sig] of pluginBodyParityChecks) {
+  const rtBody = extractFnBody("rattle/crates/plugin_lifecycle_fsm/src/lib.rt", sig);
+  const rsBody = extractFnBody("crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", sig);
+  if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
+    errors.push(`plugin_lifecycle_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
+  }
 }
 
 // 5. Zero unsafe across all Rust crates (especially policy and bots)

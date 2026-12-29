@@ -1,7 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod bot_tools;
+pub use bot_tools::*;
+pub mod keychain_relay;
+pub use keychain_relay::*;
 pub mod open_ontologies;
 pub use open_ontologies::*;
+pub mod server;
+pub use server::*;
 
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, canonical_json_string, ct_eq, escape_prompt_fence,
@@ -1884,6 +1890,12 @@ fn post_mcp_ureq_with_deadline(
     }
 }
 
+fn compute_per_addr_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
+    let div = addrs_left.max(1) as u32;
+    let fair = (remaining / div).max(Duration::from_millis(500));
+    remaining.min(fair)
+}
+
 fn post_mcp_http_rpc(
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
@@ -1926,12 +1938,14 @@ fn post_mcp_http_rpc(
         let (_, _, path, host_hdr) = parse_plain_mcp_http_url(url)?;
         let mut last_err: Option<std::io::Error> = None;
         let mut connected: Option<TcpStream> = None;
-        for addr in &validated_addrs {
+        let total_addrs = validated_addrs.len();
+        for (idx, addr) in validated_addrs.iter().enumerate() {
             validate_mcp_candidate_ip(&host_no_dot, addr.ip())?;
-            let conn_timeout = deadline.saturating_duration_since(Instant::now());
-            if conn_timeout.is_zero() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
             }
+            let conn_timeout = compute_per_addr_connect_timeout(remaining, total_addrs - idx);
             match TcpStream::connect_timeout(addr, conn_timeout) {
                 Ok(s) => {
                     connected = Some(s);
@@ -3430,6 +3444,30 @@ done"#;
         assert!(
             e_term.to_string().contains("malformed chunk terminator"),
             "{e_term}"
+        );
+    }
+
+    #[test]
+    fn d0_per_addr_connect_timeout_balances_remaining_budget() {
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 1),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 2),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_secs(10), 4),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_millis(800), 4),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_per_addr_connect_timeout(Duration::from_millis(300), 4),
+            Duration::from_millis(300)
         );
     }
 }

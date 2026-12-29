@@ -152,6 +152,31 @@
               </span>
             </button>
           </div>
+
+          <div class="nav-group">
+            <div id="nav-group-w3-label" class="nav-group-label">Sessions &amp; Extensions</div>
+            <button type="button" id="nav-sessions" class="nav-item" data-view="sessions" title="Sessions">
+              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
+              <span id="nav-sessions-label" class="nav-item-label">Sessions</span>
+              <span class="nav-item-right">
+                <span id="nav-sessions-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+            <button type="button" id="nav-plugins" class="nav-item" data-view="plugins" title="Plugins v2">
+              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
+              <span id="nav-plugins-label" class="nav-item-label">Plugins v2</span>
+              <span class="nav-item-right">
+                <span id="nav-plugins-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+            <button type="button" id="nav-tools" class="nav-item" data-view="tools" title="Tools &amp; Skills">
+              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
+              <span id="nav-tools-label" class="nav-item-label">Tools &amp; Skills</span>
+              <span class="nav-item-right">
+                <span id="nav-tools-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+          </div>
         </nav>
       </div>
 
@@ -434,6 +459,48 @@
               <span id="automations-total-pill" class="count-total-pill">0</span>
             </div>
             <div id="automations-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 10. Persistent Sessions View -->
+        <section id="view-sessions" class="view-pane view-scroll" hidden aria-labelledby="sessions-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="sessions-view-title" class="view-title">Sessions</h2>
+                <p id="sessions-view-subtitle" class="view-subtitle">Persistent multi-turn provider sessions with resume, fork, and pinned-invariant compaction.</p>
+              </div>
+              <span id="sessions-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="sessions-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 11. Plugins v2 View -->
+        <section id="view-plugins" class="view-pane view-scroll" hidden aria-labelledby="plugins-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="plugins-view-title" class="view-title">Plugins v2</h2>
+                <p id="plugins-view-subtitle" class="view-subtitle">Content-addressed SHA-256 plugins, 4-tier execution ladder, kill-list, and 8 lifecycle hooks.</p>
+              </div>
+              <span id="plugins-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="plugins-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 12. Tools, Standalone Skills & Per-Bot Provider View -->
+        <section id="view-tools" class="view-pane view-scroll" hidden aria-labelledby="tools-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="tools-view-title" class="view-title">Tools &amp; Skills</h2>
+                <p id="tools-view-subtitle" class="view-subtitle">Per-bot provider selector, dynamic MCP bot tools with secret relay, and standalone skills.</p>
+              </div>
+              <span id="tools-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="tools-content" class="stack-lg"></div>
           </div>
         </section>
       </main>

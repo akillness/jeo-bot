@@ -181,6 +181,31 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Create one-shot watch-pr wait automation",
     },
     SlashCommandSpec {
+        name: "/session",
+        args: "",
+        summary: "Open persistent multi-turn provider sessions view",
+    },
+    SlashCommandSpec {
+        name: "/plugin",
+        args: "",
+        summary: "Open Plugins v2 registry & integrity view",
+    },
+    SlashCommandSpec {
+        name: "/tools",
+        args: "",
+        summary: "Open bot MCP tools & standalone skills view",
+    },
+    SlashCommandSpec {
+        name: "/skills",
+        args: "",
+        summary: "Open standalone skills & fan-out view",
+    },
+    SlashCommandSpec {
+        name: "/set-provider",
+        args: "<provider> [model]",
+        summary: "Set active bot target provider",
+    },
+    SlashCommandSpec {
         name: "/help",
         args: "",
         summary: "Show keybindings and slash commands",
@@ -268,10 +293,13 @@ pub enum TuiView {
     Items,
     Orch,
     Automations,
+    Sessions,
+    Plugins,
+    ToolsSkills,
 }
 
 impl TuiView {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Chat,
         Self::Tasks,
         Self::Skills,
@@ -281,6 +309,9 @@ impl TuiView {
         Self::Items,
         Self::Orch,
         Self::Automations,
+        Self::Sessions,
+        Self::Plugins,
+        Self::ToolsSkills,
     ];
 
     pub const fn index(self) -> u8 {
@@ -294,6 +325,9 @@ impl TuiView {
             Self::Items => 7,
             Self::Orch => 8,
             Self::Automations => 9,
+            Self::Sessions => 10,
+            Self::Plugins => 11,
+            Self::ToolsSkills => 12,
         }
     }
 
@@ -308,6 +342,9 @@ impl TuiView {
             (Self::Items, TuiLang::En) => "Items",
             (Self::Orch, TuiLang::En) => "Orch·WT",
             (Self::Automations, TuiLang::En) => "Auto",
+            (Self::Sessions, TuiLang::En) => "Sessions",
+            (Self::Plugins, TuiLang::En) => "Plugins",
+            (Self::ToolsSkills, TuiLang::En) => "Tools·Skills",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업·확인함",
             (Self::Skills, TuiLang::Ko) => "스킬 승인",
@@ -317,6 +354,9 @@ impl TuiView {
             (Self::Items, TuiLang::Ko) => "아이템",
             (Self::Orch, TuiLang::Ko) => "워크트리·워커",
             (Self::Automations, TuiLang::Ko) => "자동화",
+            (Self::Sessions, TuiLang::Ko) => "세션",
+            (Self::Plugins, TuiLang::Ko) => "플러그인",
+            (Self::ToolsSkills, TuiLang::Ko) => "도구·스킬",
         }
     }
     pub const fn short_title(self, lang: TuiLang) -> &'static str {
@@ -330,6 +370,9 @@ impl TuiView {
             (Self::Items, TuiLang::En) => "Items",
             (Self::Orch, TuiLang::En) => "Orch",
             (Self::Automations, TuiLang::En) => "Auto",
+            (Self::Sessions, TuiLang::En) => "Sess",
+            (Self::Plugins, TuiLang::En) => "Plug",
+            (Self::ToolsSkills, TuiLang::En) => "Tools",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업",
             (Self::Skills, TuiLang::Ko) => "스킬",
@@ -339,6 +382,9 @@ impl TuiView {
             (Self::Items, TuiLang::Ko) => "아이템",
             (Self::Orch, TuiLang::Ko) => "워커",
             (Self::Automations, TuiLang::Ko) => "자동",
+            (Self::Sessions, TuiLang::Ko) => "세션",
+            (Self::Plugins, TuiLang::Ko) => "플러",
+            (Self::ToolsSkills, TuiLang::Ko) => "도구",
         }
     }
 }
@@ -359,8 +405,11 @@ impl FromStr for TuiView {
             "7" | "items" | "item" => Ok(Self::Items),
             "8" | "orch" | "worktree" | "worktrees" | "workers" | "mail" => Ok(Self::Orch),
             "9" | "auto" | "automations" | "waits" => Ok(Self::Automations),
+            "10" | "sessions" | "session" => Ok(Self::Sessions),
+            "11" | "plugins" | "plugin" => Ok(Self::Plugins),
+            "12" | "tools" | "tool" | "bot-tools" => Ok(Self::ToolsSkills),
             _ => Err(
-                "invalid view (expected: 1..9, chat, tasks, skills, ontology, agents, cua, items, orch, auto)"
+                "invalid view (expected: 1..12, chat, tasks, skills, ontology, agents, cua, items, orch, auto, sessions, plugins, tools)"
                     .to_string(),
             ),
         }
@@ -508,6 +557,11 @@ pub enum TuiAction {
         target_version: i64,
     },
     RefreshWave1,
+    RefreshWave3,
+    SetBotProviderQuick {
+        provider: String,
+        model: Option<String>,
+    },
     AnswerItemQuestion {
         item_id: u64,
         question_id: u64,
@@ -578,6 +632,10 @@ pub struct TuiApp {
     pub workers: Vec<WorkerDispatch>,
     pub agent_mail: Vec<AgentMail>,
     pub automations: Vec<AutomationRule>,
+    pub sessions: Vec<jeo_bot_types::ProviderSessionRecord>,
+    pub plugins: Vec<jeo_bot_types::PluginRegistryRecord>,
+    pub bot_tools: Vec<jeo_bot_types::BotMcpToolRecord>,
+    pub standalone_skills: Vec<jeo_bot_kg::StandaloneSkillSummary>,
 }
 
 impl TuiApp {
@@ -638,6 +696,10 @@ impl TuiApp {
             workers: Vec::new(),
             agent_mail: Vec::new(),
             automations: Vec::new(),
+            sessions: Vec::new(),
+            plugins: Vec::new(),
+            bot_tools: Vec::new(),
+            standalone_skills: Vec::new(),
         }
     }
 
@@ -737,6 +799,9 @@ impl TuiApp {
             TuiView::Tasks => vec![TuiAction::RefreshTasks],
             TuiView::Items | TuiView::Orch | TuiView::Automations => {
                 vec![TuiAction::RefreshWave1]
+            }
+            TuiView::Sessions | TuiView::Plugins | TuiView::ToolsSkills => {
+                vec![TuiAction::RefreshWave3]
             }
             TuiView::Chat => Vec::new(),
         }
@@ -1086,6 +1151,12 @@ impl TuiApp {
             TuiView::Orch | TuiView::Automations => {
                 if matches!(key.code, KeyCode::Char('r' | 'R')) {
                     return vec![TuiAction::RefreshWave1];
+                }
+                return Vec::new();
+            }
+            TuiView::Sessions | TuiView::Plugins | TuiView::ToolsSkills => {
+                if matches!(key.code, KeyCode::Char('r' | 'R')) {
+                    return vec![TuiAction::RefreshWave3];
                 }
                 return Vec::new();
             }
@@ -2097,6 +2168,21 @@ impl TuiApp {
             "/items" | "/item" => self.switch_view(TuiView::Items),
             "/worktree" | "/workers" => self.switch_view(TuiView::Orch),
             "/auto" => self.switch_view(TuiView::Automations),
+            "/session" | "/sessions" => self.switch_view(TuiView::Sessions),
+            "/plugin" | "/plugins" => self.switch_view(TuiView::Plugins),
+            "/tools" | "/skills" => self.switch_view(TuiView::ToolsSkills),
+            "/set-provider" => {
+                let mut parts = rest_raw.split_whitespace();
+                if let Some(p) = parts.next() {
+                    let m = parts.next().map(str::to_string);
+                    vec![TuiAction::SetBotProviderQuick {
+                        provider: p.to_string(),
+                        model: m,
+                    }]
+                } else {
+                    self.switch_view(TuiView::ToolsSkills)
+                }
+            }
             "/mail" => {
                 if rest_raw.trim().is_empty() {
                     self.switch_view(TuiView::Orch)
@@ -2200,7 +2286,7 @@ impl TuiApp {
         }
     }
 
-    fn set_notice(&mut self, msg: impl Into<String>) {
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
         self.notice = Some(single_line(&msg.into()));
     }
 

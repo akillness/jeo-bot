@@ -1,0 +1,20 @@
+[package]
+name = "jeo-bot-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plugins v2 engine: strict Manifest v2, 4-tier execution ladder, SHA-256 lockfile, kill-list, and 8 lifecycle hooks"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+jeo-bot-policy.workspace = true
+jeo-bot-store.workspace = true
+jeo-bot-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -30,6 +30,13 @@ use crate::output_compress::{
     is_compress_bypass_env_val, is_compress_bypass_flags, is_do_not_distort_command,
     looks_like_structured_or_hash_payload,
 };
+use crate::plugin_lifecycle_fsm::{
+    can_acquire_worker_slot, can_activate_plugin, can_transition as can_transition_plugin,
+    check_plugin_transition, is_killlist_cache_fresh, is_sandboxed_ui_size_allowed,
+    is_terminal_plugin_state, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES,
+    MAX_SANDBOXED_UI_BYTES, PLUGIN_HOOK_TIMEOUT_MS, PLUGIN_KILLLIST_TTL_SECS,
+    PLUGIN_MANIFEST_VERSION, PLUGIN_WORKER_MAX_ACTIVE,
+};
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
     CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
@@ -66,8 +73,8 @@ use crate::task_fsm::{
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
-    AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind,
-    TaskKind, TaskState,
+    AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict,
+    PluginLifecycleState, ScheduleKind, TaskKind, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -485,6 +492,42 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         passed: items_fsm_ok,
         detail:
             "6-state Items FSM, close guard, multi-question validation, 3-day waiting check-back"
+                .to_string(),
+    });
+
+    // 14. plugin_lifecycle_fsm
+    let plugin_fsm_ok = PLUGIN_MANIFEST_VERSION == 2
+        && MAX_PLUGIN_CAPABILITIES == 15
+        && MAX_SANDBOXED_UI_BYTES == 131_072
+        && PLUGIN_HOOK_TIMEOUT_MS == 2000
+        && PLUGIN_KILLLIST_TTL_SECS == 21_600
+        && PLUGIN_WORKER_MAX_ACTIVE == 5
+        && is_terminal_plugin_state(PluginLifecycleState::Revoked)
+        && !is_terminal_plugin_state(PluginLifecycleState::Active)
+        && can_transition_plugin(
+            PluginLifecycleState::Discovered,
+            PluginLifecycleState::Verified,
+        )
+        && !can_transition_plugin(
+            PluginLifecycleState::Discovered,
+            PluginLifecycleState::Active,
+        )
+        && check_plugin_transition(PluginLifecycleState::Revoked, PluginLifecycleState::Enabled)
+            == PluginTransitionDecision::RejectTerminal
+        && can_activate_plugin(PluginLifecycleState::Enabled, true, false)
+        && !can_activate_plugin(PluginLifecycleState::Enabled, false, false)
+        && !can_activate_plugin(PluginLifecycleState::Active, true, true)
+        && is_sandboxed_ui_size_allowed(131_071)
+        && !is_sandboxed_ui_size_allowed(131_072)
+        && is_killlist_cache_fresh(21_600)
+        && !is_killlist_cache_fresh(21_601)
+        && can_acquire_worker_slot(4)
+        && !can_acquire_worker_slot(5);
+    checks.push(PolicyCheckResult {
+        crate_name: "plugin_lifecycle_fsm".to_string(),
+        passed: plugin_fsm_ok,
+        detail:
+            "7-state Plugins v2 FSM, 15 capabilities, 128 KiB UI cap, 2s hook timeout, 6h kill-list TTL, 5 worker slots"
                 .to_string(),
     });
 

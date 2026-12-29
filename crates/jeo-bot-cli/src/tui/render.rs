@@ -72,6 +72,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         TuiView::Items => draw_items_view(frame, middle, app),
         TuiView::Orch => draw_orch_view(frame, middle, app),
         TuiView::Automations => draw_automations_view(frame, middle, app),
+        TuiView::Sessions => draw_sessions_view(frame, middle, app),
+        TuiView::Plugins => draw_plugins_view(frame, middle, app),
+        TuiView::ToolsSkills => draw_tools_skills_view(frame, middle, app),
     }
 
     let input_area = if !slash_matches.is_empty() {
@@ -1908,6 +1911,118 @@ fn draw_automations_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 a.run_count
             )));
         }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_sessions_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Persistent Multi-Turn Provider Sessions ",
+        TuiLang::Ko => " 지속형 멀티턴 프로바이더 세션 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if app.sessions.is_empty() {
+        lines.push(Line::from(match app.lang {
+            TuiLang::En => "No persistent sessions. Run `jeo-bot session start --bot <slug>`.",
+            TuiLang::Ko => {
+                "지속형 세션이 없습니다. `jeo-bot session start --bot <slug>`를 실행하세요."
+            }
+        }));
+    } else {
+        for s in app.sessions.iter().take(20) {
+            lines.push(Line::from(format!(
+                "  {} [{}] @{} {} turns={}",
+                s.id, s.state, s.bot_slug, s.provider, s.turn_count
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_plugins_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Plugins v2 Registry & Integrity ",
+        TuiLang::Ko => " 플러그인 v2 레지스트리 · 무결성 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if app.plugins.is_empty() {
+        lines.push(Line::from(match app.lang {
+            TuiLang::En => "No plugins installed. Run `jeo-bot plugin install <dir>`.",
+            TuiLang::Ko => {
+                "설치된 플러그인이 없습니다. `jeo-bot plugin install <dir>`를 실행하세요."
+            }
+        }));
+    } else {
+        for p in app.plugins.iter().take(20) {
+            lines.push(Line::from(format!(
+                "  {} v{} [{}] tier={}",
+                p.plugin_key, p.version, p.state, p.execution_tier
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_tools_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Bot MCP Tools & Standalone Skills ",
+        TuiLang::Ko => " 봇 MCP 도구 · 독립형 스킬 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("MCP Tools: {}", app.bot_tools.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for t in app.bot_tools.iter().take(10) {
+        lines.push(Line::from(format!(
+            "  {} / {} [{}] gen={}",
+            t.bot_slug, t.server_name, t.transport, t.revocation_generation
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Standalone Skills: {}", app.standalone_skills.len()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for s in app.standalone_skills.iter().take(10) {
+        lines.push(Line::from(format!(
+            "  {} [{}] toon={}B",
+            s.name, s.source, s.toon_bytes
+        )));
     }
     let block = Block::default()
         .borders(Borders::ALL)

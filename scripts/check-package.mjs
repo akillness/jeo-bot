@@ -39,6 +39,7 @@ const required = [
   "README.md",
   "README.ko.md",
   "crates/jeo-bot-kg/src/lib.rs",
+  "crates/jeo-bot-plugins/src/lib.rs",
   "crates/jeo-bot-policy/src/lib.rs",
   "crates/jeo-bot-cli/src/main.rs",
   "rattle/MODULE.bazel",

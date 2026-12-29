@@ -280,6 +280,7 @@ pub fn is_ui_route(path: &str) -> bool {
         "/" | "/index.html" | "/favicon.ico" | "/assets/app.css" | "/assets/app.js" | "/api/ui"
     ) || path.starts_with("/api/ui/")
         || crate::wave1_api::is_wave1_v1_route(path)
+        || crate::wave3_api::is_wave3_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -1854,6 +1855,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         && (path.ends_with("/confirm") || path.ends_with("/cancel")))
         || (path.starts_with("/api/ui/bots/")
             && (path.ends_with("/config") || path.ends_with("/reset-chat")))
+        || crate::wave3_api::is_wave3_post_route(path)
 }
 
 fn is_post_only_route(path: &str) -> bool {
@@ -2017,7 +2019,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     ui_state: &Arc<UiServerState>,
 ) -> Result<(), std::io::Error> {
     let is_wave1_v1 = crate::wave1_api::is_wave1_v1_route(path);
-    let is_api = path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1;
+    let is_wave3 = crate::wave3_api::is_wave3_route(path);
+    let is_api = path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1 || is_wave3;
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2301,6 +2304,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &query_params,
             &body,
             Some(ui_state),
+            ui_state.dry_run,
+        );
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
+
+    // 11a. Wave 3 /api/ui/* and /v1/* route dispatch
+    if crate::wave3_api::is_wave3_route(path) {
+        let (status, reason, payload) = crate::wave3_api::handle_wave3_request(
+            home,
+            method,
+            path,
+            &query_params,
+            &body,
             ui_state.dry_run,
         );
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
@@ -8456,7 +8472,7 @@ mod tests {
             .sessions
             .lock()
             .unwrap()
-            .set_ttl(Duration::from_millis(500));
+            .set_ttl(Duration::from_millis(1500));
         let (cookie2, _csrf2) = get_cookie();
         let mut sse2 = connect_loopback_with_retry(addr);
         sse2.write_all(
@@ -8468,7 +8484,7 @@ mod tests {
         let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(8));
         assert!(snap2.contains("event: snapshot"), "{snap2}");
 
-        thread::sleep(Duration::from_millis(650));
+        thread::sleep(Duration::from_millis(1700));
         let sub_body2 = r#"{"bot":"sec","prompt":"secret-after-ttl","dry_run":true}"#;
         let sub_resp2 = send_http(
             addr,
