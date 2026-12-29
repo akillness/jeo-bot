@@ -22,10 +22,14 @@ pub const DISCORD_MAX_MESSAGE_CHARS: u32 = 2000;
 pub const SLACK_MAX_MESSAGE_CHARS: u32 = 3500;
 pub const WEBHOOK_REPLAY_WINDOW_SECS: u64 = 300;
 pub const CHANNEL_POLL_MIN_INTERVAL_SECS: u64 = 5;
+pub const CHANNEL_POLL_MAX_INTERVAL_SECS: u64 = 3600;
+pub const CHANNEL_POLL_MAX_BACKOFF_SECS: u64 = 300;
+pub const MAX_CHANNEL_LISTENERS: u32 = 16;
 pub const MAX_CHANNEL_WEBHOOK_BODY_BYTES: u32 = 262144;
 pub const MAX_ROUTER_FALLBACK_HOPS: u32 = 5;
 pub const ROUTER_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 60;
+pub const MAX_ROUTER_COOLDOWN_SECS: u64 = 86400;
 pub const MAX_PROXY_REQUEST_BODY_BYTES: u32 = 1048576;
 pub const MAX_PROXY_MESSAGES: u32 = 128;
 pub const MAX_BOT_SLUG_LEN: usize = 48;
@@ -131,6 +135,38 @@ pub fn is_mcp_allowed(mode: AccessMode, paused: bool, allow_mcp_in_readonly: boo
         AccessMode::Readonly => allow_mcp_in_readonly,
         AccessMode::WorktreeWrite | AccessMode::Full => true,
     }
+}
+
+pub fn clamp_fallback_hops(hops: u32) -> u32 {
+    hops.clamp(1, MAX_ROUTER_FALLBACK_HOPS)
+}
+
+pub fn should_trip_circuit_breaker(consecutive_failures: u32) -> bool {
+    consecutive_failures >= ROUTER_CIRCUIT_BREAKER_THRESHOLD
+}
+
+pub fn clamp_router_cooldown_secs(secs: u64) -> u64 {
+    secs.min(MAX_ROUTER_COOLDOWN_SECS)
+}
+
+pub fn is_valid_channel_poll_interval(secs: u64) -> bool {
+    (CHANNEL_POLL_MIN_INTERVAL_SECS..=CHANNEL_POLL_MAX_INTERVAL_SECS).contains(&secs)
+}
+
+pub fn next_channel_poll_backoff_secs(base_interval: u64, consecutive_errors: u32) -> u64 {
+    let effective_base = base_interval.clamp(
+        CHANNEL_POLL_MIN_INTERVAL_SECS,
+        CHANNEL_POLL_MAX_INTERVAL_SECS,
+    );
+    let capped_errors = consecutive_errors.min(4);
+    let factor: u64 = 1u64 << capped_errors;
+    let scaled = effective_base.saturating_mul(factor);
+    let ceil_backoff = effective_base.max(CHANNEL_POLL_MAX_BACKOFF_SECS);
+    scaled.min(ceil_backoff).min(CHANNEL_POLL_MAX_INTERVAL_SECS)
+}
+
+pub fn is_within_replay_window(delta_secs: u64) -> bool {
+    delta_secs <= WEBHOOK_REPLAY_WINDOW_SECS
 }
 
 pub fn validate_bot_slug(slug: &str) -> Result<(), PolicyGateError> {
@@ -397,5 +433,55 @@ mod tests {
         ));
         assert!(parse_http_url_host("http://[::1].attacker.com/mcp").is_none());
         assert!(parse_http_url_host("https://user:pass@example.com").is_none());
+    }
+
+    #[test]
+    fn channel_poll_backoff_and_router_cooldown_boundaries() {
+        assert!(!is_valid_channel_poll_interval(0));
+        assert!(!is_valid_channel_poll_interval(4));
+        assert!(is_valid_channel_poll_interval(5));
+        assert!(is_valid_channel_poll_interval(3600));
+        assert!(!is_valid_channel_poll_interval(3601));
+        assert!(!is_valid_channel_poll_interval(u64::MAX));
+
+        assert_eq!(clamp_fallback_hops(0), 1);
+        assert_eq!(clamp_fallback_hops(3), 3);
+        assert_eq!(clamp_fallback_hops(99), MAX_ROUTER_FALLBACK_HOPS);
+
+        assert!(!should_trip_circuit_breaker(2));
+        assert!(should_trip_circuit_breaker(3));
+        assert!(should_trip_circuit_breaker(u32::MAX));
+
+        assert_eq!(clamp_router_cooldown_secs(0), 0);
+        assert_eq!(clamp_router_cooldown_secs(60), 60);
+        assert_eq!(clamp_router_cooldown_secs(86400), 86400);
+        assert_eq!(clamp_router_cooldown_secs(86401), 86400);
+        assert_eq!(clamp_router_cooldown_secs(u64::MAX), 86400);
+
+        assert!(is_within_replay_window(0));
+        assert!(is_within_replay_window(300));
+        assert!(!is_within_replay_window(301));
+        assert!(!is_within_replay_window(u64::MAX));
+
+        // Base 0 clamps to CHANNEL_POLL_MIN_INTERVAL_SECS (5)
+        assert_eq!(next_channel_poll_backoff_secs(0, 0), 5);
+        assert_eq!(next_channel_poll_backoff_secs(0, 1), 10);
+        assert_eq!(next_channel_poll_backoff_secs(4, 2), 20);
+
+        // Escalation and cap across consecutive_errors = 0..=10
+        let expected_base_5 = [5, 10, 20, 40, 80, 80, 80, 80, 80, 80, 80];
+        for (errs, &want) in expected_base_5.iter().enumerate() {
+            assert_eq!(next_channel_poll_backoff_secs(5, errs as u32), want);
+        }
+        let expected_base_30 = [30, 60, 120, 240, 300, 300, 300, 300, 300, 300, 300];
+        for (errs, &want) in expected_base_30.iter().enumerate() {
+            assert_eq!(next_channel_poll_backoff_secs(30, errs as u32), want);
+        }
+        // Large valid bases keep their own interval without shrinking below base or exceeding 3600
+        assert_eq!(next_channel_poll_backoff_secs(600, 0), 600);
+        assert_eq!(next_channel_poll_backoff_secs(600, 4), 600);
+        assert_eq!(next_channel_poll_backoff_secs(3600, 10), 3600);
+        assert_eq!(next_channel_poll_backoff_secs(3601, 0), 3600);
+        assert_eq!(next_channel_poll_backoff_secs(u64::MAX, 10), 3600);
     }
 }

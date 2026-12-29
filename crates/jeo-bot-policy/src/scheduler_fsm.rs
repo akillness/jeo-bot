@@ -10,7 +10,23 @@ use thiserror::Error;
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 pub const DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;
 pub const CATCHUP_WINDOW_SECS: u64 = 300;
-pub const MIN_INTERVAL_MS: u64 = 1_000;
+pub const MIN_INTERVAL_MS: u64 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureAction {
+    KeepEnabled,
+    PauseFailureStreak,
+}
+
+pub fn next_failure_state(current_failures: u32, max_failures: u32) -> FailureAction {
+    let threshold = max_failures.max(1);
+    let next = current_failures.saturating_add(1);
+    if next >= threshold {
+        FailureAction::PauseFailureStreak
+    } else {
+        FailureAction::KeepEnabled
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CronError {
@@ -194,7 +210,9 @@ pub fn transition_after_failure(
             pause_reason: Some("manual".to_string()),
         };
     }
-    if next_failures >= max_failures {
+    if next_failure_state(current_failures, max_failures.max(1))
+        == FailureAction::PauseFailureStreak
+    {
         return FailureTransition {
             consecutive_failures: next_failures,
             enabled: false,
@@ -311,5 +329,25 @@ mod tests {
             should_deliver(DeliveryMode::Always, "NO_REPLY", &h1, None, false),
             (false, "suppressed_quiet")
         );
+    }
+
+    #[test]
+    fn next_failure_state_boundaries() {
+        assert_eq!(next_failure_state(0, 0), FailureAction::PauseFailureStreak);
+        assert_eq!(next_failure_state(0, 1), FailureAction::PauseFailureStreak);
+        assert_eq!(next_failure_state(0, 5), FailureAction::KeepEnabled);
+        assert_eq!(next_failure_state(3, 5), FailureAction::KeepEnabled);
+        assert_eq!(next_failure_state(4, 5), FailureAction::PauseFailureStreak);
+        assert_eq!(
+            next_failure_state(u32::MAX, 5),
+            FailureAction::PauseFailureStreak
+        );
+        assert_eq!(
+            next_failure_state(u32::MAX, 0),
+            FailureAction::PauseFailureStreak
+        );
+        let t = transition_after_failure(ScheduleKind::Cron, 0, 0, None);
+        assert!(!t.enabled);
+        assert_eq!(t.pause_reason.as_deref(), Some("failure_streak"));
     }
 }

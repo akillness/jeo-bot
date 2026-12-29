@@ -6,10 +6,10 @@ use crate::graph::text_matches_forgotten_key;
 use crate::{KgDb, KgError};
 use chrono::{DateTime, Utc};
 use jeo_bot_policy::{
-    can_activate_from_confirm, can_mark_stale, can_permanently_retire, ct_eq,
+    can_activate_from_confirm, can_mark_stale, can_permanently_retire, can_quarantine_skill, ct_eq,
     decay_score_14d_milli, has_binary_magic_bytes, is_declarative_skill_path,
-    lint_skill_content_for_origin, redact_secrets_and_pii, sha256_hex, ConfirmIntent,
-    SkillFailureKind, SkillOrigin, SkillState,
+    lint_skill_content_for_origin, redact_secrets_and_pii, resolve_quarantine_restore_state,
+    sha256_hex, ConfirmIntent, SkillFailureKind, SkillOrigin, SkillState,
 };
 use jeo_bot_store::{ensure_private_dir, now_iso, random_hex, write_private_file};
 use rusqlite::{params, OptionalExtension};
@@ -1168,17 +1168,30 @@ impl KgDb {
             verify_and_hash_declarative_skill_tree(&src, SkillOrigin::HumanAuthored)
                 .or_else(|_| hash_raw_dir_for_quarantine(&src))?;
 
-        let pre_state_pair: Option<(SkillState, ConfirmIntent)> = self
+        let raw_pre_state: Option<(String, String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT state, confirm_intent FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
+                "SELECT state, confirm_intent, is_protected, has_live_refs FROM skill_registry WHERE bot_slug = ?1 AND name = ?2",
                 params![bot_slug, skill_name],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()?
-            .and_then(|(s, i)| {
-                Some((parse_skill_state(&s).ok()?, parse_confirm_intent(&i).ok()?))
-            });
+            .optional()?;
+        let pre_state_pair: Option<(SkillState, ConfirmIntent)> = match raw_pre_state {
+            Some((s, i, is_prot, has_refs)) => {
+                let parsed_state = parse_skill_state(&s)?;
+                let parsed_intent = parse_confirm_intent(&i)?;
+                let is_protected = is_prot != 0;
+                let has_live_refs = has_refs != 0;
+                if !can_quarantine_skill(parsed_state, is_protected, has_live_refs) {
+                    return Err(KgError::PolicyRejected(format!(
+                        "cannot quarantine skill '{skill_name}': state={} is_protected={is_protected} has_live_refs={has_live_refs}",
+                        skill_state_str(parsed_state)
+                    )));
+                }
+                Some((parsed_state, parsed_intent))
+            }
+            None => None,
+        };
         let pre_state_str = pre_state_pair
             .map(|(s, _)| skill_state_str(s))
             .unwrap_or("drafted");
@@ -1352,11 +1365,12 @@ impl KgDb {
         fs::rename(&src, &dst)?;
 
         // H8: Restore pre-quarantine state (NEVER auto-elevate Drafted/Linted/NeedsConfirm -> Active).
-        let restored_state = db_pre_state
-            .as_deref()
-            .and_then(|s| parse_skill_state(s).ok())
-            .filter(|s| *s != SkillState::Quarantined && *s != SkillState::Retired)
-            .unwrap_or(SkillState::Drafted);
+        let restored_state = resolve_quarantine_restore_state(
+            db_pre_state
+                .as_deref()
+                .and_then(|s| parse_skill_state(s).ok())
+                .unwrap_or(SkillState::Drafted),
+        );
         let restored_intent = db_pre_intent
             .as_deref()
             .and_then(|s| parse_confirm_intent(s).ok())
@@ -2358,6 +2372,115 @@ mod tests {
             .unwrap();
         assert!(skills_root.join("q-lock").join("SKILL.md").exists());
         assert!(!q_root.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quarantine_rejects_protected_live_refs_and_terminal_and_restores_drafted() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-qguard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skills_root = base.join("skills");
+        for name in ["q-prot", "q-live", "q-ret", "q-draft"] {
+            let dir = skills_root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("# {name}\nbody\n")).unwrap();
+        }
+        let db = KgDb::open(&base.join("kg.db")).unwrap();
+
+        db.register_skill(
+            "sec",
+            "q-prot",
+            "protected skill",
+            SkillState::Active,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "pinned",
+            true,
+            false,
+            "hp",
+            None,
+        )
+        .unwrap();
+        db.register_skill(
+            "sec",
+            "q-live",
+            "live refs skill",
+            SkillState::Active,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            true,
+            "hl",
+            None,
+        )
+        .unwrap();
+        db.register_skill(
+            "sec",
+            "q-ret",
+            "retired skill",
+            SkillState::Retired,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "hr",
+            None,
+        )
+        .unwrap();
+        db.register_skill(
+            "sec",
+            "q-draft",
+            "draft skill",
+            SkillState::Drafted,
+            ConfirmIntent::NoConfirm,
+            SkillOrigin::AutoLearned,
+            "none",
+            false,
+            false,
+            "hd",
+            None,
+        )
+        .unwrap();
+
+        for blocked in ["q-prot", "q-live", "q-ret"] {
+            let err = db
+                .quarantine_skill("sec", &skills_root, blocked, "should_block")
+                .unwrap_err();
+            assert!(
+                matches!(err, KgError::PolicyRejected(_)),
+                "expected PolicyRejected for {blocked}, got {err:?}"
+            );
+            assert!(
+                skills_root.join(blocked).join("SKILL.md").exists(),
+                "directory for {blocked} must remain untouched"
+            );
+        }
+        assert!(
+            !skills_root.join(".quarantine").exists(),
+            "quarantine dir must not be created when rejected"
+        );
+
+        let man = db
+            .quarantine_skill("sec", &skills_root, "q-draft", "cleanup")
+            .unwrap();
+        assert!(!skills_root.join("q-draft").exists());
+        db.restore_quarantined_skill("sec", &skills_root, &man.batch_id)
+            .unwrap();
+        let rec = db
+            .list_skills(Some("sec"))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "q-draft")
+            .unwrap();
+        assert_eq!(rec.state, "drafted");
 
         let _ = fs::remove_dir_all(&base);
     }

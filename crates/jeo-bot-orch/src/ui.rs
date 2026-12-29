@@ -15,9 +15,10 @@
 //! - Short WAL reads only: `StateDb` is dropped before writing to sockets or sleeping.
 
 use crate::{
-    list_backends, orch_status, parse_content_length, try_acquire_slot, unix_now_secs,
-    ActiveConnGuard, ChannelWorkerPool, OrchError, RateLimiters, RuntimeIngressConfig,
-    MIN_NON_LOOPBACK_TOKEN_LEN,
+    list_backends_for_tmux, orch_status_with_counts, parse_content_length, probe_tmux,
+    read_exact_body_with_deadline, try_acquire_slot, unix_now_secs, ActiveConnGuard,
+    BackendDescriptor, ChannelWorkerPool, OrchError, OrchStatus, RateLimiters,
+    RuntimeIngressConfig, MIN_NON_LOOPBACK_TOKEN_LEN,
 };
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
@@ -28,26 +29,28 @@ use jeo_bot_bots::{
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
-    constant_time_eq, redact_secrets, redact_secrets_and_pii, validate_agent_model_id,
-    validate_bot_slug, validate_channel_id, validate_channel_name, validate_cli_agent_name,
-    validate_coding_workspace_path, validate_env_var_name, validate_orca_account_selector,
-    CHANNEL_POLL_MIN_INTERVAL_SECS,
+    can_dispatch_in_session, constant_time_eq, is_valid_channel_poll_interval, redact_secrets,
+    redact_secrets_and_pii, validate_agent_model_id, validate_bot_slug, validate_channel_id,
+    validate_channel_name, validate_cli_agent_name, validate_coding_workspace_path,
+    validate_env_var_name, validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS,
+    CHANNEL_POLL_MIN_INTERVAL_SECS, MAX_CHANNEL_LISTENERS,
 };
-use jeo_bot_store::{now_iso, random_hex, BotHome, StoreError, SCHEMA_VERSION};
+use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
-    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RouterProfile, SessionKind,
-    SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RouterConfig, RouterProfile,
+    SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -184,10 +187,110 @@ enum UiAuthKind {
     Cookie(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerLifecycle {
+    Running,
+    Stopping,
+    Stopped,
+}
+
 pub(crate) struct ManagedChannelListener {
+    generation: u64,
+    state: Arc<(Mutex<ListenerLifecycle>, Condvar)>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<ChannelListenerSnapshot>>,
     handle: Option<thread::JoinHandle<()>>,
+}
+
+struct BotUpdateCacheEntry {
+    bot_ver: u64,
+    bots_fp: Vec<(String, String)>,
+    latest_event_id: u64,
+    active_token: Option<String>,
+    data: Arc<String>,
+}
+
+struct OrchUpdateCacheEntry {
+    orch_ver: u64,
+    latest_room_seq: i64,
+    active_token: Option<String>,
+    data: Arc<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct SseBroadcastCache {
+    bot_update: Option<BotUpdateCacheEntry>,
+    orch_update: Option<OrchUpdateCacheEntry>,
+}
+
+impl SseBroadcastCache {
+    fn get_bot_update(
+        &self,
+        bot_ver: u64,
+        bots_fp: &[(String, String)],
+        latest_event_id: u64,
+        active_token: Option<&str>,
+    ) -> Option<Arc<String>> {
+        let entry = self.bot_update.as_ref()?;
+        if entry.bot_ver == bot_ver
+            && entry.latest_event_id == latest_event_id
+            && entry.active_token.as_deref() == active_token
+            && entry.bots_fp.as_slice() == bots_fp
+        {
+            Some(Arc::clone(&entry.data))
+        } else {
+            None
+        }
+    }
+
+    fn set_bot_update(
+        &mut self,
+        bot_ver: u64,
+        bots_fp: Vec<(String, String)>,
+        latest_event_id: u64,
+        active_token: Option<&str>,
+        data: Arc<String>,
+    ) {
+        self.bot_update = Some(BotUpdateCacheEntry {
+            bot_ver,
+            bots_fp,
+            latest_event_id,
+            active_token: active_token.map(str::to_string),
+            data,
+        });
+    }
+
+    fn get_orch_update(
+        &self,
+        orch_ver: u64,
+        latest_room_seq: i64,
+        active_token: Option<&str>,
+    ) -> Option<Arc<String>> {
+        let entry = self.orch_update.as_ref()?;
+        if entry.orch_ver == orch_ver
+            && entry.latest_room_seq == latest_room_seq
+            && entry.active_token.as_deref() == active_token
+        {
+            Some(Arc::clone(&entry.data))
+        } else {
+            None
+        }
+    }
+
+    fn set_orch_update(
+        &mut self,
+        orch_ver: u64,
+        latest_room_seq: i64,
+        active_token: Option<&str>,
+        data: Arc<String>,
+    ) {
+        self.orch_update = Some(OrchUpdateCacheEntry {
+            orch_ver,
+            latest_room_seq,
+            active_token: active_token.map(str::to_string),
+            data,
+        });
+    }
 }
 
 pub(crate) struct UiServerState {
@@ -202,7 +305,9 @@ pub(crate) struct UiServerState {
     pub(crate) bot_state_version: AtomicU64,
     pub(crate) evolve_state_version: AtomicU64,
     pub(crate) orch_state_version: Arc<AtomicU64>,
+    pub(crate) sse_cache: Mutex<SseBroadcastCache>,
     pub(crate) channel_listeners: Mutex<BTreeMap<String, ManagedChannelListener>>,
+    pub(crate) listener_generation: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
@@ -250,7 +355,9 @@ impl UiServerState {
             bot_state_version: AtomicU64::new(0),
             evolve_state_version: AtomicU64::new(0),
             orch_state_version: Arc::new(AtomicU64::new(0)),
+            sse_cache: Mutex::new(SseBroadcastCache::default()),
             channel_listeners: Mutex::new(BTreeMap::new()),
+            listener_generation: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
             agent_bins,
@@ -290,43 +397,80 @@ impl UiServerState {
     }
 
     pub(crate) fn stop_channel_listener(&self, name: &str) -> Option<ChannelListenerSnapshot> {
-        let entry_opt = {
+        let (gen, state, status) = {
             let mut guard = self
                 .channel_listeners
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(name)?;
             entry.stop.store(true, Ordering::Relaxed);
-            let handle = entry.handle.take();
-            let status = Arc::clone(&entry.status);
-            (handle, status)
+            let mut life = entry.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            match *life {
+                ListenerLifecycle::Stopping => {
+                    // Another caller is already stopping this listener; do not remove while alive.
+                    let snap = entry
+                        .status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    return Some(snap);
+                }
+                ListenerLifecycle::Running => {
+                    *life = ListenerLifecycle::Stopping;
+                }
+                ListenerLifecycle::Stopped => {}
+            }
+            (
+                entry.generation,
+                Arc::clone(&entry.state),
+                Arc::clone(&entry.status),
+            )
         };
-        let (handle, status) = entry_opt;
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        let final_snap = {
-            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = false;
-            st.clone()
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let exited = {
+            let (lock, cvar) = &*state;
+            let mut life = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *life != ListenerLifecycle::Stopped {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar
+                    .wait_timeout(life, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                life = next;
+            }
+            *life == ListenerLifecycle::Stopped
         };
-        {
+
+        let handle_to_join = if exited {
             let mut guard = self
                 .channel_listeners
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(name) {
-                if existing.handle.is_none()
-                    && !existing
-                        .status
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .running
-                {
-                    guard.remove(name);
-                }
+            if guard.get(name).is_some_and(|e| e.generation == gen) {
+                guard.remove(name).and_then(|mut e| e.handle.take())
+            } else {
+                None
             }
+        } else {
+            // Worker is still alive after 1s grace wait; leave entry in `Stopping`
+            // so `/listen/start` rejects duplicates with 409 Conflict.
+            None
+        };
+        if let Some(h) = handle_to_join {
+            let _ = h.join();
         }
+        let final_snap = {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            if exited {
+                st.running = false;
+            }
+            st.clone()
+        };
         self.orch_state_version.fetch_add(1, Ordering::SeqCst);
         Some(final_snap)
     }
@@ -342,6 +486,12 @@ impl UiServerState {
             for k in keys {
                 if let Some(entry) = guard.remove(&k) {
                     entry.stop.store(true, Ordering::Relaxed);
+                    {
+                        let mut life = entry.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if *life == ListenerLifecycle::Running {
+                            *life = ListenerLifecycle::Stopping;
+                        }
+                    }
                     out.push(entry);
                 }
             }
@@ -351,8 +501,16 @@ impl UiServerState {
             if let Some(h) = entry.handle.take() {
                 let _ = h.join();
             }
-            let mut st = entry.status.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = false;
+            {
+                let mut st = entry.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+            }
+            {
+                let (lock, cvar) = &*entry.state;
+                let mut life = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *life = ListenerLifecycle::Stopped;
+                cvar.notify_all();
+            }
         }
         self.orch_state_version.fetch_add(1, Ordering::SeqCst);
     }
@@ -806,7 +964,24 @@ fn skip_string_seq<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>,
     }
 }
 
-fn strip_ansi_and_controls(s: &str) -> String {
+fn strip_ansi_and_controls(s: &str) -> Cow<'_, str> {
+    let mut all_clean_ascii = true;
+    for &b in s.as_bytes() {
+        if !((0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\t') {
+            all_clean_ascii = false;
+            break;
+        }
+    }
+    if all_clean_ascii {
+        return Cow::Borrowed(s);
+    }
+    if s.chars().all(|ch| {
+        ch == '\n'
+            || ch == '\t'
+            || (ch != '\r' && ch != '\x1b' && !ch.is_control() && !is_invisible_or_bidi_char(ch))
+    }) {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -847,7 +1022,7 @@ fn strip_ansi_and_controls(s: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    Cow::Owned(out)
 }
 
 const MAX_JWT_LEN: usize = 8192;
@@ -1676,14 +1851,143 @@ fn contains_active_token(s: &str, active_token: &str) -> bool {
     view.compact.contains(active_token)
 }
 
+/// Zero-allocation prefilter for `find_split_secret_and_token_ranges` on already-stripped text
+/// (where `\r` and invisible/BiDi chars are already gone, so only `' '`, `'\n'`, `'\t'`,
+/// `\u{2028}`, and `\u{2029}` are split separators). Returns `true` whenever a split-secret or
+/// active-token match is even theoretically possible.
+fn may_contain_split_secret(cleaned: &str, active_token: Option<&str>) -> bool {
+    if cleaned.is_empty() {
+        return false;
+    }
+    let tok_owned: Option<String>;
+    let tok_prefix: &[u8] = match active_token.filter(|t| !t.is_empty()) {
+        None => &[],
+        Some(tok) => {
+            if !tok.chars().any(is_split_separator) {
+                let b = tok.as_bytes();
+                &b[..b.len().min(5)]
+            } else {
+                let compact: String = tok.chars().filter(|c| !is_split_separator(*c)).collect();
+                if compact.is_empty() {
+                    &[]
+                } else {
+                    tok_owned = Some(compact);
+                    let b = tok_owned.as_deref().unwrap_or("").as_bytes();
+                    &b[..b.len().min(5)]
+                }
+            }
+        }
+    };
+    let tok_plen = tok_prefix.len();
+
+    let bytes = cleaned.as_bytes();
+    let mut win = [0u8; 5];
+    let mut count = 0usize;
+    let mut saw_eyj = false;
+    let mut dot_count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\n' | b'\t') {
+            i += 1;
+            continue;
+        }
+        if b == 0xe2
+            && bytes.get(i + 1) == Some(&0x80)
+            && matches!(bytes.get(i + 2), Some(0xa8 | 0xa9))
+        {
+            i += 3;
+            continue;
+        }
+        if b == b'.' {
+            dot_count += 1;
+            if saw_eyj && dot_count >= 2 {
+                return true;
+            }
+        }
+        win.copy_within(1.., 0);
+        win[4] = b;
+        count += 1;
+        if tok_plen > 0 && count >= tok_plen && &win[5 - tok_plen..] == tok_prefix {
+            return true;
+        }
+        if count >= 3 {
+            let s3 = &win[2..];
+            if s3 == b"sk-" {
+                return true;
+            }
+            if s3 == b"eyJ" {
+                saw_eyj = true;
+                if dot_count >= 2 {
+                    return true;
+                }
+            }
+        }
+        if count >= 4 {
+            let s4 = &win[1..];
+            if matches!(
+                s4,
+                b"ghp_"
+                    | b"gho_"
+                    | b"ghu_"
+                    | b"ghs_"
+                    | b"ghr_"
+                    | b"gith"
+                    | b"AIza"
+                    | b"AKIA"
+                    | b"ASIA"
+            ) {
+                return true;
+            }
+        }
+        if count >= 5
+            && matches!(
+                &win,
+                b"xoxb-" | b"xoxp-" | b"xoxa-" | b"xoxr-" | b"xoxs-" | b"xoxe-" | b"-----"
+            )
+        {
+            return true;
+        }
+        i += 1;
+    }
+    saw_eyj && dot_count >= 2
+}
+
+/// Zero-allocation prefilter for `redact_secrets` on already-stripped text (no `\r`).
+/// Returns `true` whenever `redact_secrets(cleaned)` could possibly alter `cleaned`.
+fn may_trigger_redact_secrets(cleaned: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    for &b in bytes {
+        if b >= 0x80 || matches!(b, b'=' | b':' | b'-' | b'_' | b'.') {
+            return true;
+        }
+    }
+    if bytes
+        .windows(4)
+        .any(|w| matches!(w, b"AKIA" | b"ASIA" | b"AIza"))
+    {
+        return true;
+    }
+    bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"bearer "))
+}
+
 /// Strip ANSI/C1/invisible/BiDi/control chars FIRST so escape sequences cannot split secret tokens,
 /// run the single linear O(N) prefix/PEM/JWT/active-token scanner across split separators, union
 /// any originally-dropped `redact_secrets` assignment/cross-line drops so the split scanner can
 /// only add redactions, and then run single-line `redact_secrets` without joining keyword lines.
 fn sanitize_and_redact_text(s: &str, active_token: Option<&str>) -> String {
     let cleaned = strip_ansi_and_controls(s);
+    if !may_contain_split_secret(&cleaned, active_token) {
+        if !may_trigger_redact_secrets(&cleaned) {
+            return cleaned.into_owned();
+        }
+        return redact_secrets(&cleaned).text;
+    }
     let mut ranges = find_split_secret_and_token_ranges(&cleaned, active_token);
     if ranges.is_empty() {
+        if !may_trigger_redact_secrets(&cleaned) {
+            return cleaned.into_owned();
+        }
         return redact_secrets(&cleaned).text;
     }
     merge_ranges(&mut ranges);
@@ -1831,7 +2135,9 @@ fn write_ui_bytes(
     body: &[u8],
     extra_headers: &[(&str, &str)],
 ) -> Result<(), std::io::Error> {
-    let mut header = format!(
+    let mut buf = Vec::with_capacity(512 + body.len());
+    let _ = write!(
+        buf,
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
@@ -1840,13 +2146,13 @@ fn write_ui_bytes(
         security_headers_block()
     );
     for (k, v) in extra_headers {
-        header.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(buf, "{k}: {v}\r\n");
     }
-    header.push_str("\r\n");
-    stream.write_all(header.as_bytes())?;
+    buf.extend_from_slice(b"\r\n");
     if !body.is_empty() {
-        stream.write_all(body)?;
+        buf.extend_from_slice(body);
     }
+    stream.write_all(&buf)?;
     stream.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
     Ok(())
@@ -2436,9 +2742,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             runtime.drain_deadline,
         );
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        if let Err(e) = crate::read_exact_with_deadline(reader, &mut body, deadline) {
+    let body = match read_exact_body_with_deadline(reader, content_len, deadline) {
+        Ok(b) => b,
+        Err(e) => {
             if crate::is_timeout_error(&e) {
                 return write_ui_json(
                     stream,
@@ -2450,7 +2756,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             }
             return Err(e);
         }
-    }
+    };
 
     // 11. REST route dispatch
     match (method, path) {
@@ -2790,9 +3096,9 @@ fn handle_ui_auth<R: BufRead>(
             runtime.drain_deadline,
         );
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        if let Err(e) = crate::read_exact_with_deadline(reader, &mut body, deadline) {
+    let body = match read_exact_body_with_deadline(reader, content_len, deadline) {
+        Ok(b) => b,
+        Err(e) => {
             if crate::is_timeout_error(&e) {
                 return write_ui_json(
                     stream,
@@ -2804,7 +3110,7 @@ fn handle_ui_auth<R: BufRead>(
             }
             return Err(e);
         }
-    }
+    };
 
     let candidate = if content_len > 0 {
         let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
@@ -2965,6 +3271,30 @@ fn scrub_ui_text_with_workspaces(raw: &str, workspaces: &[String]) -> String {
     }
     let email_and_home = sanitize_agent_text(&out);
     scrub_tmp_and_var_paths(&email_and_home)
+}
+
+fn collect_task_workspaces_from_bots(
+    bots_by_slug: &HashMap<&str, &BotConfig>,
+    task: &TaskRecord,
+) -> Vec<String> {
+    let mut workspaces = Vec::new();
+    if let Some(ref ws) = task.execution_options.workspace_override {
+        workspaces.push(ws.clone());
+    }
+    for dir in &task.execution_options.skills_dirs {
+        workspaces.push(dir.clone());
+    }
+    if let Some(bot) = bots_by_slug.get(task.bot_slug.as_str()) {
+        if !bot.workspace.trim().is_empty() {
+            workspaces.push(bot.workspace.clone());
+        }
+        if let Some(ref cw) = bot.coding_workspace {
+            if !cw.trim().is_empty() {
+                workspaces.push(cw.clone());
+            }
+        }
+    }
+    workspaces
 }
 
 fn collect_task_workspaces(home: &BotHome, task: &TaskRecord) -> Vec<String> {
@@ -4732,18 +5062,24 @@ fn compute_bot_execution_mode(
 }
 
 fn build_bot_summary(
-    orch: &BotOrchestrator,
+    home: &BotHome,
     bot: &BotConfig,
-    has_router: bool,
+    router_cfg: Option<&RouterConfig>,
+    memory_recall: usize,
     profiles: &BTreeMap<String, RouterProfile>,
     resets: &BTreeMap<String, u64>,
 ) -> Value {
-    let (effective_thinking, thinking_source) = orch
-        .resolve_thinking_level(None, bot)
-        .unwrap_or((ThinkingLevel::Auto, "global"));
-    let (mem_lines, mem_recall) = orch
-        .memory_stats(&bot.slug)
-        .map_or((0, 0), |s| (s.core_lines, s.recall_entries));
+    let has_router = router_cfg.is_some();
+    let (effective_thinking, thinking_source) = match bot.thinking {
+        Some(level) => (level, "bot"),
+        None => (
+            router_cfg
+                .map(|c| c.default_thinking)
+                .unwrap_or(ThinkingLevel::Auto),
+            "global",
+        ),
+    };
+    let mem_lines = home.read_memory_md_lines(&bot.slug).map_or(0, |l| l.len());
     let execution_mode = compute_bot_execution_mode(bot, has_router, profiles);
     let reset_after_task_id = resets.get(&bot.slug).copied().unwrap_or(0);
     json!({
@@ -4765,12 +5101,12 @@ fn build_bot_summary(
         "updated_at": bot.updated_at,
         "reset_after_task_id": reset_after_task_id,
         "memory_core_lines": mem_lines,
-        "memory_recall_entries": mem_recall,
+        "memory_recall_entries": memory_recall,
     })
 }
 
-fn build_router_summary(home: &BotHome) -> (bool, Value) {
-    match home.load_router_config().ok().flatten() {
+fn summarize_router_config(cfg: Option<&RouterConfig>) -> (bool, Value) {
+    match cfg {
         Some(cfg) => {
             let routes: Vec<Value> = cfg
                 .routes
@@ -4813,6 +5149,11 @@ fn build_router_summary(home: &BotHome) -> (bool, Value) {
     }
 }
 
+fn build_router_summary(home: &BotHome) -> (bool, Value) {
+    let cfg = home.load_router_config().ok().flatten();
+    summarize_router_config(cfg.as_ref())
+}
+
 fn read_ui_state_payload(
     home: &BotHome,
     ui_state: &UiServerState,
@@ -4821,7 +5162,10 @@ fn read_ui_state_payload(
 ) -> Result<Value, String> {
     let orch = BotOrchestrator::new(home.clone());
     let bots = orch.list_bots().unwrap_or_default();
-    let (has_router, router_json) = build_router_summary(home);
+    let bots_by_slug: HashMap<&str, &BotConfig> =
+        bots.iter().map(|b| (b.slug.as_str(), b)).collect();
+    let router_cfg = home.load_router_config().ok().flatten();
+    let (_has_router, router_json) = summarize_router_config(router_cfg.as_ref());
     let profiles = ui_state
         .bot_profiles
         .lock()
@@ -4832,21 +5176,31 @@ fn read_ui_state_payload(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let bot_summaries: Vec<Value> = bots
-        .iter()
-        .map(|b| build_bot_summary(&orch, b, has_router, &profiles, &resets))
-        .collect();
     let active_bot = ui_state
         .active_bot
         .clone()
         .or_else(|| bots.first().map(|b| b.slug.clone()));
 
+    let tmux_available = probe_tmux();
+
     // Short WAL read block: `db` drops immediately after reading.
     // Query `latest_event_id` FIRST so any task inserted concurrently with `list_tasks`
     // is still delivered on the subsequent `list_all_task_events_since(cursor_id)` poll.
-    let (counts, latest_event_id, tasks_opt, sessions_count, channels_count, rooms_count) = {
+    let (
+        counts,
+        latest_event_id,
+        tasks_opt,
+        sessions_count,
+        channels_count,
+        rooms_count,
+        memory_counts,
+        orch_status_val,
+        backends_val,
+        orch_payload_opt,
+    ) = {
         let db = home.open_db().map_err(|e| e.to_string())?;
         let latest_id = db.latest_task_event_id().map_err(|e| e.to_string())?;
+        let memory_counts = db.count_memories_by_bot().unwrap_or_default();
         let tasks = if include_tasks {
             let mut list = db.list_tasks(None, None, 150).map_err(|e| e.to_string())?;
             let pending_confirms = db
@@ -4864,9 +5218,41 @@ fn read_ui_state_payload(
         let counts = db.task_counts().map_err(|e| e.to_string())?;
         let sc = db.count_sessions().unwrap_or(0);
         let cc = db.count_channels().unwrap_or(0);
-        let rc = db.list_rooms().map_or(0, |r| r.len() as u64);
-        (counts, latest_id, tasks, sc, cc, rc)
+        let rc = db.count_rooms().unwrap_or(0);
+        let orch_status_val =
+            orch_status_with_counts(home, None, tmux_available, bots.len(), rc as usize);
+        let backends_val = list_backends_for_tmux(tmux_available);
+        let orch_payload_opt = if include_tasks {
+            Some(build_orch_payload_with_db(
+                &db,
+                ui_state,
+                &orch_status_val,
+                &backends_val,
+            ))
+        } else {
+            None
+        };
+        (
+            counts,
+            latest_id,
+            tasks,
+            sc,
+            cc,
+            rc,
+            memory_counts,
+            orch_status_val,
+            backends_val,
+            orch_payload_opt,
+        )
     };
+
+    let bot_summaries: Vec<Value> = bots
+        .iter()
+        .map(|b| {
+            let mem_recall = memory_counts.get(&b.slug).copied().unwrap_or(0);
+            build_bot_summary(home, b, router_cfg.as_ref(), mem_recall, &profiles, &resets)
+        })
+        .collect();
 
     let executor_json = json!({
         "enabled": ui_state.executor.is_some(),
@@ -4875,8 +5261,6 @@ fn read_ui_state_payload(
     });
     let thinking_levels: Vec<&str> = ThinkingLevel::ALL.iter().map(|t| t.as_str()).collect();
     let profile_names: Vec<&str> = RouterProfile::ALL.iter().map(|p| p.as_str()).collect();
-    let orch_status_val = orch_status(home, None);
-    let backends_val = list_backends();
     let ingress_paths_val = ui_ingress_paths();
 
     let mut obj = Map::new();
@@ -4898,7 +5282,10 @@ fn read_ui_state_payload(
     if let Some(tasks) = tasks_opt {
         let safe_tasks: Vec<Value> = tasks
             .iter()
-            .map(|t| sanitize_task_for_ui_with_home(home, t))
+            .map(|t| {
+                let workspaces = collect_task_workspaces_from_bots(&bots_by_slug, t);
+                sanitize_task_for_ui_with_workspaces(t, &workspaces)
+            })
             .collect();
         obj.insert("tasks".to_string(), json!(safe_tasks));
     }
@@ -4909,11 +5296,12 @@ fn read_ui_state_payload(
             Err(e) => json!({ "bot": effective_evolve_bot, "error": e.to_string() }),
         };
         obj.insert("evolve".to_string(), evolve_val);
-        let orch_payload = build_orch_payload(home, ui_state);
-        if let Some(om) = orch_payload.as_object() {
-            for k in ["sessions", "channels", "rooms"] {
-                if let Some(v) = om.get(k) {
-                    obj.insert(k.to_string(), v.clone());
+        if let Some(orch_payload) = orch_payload_opt {
+            if let Some(om) = orch_payload.as_object() {
+                for k in ["sessions", "channels", "rooms"] {
+                    if let Some(v) = om.get(k) {
+                        obj.insert(k.to_string(), v.clone());
+                    }
                 }
             }
         }
@@ -6014,66 +6402,6 @@ fn handle_ui_submit_task(
         }
     };
 
-    let session_id = match parsed.get("session_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else if !is_safe_path_id(t) || contains_active_token(t, server_token) {
-                return write_ui_json_scrub(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": "invalid_session_id" }),
-                    &[],
-                    Some(server_token),
-                );
-            } else {
-                Some(t.to_string())
-            }
-        }
-        Some(_) => {
-            return write_ui_json_scrub(
-                stream,
-                400,
-                "Bad Request",
-                &json!({ "error": "invalid_session_id" }),
-                &[],
-                Some(server_token),
-            );
-        }
-    };
-    if let Some(ref sid) = session_id {
-        let valid_sess = home
-            .open_db()
-            .ok()
-            .and_then(|db| db.get_session(sid).ok().flatten());
-        match valid_sess {
-            Some(s) if s.bot_slug == bot_slug => {}
-            Some(_) => {
-                return write_ui_json_scrub(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": "session_bot_mismatch" }),
-                    &[],
-                    Some(server_token),
-                );
-            }
-            None => {
-                return write_ui_json_scrub(
-                    stream,
-                    404,
-                    "Not Found",
-                    &json!({ "error": "session_not_found" }),
-                    &[],
-                    Some(server_token),
-                );
-            }
-        }
-    }
-
     let submit_opts = SubmitTaskOptions {
         ask,
         mode: explicit_mode,
@@ -6667,7 +6995,14 @@ fn handle_ui_bot_config(
     }
     ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
 
-    let (has_router, _) = build_router_summary(home);
+    let router_cfg = home.load_router_config().ok().flatten();
+    let has_router = router_cfg.is_some();
+    let memory_recall = home
+        .open_db()
+        .ok()
+        .and_then(|db| db.count_memories_by_bot().ok())
+        .and_then(|m| m.get(&updated.slug).copied())
+        .unwrap_or(0);
     let profiles = ui_state
         .bot_profiles
         .lock()
@@ -6678,7 +7013,14 @@ fn handle_ui_bot_config(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let bot_summary = build_bot_summary(&orch, &updated, has_router, &profiles, &resets);
+    let bot_summary = build_bot_summary(
+        home,
+        &updated,
+        router_cfg.as_ref(),
+        memory_recall,
+        &profiles,
+        &resets,
+    );
     let execution_mode = compute_bot_execution_mode(&updated, has_router, &profiles);
     let (eff_thinking, think_src) = orch
         .resolve_thinking_level(None, &updated)
@@ -6860,10 +7202,13 @@ fn parse_non_echo_jev_mode(raw: &str) -> Result<JevRuntimeMode, &'static str> {
     }
 }
 
-fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
-    let orch = make_orch(home, ui_state);
-    let bots = orch.list_bots().unwrap_or_default();
-    let (has_router, _) = build_router_summary(home);
+fn build_bots_list_json_with_context(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    bots: &[BotConfig],
+    router_cfg: Option<&RouterConfig>,
+    memory_counts: &BTreeMap<String, usize>,
+) -> Vec<Value> {
     let profiles = ui_state
         .bot_profiles
         .lock()
@@ -6875,8 +7220,23 @@ fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> 
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     bots.iter()
-        .map(|b| build_bot_summary(&orch, b, has_router, &profiles, &resets))
+        .map(|b| {
+            let mem_recall = memory_counts.get(&b.slug).copied().unwrap_or(0);
+            build_bot_summary(home, b, router_cfg, mem_recall, &profiles, &resets)
+        })
         .collect()
+}
+
+fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
+    let orch = make_orch(home, ui_state);
+    let bots = orch.list_bots().unwrap_or_default();
+    let router_cfg = home.load_router_config().ok().flatten();
+    let memory_counts = home
+        .open_db()
+        .ok()
+        .and_then(|db| db.count_memories_by_bot().ok())
+        .unwrap_or_default();
+    build_bots_list_json_with_context(home, ui_state, &bots, router_cfg.as_ref(), &memory_counts)
 }
 
 fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u64)) -> Value {
@@ -6933,26 +7293,30 @@ fn build_session_enriched_json(
     })
 }
 
-fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
-    let Ok(db) = home.open_db() else {
-        return Vec::new();
-    };
+fn build_rooms_list_json_with_db(db: &StateDb) -> Vec<Value> {
     let rooms = db.list_rooms().unwrap_or_default();
+    let counts_map = db.room_summary_counts_all().unwrap_or_default();
     rooms
         .iter()
         .map(|r| {
-            let counts = db.room_summary_counts(&r.id).unwrap_or((0, 0, 0));
+            let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
             build_room_summary_json(r, counts)
         })
         .collect()
 }
 
-fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
-    let listeners = ui_state.all_listener_snapshots();
+fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
     let Ok(db) = home.open_db() else {
         return Vec::new();
     };
+    build_rooms_list_json_with_db(&db)
+}
+
+fn build_channels_list_json_with_db(db: &StateDb, ui_state: &UiServerState) -> Vec<Value> {
+    let listeners = ui_state.all_listener_snapshots();
     let channels = db.list_channels(None).unwrap_or_default();
+    let cursors = db.list_channel_cursors().unwrap_or_default();
+    let events_by_channel = db.list_recent_channel_events_all(10).unwrap_or_default();
     let audits = db
         .list_audit_events_by_category("channel", None, 40)
         .unwrap_or_default();
@@ -6960,16 +7324,22 @@ fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Val
         .into_iter()
         .map(|ch| {
             let env_status = channel_env_status(&ch);
-            let cursor = db.get_channel_cursor(&ch.name).ok().flatten();
-            let recent_events: Vec<Value> = db
-                .list_channel_events(&ch.name, 10)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(event_id, created_at)| json!({ "event_id": event_id, "created_at": created_at }))
-                .collect();
+            let cursor = cursors.get(&ch.name).cloned();
+            let recent_events: Vec<Value> = events_by_channel
+                .get(&ch.name)
+                .map(|evs| {
+                    evs.iter()
+                        .map(|(event_id, created_at)| {
+                            json!({ "event_id": event_id, "created_at": created_at })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let recent_audit: Vec<Value> = audits
                 .iter()
-                .filter(|ev| ev.detail.get("channel").and_then(Value::as_str) == Some(ch.name.as_str()))
+                .filter(|ev| {
+                    ev.detail.get("channel").and_then(Value::as_str) == Some(ch.name.as_str())
+                })
                 .take(10)
                 .cloned()
                 .map(|ev| json!(ev))
@@ -6987,6 +7357,51 @@ fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Val
         .collect()
 }
 
+fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> {
+    let Ok(db) = home.open_db() else {
+        return Vec::new();
+    };
+    build_channels_list_json_with_db(&db, ui_state)
+}
+
+fn build_sessions_list_json_with_db(
+    db: &StateDb,
+    ui_state: &UiServerState,
+    bot_slug: Option<&str>,
+    kind: Option<SessionKind>,
+    include_archived: bool,
+    preloaded_rooms: Option<&BTreeMap<String, Value>>,
+) -> Vec<Value> {
+    let listeners = ui_state.all_listener_snapshots();
+    let owned_rooms;
+    let rooms_by_id: &BTreeMap<String, Value> = match preloaded_rooms {
+        Some(map) => map,
+        None => {
+            let rooms = db.list_rooms().unwrap_or_default();
+            let counts_map = db.room_summary_counts_all().unwrap_or_default();
+            owned_rooms = rooms
+                .iter()
+                .map(|r| {
+                    let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
+                    (r.id.clone(), build_room_summary_json(r, counts))
+                })
+                .collect();
+            &owned_rooms
+        }
+    };
+    let sessions = db
+        .list_sessions(bot_slug, kind, include_archived)
+        .unwrap_or_default();
+    let stats_map = db.session_task_stats_all().unwrap_or_default();
+    sessions
+        .iter()
+        .map(|s| {
+            let stats = stats_map.get(&s.id).copied().unwrap_or((0, 0));
+            build_session_enriched_json(s, stats, &listeners, rooms_by_id)
+        })
+        .collect()
+}
+
 fn build_sessions_list_json(
     home: &BotHome,
     ui_state: &UiServerState,
@@ -6994,36 +7409,31 @@ fn build_sessions_list_json(
     kind: Option<SessionKind>,
     include_archived: bool,
 ) -> Vec<Value> {
-    let listeners = ui_state.all_listener_snapshots();
     let Ok(db) = home.open_db() else {
         return Vec::new();
     };
-    let rooms = db.list_rooms().unwrap_or_default();
-    let rooms_by_id: BTreeMap<String, Value> = rooms
-        .iter()
-        .map(|r| {
-            let counts = db.room_summary_counts(&r.id).unwrap_or((0, 0, 0));
-            (r.id.clone(), build_room_summary_json(r, counts))
-        })
-        .collect();
-    let sessions = db
-        .list_sessions(bot_slug, kind, include_archived)
-        .unwrap_or_default();
-    sessions
-        .iter()
-        .map(|s| {
-            let stats = db.session_task_stats(&s.id).unwrap_or((0, 0));
-            build_session_enriched_json(s, stats, &listeners, &rooms_by_id)
-        })
-        .collect()
+    build_sessions_list_json_with_db(&db, ui_state, bot_slug, kind, include_archived, None)
 }
 
-fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
-    let orch = orch_status(home, None);
-    let backends = list_backends();
-    let sessions = build_sessions_list_json(home, ui_state, None, None, false);
-    let channels = build_channels_list_json(home, ui_state);
-    let rooms = build_rooms_list_json(home);
+fn build_orch_payload_with_db(
+    db: &StateDb,
+    ui_state: &UiServerState,
+    orch: &OrchStatus,
+    backends: &[BackendDescriptor],
+) -> Value {
+    let rooms_raw = db.list_rooms().unwrap_or_default();
+    let room_counts = db.room_summary_counts_all().unwrap_or_default();
+    let mut rooms_by_id = BTreeMap::new();
+    let mut rooms = Vec::with_capacity(rooms_raw.len());
+    for r in &rooms_raw {
+        let counts = room_counts.get(&r.id).copied().unwrap_or((0, 0, 0));
+        let summary = build_room_summary_json(r, counts);
+        rooms_by_id.insert(r.id.clone(), summary.clone());
+        rooms.push(summary);
+    }
+    let sessions =
+        build_sessions_list_json_with_db(db, ui_state, None, None, false, Some(&rooms_by_id));
+    let channels = build_channels_list_json_with_db(db, ui_state);
     json!({
         "orch": orch,
         "backends": backends,
@@ -7032,6 +7442,26 @@ fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
         "rooms": rooms,
         "ingress_paths": ui_ingress_paths(),
     })
+}
+
+fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
+    let bot_count = home.list_bots().map_or(0, |b| b.len());
+    let tmux_available = probe_tmux();
+    let backends = list_backends_for_tmux(tmux_available);
+    let Ok(db) = home.open_db() else {
+        let orch = orch_status_with_counts(home, None, tmux_available, bot_count, 0);
+        return json!({
+            "orch": orch,
+            "backends": backends,
+            "sessions": Vec::<Value>::new(),
+            "channels": Vec::<Value>::new(),
+            "rooms": Vec::<Value>::new(),
+            "ingress_paths": ui_ingress_paths(),
+        });
+    };
+    let room_count = db.count_rooms().unwrap_or(0) as usize;
+    let orch = orch_status_with_counts(home, None, tmux_available, bot_count, room_count);
+    build_orch_payload_with_db(&db, ui_state, &orch, &backends)
 }
 
 fn handle_ui_orch(
@@ -7308,7 +7738,6 @@ fn handle_ui_bot_create(
     };
     ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
-    let (has_router, _) = build_router_summary(home);
     let profiles = ui_state
         .bot_profiles
         .lock()
@@ -7319,8 +7748,29 @@ fn handle_ui_bot_create(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let bot_summary = build_bot_summary(&orch, &created, has_router, &profiles, &resets);
-    let bots = build_bots_list_json(home, ui_state);
+    let router_cfg = home.load_router_config().ok().flatten();
+    let memory_counts = home
+        .open_db()
+        .ok()
+        .and_then(|db| db.count_memories_by_bot().ok())
+        .unwrap_or_default();
+    let mem_recall = memory_counts.get(&created.slug).copied().unwrap_or(0);
+    let bot_summary = build_bot_summary(
+        home,
+        &created,
+        router_cfg.as_ref(),
+        mem_recall,
+        &profiles,
+        &resets,
+    );
+    let all_bots = orch.list_bots().unwrap_or_default();
+    let bots = build_bots_list_json_with_context(
+        home,
+        ui_state,
+        &all_bots,
+        router_cfg.as_ref(),
+        &memory_counts,
+    );
     write_ui_json_scrub(
         stream,
         201,
@@ -7395,7 +7845,6 @@ fn handle_ui_bot_pause(
     };
     ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
-    let (has_router, _) = build_router_summary(home);
     let profiles = ui_state
         .bot_profiles
         .lock()
@@ -7406,8 +7855,29 @@ fn handle_ui_bot_pause(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let bot_summary = build_bot_summary(&orch, &updated, has_router, &profiles, &resets);
-    let bots = build_bots_list_json(home, ui_state);
+    let router_cfg = home.load_router_config().ok().flatten();
+    let memory_counts = home
+        .open_db()
+        .ok()
+        .and_then(|db| db.count_memories_by_bot().ok())
+        .unwrap_or_default();
+    let mem_recall = memory_counts.get(&updated.slug).copied().unwrap_or(0);
+    let bot_summary = build_bot_summary(
+        home,
+        &updated,
+        router_cfg.as_ref(),
+        mem_recall,
+        &profiles,
+        &resets,
+    );
+    let all_bots = orch.list_bots().unwrap_or_default();
+    let bots = build_bots_list_json_with_context(
+        home,
+        ui_state,
+        &all_bots,
+        router_cfg.as_ref(),
+        &memory_counts,
+    );
     write_ui_json_scrub(
         stream,
         200,
@@ -8204,6 +8674,21 @@ fn handle_ui_sessions_dispatch(
             );
         }
     };
+    if !can_dispatch_in_session(session.status) {
+        return write_ui_json_scrub(
+            stream,
+            409,
+            "Conflict",
+            &json!({
+                "error": format!(
+                    "session is {}; restore to 'active' before dispatching",
+                    session.status
+                )
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
     let req_dry_run = parsed
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -8395,7 +8880,7 @@ fn handle_ui_sessions_dispatch(
             };
             if pool
                 .try_submit(
-                    Some(room_id.clone()),
+                    Some(crate::room_pool_key(&room_id)),
                     Box::new(move || {
                         let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                         let _ = bg_orch.room_post(&room_bg, &sender, &prompt, &ask_opts);
@@ -9419,12 +9904,16 @@ fn handle_ui_channels_listen_start(
         .get("interval_secs")
         .and_then(Value::as_u64)
         .unwrap_or(CHANNEL_POLL_MIN_INTERVAL_SECS);
-    if interval_secs < CHANNEL_POLL_MIN_INTERVAL_SECS {
+    if !is_valid_channel_poll_interval(interval_secs) {
         return write_ui_json_scrub(
             stream,
             400,
             "Bad Request",
-            &json!({ "error": format!("interval_secs must be >= {CHANNEL_POLL_MIN_INTERVAL_SECS}") }),
+            &json!({
+                "error": format!(
+                    "interval_secs must be in {CHANNEL_POLL_MIN_INTERVAL_SECS}..={CHANNEL_POLL_MAX_INTERVAL_SECS}"
+                )
+            }),
             &[],
             Some(server_token),
         );
@@ -9507,33 +9996,60 @@ fn handle_ui_channels_listen_start(
     };
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(snap.clone()));
-    {
+    let state = Arc::new((Mutex::new(ListenerLifecycle::Running), Condvar::new()));
+    let old_handle = {
         let mut guard = ui_state
             .channel_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(&ch.name) {
-            let is_running = existing
-                .status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .running;
-            if is_running {
+            let life = *existing.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                life,
+                ListenerLifecycle::Running | ListenerLifecycle::Stopping
+            ) {
                 return write_ui_json_scrub(
                     stream,
                     409,
                     "Conflict",
-                    &json!({ "error": format!("listener for channel '{}' is already running", ch.name) }),
+                    &json!({ "error": format!("listener for channel '{}' is already running or stopping", ch.name) }),
                     &[],
                     Some(server_token),
                 );
             }
         }
+        let running_count = guard
+            .values()
+            .filter(|entry| {
+                matches!(
+                    *entry.state.0.lock().unwrap_or_else(|e| e.into_inner()),
+                    ListenerLifecycle::Running | ListenerLifecycle::Stopping
+                )
+            })
+            .count();
+        if running_count >= MAX_CHANNEL_LISTENERS as usize {
+            return write_ui_json_scrub(
+                stream,
+                429,
+                "Too Many Requests",
+                &json!({
+                    "error": format!("maximum concurrent channel listeners ({MAX_CHANNEL_LISTENERS}) reached")
+                }),
+                &[],
+                Some(server_token),
+            );
+        }
+        let old_h = guard.remove(&ch.name).and_then(|mut e| e.handle.take());
+        let generation = ui_state
+            .listener_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         let home_bg = home.clone();
         let bins_bg = ui_state.agent_bins.clone();
         let ch_name_bg = ch.name.clone();
         let stop_bg = Arc::clone(&stop);
         let status_bg = Arc::clone(&status);
+        let state_bg = Arc::clone(&state);
         let orch_ver_bg = Arc::clone(&ui_state.orch_state_version);
         let opts = ChannelListenOptions {
             once: false,
@@ -9550,6 +10066,31 @@ fn handle_ui_channels_listen_start(
         let handle = match thread::Builder::new()
             .name(format!("jbs-listen-{}", ch.name))
             .spawn(move || {
+                struct ListenerExitGuard {
+                    state: Arc<(Mutex<ListenerLifecycle>, Condvar)>,
+                    status: Arc<Mutex<ChannelListenerSnapshot>>,
+                    orch_ver: Arc<AtomicU64>,
+                }
+                impl Drop for ListenerExitGuard {
+                    fn drop(&mut self) {
+                        {
+                            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                            st.running = false;
+                        }
+                        {
+                            let (lock, cvar) = &*self.state;
+                            let mut life = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *life = ListenerLifecycle::Stopped;
+                            cvar.notify_all();
+                        }
+                        self.orch_ver.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _exit_guard = ListenerExitGuard {
+                    state: state_bg,
+                    status: Arc::clone(&status_bg),
+                    orch_ver: Arc::clone(&orch_ver_bg),
+                };
                 let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                 let res = bg_orch.channel_listen_with_stop(
                     &ch_name_bg,
@@ -9569,14 +10110,10 @@ fn handle_ui_channels_listen_start(
                         orch_ver_bg.fetch_add(1, Ordering::SeqCst);
                     },
                 );
-                {
+                if let Err(err) = res {
                     let mut st = status_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    st.running = false;
-                    if let Err(err) = res {
-                        st.last_error = Some(redact_secrets(&err.to_string()).text);
-                    }
+                    st.last_error = Some(redact_secrets(&err.to_string()).text);
                 }
-                orch_ver_bg.fetch_add(1, Ordering::SeqCst);
             }) {
             Ok(h) => h,
             Err(e) => {
@@ -9593,11 +10130,17 @@ fn handle_ui_channels_listen_start(
         guard.insert(
             ch.name.clone(),
             ManagedChannelListener {
+                generation,
+                state,
                 stop,
                 status,
                 handle: Some(handle),
             },
         );
+        old_h
+    };
+    if let Some(h) = old_handle {
+        let _ = h.join();
     }
     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
     write_ui_json_scrub(
@@ -9996,7 +10539,7 @@ fn handle_ui_rooms_post(
     };
     if pool
         .try_submit(
-            Some(room_id.to_string()),
+            Some(crate::room_pool_key(room_id)),
             Box::new(move || {
                 let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                 let _ = bg_orch.room_post(&room_bg, &sender, &text, &ask_opts);
@@ -10225,22 +10768,36 @@ fn is_stream_disconnected(stream: &TcpStream) -> bool {
     disconnected
 }
 
-fn write_ui_sse_frame(
+fn encode_ui_sse_data(payload: &Value, active_token: Option<&str>) -> Arc<String> {
+    let sanitized = sanitize_and_redact_json(payload, active_token);
+    Arc::new(serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string()))
+}
+
+fn write_ui_sse_raw_data(
     mut stream: &TcpStream,
+    event_name: &str,
+    event_id: Option<u64>,
+    data: &str,
+) -> Result<(), std::io::Error> {
+    let mut frame = Vec::with_capacity(64 + event_name.len() + data.len());
+    let _ = writeln!(frame, "event: {event_name}");
+    if let Some(id) = event_id {
+        let _ = writeln!(frame, "id: {id}");
+    }
+    let _ = write!(frame, "data: {data}\n\n");
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+fn write_ui_sse_frame(
+    stream: &TcpStream,
     event_name: &str,
     event_id: Option<u64>,
     payload: &Value,
     active_token: Option<&str>,
 ) -> Result<(), std::io::Error> {
-    let sanitized = sanitize_and_redact_json(payload, active_token);
-    let data = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
-    let mut frame = format!("event: {event_name}\n");
-    if let Some(id) = event_id {
-        frame.push_str(&format!("id: {id}\n"));
-    }
-    frame.push_str(&format!("data: {data}\n\n"));
-    stream.write_all(frame.as_bytes())?;
-    stream.flush()
+    let data = encode_ui_sse_data(payload, active_token);
+    write_ui_sse_raw_data(stream, event_name, event_id, &data)
 }
 
 fn write_ui_sse_frame_evolve(
@@ -10386,6 +10943,9 @@ fn handle_ui_sse(
         let mut drain_more = false;
         if let Some((evs, tasks_by_id, counts)) = batch {
             drain_more = evs.len() == 100;
+            let loaded_bots = home.list_bots().unwrap_or_default();
+            let bots_by_slug: HashMap<&str, &BotConfig> =
+                loaded_bots.iter().map(|b| (b.slug.as_str(), b)).collect();
             for ev in evs {
                 if !ui_state.is_sse_auth_still_valid(&auth) {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -10394,7 +10954,7 @@ fn handle_ui_sse(
                 cursor_id = cursor_id.max(ev.id);
                 let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
                 let workspaces = task_opt
-                    .map(|t| collect_task_workspaces(home, t))
+                    .map(|t| collect_task_workspaces_from_bots(&bots_by_slug, t))
                     .unwrap_or_default();
                 let safe_task =
                     task_opt.map(|t| sanitize_task_for_ui_with_workspaces(t, &workspaces));
@@ -10429,7 +10989,19 @@ fn handle_ui_sse(
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
-                if let Ok(state_val) =
+                let latest_ev_id = home
+                    .open_db()
+                    .ok()
+                    .and_then(|db| db.latest_task_event_id().ok())
+                    .unwrap_or(0);
+                let cached = ui_state
+                    .sse_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_bot_update(last_bots_fp.0, &last_bots_fp.1, latest_ev_id, scrub);
+                let data = if let Some(d) = cached {
+                    Some(d)
+                } else if let Ok(state_val) =
                     read_ui_state_payload(home, ui_state, false, effective_evolve_bot)
                 {
                     let bot_payload = json!({
@@ -10438,8 +11010,28 @@ fn handle_ui_sse(
                         "router": state_val.get("router"),
                         "counts": state_val.get("counts"),
                     });
-                    if write_ui_sse_frame(stream, "bot_update", None, &bot_payload, scrub).is_err()
-                    {
+                    let encoded = encode_ui_sse_data(&bot_payload, scrub);
+                    let stored_ev_id = state_val
+                        .get("latest_event_id")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(latest_ev_id);
+                    ui_state
+                        .sse_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_bot_update(
+                            last_bots_fp.0,
+                            last_bots_fp.1.clone(),
+                            stored_ev_id,
+                            scrub,
+                            Arc::clone(&encoded),
+                        );
+                    Some(encoded)
+                } else {
+                    None
+                };
+                if let Some(data) = data {
+                    if write_ui_sse_raw_data(stream, "bot_update", None, &data).is_err() {
                         return Ok(());
                     }
                 }
@@ -10490,8 +11082,24 @@ fn handle_ui_sse(
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
-                let orch_payload = build_orch_payload(home, ui_state);
-                if write_ui_sse_frame(stream, "orch_update", None, &orch_payload, scrub).is_err() {
+                let cached = ui_state
+                    .sse_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_orch_update(orch_ver, cur_room_seq, scrub);
+                let data = if let Some(d) = cached {
+                    d
+                } else {
+                    let orch_payload = build_orch_payload(home, ui_state);
+                    let encoded = encode_ui_sse_data(&orch_payload, scrub);
+                    ui_state
+                        .sse_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_orch_update(orch_ver, cur_room_seq, scrub, Arc::clone(&encoded));
+                    encoded
+                };
+                if write_ui_sse_raw_data(stream, "orch_update", None, &data).is_err() {
                     return Ok(());
                 }
             }
@@ -15734,6 +16342,61 @@ exit 0
         assert!(!UI_APP_CSS.contains("https://"));
     }
 
+    #[test]
+    fn ui_wave5_static_a11y_and_room_bounds_audit() {
+        let more_pos = UI_INDEX_HTML
+            .find("id=\"mob-nav-more\"")
+            .expect("mob-nav-more button must exist");
+        let more_tag_end = UI_INDEX_HTML[more_pos..]
+            .find('>')
+            .expect("mob-nav-more opening tag must close")
+            + more_pos;
+        let more_tag = &UI_INDEX_HTML[more_pos..=more_tag_end];
+        assert!(
+            more_tag.contains("aria-controls=\"nav-sidebar\""),
+            "mob-nav-more must declare aria-controls=\"nav-sidebar\": {more_tag}"
+        );
+        assert!(
+            more_tag.contains("aria-expanded="),
+            "mob-nav-more must declare aria-expanded: {more_tag}"
+        );
+
+        for (id, expected_max, expected_val) in [
+            ("sc-max-hops", "max=\"20\"", "value=\"4\""),
+            ("sc-max-turns", "max=\"64\"", "value=\"12\""),
+            ("rc-max-hops", "max=\"20\"", "value=\"4\""),
+            ("rc-max-turns", "max=\"64\"", "value=\"12\""),
+        ] {
+            let needle = format!("id=\"{id}\"");
+            let pos = UI_INDEX_HTML
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{id} must exist in index.html"));
+            let end = UI_INDEX_HTML[pos..].find('>').expect("tag must close") + pos;
+            let tag = &UI_INDEX_HTML[pos..=end];
+            assert!(
+                tag.contains(expected_max),
+                "{id} missing {expected_max}: {tag}"
+            );
+            assert!(
+                tag.contains(expected_val),
+                "{id} missing {expected_val}: {tag}"
+            );
+        }
+
+        let fn_start = UI_APP_JS
+            .find("function buildApiProviderCard(")
+            .expect("buildApiProviderCard must exist");
+        let fn_end = UI_APP_JS[fn_start..]
+            .find("function patchApiProvidersGrid(")
+            .expect("patchApiProvidersGrid must follow buildApiProviderCard")
+            + fn_start;
+        let body = &UI_APP_JS[fn_start..fn_end];
+        assert!(
+            !body.contains("el(\"label\""),
+            "buildApiProviderCard must not emit orphan <label> elements without for="
+        );
+    }
+
     fn post_json_with_csrf(
         addr: SocketAddr,
         path: &str,
@@ -15898,9 +16561,87 @@ exit 0
             "Renamed helper chat"
         );
 
+        // Dispatch and task submit on paused session must fail with 409
+        let r_disp_paused = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/dispatch"),
+            &token,
+            &csrf,
+            &json!({ "prompt": "blocked paused", "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_disp_paused), 409, "{r_disp_paused}");
+        let r_task_paused = post_json_with_csrf(
+            addr,
+            "/api/ui/tasks",
+            &token,
+            &csrf,
+            &json!({ "bot": "helper", "prompt": "blocked paused", "session_id": sess_id, "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_task_paused), 409, "{r_task_paused}");
+
+        // Archive session: dispatch/submit rejected, archived -> paused rejected, non-status edit rejected
+        let r_sess_arch = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/update"),
+            &token,
+            &csrf,
+            &json!({ "status": "archived" }),
+        );
+        assert_eq!(http_status(&r_sess_arch), 200, "{r_sess_arch}");
+        let r_disp_arch = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/dispatch"),
+            &token,
+            &csrf,
+            &json!({ "prompt": "blocked archived", "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_disp_arch), 409, "{r_disp_arch}");
+        let r_task_arch = post_json_with_csrf(
+            addr,
+            "/api/ui/tasks",
+            &token,
+            &csrf,
+            &json!({ "bot": "helper", "prompt": "blocked archived", "session_id": sess_id, "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_task_arch), 409, "{r_task_arch}");
+        let r_arch_to_paused = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/update"),
+            &token,
+            &csrf,
+            &json!({ "status": "paused" }),
+        );
+        assert_eq!(http_status(&r_arch_to_paused), 409, "{r_arch_to_paused}");
+        let r_arch_edit = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/update"),
+            &token,
+            &csrf,
+            &json!({ "title": "Should fail while archived" }),
+        );
+        assert_eq!(http_status(&r_arch_edit), 409, "{r_arch_edit}");
+
+        // Restore archived -> active succeeds, then dispatch succeeds
+        let r_arch_to_active = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/update"),
+            &token,
+            &csrf,
+            &json!({ "status": "active" }),
+        );
+        assert_eq!(http_status(&r_arch_to_active), 200, "{r_arch_to_active}");
+        let r_disp_resumed = post_json_with_csrf(
+            addr,
+            &format!("/api/ui/sessions/{sess_id}/dispatch"),
+            &token,
+            &csrf,
+            &json!({ "prompt": "resumed session", "dry_run": true }),
+        );
+        assert_eq!(http_status(&r_disp_resumed), 201, "{r_disp_resumed}");
+
         let r_sess_list = get_with_bearer(addr, "/api/ui/sessions?bot=helper", &token);
         assert_eq!(http_status(&r_sess_list), 200, "{r_sess_list}");
-        assert_eq!(http_json_body(&r_sess_list)["sessions"][0]["task_count"], 2);
+        assert_eq!(http_json_body(&r_sess_list)["sessions"][0]["task_count"], 3);
 
         // Channel CRUD + raw secret rejection without echo + in-place update preserving cursor
         let raw_secret = "xoxb-SUPERSECRETRAWTOKEN123456";
@@ -15969,6 +16710,16 @@ exit 0
         let ch_upd_json = http_json_body(&r_ch_upd);
         assert_eq!(ch_upd_json["channel"]["cursor"], "1700000001.0001");
         assert_eq!(ch_upd_json["channel"]["channel"]["require_mention"], false);
+
+        // Channel listen rejects interval_secs > 3600 with 400
+        let r_listen_too_high = post_json_with_csrf(
+            addr,
+            "/api/ui/channels/ops-slack/listen/start",
+            &token,
+            &csrf,
+            &json!({ "interval_secs": 3601 }),
+        );
+        assert_eq!(http_status(&r_listen_too_high), 400, "{r_listen_too_high}");
 
         // Room remove blocked while referenced by channel -> 409
         let r_room_busy = post_json_with_csrf(
@@ -16118,6 +16869,469 @@ exit 0
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();
         exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orch_payload_and_state_snapshot_match_after_batching() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ui-orch-state-batch-{}",
+            random_hex(6).unwrap()
+        ));
+        let ws_a = base.join("ws-a");
+        let ws_b = base.join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Alpha".into(),
+            slug: Some("alpha".into()),
+            description: Some("First".into()),
+            access_mode: AccessMode::Readonly,
+            workspace: ws_a,
+            model: Some("gpt-test".into()),
+            provider: Some("openai".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: Some(ThinkingLevel::Medium),
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Beta".into(),
+            slug: Some("beta".into()),
+            description: Some("Second".into()),
+            access_mode: AccessMode::Readonly,
+            workspace: ws_b,
+            model: Some("claude-test".into()),
+            provider: Some("anthropic".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        home.write_memory_md_lines("alpha", &["line one".into(), "line two".into()])
+            .unwrap();
+
+        let db = home.open_db().unwrap();
+        db.add_memories_batch(
+            "alpha",
+            &[
+                ("manual".into(), "alpha recall one".into(), vec![]),
+                ("manual".into(), "alpha recall two".into(), vec![]),
+            ],
+        )
+        .unwrap();
+        let room = db
+            .create_room("Ops Room", &["alpha".into(), "beta".into()], 4, 12)
+            .unwrap();
+        let (_msg, reserved) = db
+            .post_human_message_and_reserve(&room.id, "human", "hello room", &["beta".into()])
+            .unwrap();
+        assert_eq!(reserved.len(), 1);
+        db.add_channel(&jeo_bot_types::ChannelConfig {
+            name: "ops-slack".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "alpha".into(),
+            room_id: Some(room.id.clone()),
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: None,
+            allowed_channels: Vec::new(),
+            allowed_users: Vec::new(),
+            require_mention: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .unwrap();
+        db.set_channel_cursor("ops-slack", "1700000000.000001")
+            .unwrap();
+        let _ = db
+            .record_channel_event_if_new("ops-slack", "evt-1", 100)
+            .unwrap();
+        let sess = db
+            .create_session(&BotSessionRecord {
+                id: "sess-batch-ui".into(),
+                title: "UI Session".into(),
+                kind: SessionKind::Room,
+                status: SessionStatus::Active,
+                bot_slug: "alpha".into(),
+                room_id: Some(room.id.clone()),
+                channel_name: Some("ops-slack".into()),
+                external_thread_id: None,
+                mode: None,
+                thinking: None,
+                workspace: None,
+                last_task_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        db.create_task_needing_confirm_in_session(
+            jeo_bot_store::NewTaskInput {
+                bot_slug: "alpha".into(),
+                title: "Confirm task".into(),
+                prompt: "check".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: jeo_bot_types::TaskExecutionOptions::default(),
+            },
+            "Proceed?",
+            &["Proceed".into(), "Cancel".into()],
+            Some(&sess.id),
+        )
+        .unwrap();
+        drop(db);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ui_state = UiServerState::with_token_scrub(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("alpha".into()),
+            true,
+            None,
+            shutdown,
+            None,
+        );
+        let orch_payload = build_orch_payload(&home, &ui_state);
+        let state_payload = read_ui_state_payload(&home, &ui_state, true, None).unwrap();
+
+        assert_eq!(state_payload.get("orch"), orch_payload.get("orch"));
+        assert_eq!(state_payload.get("backends"), orch_payload.get("backends"));
+        assert_eq!(state_payload.get("rooms"), orch_payload.get("rooms"));
+        assert_eq!(state_payload.get("sessions"), orch_payload.get("sessions"));
+        assert_eq!(state_payload.get("channels"), orch_payload.get("channels"));
+        assert_eq!(state_payload["rooms_count"], json!(1));
+        assert_eq!(state_payload["sessions_count"], json!(1));
+        assert_eq!(state_payload["channels_count"], json!(1));
+        assert_eq!(state_payload["rooms"][0]["message_count"], json!(1));
+        assert_eq!(state_payload["rooms"][0]["handoff_count"], json!(1));
+        assert_eq!(state_payload["rooms"][0]["active_handoff_count"], json!(1));
+        assert_eq!(state_payload["sessions"][0]["task_count"], json!(1));
+        assert_eq!(
+            state_payload["sessions"][0]["pending_confirm_count"],
+            json!(1)
+        );
+        assert_eq!(
+            state_payload["channels"][0]["cursor"],
+            json!("1700000000.000001")
+        );
+        assert_eq!(
+            state_payload["channels"][0]["recent_events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let bots = state_payload["bots"].as_array().unwrap();
+        let alpha = bots.iter().find(|b| b["slug"] == "alpha").unwrap();
+        assert_eq!(alpha["memory_core_lines"], json!(2));
+        assert_eq!(alpha["memory_recall_entries"], json!(2));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_fast_path_matches_full_scanner_on_edge_cases() {
+        fn full_reference(s: &str, active_token: Option<&str>) -> String {
+            let cleaned = strip_ansi_and_controls(s);
+            let mut ranges = find_split_secret_and_token_ranges(&cleaned, active_token);
+            if ranges.is_empty() {
+                return redact_secrets(&cleaned).text;
+            }
+            merge_ranges(&mut ranges);
+            let orig_redacted = redact_secrets(&cleaned);
+            if orig_redacted.redacted_lines > 0 {
+                let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
+                let mut range_idx = 0usize;
+                let mut line_start = 0usize;
+                let mut redacted_lines_iter = orig_redacted.text.split('\n');
+                for raw_line in cleaned.split('\n') {
+                    let line_end = line_start + raw_line.len();
+                    let orig_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                    while range_idx < ranges.len() && ranges[range_idx].1 <= line_start {
+                        range_idx += 1;
+                    }
+                    let mut has_overlap = false;
+                    let mut needs_full_line = false;
+                    let mut j = range_idx;
+                    while j < ranges.len() && ranges[j].0 < line_end {
+                        let (rs, _) = ranges[j];
+                        has_overlap = true;
+                        if rs < line_start || orig_line.contains('=') || orig_line.contains(':') {
+                            needs_full_line = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if orig_redacted.dropped_key_blocks == 0 {
+                        if let Some(red_line) = redacted_lines_iter.next() {
+                            if needs_full_line
+                                && line_end > line_start
+                                && orig_line != red_line
+                                && red_line == REDACTED_LINE_MARKER
+                            {
+                                extra_ranges.push((line_start, line_end));
+                            }
+                        }
+                    } else if needs_full_line
+                        && has_overlap
+                        && line_end > line_start
+                        && !orig_line.contains("-----BEGIN ")
+                        && redact_secrets(orig_line).redacted_lines > 0
+                    {
+                        extra_ranges.push((line_start, line_end));
+                    }
+                    line_start = line_end + 1;
+                }
+                if !extra_ranges.is_empty() {
+                    ranges.extend(extra_ranges);
+                    merge_ranges(&mut ranges);
+                }
+            }
+            let after_split = apply_merged_redaction_ranges(&cleaned, &ranges);
+            redact_secrets(&after_split).text
+        }
+
+        assert!(matches!(
+            strip_ansi_and_controls("plain ascii\n\ttext"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            strip_ansi_and_controls("안녕하세요 정상 UTF-8 텍스트"),
+            Cow::Borrowed(_)
+        ));
+
+        let active = "tok_live_secret_9876543210abcdef";
+        let cases = [
+            "",
+            "simple status ok",
+            "multi line\n\tclean text here",
+            "안녕하세요 정상 한국어 메시지",
+            "task completed with no secrets at all",
+            "ANSI \x1b[31mred\x1b[0m and \x1b]52;c;AAAA\x07ok",
+            "split active tok_\u{200b}live_secret_9876543210abcdef here",
+            "space active tok_ live_secret_9876543210abcdef here",
+            "lsep active tok_\u{2028}live_secret_9876543210abcdef here",
+            "sk-ant-api03-1234567890abcdef",
+            "s k-\u{200b}ant-api03-1234567890abcdef",
+            "ghp_123456789012345678901234567890123456",
+            "g h p _ 123456789012345678901234567890123456",
+            "xoxb-\n12345678-abcdefgh",
+            "AIzaSyDummyKey12345678901234567890123",
+            "AKIA1234567890ABCDEF",
+            "ASIA1234567890ABCDEF",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "eyJ\nheader123.payload123.sig1234",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef",
+            "Authorization: Bearer abcdef1234567890",
+            "bearer abcdef1234567890xyz",
+            "api_key=supersecretvalue123",
+            "비밀번호: mysecretpassword",
+            "https://user:pass@example.com/path",
+            "re_12345678901234567890",
+            "SG.12345678901234567890",
+            "tvly-1234567890123456",
+            "npm_123456789012345678901234",
+            "prefix eyJ without dots",
+            "contains Bearer short",
+            "has AKIA prefix only",
+        ];
+        for case in cases {
+            assert_eq!(
+                sanitize_and_redact_text(case, Some(active)),
+                full_reference(case, Some(active)),
+                "mismatch with active token on case: {case:?}"
+            );
+            assert_eq!(
+                sanitize_and_redact_text(case, None),
+                full_reference(case, None),
+                "mismatch without active token on case: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_stop_channel_listener_cannot_spawn_duplicate_listener() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-ui-listener-stop-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "ops".into(),
+            slug: Some("ops".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        std::env::set_var("TEST_UI_STOP_SLACK_TOK", "xoxb-ui-stop-tok");
+        orch.channel_add(jeo_bot_bots::AddChannelParams {
+            name: "ops-stop".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_UI_STOP_SLACK_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C123456".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+
+        let cfg = UiServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            bot: Some("ops".into()),
+            token: Some("ui-stop-secret-token-0123456789abcd".into()),
+            dry_run: true,
+            no_executor: true,
+            allow_non_loopback: false,
+            rate_limit_per_min: 300,
+            token_env_name: None,
+        };
+        let (srv_listener, srv_addr, token, _) = bind_ui_server(home.clone(), &cfg).unwrap();
+        let ui_state = Arc::new(UiServerState::with_token_scrub(
+            srv_addr,
+            Some("ops".into()),
+            true,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(token.clone()),
+        ));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release_worker);
+        let state_pair = Arc::new((Mutex::new(ListenerLifecycle::Running), Condvar::new()));
+        let state_bg = Arc::clone(&state_pair);
+        let status = Arc::new(Mutex::new(ChannelListenerSnapshot {
+            channel_name: "ops-stop".into(),
+            running: true,
+            interval_secs: 5,
+            dry_run: true,
+            ..Default::default()
+        }));
+        let status_bg = Arc::clone(&status);
+        let handle = thread::spawn(move || {
+            while !release_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            status_bg.lock().unwrap().running = false;
+            let (lock, cvar) = &*state_bg;
+            *lock.lock().unwrap() = ListenerLifecycle::Stopped;
+            cvar.notify_all();
+        });
+        ui_state.channel_listeners.lock().unwrap().insert(
+            "ops-stop".into(),
+            ManagedChannelListener {
+                generation: 1,
+                state: state_pair,
+                stop: stop_flag,
+                status,
+                handle: Some(handle),
+            },
+        );
+
+        // First stop waits 1s and leaves entry in Stopping while worker is still alive.
+        let ui_s1 = Arc::clone(&ui_state);
+        let t1 = thread::spawn(move || ui_s1.stop_channel_listener("ops-stop"));
+        thread::sleep(Duration::from_millis(50));
+        // Second concurrent stop returns immediately without removing the Stopping entry.
+        let t_start = Instant::now();
+        let snap2 = ui_state.stop_channel_listener("ops-stop").unwrap();
+        assert!(t_start.elapsed() < Duration::from_millis(500));
+        assert!(snap2.running);
+        assert!(ui_state
+            .channel_listeners
+            .lock()
+            .unwrap()
+            .contains_key("ops-stop"));
+
+        // `/listen/start` must reject with 409 Conflict while Stopping.
+        let csrf = ui_state.bearer_csrf_token.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ui_srv = Arc::clone(&ui_state);
+        let home_srv = home.clone();
+        let tok_srv = token.clone();
+        let shut_srv = Arc::clone(&shutdown);
+        let srv_thread = thread::spawn(move || {
+            let _ = crate::serve_with_runtime(
+                home_srv,
+                srv_listener,
+                tok_srv,
+                300,
+                None,
+                crate::RuntimeIngressConfig {
+                    ui: Some(ui_srv),
+                    shutdown: Some(shut_srv),
+                    ..crate::RuntimeIngressConfig::default()
+                },
+            );
+        });
+        let r_start = post_json_with_csrf(
+            srv_addr,
+            "/api/ui/channels/ops-stop/listen/start",
+            &token,
+            &csrf,
+            &json!({ "interval_secs": 5 }),
+        );
+        assert_eq!(http_status(&r_start), 409, "{r_start}");
+        let _ = t1.join().unwrap();
+        // Still Stopping after 1s timeout, so still present and still 409.
+        assert!(ui_state
+            .channel_listeners
+            .lock()
+            .unwrap()
+            .contains_key("ops-stop"));
+        release_worker.store(true, Ordering::Relaxed);
+        ui_state.shutdown_channel_listeners();
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(srv_addr);
+        let _ = srv_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

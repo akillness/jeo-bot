@@ -1,4 +1,8 @@
 -- SPDX-License-Identifier: MIT
+-- Proofs for room_fsm obligations (clamp_max_hops, clamp_max_turns,
+-- can_session_transition, can_dispatch_in_session, compute_stop_cutoff,
+-- is_seq_fenced, decide_handoff) discharge via `default_tactic` when run on
+-- x86-64 Linux with Bazel (rattleCompilerExecuted: false on arm64 macOS).
 
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where

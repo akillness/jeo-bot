@@ -3,17 +3,17 @@
 use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_transition, check_transition,
-    clamp_fallback_hops, clamp_max_hops, clamp_max_turns, clamp_task_title, compute_stop_cutoff,
-    decide_handoff, has_binary_magic_bytes, hex_encode, is_never_read_import_path, is_seq_fenced,
-    is_terminal_state, is_valid_confirm_choice, lint_skill_content_with_warnings,
-    redact_and_collapse_single_line, redact_secrets, redact_secrets_and_pii, scan_risk_findings,
-    sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
-    validate_channel_id, validate_channel_name, validate_env_var_name, validate_managed_account_id,
-    validate_managed_account_label, validate_managed_profile_dir_containment,
-    validate_provider_credential_entry, validate_router_config, validate_workspace_path,
-    ChannelPolicyError, HandoffDecision, PolicyGateError, RouterPolicyError, SkillOrigin,
-    TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH,
-    SKILL_TOON_MAX_BYTES,
+    clamp_fallback_hops, clamp_max_hops, clamp_max_turns, clamp_router_cooldown_secs,
+    clamp_task_title, compute_stop_cutoff, decide_handoff, has_binary_magic_bytes, hex_encode,
+    is_never_read_import_path, is_seq_fenced, is_terminal_state, is_valid_confirm_choice,
+    lint_skill_content_with_warnings, redact_and_collapse_single_line, redact_secrets,
+    redact_secrets_and_pii, scan_risk_findings, sha256_hex, should_trip_circuit_breaker,
+    validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
+    validate_env_var_name, validate_managed_account_id, validate_managed_account_label,
+    validate_managed_profile_dir_containment, validate_provider_credential_entry,
+    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
+    PolicyGateError, RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS,
+    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     redact_workspace_display, AuditEvent, BotConfig, BotSessionRecord, ChannelConfig, ChannelKind,
@@ -26,15 +26,16 @@ use jeo_bot_types::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -198,7 +199,13 @@ fn is_credentials_lock_stale(
     let stale_dur = Duration::from_secs(stale_secs);
     match meta.modified() {
         Ok(mtime) => match now.duration_since(mtime) {
-            Ok(age) => age > stale_dur,
+            Ok(age) => {
+                if age > stale_dur {
+                    return true;
+                }
+                age >= Duration::from_millis(200)
+                    && info.pid.is_some_and(is_process_definitely_dead)
+            }
             Err(skew_err) => {
                 // Future-dated mtime: never steal our own live fresh lock; reclaim if
                 // recorded age is stale, PID is definitely dead, or foreign clock skew > TTL.
@@ -698,6 +705,61 @@ impl BotHome {
         Ok(self.accounts_dir().join(agent.as_str()).join(clean_id))
     }
 
+    pub fn with_accounts_lease<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
+        use std::time::{Duration, Instant};
+
+        self.init()?;
+        let db = self.open_db()?;
+        let canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let lease_key = format!("accounts-config:{}", canon.to_string_lossy());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut attempt = 0u64;
+        loop {
+            match db.try_acquire_lease(&lease_key, 30_000) {
+                Ok(true) => {
+                    struct ReleaseGuard<'a> {
+                        db: &'a StateDb,
+                        key: String,
+                    }
+                    impl Drop for ReleaseGuard<'_> {
+                        fn drop(&mut self) {
+                            let _ = self.db.release_lease(&self.key);
+                        }
+                    }
+                    let _guard = ReleaseGuard {
+                        db: &db,
+                        key: lease_key,
+                    };
+                    return op();
+                }
+                Ok(false) => {
+                    if db.is_lease_held_by_current_thread_for_db(&lease_key)
+                        || Instant::now() >= deadline
+                    {
+                        return Err(StoreError::Conflict(
+                            "accounts config is busy (timed out acquiring accounts-config lease)"
+                                .to_string(),
+                        ));
+                    }
+                    attempt = attempt.wrapping_add(1);
+                    let tid_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::thread::current().id().hash(&mut h);
+                        attempt.hash(&mut h);
+                        h.finish()
+                    };
+                    let jitter_ms = 10 + (tid_hash % 26);
+                    std::thread::sleep(Duration::from_millis(jitter_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn load_accounts_file(&self) -> Result<ManagedAccountsFile, StoreError> {
         let path = self.accounts_config_path();
         let meta = match fs::symlink_metadata(&path) {
@@ -893,13 +955,23 @@ impl BotHome {
     }
 
     pub fn open_db(&self) -> Result<StateDb, StoreError> {
-        ensure_private_dir(&self.root)?;
         let db_path = self.db_path();
+        let is_cached = db_init_key(&db_path).is_some_and(|k| {
+            initialized_dbs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&k)
+        });
+        if !is_cached {
+            ensure_private_dir(&self.root)?;
+        }
         let db = StateDb::open(&db_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        if !is_cached {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+            }
         }
         Ok(db)
     }
@@ -2301,6 +2373,47 @@ pub struct StopRoomResult {
     pub cancelled_handoffs: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbInitKey {
+    canonical_path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+fn db_init_key(path: &Path) -> Option<DbInitKey> {
+    let canonical_path = fs::canonicalize(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&canonical_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(DbInitKey {
+            canonical_path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(&canonical_path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(DbInitKey {
+            canonical_path,
+            dev: 0,
+            ino: 0,
+        })
+    }
+}
+
+fn initialized_dbs() -> &'static Mutex<HashSet<DbInitKey>> {
+    static CACHE: OnceLock<Mutex<HashSet<DbInitKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 pub struct StateDb {
     conn: Connection,
     db_path: Option<PathBuf>,
@@ -2309,36 +2422,55 @@ pub struct StateDb {
 
 impl StateDb {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let already_init = db_init_key(path).is_some_and(|k| {
+            initialized_dbs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&k)
+        });
         let conn = Connection::open(path)?;
         // busy_timeout MUST precede journal_mode = WAL
         conn.execute_batch("PRAGMA busy_timeout = 10000;")?;
-        let current_mode: String = conn
-            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
-            .unwrap_or_default();
-        if !current_mode.eq_ignore_ascii_case("wal") {
-            let mut last_err = None;
-            let mut switched = false;
-            for attempt in 0..10u64 {
-                match conn.execute_batch("PRAGMA journal_mode = WAL;") {
-                    Ok(()) => {
-                        switched = true;
-                        break;
+        if !already_init {
+            let current_mode: String = conn
+                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                .unwrap_or_default();
+            if !current_mode.eq_ignore_ascii_case("wal") {
+                let mut last_err = None;
+                let mut switched = false;
+                for attempt in 0..10u64 {
+                    match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+                        Ok(()) => {
+                            switched = true;
+                            break;
+                        }
+                        Err(e) if is_sqlite_busy(&e) && attempt < 9 => {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                25 * (attempt + 1),
+                            ));
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if is_sqlite_busy(&e) && attempt < 9 => {
-                        last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+                if !switched {
+                    if let Some(e) = last_err {
+                        return Err(e.into());
                     }
-                    Err(e) => return Err(e.into()),
                 }
             }
-            if !switched {
-                if let Some(e) = last_err {
-                    return Err(e.into());
-                }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
             }
         }
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 33554432;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;",
         )?;
@@ -2349,7 +2481,17 @@ impl StateDb {
             instance_key: canonical_path,
         };
         db.migrate()?;
-        let _ = db.retry_pending_wal_scrub();
+        if db.has_pending_wal_scrub() {
+            let _ = db.retry_pending_wal_scrub();
+        }
+        if !already_init {
+            if let Some(key) = db_init_key(path) {
+                initialized_dbs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
+            }
+        }
         Ok(db)
     }
 
@@ -2358,6 +2500,8 @@ impl StateDb {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 10000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;",
         )?;
@@ -2383,6 +2527,9 @@ impl StateDb {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchemaVersion(version));
+        }
+        if version == SCHEMA_VERSION {
+            return Ok(());
         }
         if version < 1 {
             self.with_savepoint("sp_migrate_v1", |conn| {
@@ -2666,16 +2813,16 @@ impl StateDb {
                 Ok(())
             })?;
         }
-        // Keep v4 backward-compatible: ensure `options_json` exists idempotently
-        // on existing v4 DBs before migrating to v5.
-        self.with_savepoint("sp_ensure_v4_task_options", |conn| {
-            let has_options_col = table_has_column(conn, "tasks", "options_json")?;
-            if !has_options_col {
-                conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
-            }
-            Ok(())
-        })?;
         if version < 5 {
+            // Keep v4 backward-compatible: ensure `options_json` exists idempotently
+            // on existing v4 DBs before migrating to v5.
+            self.with_savepoint("sp_ensure_v4_task_options", |conn| {
+                if table_exists(conn, "tasks")? && !table_has_column(conn, "tasks", "options_json")?
+                {
+                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN options_json TEXT;")?;
+                }
+                Ok(())
+            })?;
             self.with_savepoint("sp_migrate_v5", |conn| {
                 let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
                 if inner_ver >= 5 {
@@ -2752,6 +2899,60 @@ impl StateDb {
                     )?;
                 }
                 conn.execute_batch("PRAGMA user_version = 6;")?;
+                Ok(())
+            })?;
+        }
+        if version < 7 {
+            self.with_savepoint("sp_migrate_v7", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 7 {
+                    return Ok(());
+                }
+                if table_exists(conn, "tasks")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_tasks_created
+                             ON tasks(created_at DESC, id DESC);
+                         CREATE INDEX IF NOT EXISTS idx_tasks_bot_state_created
+                             ON tasks(bot_slug, state, created_at DESC, id DESC);
+                         CREATE INDEX IF NOT EXISTS idx_tasks_session_state
+                             ON tasks(session_id, state);",
+                    )?;
+                }
+                if table_exists(conn, "bot_sessions")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_bot_sessions_active_updated
+                             ON bot_sessions(updated_at DESC, id DESC) WHERE status != 'archived';",
+                    )?;
+                }
+                if table_exists(conn, "bot_audit_events")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_bot_audit_events_cat_bot
+                             ON bot_audit_events(category, bot_slug, id DESC);",
+                    )?;
+                }
+                if table_exists(conn, "bot_room_handoffs")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_bot_room_handoffs_room_root
+                             ON bot_room_handoffs(room_id, root_human_seq, status, source_seq);",
+                    )?;
+                }
+                if table_exists(conn, "bot_memories")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_bot_memories_slug_key
+                             ON bot_memories(bot_slug, normalized_key);",
+                    )?;
+                }
+                if table_exists(conn, "channels")? {
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_channels_room_id
+                             ON channels(room_id);",
+                    )?;
+                }
+                conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_task_events_stream;
+                     DROP INDEX IF EXISTS idx_router_audit_created;
+                     PRAGMA user_version = 7;",
+                )?;
                 Ok(())
             })?;
         }
@@ -3231,8 +3432,22 @@ impl StateDb {
         })
     }
 
+    /// Renew an existing lease TTL for the owning PID without altering `in_proc_leases`.
+    pub fn renew_lease(&self, lease_key: &str, ttl_ms: i64) -> Result<bool, StoreError> {
+        let pid = std::process::id() as i64;
+        let now = now_ms();
+        self.with_savepoint("sp_renew_lease", |conn| {
+            let updated = conn.execute(
+                "UPDATE bot_leases SET expires_at = ?1 WHERE lease_key = ?2 AND owner_pid = ?3",
+                params![now + ttl_ms, lease_key, pid],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Renew a running task's lease TTL and `updated_at` timestamp for the owning PID
     /// without altering `in_proc_leases` thread ownership (safe from heartbeat/bridge threads).
+    /// Only renews `bot_leases` when the task is still `'running'` and owned by this PID.
     pub fn renew_task_lease_and_touch(
         &self,
         task_id: u64,
@@ -3245,16 +3460,19 @@ impl StateDb {
         let now = now_ms();
         let ts = now_iso();
         self.with_savepoint("sp_renew_task_lease", |conn| {
-            let lease_updated = conn.execute(
-                "UPDATE bot_leases SET expires_at = ?1 WHERE lease_key = ?2 AND owner_pid = ?3",
-                params![now + ttl_ms, lease_key, pid],
-            )?;
             let task_updated = conn.execute(
                 "UPDATE tasks SET updated_at = ?1
                  WHERE id = ?2 AND state = 'running' AND owner_pid = ?3",
                 params![ts, id_i64, pid],
             )?;
-            Ok(lease_updated > 0 || task_updated > 0)
+            if task_updated == 0 {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE bot_leases SET expires_at = ?1 WHERE lease_key = ?2 AND owner_pid = ?3",
+                params![now + ttl_ms, lease_key, pid],
+            )?;
+            Ok(true)
         })
     }
 
@@ -3355,17 +3573,60 @@ impl StateDb {
     }
 
     pub fn list_rooms(&self) -> Result<Vec<RoomState>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM bot_rooms ORDER BY created_at DESC")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, stopped_through_seq, max_hops, max_turns, created_at
+             FROM bot_rooms ORDER BY created_at DESC",
+        )?;
+        let raw_rooms = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, u32>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut rooms = Vec::with_capacity(ids.len());
-        for id in ids {
-            rooms.push(self.get_room(&id)?);
+        drop(stmt);
+
+        let mut members_by_room: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut mstmt = self
+            .conn
+            .prepare("SELECT room_id, slug FROM bot_room_members ORDER BY room_id, slug ASC")?;
+        let member_rows =
+            mstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in member_rows {
+            let (room_id, slug) = row?;
+            members_by_room.entry(room_id).or_default().push(slug);
         }
+
+        let rooms = raw_rooms
+            .into_iter()
+            .map(
+                |(id, name, stopped_through_seq, max_hops, max_turns, created_at)| {
+                    let members = members_by_room.remove(&id).unwrap_or_default();
+                    RoomState {
+                        id,
+                        name,
+                        members,
+                        stopped_through_seq,
+                        max_hops,
+                        max_turns,
+                        created_at,
+                    }
+                },
+            )
+            .collect();
         Ok(rooms)
+    }
+
+    pub fn count_rooms(&self) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM bot_rooms", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
     }
 
     pub fn update_room(
@@ -3475,6 +3736,42 @@ impl StateDb {
             handoff_count.max(0) as u64,
             active_count.max(0) as u64,
         ))
+    }
+
+    pub fn room_summary_counts_all(&self) -> Result<BTreeMap<String, (u64, u64, u64)>, StoreError> {
+        let mut out: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT room_id, COUNT(*) FROM bot_room_messages GROUP BY room_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (room_id, msg_count) = row?;
+                out.entry(room_id).or_insert((0, 0, 0)).0 = msg_count.max(0) as u64;
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT room_id, COUNT(*),
+                        COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0)
+                 FROM bot_room_handoffs
+                 GROUP BY room_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (room_id, handoff_count, active_count) = row?;
+                let entry = out.entry(room_id).or_insert((0, 0, 0));
+                entry.1 = handoff_count.max(0) as u64;
+                entry.2 = active_count.max(0) as u64;
+            }
+        }
+        Ok(out)
     }
 
     pub fn room_messages_since(
@@ -3626,6 +3923,20 @@ impl StateDb {
                 "UPDATE bot_room_handoffs
                  SET status = 'dead_mail', error = 'stale_running_handoff_reaped', updated_at = ?2
                  WHERE room_id = ?1 AND status = 'running' AND updated_at < ?3",
+                params![room_id, ts, stale_cutoff_iso],
+            )?;
+            conn.execute(
+                "UPDATE bot_room_handoffs
+                 SET status = 'dead_mail', error = 'stale_queued_handoff_reaped', updated_at = ?2
+                 WHERE room_id = ?1
+                   AND status = 'queued'
+                   AND updated_at < ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM bot_room_handoffs r
+                       WHERE r.room_id = bot_room_handoffs.room_id
+                         AND r.root_human_seq = bot_room_handoffs.root_human_seq
+                         AND r.status = 'running'
+                   )",
                 params![room_id, ts, stale_cutoff_iso],
             )?;
             let row: Option<(String, u64, String, u64, u32, String)> = conn
@@ -3852,6 +4163,10 @@ impl StateDb {
                  SET status = 'cancelled_by_stop', error = 'stop_room requested', updated_at = ?3
                  WHERE room_id = ?1 AND source_seq <= ?2 AND status IN ('queued', 'running')",
                 params![room_id, cutoff, ts],
+            )?;
+            conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key LIKE ?1",
+                params![format!("room-bot:{room_id}:%")],
             )?;
             Ok(StopRoomResult {
                 room_id: room_id.to_string(),
@@ -4363,6 +4678,19 @@ impl StateDb {
             weight = weight.saturating_add(text_token_weight(&content));
         }
         Ok((count, weight.div_ceil(4)))
+    }
+
+    pub fn count_memories_by_bot(&self) -> Result<BTreeMap<String, usize>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT bot_slug, COUNT(*) FROM bot_memories GROUP BY bot_slug")?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (slug, count) = row?;
+            out.insert(slug, count.max(0) as usize);
+        }
+        Ok(out)
     }
 
     pub fn add_memories_batch(
@@ -4979,6 +5307,44 @@ impl StateDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_recent_channel_events_all(
+        &self,
+        per_channel_limit: usize,
+    ) -> Result<BTreeMap<String, Vec<(String, String)>>, StoreError> {
+        if per_channel_limit == 0 {
+            return Ok(BTreeMap::new());
+        }
+        let capped = per_channel_limit.min(200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_name, event_id, created_at
+             FROM (
+                 SELECT channel_name, event_id, created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY channel_name
+                            ORDER BY created_at DESC, event_id DESC
+                        ) AS rn
+                 FROM channel_events
+             )
+             WHERE rn <= ?1
+             ORDER BY channel_name ASC, created_at DESC, event_id DESC",
+        )?;
+        let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let rows = stmt.query_map(params![capped], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (channel_name, event_id, created_at) = row?;
+            out.entry(channel_name)
+                .or_default()
+                .push((event_id, created_at));
+        }
+        Ok(out)
+    }
+
     pub fn count_channels(&self) -> Result<u64, StoreError> {
         let count: i64 = self
             .conn
@@ -5094,6 +5460,19 @@ impl StateDb {
             .optional()?)
     }
 
+    pub fn list_channel_cursors(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT channel_name, cursor FROM channel_cursors")?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (channel_name, cursor) = row?;
+            out.insert(channel_name, cursor);
+        }
+        Ok(out)
+    }
+
     pub fn set_channel_cursor(&self, channel_name: &str, cursor: &str) -> Result<(), StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_channel_cursor", |conn| {
@@ -5114,14 +5493,39 @@ impl StateDb {
         cursor: &str,
         max_events: usize,
     ) -> Result<bool, StoreError> {
+        self.record_events_and_advance_cursor(
+            channel_name,
+            &[event_id.to_string()],
+            cursor,
+            max_events,
+        )
+    }
+
+    pub fn record_events_and_advance_cursor(
+        &self,
+        channel_name: &str,
+        event_ids: &[String],
+        cursor: &str,
+        max_events: usize,
+    ) -> Result<bool, StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_channel_evt_cur", |conn| {
-            let inserted = conn.execute(
-                "INSERT OR IGNORE INTO channel_events(channel_name, event_id, created_at)
-                 VALUES (?1, ?2, ?3)",
-                params![channel_name, event_id, ts],
-            )?;
-            if inserted > 0 && max_events > 0 {
+            let mut any_inserted = false;
+            for event_id in event_ids {
+                let clean = event_id.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO channel_events(channel_name, event_id, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![channel_name, clean, ts],
+                )?;
+                if inserted > 0 {
+                    any_inserted = true;
+                }
+            }
+            if any_inserted && max_events > 0 {
                 prune_channel_events_in_conn(conn, channel_name, max_events)?;
             }
             conn.execute(
@@ -5130,7 +5534,7 @@ impl StateDb {
                  ON CONFLICT(channel_name) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
                 params![channel_name, cursor, ts],
             )?;
-            Ok(inserted > 0)
+            Ok(any_inserted)
         })
     }
 
@@ -5212,7 +5616,7 @@ impl StateDb {
         let lat_i = latency_ms.min(i64::MAX as u64) as i64;
         let fb_inc = i64::from(counted_as_fallback);
         let safe_code = sanitize_router_error_code(error_code);
-        let safe_cooldown = cooldown_secs.min(86_400) as i64;
+        let safe_cooldown = clamp_router_cooldown_secs(cooldown_secs) as i64;
 
         self.with_savepoint("sp_router_fail", |conn| {
             let prev_failures: u32 = conn
@@ -5341,13 +5745,20 @@ impl StateDb {
                 ],
             )?;
             let id = conn.last_insert_rowid() as u64;
-            conn.execute(
-                "DELETE FROM router_audit
-                 WHERE id NOT IN (
-                     SELECT id FROM router_audit ORDER BY id DESC LIMIT ?1
-                 )",
-                params![ROUTER_AUDIT_MAX_ROWS as i64],
-            )?;
+            if ROUTER_AUDIT_MAX_ROWS == 0 {
+                conn.execute("DELETE FROM router_audit", [])?;
+            } else {
+                let cutoff_id: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM router_audit ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                        params![ROUTER_AUDIT_MAX_ROWS as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(cutoff) = cutoff_id {
+                    conn.execute("DELETE FROM router_audit WHERE id <= ?1", params![cutoff])?;
+                }
+            }
             Ok(RouterAuditRow {
                 id,
                 created_at: ts,
@@ -5466,6 +5877,18 @@ impl StateDb {
             fetch_task_in_conn(conn, task_id)?
                 .ok_or_else(|| StoreError::TaskNotFound(task_id.max(0) as u64))
         })
+    }
+
+    pub fn has_queued_task(&self) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM tasks WHERE state = 'queued' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Atomically claim the next queued task AND acquire its `bot_leases` row
@@ -6243,6 +6666,10 @@ impl StateDb {
                     "task {task_id} transitioned concurrently"
                 )));
             }
+            conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1",
+                params![format!("task-run:{task_id}")],
+            )?;
             let msg = safe_reason.as_deref().unwrap_or("Task cancelled");
             insert_task_event_in_conn(
                 conn,
@@ -6292,20 +6719,25 @@ impl StateDb {
                     matches!(lease_row, Some((_, expires_at)) if expires_at > now_ms_val);
                 let owner_is_null = owner_pid.is_none();
                 let owner_is_self = owner_pid == Some(i64::from(current_pid));
+                let foreign_owner_alive = owner_pid
+                    .and_then(|p| if p > 0 { u32::try_from(p).ok() } else { None })
+                    .is_some_and(is_pid_alive);
                 let is_stale_time = chrono::DateTime::parse_from_rfc3339(&updated_at)
                     .map(|dt| dt.with_timezone(&Utc) <= cutoff)
                     .unwrap_or(true);
 
-                // Protect active in-process tasks and live heartbeating tasks in other processes.
-                if owner_is_self && in_proc_active {
+                // Protect active in-process tasks unless both lease vanished and updated_at is stale.
+                if owner_is_self && in_proc_active && (has_live_lease || !is_stale_time) {
                     continue;
                 }
-                if !owner_is_null && !owner_is_self && has_live_lease {
+                // Protect live heartbeating tasks in other processes only while the owner PID is alive.
+                if !owner_is_null && !owner_is_self && has_live_lease && foreign_owner_alive {
                     continue;
                 }
 
                 if !(owner_is_null
                     || (owner_is_self && !in_proc_active)
+                    || (!owner_is_self && !foreign_owner_alive)
                     || !has_live_lease
                     || is_stale_time)
                 {
@@ -6314,8 +6746,10 @@ impl StateDb {
 
                 let reason = if owner_is_null {
                     "recovered stale task: missing owner_pid"
-                } else if owner_is_self {
+                } else if owner_is_self && !in_proc_active {
                     "recovered stale task: owned by restarted current process"
+                } else if !owner_is_self && !foreign_owner_alive {
+                    "recovered stale task: dead owner process"
                 } else if is_stale_time {
                     "recovered stale task: exceeded stale timeout"
                 } else {
@@ -6666,6 +7100,29 @@ impl StateDb {
         Ok((total.max(0) as u64, pending.max(0) as u64))
     }
 
+    pub fn session_task_stats_all(&self) -> Result<BTreeMap<String, (u64, u64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, COUNT(*),
+                    COALESCE(SUM(CASE WHEN state = 'needs_confirm' THEN 1 ELSE 0 END), 0)
+             FROM tasks
+             WHERE session_id IS NOT NULL
+             GROUP BY session_id",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (session_id, total, pending) = row?;
+            out.insert(session_id, (total.max(0) as u64, pending.max(0) as u64));
+        }
+        Ok(out)
+    }
+
     pub fn count_sessions(&self) -> Result<u64, StoreError> {
         let count: i64 = self
             .conn
@@ -7008,6 +7465,16 @@ fn reserve_handoffs_in_conn(
     )?;
     let mut out = Vec::new();
     for target in mentions {
+        let is_member: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM bot_room_members WHERE room_id = ?1 AND slug = ?2",
+                params![room_id, target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_member.is_none() {
+            continue;
+        }
         let exists: Option<String> = conn
             .query_row(
                 "SELECT id FROM bot_room_handoffs WHERE room_id = ?1 AND source_seq = ?2 AND to_bot = ?3",
@@ -7507,17 +7974,31 @@ fn prune_channel_events_in_conn(
     channel_name: &str,
     max_events: usize,
 ) -> Result<(), StoreError> {
-    conn.execute(
-        "DELETE FROM channel_events
-         WHERE channel_name = ?1
-           AND rowid NOT IN (
-               SELECT rowid FROM channel_events
-               WHERE channel_name = ?1
-               ORDER BY created_at DESC, rowid DESC
-               LIMIT ?2
-           )",
-        params![channel_name, max_events as i64],
-    )?;
+    if max_events == 0 {
+        conn.execute(
+            "DELETE FROM channel_events WHERE channel_name = ?1",
+            params![channel_name],
+        )?;
+        return Ok(());
+    }
+    let cutoff: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT created_at, rowid FROM channel_events
+             WHERE channel_name = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1 OFFSET ?2",
+            params![channel_name, max_events as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((cutoff_ts, cutoff_rowid)) = cutoff {
+        conn.execute(
+            "DELETE FROM channel_events
+             WHERE channel_name = ?1
+               AND (created_at < ?2 OR (created_at = ?2 AND rowid <= ?3))",
+            params![channel_name, cutoff_ts, cutoff_rowid],
+        )?;
+    }
     Ok(())
 }
 
@@ -8327,6 +8808,14 @@ mod tests {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let now_ms_val = now.timestamp_millis();
         let current_pid = 1000u32;
+        #[cfg(unix)]
+        let mut live_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let other_pid = live_child.id();
+        #[cfg(not(unix))]
         let other_pid = 9999u32;
 
         let make = |title: &str| {
@@ -8438,6 +8927,117 @@ mod tests {
             .optional()
             .unwrap();
         assert_eq!(live_lease, Some(other_pid as i64));
+        #[cfg(unix)]
+        {
+            let _ = live_child.kill();
+            let _ = live_child.wait();
+        }
+    }
+
+    #[test]
+    fn recover_stale_reaps_dead_foreign_pid_immediately_despite_unexpired_lease() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now();
+        let fresh_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let now_ms_val = now.timestamp_millis();
+
+        #[cfg(unix)]
+        let dead_pid = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            let _ = child.wait().unwrap();
+            pid
+        };
+        #[cfg(not(unix))]
+        let dead_pid = 0u32;
+        assert!(!is_pid_alive(dead_pid));
+
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "dead owner".into(),
+                prompt: "work".into(),
+                mode: "router:default".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            })
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE tasks SET state = 'running', stage = 'running', owner_pid = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i64::from(dead_pid), fresh_ts, task.id as i64],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO bot_leases(lease_key, owner_pid, expires_at) VALUES (?1, ?2, ?3)",
+                params![
+                    format!("task-run:{}", task.id),
+                    i64::from(dead_pid),
+                    now_ms_val + 600_000
+                ],
+            )
+            .unwrap();
+
+        let recovered = db
+            .recover_stale_running_tasks(std::process::id(), 3600)
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, task.id);
+        assert_eq!(recovered[0].state, TaskState::Failed);
+        assert!(recovered[0]
+            .error_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("dead owner"));
+        let lease_after: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT owner_pid FROM bot_leases WHERE lease_key = ?1",
+                params![format!("task-run:{}", task.id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(lease_after.is_none());
+    }
+
+    #[test]
+    fn reserve_followup_ignores_removed_room_member() {
+        let db = StateDb::open_in_memory().unwrap();
+        let room = db
+            .create_room("rm-test", &["alpha".into(), "beta".into()], 3, 6)
+            .unwrap();
+        let (human, initial) = db
+            .post_human_message_and_reserve(&room.id, "human", "@alpha hi", &["alpha".into()])
+            .unwrap();
+        assert_eq!(initial.len(), 1);
+        let claimed = db
+            .claim_next_handoff(&room.id, human.sequence)
+            .unwrap()
+            .expect("alpha handoff");
+        // Remove beta before alpha's reply reserves follow-up handoffs.
+        db.conn
+            .execute(
+                "DELETE FROM bot_room_members WHERE room_id = ?1 AND slug = 'beta'",
+                params![room.id],
+            )
+            .unwrap();
+        let (status, maybe_msg, reserved) = db
+            .append_bot_reply_and_reserve_followups(
+                &claimed,
+                "looping @beta in",
+                false,
+                &["beta".into()],
+            )
+            .unwrap();
+        assert_eq!(status, HandoffStatus::Done);
+        assert!(maybe_msg.is_some());
+        assert!(
+            reserved.is_empty(),
+            "removed member must not receive follow-up handoff: {reserved:?}"
+        );
     }
 
     #[test]
@@ -8881,8 +9481,9 @@ mod tests {
                 execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
+        let owner_pid = std::process::id();
         let claimed = db
-            .claim_next_queued_task_with_lease(4242, 30_000, false)
+            .claim_next_queued_task_with_lease(owner_pid, 30_000, false)
             .unwrap()
             .expect("should claim");
         assert_eq!(claimed.id, task.id);
@@ -8891,9 +9492,11 @@ mod tests {
         assert!(db.is_lease_held_in_proc_for_db(&lease_key));
 
         // Both same-PID and other-PID startup recovery must skip the freshly claimed task.
-        let rec_self = db.recover_stale_running_tasks(4242, 120).unwrap();
+        let rec_self = db.recover_stale_running_tasks(owner_pid, 120).unwrap();
         assert!(rec_self.is_empty());
-        let rec_other = db.recover_stale_running_tasks(9999, 120).unwrap();
+        let rec_other = db
+            .recover_stale_running_tasks(owner_pid.saturating_add(1), 120)
+            .unwrap();
         assert!(rec_other.is_empty());
 
         db.release_lease(&lease_key).unwrap();
@@ -10462,5 +11065,523 @@ mod tests {
         assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, None);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_v7_db_takes_zero_write_locks() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-store-v7-zero-write-{}",
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("state.db");
+
+        // Start from a legacy v6 database to also verify v6 -> v7 upgrade.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE bot_rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, stopped_through_seq INTEGER NOT NULL DEFAULT 0, max_hops INTEGER NOT NULL DEFAULT 4, max_turns INTEGER NOT NULL DEFAULT 12, created_at TEXT NOT NULL);
+                 CREATE TABLE bot_room_members (room_id TEXT NOT NULL, slug TEXT NOT NULL, stopped_through_seq INTEGER NOT NULL DEFAULT 0, joined_at TEXT NOT NULL, PRIMARY KEY (room_id, slug));
+                 CREATE TABLE bot_room_messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, root_human_seq INTEGER, hop INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                 CREATE TABLE bot_room_handoffs (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, source_seq INTEGER NOT NULL, to_bot TEXT NOT NULL, root_human_seq INTEGER NOT NULL, hop INTEGER NOT NULL, status TEXT NOT NULL, reply_seq INTEGER, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE bot_memories (id TEXT PRIMARY KEY, bot_slug TEXT NOT NULL, source TEXT NOT NULL, content TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', normalized_key TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE bot_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, action TEXT NOT NULL, bot_slug TEXT, room_id TEXT, detail_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+                 CREATE TABLE channels (name TEXT PRIMARY KEY, kind TEXT NOT NULL, bot_slug TEXT NOT NULL, room_id TEXT, webhook_env TEXT, token_env TEXT, signing_secret_env TEXT, public_key_env TEXT, channel_id TEXT, allowed_channels_json TEXT NOT NULL DEFAULT '[]', allowed_users_json TEXT NOT NULL DEFAULT '[]', require_mention INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE router_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, profile TEXT NOT NULL, selected_provider TEXT NOT NULL, selected_model TEXT NOT NULL, fallback_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0, thinking_level TEXT);
+                 CREATE INDEX idx_router_audit_created ON router_audit(id DESC);
+                 CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_slug TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL, mode TEXT NOT NULL, provider TEXT, model TEXT, requested_thinking TEXT NOT NULL DEFAULT 'auto', effective_thinking TEXT, thinking_note TEXT, stage TEXT NOT NULL DEFAULT 'queued', route_summary TEXT, fallback_count INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER, result_text TEXT, error_text TEXT, confirm_question TEXT, confirm_options_json TEXT NOT NULL DEFAULT '[]', confirm_choice_index INTEGER, confirm_choice_label TEXT, parent_task_id INTEGER, owner_pid INTEGER, options_json TEXT, created_at TEXT NOT NULL, started_at TEXT, updated_at TEXT NOT NULL, finished_at TEXT, session_id TEXT);
+                 CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, event_kind TEXT NOT NULL, stage TEXT, message TEXT NOT NULL, payload_json TEXT, created_at TEXT NOT NULL);
+                 CREATE INDEX idx_task_events_stream ON task_events(id ASC);
+                 CREATE TABLE bot_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, bot_slug TEXT NOT NULL, room_id TEXT, channel_name TEXT, external_thread_id TEXT, mode TEXT, thinking TEXT, workspace TEXT, last_task_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO state_meta(key, value, updated_at) VALUES ('pending_wal_scrub', '0', '2026-12-01T00:00:00Z');
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+
+        let upgraded = StateDb::open(&db_path).unwrap();
+        let ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 7);
+
+        let expected_indexes = [
+            "idx_tasks_created",
+            "idx_tasks_bot_state_created",
+            "idx_tasks_session_state",
+            "idx_bot_sessions_active_updated",
+            "idx_bot_audit_events_cat_bot",
+            "idx_bot_room_handoffs_room_root",
+            "idx_bot_memories_slug_key",
+            "idx_channels_room_id",
+        ];
+        for idx in expected_indexes {
+            let exists: i64 = upgraded
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing index {idx}");
+        }
+        for dropped in ["idx_task_events_stream", "idx_router_audit_created"] {
+            let exists: i64 = upgraded
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![dropped],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 0, "redundant index {dropped} should be dropped");
+        }
+        let temp_store: i64 = upgraded
+            .conn
+            .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+            .unwrap();
+        let cache_size: i64 = upgraded
+            .conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .unwrap();
+        let wal_auto: i64 = upgraded
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .unwrap();
+        let journal_limit: i64 = upgraded
+            .conn
+            .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(temp_store, 2);
+        assert_eq!(cache_size, -16000);
+        assert_eq!(wal_auto, 1000);
+        assert_eq!(journal_limit, 33_554_432);
+        drop(upgraded);
+
+        // Hold an exclusive write lock via BEGIN IMMEDIATE on another connection.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = std::time::Instant::now();
+        let reader_db = StateDb::open(&db_path).expect("StateDb::open must not take write lock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "StateDb::open stalled on writer lock"
+        );
+        assert!(!reader_db.has_queued_task().unwrap());
+        drop(reader_db);
+
+        let home = BotHome::new(base.clone());
+        let started_home = std::time::Instant::now();
+        let home_db = home
+            .open_db()
+            .expect("BotHome::open_db must not take write lock");
+        assert!(
+            started_home.elapsed() < std::time::Duration::from_secs(2),
+            "BotHome::open_db stalled on writer lock"
+        );
+        assert!(!home_db.has_queued_task().unwrap());
+        drop(home_db);
+
+        writer.execute_batch("COMMIT;").unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn query_plans_use_v7_indexes_without_temp_btree() {
+        let db = StateDb::open_in_memory().unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let lines: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            lines.join(" | ")
+        };
+
+        let p_tasks = plan("SELECT id FROM tasks ORDER BY created_at DESC, id DESC LIMIT 50");
+        assert!(p_tasks.contains("idx_tasks_created"), "{p_tasks}");
+        assert!(!p_tasks.contains("USE TEMP B-TREE"), "{p_tasks}");
+
+        let p_tasks_bot_state = plan(
+            "SELECT id FROM tasks WHERE bot_slug = 'sec' AND state = 'queued' ORDER BY created_at DESC, id DESC LIMIT 50",
+        );
+        assert!(
+            p_tasks_bot_state.contains("idx_tasks_bot_state_created"),
+            "{p_tasks_bot_state}"
+        );
+        assert!(
+            !p_tasks_bot_state.contains("USE TEMP B-TREE"),
+            "{p_tasks_bot_state}"
+        );
+
+        let p_sess = plan(
+            "SELECT id FROM bot_sessions WHERE status != 'archived' ORDER BY updated_at DESC, id DESC LIMIT 50",
+        );
+        assert!(
+            p_sess.contains("idx_bot_sessions_active_updated"),
+            "{p_sess}"
+        );
+        assert!(!p_sess.contains("USE TEMP B-TREE"), "{p_sess}");
+
+        let p_audit = plan(
+            "SELECT id FROM bot_audit_events WHERE category = 'channel' AND bot_slug = 'sec' ORDER BY id DESC LIMIT 50",
+        );
+        assert!(
+            p_audit.contains("idx_bot_audit_events_cat_bot"),
+            "{p_audit}"
+        );
+        assert!(!p_audit.contains("USE TEMP B-TREE"), "{p_audit}");
+
+        let p_sess_stats =
+            plan("SELECT COUNT(*) FROM tasks WHERE session_id = 's1' AND state = 'needs_confirm'");
+        assert!(
+            p_sess_stats.contains("idx_tasks_session_state"),
+            "{p_sess_stats}"
+        );
+
+        let p_mem = plan(
+            "SELECT id FROM bot_memories WHERE bot_slug = 'sec' AND normalized_key = 'k' LIMIT 1",
+        );
+        assert!(p_mem.contains("idx_bot_memories_slug_key"), "{p_mem}");
+
+        let p_ch = plan("SELECT COUNT(*) FROM channels WHERE room_id = 'r1'");
+        assert!(p_ch.contains("idx_channels_room_id"), "{p_ch}");
+
+        let p_handoff = plan(
+            "SELECT id FROM bot_room_handoffs WHERE room_id = 'r1' AND root_human_seq = 1 AND status = 'queued' ORDER BY source_seq",
+        );
+        assert!(
+            p_handoff.contains("idx_bot_room_handoffs_room_root"),
+            "{p_handoff}"
+        );
+    }
+
+    #[test]
+    fn offset_cutoff_pruning_enforces_exact_caps() {
+        let db = StateDb::open_in_memory().unwrap();
+        let extra = 25usize;
+        for i in 0..(ROUTER_AUDIT_MAX_ROWS + extra) {
+            db.append_router_audit_with_thinking(
+                "default", "openai", "gpt-test", 0, "ok", i as u64, None,
+            )
+            .unwrap();
+        }
+        let (cnt, min_id, max_id): (i64, i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*), MIN(id), MAX(id) FROM router_audit",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt as usize, ROUTER_AUDIT_MAX_ROWS);
+        assert_eq!(min_id, (extra + 1) as i64);
+        assert_eq!(max_id, (ROUTER_AUDIT_MAX_ROWS + extra) as i64);
+
+        let make_ch = |name: &str| ChannelConfig {
+            name: name.into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "sec".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: None,
+            allowed_channels: Vec::new(),
+            allowed_users: Vec::new(),
+            require_mention: true,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        db.add_channel(&make_ch("ch-a")).unwrap();
+        db.add_channel(&make_ch("ch-b")).unwrap();
+        for idx in 0..12 {
+            let ts = if idx < 8 {
+                "2026-12-01T00:00:01Z"
+            } else {
+                "2026-12-01T00:00:02Z"
+            };
+            db.conn
+                .execute(
+                    "INSERT INTO channel_events(channel_name, event_id, created_at) VALUES ('ch-a', ?1, ?2)",
+                    params![format!("ev-{idx:02}"), ts],
+                )
+                .unwrap();
+        }
+        db.conn
+            .execute(
+                "INSERT INTO channel_events(channel_name, event_id, created_at) VALUES ('ch-b', 'other', '2026-12-01T00:00:01Z')",
+                [],
+            )
+            .unwrap();
+        prune_channel_events_in_conn(&db.conn, "ch-a", 5).unwrap();
+        let remaining: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT event_id FROM channel_events WHERE channel_name = 'ch-a' ORDER BY created_at DESC, rowid DESC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(remaining, vec!["ev-11", "ev-10", "ev-09", "ev-08", "ev-07"]);
+        prune_channel_events_in_conn(&db.conn, "ch-a", 0).unwrap();
+        let ch_a_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM channel_events WHERE channel_name = 'ch-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ch_b_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM channel_events WHERE channel_name = 'ch-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ch_a_cnt, 0);
+        assert_eq!(ch_b_cnt, 1);
+    }
+
+    #[test]
+    fn batched_room_session_channel_stats_match_per_item_queries() {
+        let db = StateDb::open_in_memory().unwrap();
+        let r1 = db
+            .create_room("Room One", &["beta".into(), "alpha".into()], 4, 12)
+            .unwrap();
+        let r2 = db
+            .create_room("Room Two", &["alpha".into()], 4, 12)
+            .unwrap();
+        let (m1, reserved) = db
+            .post_human_message_and_reserve(&r1.id, "human", "hi", &["beta".into(), "alpha".into()])
+            .unwrap();
+        assert_eq!(reserved.len(), 2);
+        let _ = db
+            .conn
+            .execute(
+                "INSERT INTO bot_room_messages(room_id, sender, text, root_human_seq, hop, created_at)
+                 VALUES (?1, 'alpha', 'reply', ?2, 1, '2026-12-01T00:00:01Z')",
+                params![r1.id, m1.sequence],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE bot_room_handoffs SET status = 'done' WHERE room_id = ?1 AND to_bot = 'alpha'",
+                params![r1.id],
+            )
+            .unwrap();
+
+        let listed_rooms = db.list_rooms().unwrap();
+        assert_eq!(db.count_rooms().unwrap(), 2);
+        assert_eq!(listed_rooms.len(), 2);
+        for room in &listed_rooms {
+            assert_eq!(room, &db.get_room(&room.id).unwrap());
+        }
+        let room_counts_all = db.room_summary_counts_all().unwrap();
+        assert_eq!(
+            room_counts_all.get(&r1.id).copied().unwrap_or((0, 0, 0)),
+            db.room_summary_counts(&r1.id).unwrap()
+        );
+        assert_eq!(
+            room_counts_all.get(&r2.id).copied().unwrap_or((0, 0, 0)),
+            db.room_summary_counts(&r2.id).unwrap()
+        );
+        assert_eq!(db.room_summary_counts(&r1.id).unwrap(), (2, 2, 1));
+
+        let s1 = db
+            .create_session(&BotSessionRecord {
+                id: "sess-batch-1".into(),
+                title: "S1".into(),
+                kind: SessionKind::Direct,
+                status: SessionStatus::Active,
+                bot_slug: "alpha".into(),
+                room_id: Some(r1.id.clone()),
+                channel_name: None,
+                external_thread_id: None,
+                mode: None,
+                thinking: None,
+                workspace: None,
+                last_task_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        let s2 = db
+            .create_session(&BotSessionRecord {
+                id: "sess-batch-2".into(),
+                title: "S2".into(),
+                kind: SessionKind::Direct,
+                status: SessionStatus::Active,
+                bot_slug: "beta".into(),
+                room_id: None,
+                channel_name: None,
+                external_thread_id: None,
+                mode: None,
+                thinking: None,
+                workspace: None,
+                last_task_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        db.create_task_in_session(
+            NewTaskInput {
+                bot_slug: "alpha".into(),
+                title: "T1".into(),
+                prompt: "p1".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            },
+            Some(&s1.id),
+        )
+        .unwrap();
+        db.create_task_needing_confirm_in_session(
+            NewTaskInput {
+                bot_slug: "alpha".into(),
+                title: "T2".into(),
+                prompt: "p2".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Auto,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions::default(),
+            },
+            "confirm?",
+            &["Proceed".into(), "Cancel".into()],
+            Some(&s1.id),
+        )
+        .unwrap();
+        let sess_stats_all = db.session_task_stats_all().unwrap();
+        assert_eq!(
+            sess_stats_all.get(&s1.id).copied().unwrap_or((0, 0)),
+            db.session_task_stats(&s1.id).unwrap()
+        );
+        assert_eq!(
+            sess_stats_all.get(&s2.id).copied().unwrap_or((0, 0)),
+            db.session_task_stats(&s2.id).unwrap()
+        );
+        assert_eq!(db.session_task_stats(&s1.id).unwrap(), (2, 1));
+
+        for (name, cursor, count) in [("ch-one", "100.1", 15usize), ("ch-two", "200.2", 3usize)] {
+            db.add_channel(&ChannelConfig {
+                name: name.into(),
+                kind: ChannelKind::Slack,
+                bot_slug: "alpha".into(),
+                room_id: Some(r1.id.clone()),
+                webhook_env: None,
+                token_env: None,
+                signing_secret_env: None,
+                public_key_env: None,
+                channel_id: None,
+                allowed_channels: Vec::new(),
+                allowed_users: Vec::new(),
+                require_mention: true,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+            db.set_channel_cursor(name, cursor).unwrap();
+            for i in 0..count {
+                db.conn
+                    .execute(
+                        "INSERT INTO channel_events(channel_name, event_id, created_at) VALUES (?1, ?2, ?3)",
+                        params![name, format!("e-{i:02}"), format!("2026-12-01T00:00:{i:02}Z")],
+                    )
+                    .unwrap();
+            }
+        }
+        let cursors = db.list_channel_cursors().unwrap();
+        assert_eq!(
+            cursors.get("ch-one"),
+            db.get_channel_cursor("ch-one").unwrap().as_ref()
+        );
+        assert_eq!(
+            cursors.get("ch-two"),
+            db.get_channel_cursor("ch-two").unwrap().as_ref()
+        );
+        let events_all = db.list_recent_channel_events_all(10).unwrap();
+        assert_eq!(
+            events_all.get("ch-one").cloned().unwrap_or_default(),
+            db.list_channel_events("ch-one", 10).unwrap()
+        );
+        assert_eq!(
+            events_all.get("ch-two").cloned().unwrap_or_default(),
+            db.list_channel_events("ch-two", 10).unwrap()
+        );
+        assert!(db.list_recent_channel_events_all(0).unwrap().is_empty());
+
+        db.add_memories_batch(
+            "alpha",
+            &[
+                ("manual".into(), "fact one alpha".into(), vec![]),
+                ("manual".into(), "fact two alpha".into(), vec![]),
+            ],
+        )
+        .unwrap();
+        db.add_memories_batch("beta", &[("manual".into(), "fact one beta".into(), vec![])])
+            .unwrap();
+        let mem_counts = db.count_memories_by_bot().unwrap();
+        assert_eq!(
+            mem_counts.get("alpha").copied().unwrap_or(0),
+            db.count_memories("alpha").unwrap().0
+        );
+        assert_eq!(
+            mem_counts.get("beta").copied().unwrap_or(0),
+            db.count_memories("beta").unwrap().0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_lock_reaps_dead_pid_immediately_without_30s_wait() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-dead-lock-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.clone());
+        home.init().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let lock_path = home.credentials_lock_path();
+        fs::write(
+            &lock_path,
+            format!("pid={dead_pid}\nnonce=dead-lock-test\ncreated_unix={now_unix}\n"),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let start = Instant::now();
+        let ok = home.with_provider_credentials_lease(|| Ok(true)).unwrap();
+        assert!(ok);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "dead PID lock should reap immediately, took {:?}",
+            start.elapsed()
+        );
+        assert!(!lock_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

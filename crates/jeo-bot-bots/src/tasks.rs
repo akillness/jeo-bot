@@ -3,8 +3,8 @@
 
 use crate::{AskOptions, BotOrchestrator, BotsError, ChatMessage};
 use jeo_bot_policy::{
-    clamp_task_title, evaluate_coding_agent_policy, is_terminal_state, redact_secrets,
-    MAX_CONCURRENT_TASKS,
+    can_dispatch_in_session, clamp_task_title, evaluate_coding_agent_policy, is_terminal_state,
+    redact_secrets, MAX_CONCURRENT_TASKS,
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
@@ -419,6 +419,10 @@ struct ExecutorShared {
     owner_pid: u32,
     executor_dry_run: bool,
     in_flight: AtomicUsize,
+    idle_poll_active: AtomicBool,
+    pending_wake: AtomicBool,
+    #[cfg(test)]
+    claim_attempts: AtomicUsize,
     stale_task_secs: i64,
     recovery_interval: Duration,
     last_recovery: Mutex<Instant>,
@@ -529,6 +533,10 @@ impl TaskExecutor {
             owner_pid: std::process::id(),
             executor_dry_run,
             in_flight: AtomicUsize::new(0),
+            idle_poll_active: AtomicBool::new(false),
+            pending_wake: AtomicBool::new(false),
+            #[cfg(test)]
+            claim_attempts: AtomicUsize::new(0),
             stale_task_secs,
             recovery_interval,
             last_recovery: Mutex::new(Instant::now()),
@@ -652,6 +660,12 @@ impl TaskExecutor {
                     sess.bot_slug, bot.slug
                 )));
             }
+            if !can_dispatch_in_session(sess.status) {
+                return Err(BotsError::Store(StoreError::Conflict(format!(
+                    "session '{}' is {}; only active sessions accept new tasks",
+                    sess.id, sess.status
+                ))));
+            }
         }
 
         // Hold `claim_gate` so runtime_opts and initial state are visible atomically
@@ -684,6 +698,9 @@ impl TaskExecutor {
                     require_confirm: opts.require_confirm,
                 },
             );
+            if !needs_confirm {
+                self.shared.pending_wake.store(true, Ordering::Release);
+            }
             (task, needs_confirm)
         };
         drop(db);
@@ -731,6 +748,7 @@ impl TaskExecutor {
                 if choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
                     entry.ask.dry_run = true;
                 }
+                self.shared.pending_wake.store(true, Ordering::Release);
             }
             updated
         };
@@ -836,9 +854,30 @@ fn maybe_recover_stale_tasks(shared: &ExecutorShared) {
     let recovered = {
         let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
         match shared.orch.home.open_db() {
-            Ok(db) => db
-                .recover_stale_running_tasks(shared.owner_pid, shared.stale_task_secs)
-                .unwrap_or_default(),
+            Ok(db) => {
+                let rec = db
+                    .recover_stale_running_tasks(shared.owner_pid, shared.stale_task_secs)
+                    .unwrap_or_default();
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let candidate_ids: Vec<u64> = st
+                    .runtime_opts
+                    .keys()
+                    .chain(st.cancelled.iter())
+                    .copied()
+                    .collect();
+                for tid in candidate_ids {
+                    let should_prune = match db.get_task(tid) {
+                        Ok(None) => true,
+                        Ok(Some(t)) => is_terminal_state(t.state),
+                        Err(_) => false,
+                    };
+                    if should_prune {
+                        st.runtime_opts.remove(&tid);
+                        st.cancelled.remove(&tid);
+                    }
+                }
+                rec
+            }
             Err(_) => Vec::new(),
         }
     };
@@ -847,14 +886,72 @@ fn maybe_recover_stale_tasks(shared: &ExecutorShared) {
     }
 }
 
+struct IdleLeaderGuard<'a>(&'a AtomicBool);
+
+impl Drop for IdleLeaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn worker_loop(shared: Arc<ExecutorShared>) {
+    const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
         maybe_recover_stale_tasks(&shared);
+
+        let woken = shared.pending_wake.swap(false, Ordering::AcqRel);
+        let mut leader_guard = None;
+        let should_claim = if woken {
+            true
+        } else if shared
+            .idle_poll_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            leader_guard = Some(IdleLeaderGuard(&shared.idle_poll_active));
+            // Pure WAL read check when idle — avoids taking BEGIN IMMEDIATE write locks.
+            shared
+                .orch
+                .home
+                .open_db()
+                .ok()
+                .and_then(|db| db.has_queued_task().ok())
+                .unwrap_or(false)
+        } else {
+            let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if shared.pending_wake.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = shared.cv.wait_timeout(guard, IDLE_POLL_INTERVAL);
+            continue;
+        };
+
+        if !should_claim {
+            if shared.in_flight.load(Ordering::SeqCst) == 0 {
+                let _ = shared.orch.drain_deferred_p2_eval_if_idle(None);
+            }
+            let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if shared.pending_wake.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = shared.cv.wait_timeout(guard, IDLE_POLL_INTERVAL);
+            drop(leader_guard);
+            continue;
+        }
+
         let claimed_with_opts = {
             let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            shared.claim_attempts.fetch_add(1, Ordering::Relaxed);
             let claimed = match shared.orch.home.open_db() {
                 Ok(db) => db
                     .claim_next_queued_task_with_lease(
@@ -888,9 +985,19 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
             if shared.shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            let _ = shared.cv.wait_timeout(guard, Duration::from_millis(80));
+            if shared.pending_wake.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = shared.cv.wait_timeout(guard, IDLE_POLL_INTERVAL);
+            drop(leader_guard);
             continue;
         };
+
+        drop(leader_guard);
+        if db.has_queued_task().unwrap_or(false) {
+            shared.pending_wake.store(true, Ordering::Release);
+            shared.cv.notify_one();
+        }
 
         let task_id = task.id;
         // Lease was acquired atomically inside `claim_next_queued_task_with_lease`;
@@ -1109,93 +1216,120 @@ fn run_claimed_task(
     let bridge_shared = Arc::clone(shared);
     let bridge_handle = thread::spawn(move || {
         let mut fallback_count = 0u32;
-        if let Ok(bdb) = bridge_home.open_db() {
-            loop {
-                match prog_rx.recv_timeout(Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS)) {
-                    Ok(sig) => {
-                        let _ = bdb.renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS);
-                        let ev_opt = match sig {
-                            TaskProgressSignal::Stage { stage, message } => bdb
-                                .update_task_stage(
-                                    task_id, &stage, None, None, "stage", &message, None,
-                                )
-                                .ok()
-                                .flatten(),
-                            TaskProgressSignal::RouteSelected {
-                                provider,
-                                model,
-                                profile,
-                                effective_thinking,
-                            } => {
-                                let summary = format!("{provider}/{model}");
-                                let payload = json!({
-                                    "provider": provider,
-                                    "model": model,
-                                    "profile": profile,
-                                    "effective_thinking": effective_thinking.as_str(),
-                                });
-                                bdb.update_task_stage(
-                                    task_id,
-                                    "routed",
-                                    Some(&summary),
-                                    None,
-                                    "route_selected",
-                                    &format!(
-                                        "Selected {provider}/{model} (think:{effective_thinking})"
-                                    ),
-                                    Some(&payload),
-                                )
-                                .ok()
-                                .flatten()
-                            }
-                            TaskProgressSignal::Fallback {
-                                from_provider,
-                                from_model,
-                                to_provider,
-                                to_model,
-                                hop,
-                                reason,
-                            } => {
-                                fallback_count = fallback_count.max(hop);
-                                let summary = format!("{to_provider}/{to_model}");
-                                let msg = format!(
-                                    "Fallback hop {hop}: {from_provider}/{from_model} -> {to_provider}/{to_model} ({reason})"
-                                );
-                                let payload = json!({
-                                    "from_provider": from_provider,
-                                    "from_model": from_model,
-                                    "to_provider": to_provider,
-                                    "to_model": to_model,
-                                    "hop": hop,
-                                    "reason": reason,
-                                });
-                                bdb.update_task_stage(
-                                    task_id,
-                                    "fallback",
-                                    Some(&summary),
-                                    Some(fallback_count),
-                                    "fallback",
-                                    &msg,
-                                    Some(&payload),
-                                )
-                                .ok()
-                                .flatten()
-                            }
-                        };
-                        if let Some(ev) = ev_opt {
-                            emit_shared(&bridge_shared, TaskActivityEvent::Event(ev));
-                            if let Ok(Some(latest)) = bdb.get_task(task_id) {
-                                if !is_terminal_state(latest.state) {
-                                    emit_shared(&bridge_shared, TaskActivityEvent::Updated(latest));
-                                }
+        let mut bdb_opt: Option<StateDb> = None;
+        loop {
+            if bdb_opt.is_none() {
+                match bridge_home.open_db() {
+                    Ok(opened) => bdb_opt = Some(opened),
+                    Err(_) => match prog_rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(_) => continue,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    },
+                }
+            }
+            match prog_rx.recv_timeout(Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS)) {
+                Ok(sig) => {
+                    let renew_res = bdb_opt
+                        .as_ref()
+                        .unwrap()
+                        .renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS);
+                    match renew_res {
+                        Ok(false) => break,
+                        Ok(true) => {}
+                        Err(_) => {
+                            bdb_opt = None;
+                            continue;
+                        }
+                    }
+                    let bdb = bdb_opt.as_ref().unwrap();
+                    let ev_opt = match sig {
+                        TaskProgressSignal::Stage { stage, message } => bdb
+                            .update_task_stage(task_id, &stage, None, None, "stage", &message, None)
+                            .ok()
+                            .flatten(),
+                        TaskProgressSignal::RouteSelected {
+                            provider,
+                            model,
+                            profile,
+                            effective_thinking,
+                        } => {
+                            let summary = format!("{provider}/{model}");
+                            let payload = json!({
+                                "provider": provider,
+                                "model": model,
+                                "profile": profile,
+                                "effective_thinking": effective_thinking.as_str(),
+                            });
+                            bdb.update_task_stage(
+                                task_id,
+                                "routed",
+                                Some(&summary),
+                                None,
+                                "route_selected",
+                                &format!(
+                                    "Selected {provider}/{model} (think:{effective_thinking})"
+                                ),
+                                Some(&payload),
+                            )
+                            .ok()
+                            .flatten()
+                        }
+                        TaskProgressSignal::Fallback {
+                            from_provider,
+                            from_model,
+                            to_provider,
+                            to_model,
+                            hop,
+                            reason,
+                        } => {
+                            fallback_count = fallback_count.max(hop);
+                            let summary = format!("{to_provider}/{to_model}");
+                            let msg = format!(
+                                "Fallback hop {hop}: {from_provider}/{from_model} -> {to_provider}/{to_model} ({reason})"
+                            );
+                            let payload = json!({
+                                "from_provider": from_provider,
+                                "from_model": from_model,
+                                "to_provider": to_provider,
+                                "to_model": to_model,
+                                "hop": hop,
+                                "reason": reason,
+                            });
+                            bdb.update_task_stage(
+                                task_id,
+                                "fallback",
+                                Some(&summary),
+                                Some(fallback_count),
+                                "fallback",
+                                &msg,
+                                Some(&payload),
+                            )
+                            .ok()
+                            .flatten()
+                        }
+                    };
+                    if let Some(ev) = ev_opt {
+                        emit_shared(&bridge_shared, TaskActivityEvent::Event(ev));
+                        if let Ok(Some(latest)) = bdb.get_task(task_id) {
+                            if !is_terminal_state(latest.state) {
+                                emit_shared(&bridge_shared, TaskActivityEvent::Updated(latest));
                             }
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        let _ = bdb.renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS);
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
                 }
+                Err(RecvTimeoutError::Timeout) => {
+                    match bdb_opt
+                        .as_ref()
+                        .unwrap()
+                        .renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS)
+                    {
+                        Ok(false) => break,
+                        Ok(true) => {}
+                        Err(_) => bdb_opt = None,
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -1205,6 +1339,25 @@ fn run_claimed_task(
         let _interactive_guard = shared.orch.enter_interactive_turn_guard();
         shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts)
     };
+    let aborted_during_ask = {
+        let in_mem_cancelled = shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+            .remove(&task_id);
+        let db_not_running = db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.state != TaskState::Running);
+        in_mem_cancelled || db_not_running
+    };
+    if aborted_during_ask {
+        drop(ask_opts.progress_tx.take());
+        let _ = bridge_handle.join();
+        return;
+    }
     // Optional idle-only JEV `evaluate-run` (P2, Use Case #5): strictly yields while any
     // interactive P0/P1 turn is active or holds the bulkhead.
     let mut eval_event_payload: Option<(String, serde_json::Value)> = None;
@@ -1335,13 +1488,57 @@ fn run_claimed_task(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancelled
-        .remove(&task_id);
+        .remove(&task_id)
+        || db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.state != TaskState::Running);
     if is_cancelled {
         return;
     }
 
     match ask_result {
         Ok(resp) => {
+            if resp.thinking_note.as_deref() == Some("needs_confirm") {
+                let question = if resp.text.trim().is_empty() {
+                    "This action requires owner confirmation before proceeding.".to_string()
+                } else {
+                    resp.text.clone()
+                };
+                let options = vec![
+                    CONFIRM_OPT_PROCEED.to_string(),
+                    CONFIRM_OPT_DRY_RUN.to_string(),
+                    CONFIRM_OPT_CANCEL.to_string(),
+                ];
+                let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
+                match db.request_task_confirmation(task_id, &question, &options) {
+                    Ok(waiting) => {
+                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.runtime_opts.insert(
+                            task_id,
+                            TaskRuntimeOptions {
+                                ask: ask_opts,
+                                confirmed: false,
+                                confirmed_label: None,
+                                require_confirm: true,
+                            },
+                        );
+                        drop(st);
+                        drop(_gate);
+                        emit_shared(shared, TaskActivityEvent::NeedsConfirm(waiting));
+                    }
+                    Err(StoreError::Conflict(_)) => {}
+                    Err(e) => {
+                        drop(_gate);
+                        let msg = redact_secrets(&e.to_string()).text;
+                        if let Ok(failed) = db.fail_task(task_id, &msg, Some(elapsed_ms)) {
+                            emit_shared(shared, TaskActivityEvent::Failed(failed));
+                        }
+                    }
+                }
+                return;
+            }
             let route_summary = Some(format!("{}/{}", resp.provider.as_str(), resp.model));
             let fallback_count = resp
                 .router_trace
@@ -1357,12 +1554,20 @@ fn run_claimed_task(
                 latency_ms: Some(elapsed_ms),
                 result_text: resp.text,
             };
-            match db
-                .complete_task(task_id, input.clone())
-                .or_else(|e| match e {
-                    StoreError::Conflict(_) => Err(e),
-                    _ => db.complete_task(task_id, input),
-                }) {
+            let retry_backoffs_ms = [50u64, 150, 400];
+            let mut attempt = 0usize;
+            let complete_res = loop {
+                match db.complete_task(task_id, input.clone()) {
+                    Ok(done) => break Ok(done),
+                    Err(e @ StoreError::Conflict(_)) => break Err(e),
+                    Err(_) if attempt < retry_backoffs_ms.len() => {
+                        thread::sleep(Duration::from_millis(retry_backoffs_ms[attempt]));
+                        attempt += 1;
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            match complete_res {
                 Ok(done) => emit_shared(shared, TaskActivityEvent::Completed(done)),
                 Err(StoreError::Conflict(_)) => {}
                 Err(e) => {
@@ -1472,6 +1677,12 @@ impl BotOrchestrator {
                     "session belongs to '@{}', not '@{}'",
                     sess.bot_slug, bot.slug
                 )));
+            }
+            if !can_dispatch_in_session(sess.status) {
+                return Err(BotsError::Store(StoreError::Conflict(format!(
+                    "session '{}' is {}; only active sessions accept new tasks",
+                    sess.id, sess.status
+                ))));
             }
         }
         let task = match confirm_spec {
@@ -2118,7 +2329,19 @@ mod tests {
                 execution_options: TaskExecutionOptions::default(),
             })
             .unwrap();
-        assert!(db.claim_task_running(other.id, 999_999).unwrap().is_some());
+        #[cfg(unix)]
+        let mut live_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let other_pid = live_child.id();
+        #[cfg(not(unix))]
+        let other_pid = 999_999u32;
+        assert!(db
+            .claim_task_running(other.id, other_pid)
+            .unwrap()
+            .is_some());
         assert!(db
             .try_acquire_lease(&format!("task-run:{}", other.id), 60_000)
             .unwrap());
@@ -2131,6 +2354,11 @@ mod tests {
 
         let db = orch.home.open_db().unwrap();
         let _ = db.release_lease(&format!("task-run:{}", other.id));
+        #[cfg(unix)]
+        {
+            let _ = live_child.kill();
+            let _ = live_child.wait();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2433,6 +2661,259 @@ mod tests {
         assert!(
             !q.contains("gpt-4.1"),
             "legacy api model leaked in card: {q}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_executor_does_not_contend_on_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-tasks-idle-no-write-lock-{}",
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let home = BotHome::new(dir.clone());
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let exec = TaskExecutor::start_with_options(orch, None, true).unwrap();
+
+        // Hold an exclusive SQLite write lock across >2 idle poll intervals (250ms each).
+        let writer = home.open_db().unwrap();
+        writer
+            .with_savepoint("sp_hold_idle_lock", |_conn| {
+                thread::sleep(Duration::from_millis(650));
+                assert_eq!(exec.in_flight_count(), 0);
+                assert_eq!(
+                    exec.shared.claim_attempts.load(Ordering::Relaxed),
+                    0,
+                    "idle executor must not attempt write-lock task claims"
+                );
+                Ok(())
+            })
+            .expect("idle executor must not contend on write lock");
+        drop(writer);
+
+        exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_task_skips_p2_eval_and_stops_heartbeat_renewal() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-tasks-cancel-p2-{}",
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "ops".into(),
+            slug: Some("ops".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: Some(ThinkingLevel::Low),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let db = home.open_db().unwrap();
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "cancel me".into(),
+                prompt: "work".into(),
+                mode: "router:default".into(),
+                requested_thinking: ThinkingLevel::Low,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let claimed = db
+            .claim_next_queued_task_with_lease(std::process::id(), 60_000, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, task.id);
+
+        // Cancel the task while running: lease must be deleted and renew must return false.
+        let cancelled = db.cancel_task(task.id, Some("stop now")).unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled);
+        assert!(!db.renew_task_lease_and_touch(task.id, 60_000).unwrap());
+
+        // run_claimed_task must return without running P2 eval or overwriting Cancelled state.
+        let shared = Arc::new(ExecutorShared {
+            orch,
+            event_tx: Mutex::new(None),
+            claim_gate: Mutex::new(()),
+            state: Mutex::new(ExecutorState::default()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            owner_pid: std::process::id(),
+            executor_dry_run: true,
+            in_flight: AtomicUsize::new(0),
+            idle_poll_active: AtomicBool::new(false),
+            pending_wake: AtomicBool::new(false),
+            claim_attempts: AtomicUsize::new(0),
+            stale_task_secs: DEFAULT_STALE_TASK_SECS,
+            recovery_interval: Duration::from_secs(10),
+            last_recovery: Mutex::new(Instant::now()),
+        });
+        run_claimed_task(&shared, &db, claimed, None);
+        let after = db.get_task(task.id).unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Cancelled);
+        let events = db.list_task_events(task.id, 0, 50).unwrap();
+        assert!(
+            !events.iter().any(|e| e.event_kind == "eval_run"),
+            "cancelled task must skip P2 eval: {events:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_needs_confirm_response_transitions_task_to_needs_confirm_not_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-tasks-coding-confirm-{}",
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let mock_codex = bin_dir.join("codex");
+        fs::write(
+            &mock_codex,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                jeo_bot_types::CliAgentKind::Codex,
+                mock_codex.to_string_lossy(),
+            ),
+        );
+        orch.create_bot(CreateBotParams {
+            name: "coder".into(),
+            slug: Some("coder".into()),
+            description: None,
+            access_mode: AccessMode::Full,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("codex-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Codex),
+            role: Some(AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: Some(ws.to_string_lossy().to_string()),
+            thinking: Some(ThinkingLevel::Low),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let db = home.open_db().unwrap();
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "coder".into(),
+                title: "edit code".into(),
+                prompt: "modify main.rs".into(),
+                mode: "auto".into(),
+                requested_thinking: ThinkingLevel::Low,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    dry_run: false,
+                    confirm_owner: false,
+                    role: Some(AgentRole::Coding),
+                    agent: Some(jeo_bot_types::CliAgentKind::Codex),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let claimed = db
+            .claim_next_queued_task_with_lease(std::process::id(), 60_000, false)
+            .unwrap()
+            .unwrap();
+        let shared = Arc::new(ExecutorShared {
+            orch,
+            event_tx: Mutex::new(Some(tx)),
+            claim_gate: Mutex::new(()),
+            state: Mutex::new(ExecutorState::default()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            owner_pid: std::process::id(),
+            executor_dry_run: false,
+            in_flight: AtomicUsize::new(0),
+            idle_poll_active: AtomicBool::new(false),
+            pending_wake: AtomicBool::new(false),
+            claim_attempts: AtomicUsize::new(0),
+            stale_task_secs: DEFAULT_STALE_TASK_SECS,
+            recovery_interval: Duration::from_secs(10),
+            last_recovery: Mutex::new(Instant::now()),
+        });
+        // Mark runtime confirmed=true so it skips the pre-ask card and hits ask()'s http_origin/needs_confirm path.
+        let rt = TaskRuntimeOptions {
+            ask: AskOptions {
+                dry_run: false,
+                confirm_owner: false,
+                http_origin: true,
+                role: Some(AgentRole::Coding),
+                agent: Some(jeo_bot_types::CliAgentKind::Codex),
+                workspace_override: Some(ws),
+                ..Default::default()
+            },
+            confirmed: true,
+            confirmed_label: None,
+            require_confirm: false,
+        };
+        run_claimed_task(&shared, &db, claimed, Some(rt));
+        let after = db.get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            after.state,
+            TaskState::NeedsConfirm,
+            "expected NeedsConfirm, got {:?}",
+            after.state
+        );
+        let mut saw_needs_confirm = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TaskActivityEvent::NeedsConfirm(t) if t.id == task.id) {
+                saw_needs_confirm = true;
+            }
+        }
+        assert!(
+            saw_needs_confirm,
+            "expected TaskActivityEvent::NeedsConfirm"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -1950,7 +1950,7 @@ textarea:focus-visible,
 
 .ingress-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(450px, 1fr));
   gap: 10px;
 }
 
@@ -1990,9 +1990,10 @@ textarea:focus-visible,
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text);
-  overflow-wrap: anywhere;
-  word-break: break-all;
-  white-space: normal;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
 }
 
 /* Channel Card */
@@ -2979,6 +2980,7 @@ textarea:focus-visible,
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
+  overflow-wrap: anywhere;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -3360,7 +3362,7 @@ textarea:focus-visible,
 .agents-grid,
 .providers-api-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
   gap: 12px;
 }
 
@@ -3376,10 +3378,10 @@ textarea:focus-visible,
 
 .agent-card-head {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .agent-card-head .badge {
@@ -3392,7 +3394,8 @@ textarea:focus-visible,
   gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  row-gap: 3px;
 }
 
 .agent-name {
@@ -3949,6 +3952,7 @@ textarea:focus-visible,
 
 .toast {
   pointer-events: auto;
+  cursor: pointer;
   padding: 9px 13px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
@@ -4287,15 +4291,32 @@ textarea:focus-visible,
     justify-content: flex-end;
   }
 
+  .mode-control-wrap {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
+
   .mode-select,
   .thinking-select {
+    min-width: 0;
     max-width: 100%;
     width: 100%;
     padding-right: 28px;
   }
 
-  .compact-control {
-    flex: 1 1 140px;
+  .composer-selectors .compact-control {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .ingress-url-code {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .form-grid-2,

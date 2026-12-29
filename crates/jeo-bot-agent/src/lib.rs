@@ -603,18 +603,16 @@ impl ToolGate {
         let Some(router) = jev else {
             return decision;
         };
-        let summary = format!(
-            "action={action} chord={} text={}",
-            chord.unwrap_or(""),
-            text.unwrap_or("")
-        );
+        let summary = crate::cua::format_cua_raw_payload(action, chord, text, ctx);
+        let est_chunks = ((summary.chars().count().min(16_384) / 3072) + 1) as u64;
+        let budget_ms = 300u64.saturating_mul(est_chunks).min(1500);
         let outcome = jev_decide_cua_action(
             router,
             action,
             &summary,
             session_id,
             enforce_mode,
-            Instant::now() + Duration::from_millis(300),
+            Instant::now() + Duration::from_millis(budget_ms),
         );
         match outcome.verdict {
             JevGateVerdict::Permit => decision,
@@ -1128,5 +1126,112 @@ mod tests {
         bot.paused = true;
         assert!(gate.check_tool(&bot, "mcp:srv:tool").is_err());
         assert!(gate.check_tool(&bot, "mcp__srv__tool").is_err());
+    }
+
+    #[test]
+    fn check_cua_with_jev_includes_browser_origin_and_app_context() {
+        use jeo_bot_policy::BrowserActionContext;
+        use jeo_bot_types::{
+            JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient, JevError,
+            JevHealthStatus, JevQuestion, JevRawResponse, JevUsage,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureCuaClient {
+            summaries: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for CaptureCuaClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "capture-cua-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &jeo_bot_jev::serde_json::Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let s = state
+                    .get("summary")
+                    .and_then(jeo_bot_jev::serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                self.summaries.lock().unwrap().push(s);
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers: BTreeMap::from([(
+                        "safe_to_proceed".to_string(),
+                        JevAnswer::Noul {
+                            probability: 0.99,
+                            answer: "yes".into(),
+                            confidence: 0.99,
+                        },
+                    )]),
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let summaries = Arc::new(Mutex::new(Vec::new()));
+        let router = JevRouter::new(vec![Arc::new(CaptureCuaClient {
+            summaries: Arc::clone(&summaries),
+        })]);
+        let mut gate = ToolGate::default();
+        let ctx = CuaSecurityContext {
+            app: Some("Google Chrome".into()),
+            bundle_id: Some("com.google.Chrome".into()),
+            browser: Some(BrowserActionContext {
+                url: Some("https://app.example.test/form".into()),
+                page_origin: Some("https://app.example.test".into()),
+                form_action_origin: Some("https://app.example.test".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decision = gate.check_cua_with_jev(
+            "click",
+            None,
+            Some("Submit"),
+            &ctx,
+            Some(&router),
+            "s-cua-ctx",
+            true,
+        );
+        assert!(decision.allowed);
+        let captured = summaries.lock().unwrap().join("\n");
+        assert!(captured.contains("app=Google Chrome"));
+        assert!(captured.contains("bundle_id=com.google.Chrome"));
+        assert!(captured.contains("url=https://app.example.test/form"));
+        assert!(captured.contains("page_origin=https://app.example.test"));
+        assert!(captured.contains("form_action_origin=https://app.example.test"));
     }
 }

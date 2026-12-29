@@ -24,28 +24,34 @@ use crate::output_compress::{
     looks_like_structured_or_hash_payload,
 };
 use crate::policy_gate::{
-    assert_no_raw_bot_secrets, is_mcp_allowed, resolve_effective_tools,
-    CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
-    DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K, DEFAULT_ROOM_WINDOW_MAX_CHARS,
-    DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS, DEFAULT_SKILL_TOP_K,
-    DISCORD_MAX_MESSAGE_CHARS, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_MESSAGES,
-    MAX_PROXY_REQUEST_BODY_BYTES, MAX_ROUTER_FALLBACK_HOPS, READONLY_BOT_TOOLS,
-    READONLY_TOOL_COUNT, ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS, ROUTER_CIRCUIT_BREAKER_THRESHOLD,
-    SKILL_TOON_MAX_BYTES, SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
+    assert_no_raw_bot_secrets, clamp_fallback_hops, clamp_router_cooldown_secs, is_mcp_allowed,
+    is_valid_channel_poll_interval, is_within_replay_window, next_channel_poll_backoff_secs,
+    resolve_effective_tools, should_trip_circuit_breaker, CHANNEL_POLL_MAX_BACKOFF_SECS,
+    CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_MEMORY_BUDGET_CHARS, DEFAULT_RECALL_TOP_K,
+    DEFAULT_ROOM_WINDOW_MAX_CHARS, DEFAULT_ROOM_WINDOW_MESSAGES, DEFAULT_SKILLS_BUDGET_CHARS,
+    DEFAULT_SKILL_TOP_K, DISCORD_MAX_MESSAGE_CHARS, MAX_CHANNEL_LISTENERS,
+    MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_MESSAGES, MAX_PROXY_REQUEST_BODY_BYTES,
+    MAX_ROUTER_COOLDOWN_SECS, MAX_ROUTER_FALLBACK_HOPS, READONLY_BOT_TOOLS, READONLY_TOOL_COUNT,
+    ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS, ROUTER_CIRCUIT_BREAKER_THRESHOLD, SKILL_TOON_MAX_BYTES,
+    SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
 };
 use crate::room_fsm::{
+    can_dispatch_in_session, can_session_transition, clamp_max_hops, clamp_max_turns,
     compute_stop_cutoff, decide_handoff, escape_prompt_fence, extract_room_mentions,
     is_quiet_reply, HandoffDecision, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS,
+    MAX_ROOM_HOPS_LIMIT, MAX_ROOM_TURNS_LIMIT, MAX_SESSION_TITLE_CHARS,
 };
 use crate::router::{classify_prompt_task, validate_provider_base_url};
 use crate::scheduler_fsm::{
-    available_slots, effective_due_timestamp, is_minute_bucket_fresh, transition_after_failure,
-    DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    available_slots, effective_due_timestamp, is_minute_bucket_fresh, next_failure_state,
+    transition_after_failure, FailureAction, DEFAULT_MAX_CONSECUTIVE_FAILURES, MIN_INTERVAL_MS,
 };
 use crate::skill_lifecycle_fsm::{
     can_activate_from_confirm, can_mark_stale, can_permanently_retire, can_propose_retire,
-    clamp_quarantine_grace_days, decay_score_14d_milli, decide_draft_admission, decide_eval_gate,
-    decide_lint_gate, lint_skill_bytes, ConfirmIntent, GateDecision, SkillState,
+    can_quarantine_skill, clamp_quarantine_grace_days, decay_score_14d_milli,
+    decide_draft_admission, decide_eval_gate, decide_lint_gate, lint_skill_bytes,
+    resolve_quarantine_restore_state, ConfirmIntent, GateDecision, SkillState,
     DEFAULT_QUARANTINE_GRACE_DAYS, MAX_QUARANTINE_GRACE_DAYS, MIN_QUARANTINE_GRACE_DAYS,
     STALE_DECAY_THRESHOLD_MILLI,
 };
@@ -56,8 +62,8 @@ use crate::task_fsm::{
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
-    AccessMode, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind, TaskKind,
-    TaskState,
+    AccessMode, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind, SessionStatus,
+    TaskKind, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,12 +106,30 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         && SLACK_MAX_MESSAGE_CHARS == 3500
         && WEBHOOK_REPLAY_WINDOW_SECS == 300
         && CHANNEL_POLL_MIN_INTERVAL_SECS == 5
+        && CHANNEL_POLL_MAX_INTERVAL_SECS == 3600
+        && CHANNEL_POLL_MAX_BACKOFF_SECS == 300
+        && MAX_CHANNEL_LISTENERS == 16
         && MAX_CHANNEL_WEBHOOK_BODY_BYTES == 262144
         && MAX_ROUTER_FALLBACK_HOPS == 5
         && ROUTER_CIRCUIT_BREAKER_THRESHOLD == 3
         && ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS == 60
+        && MAX_ROUTER_COOLDOWN_SECS == 86400
         && MAX_PROXY_REQUEST_BODY_BYTES == 1048576
         && MAX_PROXY_MESSAGES == 128
+        && clamp_fallback_hops(0) == 1
+        && clamp_fallback_hops(99) == MAX_ROUTER_FALLBACK_HOPS
+        && !should_trip_circuit_breaker(2)
+        && should_trip_circuit_breaker(3)
+        && clamp_router_cooldown_secs(MAX_ROUTER_COOLDOWN_SECS + 1) == MAX_ROUTER_COOLDOWN_SECS
+        && !is_valid_channel_poll_interval(4)
+        && is_valid_channel_poll_interval(5)
+        && is_valid_channel_poll_interval(3600)
+        && !is_valid_channel_poll_interval(3601)
+        && next_channel_poll_backoff_secs(5, 4) == 80
+        && next_channel_poll_backoff_secs(30, 4) == 300
+        && next_channel_poll_backoff_secs(u64::MAX, 10) == 3600
+        && is_within_replay_window(300)
+        && !is_within_replay_window(301)
         && ro_tools == Some(vec!["read".to_string(), "jeox".to_string()])
         && !is_mcp_allowed(AccessMode::Readonly, false, false)
         && assert_no_raw_bot_secrets(&json!({"token": "bad"})).is_err();
@@ -122,7 +146,32 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         &["alpha".into(), "beta".into()],
         None,
     );
+    let mut session_transitions_ok = true;
+    for from in SessionStatus::ALL {
+        for to in SessionStatus::ALL {
+            let expected = matches!(
+                (from, to),
+                (SessionStatus::Active, SessionStatus::Paused)
+                    | (SessionStatus::Active, SessionStatus::Archived)
+                    | (SessionStatus::Paused, SessionStatus::Active)
+                    | (SessionStatus::Paused, SessionStatus::Archived)
+                    | (SessionStatus::Archived, SessionStatus::Active)
+            );
+            if can_session_transition(from, to) != expected {
+                session_transitions_ok = false;
+            }
+        }
+    }
     let room_ok = mentions == vec!["alpha".to_string()]
+        && MAX_SESSION_TITLE_CHARS == 120
+        && clamp_max_hops(0) == 1
+        && clamp_max_hops(99) == MAX_ROOM_HOPS_LIMIT
+        && clamp_max_turns(0) == 1
+        && clamp_max_turns(99) == MAX_ROOM_TURNS_LIMIT
+        && session_transitions_ok
+        && can_dispatch_in_session(SessionStatus::Active)
+        && !can_dispatch_in_session(SessionStatus::Paused)
+        && !can_dispatch_in_session(SessionStatus::Archived)
         && is_quiet_reply("NO_REPLY")
         && compute_stop_cutoff(5, 3) == 5
         && decide_handoff(
@@ -190,10 +239,14 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         DEFAULT_MAX_CONSECUTIVE_FAILURES,
         None,
     );
-    let sched_ok = is_minute_bucket_fresh(120_000, 60_000)
+    let sched_ok = MIN_INTERVAL_MS == 1000
+        && is_minute_bucket_fresh(120_000, 60_000)
         && !is_minute_bucket_fresh(90_000, 60_000)
         && effective_due_timestamp(Some(100), 200) == 100
         && available_slots(2, 3) == 0
+        && next_failure_state(0, 5) == FailureAction::KeepEnabled
+        && next_failure_state(4, 5) == FailureAction::PauseFailureStreak
+        && next_failure_state(0, 0) == FailureAction::PauseFailureStreak
         && !fail.enabled;
     checks.push(PolicyCheckResult {
         crate_name: "scheduler_fsm".to_string(),
@@ -372,6 +425,15 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
             0,
         )
         && !can_mark_stale(true, false, 365, 0, 10, 10_000)
+        && !can_quarantine_skill(SkillState::Active, true, false)
+        && !can_quarantine_skill(SkillState::Active, false, true)
+        && !can_quarantine_skill(SkillState::Quarantined, false, false)
+        && !can_quarantine_skill(SkillState::Retired, false, false)
+        && can_quarantine_skill(SkillState::Drafted, false, false)
+        && resolve_quarantine_restore_state(SkillState::Quarantined) == SkillState::Drafted
+        && resolve_quarantine_restore_state(SkillState::Retired) == SkillState::Drafted
+        && resolve_quarantine_restore_state(SkillState::Drafted) == SkillState::Drafted
+        && resolve_quarantine_restore_state(SkillState::Stale) == SkillState::Stale
         && !can_propose_retire(SkillState::Quarantined, false, false, 13, true)
         && can_permanently_retire(
             SkillState::NeedsConfirm,

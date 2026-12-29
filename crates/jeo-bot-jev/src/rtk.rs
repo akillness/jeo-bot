@@ -107,19 +107,13 @@ impl OutputCompressor {
         }
 
         let recall_hex = sha256_hex(combined.as_bytes());
-        let (candidate, omitted_any) = if out.exit_code != Some(0) || out.timed_out {
-            if self.mode == CompressionMode::LosslessOnly {
-                (fold_lossless(&combined), false)
-            } else {
-                compress_failure(&combined, out.exit_code, &recall_hex)
-            }
+        let lossless = fold_lossless(&combined);
+        let (candidate, omitted_any) = if self.mode == CompressionMode::LosslessOnly {
+            (lossless, false)
+        } else if out.exit_code != Some(0) || out.timed_out {
+            compress_failure(&lossless, out.exit_code, &recall_hex)
         } else {
-            let lossless = fold_lossless(&combined);
-            if self.mode == CompressionMode::LosslessOnly {
-                (lossless, false)
-            } else {
-                compress_success(&lossless, &recall_hex)
-            }
+            compress_success(&lossless, &recall_hex)
         };
 
         // Enforce `never_worse`: never return output as large or larger than the original.
@@ -618,5 +612,42 @@ mod tests {
         assert!(out.text.contains("E   assert 1 == 2"));
         assert!(out.text.contains("E       AssertionError: mismatch"));
         assert!(out.compressed_bytes < out.original_bytes);
+    }
+
+    #[test]
+    fn rtk_failure_preserves_ansi_colored_rustc_and_tsc_error_anchors() {
+        let comp = compressor();
+        let mut lines = Vec::new();
+        for i in 0..180 {
+            lines.push(format!("   Compiling dep-{i} v0.1.0 (/ws/dep-{i})"));
+        }
+        lines[60] = "\x1b[1;31merror\x1b[0m[E0308]: mismatched types".to_string();
+        lines[61] = "  \x1b[1;34m--> \x1b[0msrc/main.rs:14:5".to_string();
+        lines[95] = "src/ui.ts(8,3): \x1b[31merror\x1b[0m TS2322: Type 'string' is not assignable"
+            .to_string();
+        lines[130] = "test auth::login ... \x1b[31mFAILED\x1b[0m".to_string();
+        let raw_stderr = lines.join("\n");
+        let out = comp.compress(&RawCommandOutput {
+            command: "cargo".into(),
+            args: vec!["test".into()],
+            stdout: String::new(),
+            stderr: raw_stderr.clone(),
+            exit_code: Some(101),
+            timed_out: false,
+            raw: false,
+        });
+        assert_eq!(out.exit_code, Some(101));
+        assert!(!out.bypassed);
+        assert!(out.text.contains("error[E0308]: mismatched types"));
+        assert!(out.text.contains("--> src/main.rs:14:5"));
+        assert!(out
+            .text
+            .contains("error TS2322: Type 'string' is not assignable"));
+        assert!(out.text.contains("test auth::login ... FAILED"));
+        assert!(!out.text.contains("\x1b["));
+        assert_eq!(
+            out.recall_sha256.as_deref(),
+            Some(sha256_hex(raw_stderr.as_bytes()).as_str())
+        );
     }
 }

@@ -1,11 +1,13 @@
 //! 1:1 Rust mirror of `rattle/crates/room_fsm`.
 
+use jeo_bot_types::SessionStatus;
 use std::collections::BTreeSet;
 
 pub const DEFAULT_ROOM_MAX_HOPS: u32 = 4;
 pub const DEFAULT_ROOM_MAX_TURNS: u32 = 12;
 pub const MAX_ROOM_HOPS_LIMIT: u32 = 20;
 pub const MAX_ROOM_TURNS_LIMIT: u32 = 64;
+pub const MAX_SESSION_TITLE_CHARS: u32 = 120;
 pub const NO_REPLY_SENTINEL: &str = "NO_REPLY";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,30 @@ pub fn clamp_max_hops(requested: u32) -> u32 {
 
 pub fn clamp_max_turns(requested: u32) -> u32 {
     requested.clamp(1, MAX_ROOM_TURNS_LIMIT)
+}
+
+pub fn can_session_transition(from: SessionStatus, to: SessionStatus) -> bool {
+    match from {
+        SessionStatus::Active => match to {
+            SessionStatus::Active => false,
+            SessionStatus::Paused => true,
+            SessionStatus::Archived => true,
+        },
+        SessionStatus::Paused => match to {
+            SessionStatus::Active => true,
+            SessionStatus::Paused => false,
+            SessionStatus::Archived => true,
+        },
+        SessionStatus::Archived => match to {
+            SessionStatus::Active => true,
+            SessionStatus::Paused => false,
+            SessionStatus::Archived => false,
+        },
+    }
+}
+
+pub fn can_dispatch_in_session(status: SessionStatus) -> bool {
+    matches!(status, SessionStatus::Active)
 }
 
 pub fn is_quiet_reply(text: &str) -> bool {
@@ -527,5 +553,34 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
                 );
             }
         }
+    }
+
+    #[test]
+    fn session_lifecycle_transition_matrix_and_dispatch_guard() {
+        let mut allowed_count = 0;
+        for from in SessionStatus::ALL {
+            for to in SessionStatus::ALL {
+                let expected = matches!(
+                    (from, to),
+                    (SessionStatus::Active, SessionStatus::Paused)
+                        | (SessionStatus::Active, SessionStatus::Archived)
+                        | (SessionStatus::Paused, SessionStatus::Active)
+                        | (SessionStatus::Paused, SessionStatus::Archived)
+                        | (SessionStatus::Archived, SessionStatus::Active)
+                );
+                assert_eq!(
+                    can_session_transition(from, to),
+                    expected,
+                    "unexpected transition result for {from:?} -> {to:?}"
+                );
+                if expected {
+                    allowed_count += 1;
+                }
+            }
+        }
+        assert_eq!(allowed_count, 5);
+        assert!(can_dispatch_in_session(SessionStatus::Active));
+        assert!(!can_dispatch_in_session(SessionStatus::Paused));
+        assert!(!can_dispatch_in_session(SessionStatus::Archived));
     }
 }

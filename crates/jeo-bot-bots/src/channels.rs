@@ -4,29 +4,143 @@
 use crate::{AskOptions, BotOrchestrator, BotsError};
 use jeo_bot_ai::{AiError, AiRouter};
 use jeo_bot_policy::{
-    discord_message_payload, is_quiet_reply, prepare_outbound_chunks, redact_secrets,
-    slack_message_payload, validate_channel_id, validate_channel_name, validate_cursor_or_ts,
-    validate_discord_api_url, validate_discord_application_id, validate_discord_interaction_token,
+    discord_message_payload, is_quiet_reply, is_valid_channel_poll_interval,
+    next_channel_poll_backoff_secs, prepare_outbound_chunks, redact_secrets, slack_message_payload,
+    validate_channel_id, validate_channel_name, validate_cursor_or_ts, validate_discord_api_url,
+    validate_discord_application_id, validate_discord_interaction_token,
     validate_discord_webhook_url, validate_env_var_name, validate_slack_api_url,
-    validate_slack_webhook_url, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    validate_slack_webhook_url, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
 };
 #[cfg(any(test, feature = "test-loopback"))]
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
-use jeo_bot_store::{now_iso, CHANNEL_EVENTS_MAX_PER_CHANNEL};
+use jeo_bot_store::{now_iso, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL};
 use jeo_bot_types::{
     ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport, ChannelSendResult,
     ChannelSummary, HandoffStatus,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 pub const SLACK_API_BASE: &str = "https://slack.com/api";
-const MAX_RATE_RETRIES: usize = 2;
+const MAX_RATE_RETRIES: usize = 3;
 const MAX_RETRY_WAIT_SECS: u64 = 5;
+const MAX_POLL_RETRY_WAIT_SECS: u64 = 60;
+const MAX_SLACK_HISTORY_PAGES: usize = 10;
+const MAX_POLL_MESSAGE_RETRIES: u32 = 3;
+const TRANSIENT_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
+const MAX_SLACK_CURSOR_LEN: usize = 1024;
+
+struct BoundedSeenSet {
+    set: BTreeSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedSeenSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: BTreeSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: String) {
+        if self.cap == 0 || !self.set.insert(key.clone()) {
+            return;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+}
+
+fn sleep_with_stop(duration: Duration, stop: &AtomicBool) -> bool {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(250));
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+fn backoff_delay_with_jitter(retry_idx: usize) -> Duration {
+    let base_ms = TRANSIENT_BACKOFF_MS
+        .get(retry_idx)
+        .copied()
+        .unwrap_or(*TRANSIENT_BACKOFF_MS.last().unwrap_or(&2000));
+    let jitter_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos() % 101))
+        .unwrap_or(0);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 500 | 502 | 503 | 504)
+}
+
+fn is_transient_transport_err(err: &ureq::Transport) -> bool {
+    matches!(
+        err.kind(),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io
+    )
+}
+
+fn is_non_retryable_poll_error(err: &BotsError) -> bool {
+    matches!(err, BotsError::BotPaused(_) | BotsError::InvalidArg(_))
+        || matches!(err, BotsError::Channel(msg) if msg.contains("is paused"))
+}
+
+fn url_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn validate_slack_pagination_cursor(cursor: &str) -> Result<(), BotsError> {
+    if cursor.is_empty()
+        || cursor.len() > MAX_SLACK_CURSOR_LEN
+        || !cursor.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(BotsError::Channel(
+            "slack returned invalid pagination cursor".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+struct OwnedLeaseGuard {
+    db: jeo_bot_store::StateDb,
+    key: String,
+}
+
+impl Drop for OwnedLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.db.release_lease(&self.key);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AddChannelParams {
@@ -163,7 +277,37 @@ impl ChannelTransport {
         secret_to_scrub: Option<&str>,
         payload: &Value,
     ) -> Result<String, BotsError> {
-        self.send_json_with_retry("POST", url, auth_header, secret_to_scrub, payload)
+        let never_stop = AtomicBool::new(false);
+        self.send_json_with_retry_stop(
+            "POST",
+            url,
+            auth_header,
+            secret_to_scrub,
+            payload,
+            &never_stop,
+            MAX_RETRY_WAIT_SECS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_json_with_retry_stop(
+        &self,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+        payload: &Value,
+        stop: &AtomicBool,
+        max_retry_wait_secs: u64,
+    ) -> Result<String, BotsError> {
+        self.send_json_with_retry_stop(
+            "POST",
+            url,
+            auth_header,
+            secret_to_scrub,
+            payload,
+            stop,
+            max_retry_wait_secs,
+        )
     }
 
     fn patch_json_with_retry(
@@ -173,19 +317,34 @@ impl ChannelTransport {
         secret_to_scrub: Option<&str>,
         payload: &Value,
     ) -> Result<String, BotsError> {
-        self.send_json_with_retry("PATCH", url, auth_header, secret_to_scrub, payload)
+        let never_stop = AtomicBool::new(false);
+        self.send_json_with_retry_stop(
+            "PATCH",
+            url,
+            auth_header,
+            secret_to_scrub,
+            payload,
+            &never_stop,
+            MAX_RETRY_WAIT_SECS,
+        )
     }
 
-    fn send_json_with_retry(
+    #[allow(clippy::too_many_arguments)]
+    fn send_json_with_retry_stop(
         &self,
         method: &str,
         url: &str,
         auth_header: Option<&str>,
         secret_to_scrub: Option<&str>,
         payload: &Value,
+        stop: &AtomicBool,
+        max_retry_wait_secs: u64,
     ) -> Result<String, BotsError> {
         let mut attempts = 0usize;
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(BotsError::Channel("channel listener stopped".to_string()));
+            }
             let mut req = self
                 .agent
                 .request(method, url)
@@ -202,10 +361,26 @@ impl ChannelTransport {
                 Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
                     attempts += 1;
                     let header_wait = resp.header("retry-after").map(str::to_string);
+                    let reset_wait = resp.header("x-ratelimit-reset-after").map(str::to_string);
                     let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
+                    let wait = parse_retry_after_secs(
+                        header_wait.as_deref(),
+                        reset_wait.as_deref(),
+                        &body,
+                        max_retry_wait_secs,
+                    );
+                    if wait > 0 && !sleep_with_stop(Duration::from_secs(wait), stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
+                    }
+                }
+                Err(ureq::Error::Status(code, resp))
+                    if is_retryable_status(code) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let _ = resp.into_string();
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    if !sleep_with_stop(delay, stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
                     }
                 }
                 Err(ureq::Error::Status(code, resp)) => {
@@ -214,6 +389,15 @@ impl ChannelTransport {
                         &format!("HTTP {code}: {body}"),
                         secret_to_scrub,
                     )));
+                }
+                Err(ureq::Error::Transport(tr))
+                    if is_transient_transport_err(&tr) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    if !sleep_with_stop(delay, stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
+                    }
                 }
                 Err(e) => {
                     return Err(BotsError::Channel(scrub_err(
@@ -231,6 +415,7 @@ impl ChannelTransport {
         auth_header: Option<&str>,
         secret_to_scrub: Option<&str>,
     ) -> Result<String, BotsError> {
+        let never_stop = AtomicBool::new(false);
         let mut attempts = 0usize;
         loop {
             let mut req = self.agent.delete(url);
@@ -246,11 +431,25 @@ impl ChannelTransport {
                 Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
                     attempts += 1;
                     let header_wait = resp.header("retry-after").map(str::to_string);
+                    let reset_wait = resp.header("x-ratelimit-reset-after").map(str::to_string);
                     let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
+                    let wait = parse_retry_after_secs(
+                        header_wait.as_deref(),
+                        reset_wait.as_deref(),
+                        &body,
+                        MAX_RETRY_WAIT_SECS,
+                    );
+                    if wait > 0 && !sleep_with_stop(Duration::from_secs(wait), &never_stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
                     }
+                }
+                Err(ureq::Error::Status(code, resp))
+                    if is_retryable_status(code) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let _ = resp.into_string();
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    let _ = sleep_with_stop(delay, &never_stop);
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let body = resp.into_string().unwrap_or_default();
@@ -258,6 +457,13 @@ impl ChannelTransport {
                         &format!("HTTP {code}: {body}"),
                         secret_to_scrub,
                     )));
+                }
+                Err(ureq::Error::Transport(tr))
+                    if is_transient_transport_err(&tr) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    let _ = sleep_with_stop(delay, &never_stop);
                 }
                 Err(e) => {
                     return Err(BotsError::Channel(scrub_err(
@@ -269,14 +475,19 @@ impl ChannelTransport {
         }
     }
 
-    fn get_with_retry(
+    fn get_with_retry_stop(
         &self,
         url: &str,
         auth_header: &str,
         secret_to_scrub: &str,
+        stop: &AtomicBool,
+        max_retry_wait_secs: u64,
     ) -> Result<String, BotsError> {
         let mut attempts = 0usize;
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(BotsError::Channel("channel listener stopped".to_string()));
+            }
             match self.agent.get(url).set("authorization", auth_header).call() {
                 Ok(resp) => {
                     return resp.into_string().map_err(|e| {
@@ -286,10 +497,26 @@ impl ChannelTransport {
                 Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
                     attempts += 1;
                     let header_wait = resp.header("retry-after").map(str::to_string);
+                    let reset_wait = resp.header("x-ratelimit-reset-after").map(str::to_string);
                     let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
+                    let wait = parse_retry_after_secs(
+                        header_wait.as_deref(),
+                        reset_wait.as_deref(),
+                        &body,
+                        max_retry_wait_secs,
+                    );
+                    if wait > 0 && !sleep_with_stop(Duration::from_secs(wait), stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
+                    }
+                }
+                Err(ureq::Error::Status(code, resp))
+                    if is_retryable_status(code) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let _ = resp.into_string();
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    if !sleep_with_stop(delay, stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
                     }
                 }
                 Err(ureq::Error::Status(code, resp)) => {
@@ -298,6 +525,15 @@ impl ChannelTransport {
                         &format!("HTTP {code}: {body}"),
                         Some(secret_to_scrub),
                     )));
+                }
+                Err(ureq::Error::Transport(tr))
+                    if is_transient_transport_err(&tr) && attempts < MAX_RATE_RETRIES =>
+                {
+                    let delay = backoff_delay_with_jitter(attempts);
+                    attempts += 1;
+                    if !sleep_with_stop(delay, stop) {
+                        return Err(BotsError::Channel("channel listener stopped".to_string()));
+                    }
                 }
                 Err(e) => {
                     return Err(BotsError::Channel(scrub_err(
@@ -310,18 +546,23 @@ impl ChannelTransport {
     }
 }
 
-fn parse_retry_after_secs(header: Option<&str>, body: &str) -> u64 {
-    if let Some(raw) = header {
+fn parse_retry_after_secs(
+    retry_after: Option<&str>,
+    reset_after: Option<&str>,
+    body: &str,
+    max_wait_secs: u64,
+) -> u64 {
+    for raw in [retry_after, reset_after].into_iter().flatten() {
         if let Ok(secs) = raw.trim().parse::<f64>() {
             if secs.is_finite() && secs >= 0.0 {
-                return (secs.ceil() as u64).min(MAX_RETRY_WAIT_SECS);
+                return (secs.ceil() as u64).min(max_wait_secs);
             }
         }
     }
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         if let Some(secs) = val.get("retry_after").and_then(Value::as_f64) {
             if secs.is_finite() && secs >= 0.0 {
-                return (secs.ceil() as u64).min(MAX_RETRY_WAIT_SECS);
+                return (secs.ceil() as u64).min(max_wait_secs);
             }
         }
     }
@@ -581,6 +822,28 @@ fn send_discord_with_transport(
     dry_run: bool,
     transport: &ChannelTransport,
 ) -> Result<ChannelSendResult, BotsError> {
+    let never_stop = AtomicBool::new(false);
+    send_discord_with_progress(
+        cfg,
+        message,
+        reply_to_message_id,
+        dry_run,
+        transport,
+        &never_stop,
+        MAX_RETRY_WAIT_SECS,
+    )
+    .map_err(|(_, e)| e)
+}
+
+fn send_discord_with_progress(
+    cfg: &ChannelConfig,
+    message: &str,
+    reply_to_message_id: Option<&str>,
+    dry_run: bool,
+    transport: &ChannelTransport,
+    stop: &AtomicBool,
+    max_retry_wait_secs: u64,
+) -> Result<ChannelSendResult, (usize, BotsError)> {
     let use_bot_api =
         if reply_to_message_id.is_some() && cfg.token_env.is_some() && cfg.channel_id.is_some() {
             true
@@ -589,10 +852,13 @@ fn send_discord_with_transport(
         } else if cfg.token_env.is_some() && cfg.channel_id.is_some() {
             true
         } else {
-            return Err(BotsError::Channel(format!(
-                "discord channel '{}' requires either webhook_env or (token_env + channel_id)",
-                cfg.name
-            )));
+            return Err((
+                0,
+                BotsError::Channel(format!(
+                    "discord channel '{}' requires either webhook_env or (token_env + channel_id)",
+                    cfg.name
+                )),
+            ));
         };
 
     if !use_bot_api {
@@ -605,9 +871,10 @@ fn send_discord_with_transport(
                 &cfg.name,
                 true,
                 transport,
-            );
+            )
+            .map_err(|e| (0, e));
         }
-        let webhook_url = resolve_required_env("webhook_env", webhook_env)?;
+        let webhook_url = resolve_required_env("webhook_env", webhook_env).map_err(|e| (0, e))?;
         return send_webhook_chunks(
             ChannelKind::Discord,
             &webhook_url,
@@ -615,14 +882,17 @@ fn send_discord_with_transport(
             &cfg.name,
             false,
             transport,
-        );
+        )
+        .map_err(|e| (0, e));
     }
 
-    let channel_id = cfg
-        .channel_id
-        .as_deref()
-        .ok_or_else(|| BotsError::Channel("discord Bot API requires channel_id".to_string()))?;
-    validate_channel_id(ChannelKind::Discord, channel_id)?;
+    let channel_id = cfg.channel_id.as_deref().ok_or_else(|| {
+        (
+            0,
+            BotsError::Channel("discord Bot API requires channel_id".to_string()),
+        )
+    })?;
+    validate_channel_id(ChannelKind::Discord, channel_id).map_err(|e| (0, e.into()))?;
     let prepared = prepare_outbound_chunks(ChannelKind::Discord, message);
     let payloads: Vec<Value> = prepared
         .chunks
@@ -645,21 +915,34 @@ fn send_discord_with_transport(
             message_ids: Vec::new(),
         });
     }
-    let token_env = cfg
-        .token_env
-        .as_deref()
-        .ok_or_else(|| BotsError::Channel("discord Bot API requires token_env".to_string()))?;
-    let token = resolve_required_env("token_env", token_env)?;
+    let token_env = cfg.token_env.as_deref().ok_or_else(|| {
+        (
+            0,
+            BotsError::Channel("discord Bot API requires token_env".to_string()),
+        )
+    })?;
+    let token = resolve_required_env("token_env", token_env).map_err(|e| (0, e))?;
     let url = format!(
         "{}/channels/{}/messages",
         transport.discord_api_base.trim_end_matches('/'),
         channel_id
     );
-    transport.verify_api_url(ChannelKind::Discord, &url)?;
+    transport
+        .verify_api_url(ChannelKind::Discord, &url)
+        .map_err(|e| (0, e))?;
     let auth = format!("Bot {token}");
     let mut message_ids = Vec::new();
-    for payload in &payloads {
-        let body = transport.post_json_with_retry(&url, Some(&auth), Some(&token), payload)?;
+    for (sent, payload) in payloads.iter().enumerate() {
+        let body = transport
+            .post_json_with_retry_stop(
+                &url,
+                Some(&auth),
+                Some(&token),
+                payload,
+                stop,
+                max_retry_wait_secs,
+            )
+            .map_err(|e| (sent, e))?;
         if let Ok(val) = serde_json::from_str::<Value>(&body) {
             if let Some(id) = val.get("id").and_then(Value::as_str) {
                 message_ids.push(id.to_string());
@@ -687,6 +970,31 @@ fn send_slack_with_transport(
     dry_run: bool,
     transport: &ChannelTransport,
 ) -> Result<ChannelSendResult, BotsError> {
+    let never_stop = AtomicBool::new(false);
+    send_slack_with_progress(
+        cfg,
+        target_channel_override,
+        message,
+        thread_ts,
+        dry_run,
+        transport,
+        &never_stop,
+        MAX_RETRY_WAIT_SECS,
+    )
+    .map_err(|(_, e)| e)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_slack_with_progress(
+    cfg: &ChannelConfig,
+    target_channel_override: Option<&str>,
+    message: &str,
+    thread_ts: Option<&str>,
+    dry_run: bool,
+    transport: &ChannelTransport,
+    stop: &AtomicBool,
+    max_retry_wait_secs: u64,
+) -> Result<ChannelSendResult, (usize, BotsError)> {
     let target_channel = target_channel_override.or(cfg.channel_id.as_deref());
     let use_web_api = if (thread_ts.is_some() || target_channel_override.is_some())
         && cfg.token_env.is_some()
@@ -698,10 +1006,13 @@ fn send_slack_with_transport(
     } else if cfg.token_env.is_some() && target_channel.is_some() {
         true
     } else {
-        return Err(BotsError::Channel(format!(
-            "slack channel '{}' requires either webhook_env or (token_env + channel_id)",
-            cfg.name
-        )));
+        return Err((
+            0,
+            BotsError::Channel(format!(
+                "slack channel '{}' requires either webhook_env or (token_env + channel_id)",
+                cfg.name
+            )),
+        ));
     };
 
     if !use_web_api {
@@ -714,9 +1025,10 @@ fn send_slack_with_transport(
                 &cfg.name,
                 true,
                 transport,
-            );
+            )
+            .map_err(|e| (0, e));
         }
-        let webhook_url = resolve_required_env("webhook_env", webhook_env)?;
+        let webhook_url = resolve_required_env("webhook_env", webhook_env).map_err(|e| (0, e))?;
         return send_webhook_chunks(
             ChannelKind::Slack,
             &webhook_url,
@@ -724,14 +1036,19 @@ fn send_slack_with_transport(
             &cfg.name,
             false,
             transport,
-        );
+        )
+        .map_err(|e| (0, e));
     }
 
-    let channel_id = target_channel
-        .ok_or_else(|| BotsError::Channel("slack Web API requires channel_id".to_string()))?;
-    validate_channel_id(ChannelKind::Slack, channel_id)?;
+    let channel_id = target_channel.ok_or_else(|| {
+        (
+            0,
+            BotsError::Channel("slack Web API requires channel_id".to_string()),
+        )
+    })?;
+    validate_channel_id(ChannelKind::Slack, channel_id).map_err(|e| (0, e.into()))?;
     if let Some(ts) = thread_ts {
-        validate_cursor_or_ts(ChannelKind::Slack, ts)?;
+        validate_cursor_or_ts(ChannelKind::Slack, ts).map_err(|e| (0, e.into()))?;
     }
     let prepared = prepare_outbound_chunks(ChannelKind::Slack, message);
     let payloads: Vec<Value> = prepared
@@ -752,31 +1069,48 @@ fn send_slack_with_transport(
             message_ids: Vec::new(),
         });
     }
-    let token_env = cfg
-        .token_env
-        .as_deref()
-        .ok_or_else(|| BotsError::Channel("slack Web API requires token_env".to_string()))?;
-    let token = resolve_required_env("token_env", token_env)?;
+    let token_env = cfg.token_env.as_deref().ok_or_else(|| {
+        (
+            0,
+            BotsError::Channel("slack Web API requires token_env".to_string()),
+        )
+    })?;
+    let token = resolve_required_env("token_env", token_env).map_err(|e| (0, e))?;
     let url = format!(
         "{}/chat.postMessage",
         transport.slack_api_base.trim_end_matches('/')
     );
-    transport.verify_api_url(ChannelKind::Slack, &url)?;
+    transport
+        .verify_api_url(ChannelKind::Slack, &url)
+        .map_err(|e| (0, e))?;
     let auth = format!("Bearer {token}");
     let mut message_ids = Vec::new();
-    for payload in &payloads {
-        let body = transport.post_json_with_retry(&url, Some(&auth), Some(&token), payload)?;
+    for (sent, payload) in payloads.iter().enumerate() {
+        let body = transport
+            .post_json_with_retry_stop(
+                &url,
+                Some(&auth),
+                Some(&token),
+                payload,
+                stop,
+                max_retry_wait_secs,
+            )
+            .map_err(|e| (sent, e))?;
         let val: Value = serde_json::from_str(&body).map_err(|e| {
-            BotsError::Channel(format!("slack chat.postMessage returned invalid JSON: {e}"))
+            (
+                sent,
+                BotsError::Channel(format!("slack chat.postMessage returned invalid JSON: {e}")),
+            )
         })?;
         if val.get("ok").and_then(Value::as_bool) != Some(true) {
             let err_code = val
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown_error");
-            return Err(BotsError::Channel(format!(
-                "slack chat.postMessage failed: {err_code}"
-            )));
+            return Err((
+                sent,
+                BotsError::Channel(format!("slack chat.postMessage failed: {err_code}")),
+            ));
         }
         if let Some(ts) = val.get("ts").and_then(Value::as_str) {
             message_ids.push(ts.to_string());
@@ -865,9 +1199,10 @@ impl BotOrchestrator {
     pub fn channel_list(&self) -> Result<Vec<ChannelSummary>, BotsError> {
         let db = self.home.open_db()?;
         let channels = db.list_channels(None)?;
+        let cursors = db.list_channel_cursors()?;
         let mut out = Vec::with_capacity(channels.len());
         for ch in channels {
-            let cursor = db.get_channel_cursor(&ch.name)?;
+            let cursor = cursors.get(&ch.name).cloned();
             out.push(ChannelSummary {
                 env_status: channel_env_status(&ch),
                 cursor,
@@ -1301,14 +1636,37 @@ impl BotOrchestrator {
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
         stop: Arc<AtomicBool>,
-        mut on_report: F,
+        on_report: F,
     ) -> Result<ChannelListenReport, BotsError>
     where
         F: FnMut(&ChannelListenReport, Option<&str>),
     {
-        if opts.interval_secs < CHANNEL_POLL_MIN_INTERVAL_SECS {
+        self.channel_listen_with_transport_stop_and_sleep(
+            name,
+            opts,
+            transport,
+            stop,
+            on_report,
+            |wait_secs, stop_flag| sleep_with_stop(Duration::from_secs(wait_secs), stop_flag),
+        )
+    }
+
+    pub(crate) fn channel_listen_with_transport_stop_and_sleep<F, S>(
+        &self,
+        name: &str,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+        stop: Arc<AtomicBool>,
+        mut on_report: F,
+        mut sleep_wait: S,
+    ) -> Result<ChannelListenReport, BotsError>
+    where
+        F: FnMut(&ChannelListenReport, Option<&str>),
+        S: FnMut(u64, &AtomicBool) -> bool,
+    {
+        if !is_valid_channel_poll_interval(opts.interval_secs) {
             return Err(BotsError::InvalidArg(format!(
-                "--interval-secs must be >= {CHANNEL_POLL_MIN_INTERVAL_SECS}"
+                "--interval-secs must be in {CHANNEL_POLL_MIN_INTERVAL_SECS}..={CHANNEL_POLL_MAX_INTERVAL_SECS}"
             )));
         }
         if opts.max_polls == Some(0) {
@@ -1337,8 +1695,25 @@ impl BotOrchestrator {
         validate_channel_id(cfg.kind, channel_id)?;
         let token = resolve_required_env("token_env", token_env)?;
 
+        let lease_key = format!("channel-listen:{}", cfg.name);
+        let lease_ttl_ms =
+            (opts.interval_secs.saturating_mul(3).max(30)).saturating_mul(1000) as i64;
+        let lease_db = self.home.open_db()?;
+        if !lease_db.try_acquire_lease(&lease_key, lease_ttl_ms)? {
+            return Err(BotsError::Store(StoreError::Conflict(format!(
+                "channel listener '{}' is already active (lease held)",
+                cfg.name
+            ))));
+        }
+        let _lease_guard = OwnedLeaseGuard {
+            db: lease_db,
+            key: lease_key.clone(),
+        };
+
         let total_polls = if opts.once { Some(1) } else { opts.max_polls };
-        let mut dry_run_seen = BTreeSet::<String>::new();
+        let mut dry_run_seen = BoundedSeenSet::new(CHANNEL_EVENTS_MAX_PER_CHANNEL);
+        let mut retry_counts = BTreeMap::<String, u32>::new();
+        let mut consecutive_errors: u32 = 0;
         let mut report = ChannelListenReport {
             channel: cfg.name.clone(),
             kind: cfg.kind,
@@ -1356,6 +1731,7 @@ impl BotOrchestrator {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            let _ = _lease_guard.db.renew_lease(&lease_key, lease_ttl_ms);
             report.polls += 1;
             let poll_res = {
                 let db = self.home.open_db()?;
@@ -1367,6 +1743,8 @@ impl BotOrchestrator {
                         &token,
                         &mut cursor,
                         &mut dry_run_seen,
+                        &mut retry_counts,
+                        &stop,
                         opts,
                         transport,
                         &mut report,
@@ -1378,24 +1756,37 @@ impl BotOrchestrator {
                         &token,
                         &mut cursor,
                         &mut dry_run_seen,
+                        &mut retry_counts,
+                        &stop,
                         opts,
                         transport,
                         &mut report,
                     ),
                 }
             };
+            if stop.load(Ordering::Relaxed) {
+                report.cursor = cursor.clone();
+                on_report(&report, None);
+                return Ok(report);
+            }
             let mut last_err: Option<String> = None;
-            if let Err(err) = poll_res {
-                if opts.once {
-                    return Err(err);
+            match poll_res {
+                Ok(()) => {
+                    consecutive_errors = 0;
                 }
-                report.poll_errors += 1;
-                let redacted = redact_secrets(&err.to_string()).text;
-                eprintln!(
-                    "warning: channel '{}' poll #{} failed (retrying): {}",
-                    cfg.name, report.polls, redacted
-                );
-                last_err = Some(redacted);
+                Err(err) => {
+                    if opts.once {
+                        return Err(err);
+                    }
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    report.poll_errors += 1;
+                    let redacted = redact_secrets(&err.to_string()).text;
+                    eprintln!(
+                        "warning: channel '{}' poll #{} failed (retrying): {}",
+                        cfg.name, report.polls, redacted
+                    );
+                    last_err = Some(redacted);
+                }
             }
             report.cursor = cursor.clone();
             on_report(&report, last_err.as_deref());
@@ -1404,18 +1795,59 @@ impl BotOrchestrator {
                     break;
                 }
             }
-            let mut remaining = Duration::from_secs(opts.interval_secs);
-            while !remaining.is_zero() {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(report);
-                }
-                let slice = remaining.min(Duration::from_millis(250));
-                std::thread::sleep(slice);
-                remaining = remaining.saturating_sub(slice);
+            let _ = _lease_guard.db.renew_lease(&lease_key, lease_ttl_ms);
+            let wait_secs = next_channel_poll_backoff_secs(opts.interval_secs, consecutive_errors);
+            if !sleep_wait(wait_secs, &stop) {
+                return Ok(report);
             }
         }
 
         Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_poll_dead_letter(
+        db: &jeo_bot_store::StateDb,
+        cfg: &ChannelConfig,
+        event_keys: &[String],
+        message_id: &str,
+        monotonic_cursor: &str,
+        attempts: u32,
+        reason: &str,
+        err: &BotsError,
+        dry_run: bool,
+        dry_run_seen: &mut BoundedSeenSet,
+        retry_counts: &mut BTreeMap<String, u32>,
+    ) -> Result<(), BotsError> {
+        let redacted = redact_secrets(&err.to_string()).text;
+        if dry_run {
+            for k in event_keys {
+                dry_run_seen.insert(k.clone());
+            }
+        } else {
+            db.record_events_and_advance_cursor(
+                &cfg.name,
+                event_keys,
+                monotonic_cursor,
+                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+            )?;
+            let _ = db.append_audit_event(
+                "channel",
+                "poll_dead_letter",
+                Some(&cfg.bot_slug),
+                cfg.room_id.as_deref(),
+                json!({
+                    "channel": cfg.name,
+                    "kind": cfg.kind.as_str(),
+                    "message_id": message_id,
+                    "attempts": attempts,
+                    "reason": reason,
+                    "error": redacted,
+                }),
+            );
+        }
+        retry_counts.remove(message_id);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1426,7 +1858,9 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
-        dry_run_seen: &mut BTreeSet<String>,
+        dry_run_seen: &mut BoundedSeenSet,
+        retry_counts: &mut BTreeMap<String, u32>,
+        stop: &AtomicBool,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
         report: &mut ChannelListenReport,
@@ -1443,7 +1877,8 @@ impl BotOrchestrator {
         }
         transport.verify_api_url(ChannelKind::Discord, &url)?;
         let auth = format!("Bot {token}");
-        let raw = transport.get_with_retry(&url, &auth, token)?;
+        let raw =
+            transport.get_with_retry_stop(&url, &auth, token, stop, MAX_POLL_RETRY_WAIT_SECS)?;
         let mut items: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
             BotsError::Channel(format!("discord messages returned invalid JSON: {e}"))
         })?;
@@ -1480,6 +1915,9 @@ impl BotOrchestrator {
         }
 
         for msg in items {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let Some(id) = msg
                 .get("id")
                 .and_then(Value::as_str)
@@ -1539,24 +1977,144 @@ impl BotOrchestrator {
                         CHANNEL_EVENTS_MAX_PER_CHANNEL,
                     )?;
                 }
+                retry_counts.remove(id);
                 *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
             }
 
-            let reply = dispatch_channel_prompt(
+            let event_keys = [id.to_string()];
+            let reply = match dispatch_channel_prompt(
                 self,
                 cfg,
                 &format!("discord:{author_id}"),
                 content,
                 &opts.ask_opts,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    if is_non_retryable_poll_error(&err) {
+                        Self::record_poll_dead_letter(
+                            db,
+                            cfg,
+                            &event_keys,
+                            id,
+                            &monotonic_cursor,
+                            1,
+                            "non_retryable",
+                            &err,
+                            opts.dry_run,
+                            dry_run_seen,
+                            retry_counts,
+                        )?;
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_skipped += 1;
+                        continue;
+                    }
+                    let attempts = {
+                        let e = retry_counts.entry(id.to_string()).or_insert(0);
+                        *e = e.saturating_add(1);
+                        *e
+                    };
+                    if attempts >= MAX_POLL_MESSAGE_RETRIES {
+                        Self::record_poll_dead_letter(
+                            db,
+                            cfg,
+                            &event_keys,
+                            id,
+                            &monotonic_cursor,
+                            attempts,
+                            "retry_cap_exceeded",
+                            &err,
+                            opts.dry_run,
+                            dry_run_seen,
+                            retry_counts,
+                        )?;
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_skipped += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
-                let res =
-                    send_discord_with_transport(cfg, &reply, Some(id), opts.dry_run, transport)?;
-                if !opts.dry_run {
-                    sent_chunks = res.chunks_sent;
+                match send_discord_with_progress(
+                    cfg,
+                    &reply,
+                    Some(id),
+                    opts.dry_run,
+                    transport,
+                    stop,
+                    MAX_POLL_RETRY_WAIT_SECS,
+                ) {
+                    Ok(res) => {
+                        if !opts.dry_run {
+                            sent_chunks = res.chunks_sent;
+                        }
+                    }
+                    Err((chunks_ok, err)) if chunks_ok > 0 => {
+                        // Avoid duplicating already-delivered chunk(s) on the next poll.
+                        if opts.dry_run {
+                            dry_run_seen.insert(id.to_string());
+                        } else {
+                            db.record_event_and_advance_cursor(
+                                &cfg.name,
+                                id,
+                                &monotonic_cursor,
+                                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                            )?;
+                        }
+                        retry_counts.remove(id);
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_processed += 1;
+                        report.replies_sent += chunks_ok;
+                        return Err(err);
+                    }
+                    Err((_, err)) => {
+                        if is_non_retryable_poll_error(&err) {
+                            Self::record_poll_dead_letter(
+                                db,
+                                cfg,
+                                &event_keys,
+                                id,
+                                &monotonic_cursor,
+                                1,
+                                "non_retryable",
+                                &err,
+                                opts.dry_run,
+                                dry_run_seen,
+                                retry_counts,
+                            )?;
+                            *cursor = Some(monotonic_cursor);
+                            report.messages_skipped += 1;
+                            continue;
+                        }
+                        let attempts = {
+                            let e = retry_counts.entry(id.to_string()).or_insert(0);
+                            *e = e.saturating_add(1);
+                            *e
+                        };
+                        if attempts >= MAX_POLL_MESSAGE_RETRIES {
+                            Self::record_poll_dead_letter(
+                                db,
+                                cfg,
+                                &event_keys,
+                                id,
+                                &monotonic_cursor,
+                                attempts,
+                                "retry_cap_exceeded",
+                                &err,
+                                opts.dry_run,
+                                dry_run_seen,
+                                retry_counts,
+                            )?;
+                            *cursor = Some(monotonic_cursor);
+                            report.messages_skipped += 1;
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
             }
             // Only record event and advance cursor after the turn and outbound reply succeed.
@@ -1570,6 +2128,7 @@ impl BotOrchestrator {
                     CHANNEL_EVENTS_MAX_PER_CHANNEL,
                 )?;
             }
+            retry_counts.remove(id);
             *cursor = Some(monotonic_cursor);
             report.messages_processed += 1;
             report.replies_sent += sent_chunks;
@@ -1585,43 +2144,101 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
-        dry_run_seen: &mut BTreeSet<String>,
+        dry_run_seen: &mut BoundedSeenSet,
+        retry_counts: &mut BTreeMap<String, u32>,
+        stop: &AtomicBool,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
         report: &mut ChannelListenReport,
     ) -> Result<(), BotsError> {
         let seeding = cursor.is_none();
-        let mut url = format!(
-            "{}/conversations.history?channel={}&limit=20&inclusive=false",
-            transport.slack_api_base.trim_end_matches('/'),
-            channel_id
-        );
         if let Some(ref cur) = cursor {
             validate_cursor_or_ts(ChannelKind::Slack, cur)?;
-            url.push_str(&format!("&oldest={cur}"));
         }
-        transport.verify_api_url(ChannelKind::Slack, &url)?;
         let auth = format!("Bearer {token}");
-        let raw = transport.get_with_retry(&url, &auth, token)?;
-        let val: Value = serde_json::from_str(&raw).map_err(|e| {
-            BotsError::Channel(format!(
-                "slack conversations.history returned invalid JSON: {e}"
-            ))
-        })?;
-        if val.get("ok").and_then(Value::as_bool) != Some(true) {
-            let err_code = val
-                .get("error")
+        let base_url = format!(
+            "{}/conversations.history?channel={}&limit=20&inclusive=false",
+            transport.slack_api_base.trim_end_matches('/'),
+            url_encode_query_value(channel_id)
+        );
+        let mut items = Vec::<Value>::new();
+        let mut seen_ts = BTreeSet::<String>::new();
+        let mut seen_cursors = BTreeSet::<String>::new();
+        let mut page_cursor: Option<String> = None;
+        let mut truncated_at_cap = false;
+
+        for page in 0..MAX_SLACK_HISTORY_PAGES {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut url = base_url.clone();
+            if let Some(ref cur) = cursor {
+                url.push_str(&format!("&oldest={}", url_encode_query_value(cur)));
+            }
+            if let Some(ref next_cur) = page_cursor {
+                url.push_str(&format!("&cursor={}", url_encode_query_value(next_cur)));
+            }
+            transport.verify_api_url(ChannelKind::Slack, &url)?;
+            let raw = transport.get_with_retry_stop(
+                &url,
+                &auth,
+                token,
+                stop,
+                MAX_POLL_RETRY_WAIT_SECS,
+            )?;
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                BotsError::Channel(format!(
+                    "slack conversations.history returned invalid JSON: {e}"
+                ))
+            })?;
+            if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err_code = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown_error");
+                return Err(BotsError::Channel(format!(
+                    "slack conversations.history failed: {err_code}"
+                )));
+            }
+            if let Some(arr) = val.get("messages").and_then(Value::as_array) {
+                for msg in arr {
+                    let ts = msg.get("ts").and_then(Value::as_str).unwrap_or("");
+                    if !ts.is_empty() && !seen_ts.insert(ts.to_string()) {
+                        continue;
+                    }
+                    items.push(msg.clone());
+                }
+            }
+            let has_more = val
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_cur = val
+                .get("response_metadata")
+                .and_then(|m| m.get("next_cursor"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown_error");
-            return Err(BotsError::Channel(format!(
-                "slack conversations.history failed: {err_code}"
-            )));
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !has_more || next_cur.is_none() {
+                break;
+            }
+            let next_cur = next_cur.unwrap();
+            validate_slack_pagination_cursor(next_cur)?;
+            if page + 1 >= MAX_SLACK_HISTORY_PAGES {
+                truncated_at_cap = true;
+                break;
+            }
+            if !seen_cursors.insert(next_cur.to_string()) {
+                break;
+            }
+            page_cursor = Some(next_cur.to_string());
         }
-        let mut items = val
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        if truncated_at_cap {
+            eprintln!(
+                "warning: channel '{}' slack history hit {} page cap (has_more=true); processing oldest seen window",
+                cfg.name, MAX_SLACK_HISTORY_PAGES
+            );
+        }
         items.sort_by_key(|m| {
             let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
             parse_slack_ts_key(ts)
@@ -1655,6 +2272,9 @@ impl BotOrchestrator {
         }
 
         for msg in items {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let Some(ts) = msg
                 .get("ts")
                 .and_then(Value::as_str)
@@ -1670,12 +2290,22 @@ impl BotOrchestrator {
                 Some(cur) if parse_slack_ts_key(cur) > parse_slack_ts_key(ts) => cur.to_string(),
                 _ => ts.to_string(),
             };
-            let already =
-                db.has_channel_event(&cfg.name, ts)? || (opts.dry_run && dry_run_seen.contains(ts));
+            let slack_msg_key = format!("slack_msg:{channel_id}:{ts}");
+            let event_keys = [ts.to_string(), slack_msg_key.clone()];
+            let already = db.has_channel_event(&cfg.name, ts)?
+                || db.has_channel_event(&cfg.name, &slack_msg_key)?
+                || (opts.dry_run
+                    && (dry_run_seen.contains(ts) || dry_run_seen.contains(&slack_msg_key)));
             if already {
                 if !opts.dry_run {
-                    db.set_channel_cursor(&cfg.name, &monotonic_cursor)?;
+                    db.record_events_and_advance_cursor(
+                        &cfg.name,
+                        &event_keys,
+                        &monotonic_cursor,
+                        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                    )?;
                 }
+                retry_counts.remove(ts);
                 *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
@@ -1696,14 +2326,16 @@ impl BotOrchestrator {
             {
                 if opts.dry_run {
                     dry_run_seen.insert(ts.to_string());
+                    dry_run_seen.insert(slack_msg_key);
                 } else {
-                    db.record_event_and_advance_cursor(
+                    db.record_events_and_advance_cursor(
                         &cfg.name,
-                        ts,
+                        &event_keys,
                         &monotonic_cursor,
                         CHANNEL_EVENTS_MAX_PER_CHANNEL,
                     )?;
                 }
+                retry_counts.remove(ts);
                 *cursor = Some(monotonic_cursor);
                 report.messages_skipped += 1;
                 continue;
@@ -1714,38 +2346,154 @@ impl BotOrchestrator {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ts);
-            let reply = dispatch_channel_prompt(
+            let reply = match dispatch_channel_prompt(
                 self,
                 cfg,
                 &format!("slack:{author_id}"),
                 text,
                 &opts.ask_opts,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    if is_non_retryable_poll_error(&err) {
+                        Self::record_poll_dead_letter(
+                            db,
+                            cfg,
+                            &event_keys,
+                            ts,
+                            &monotonic_cursor,
+                            1,
+                            "non_retryable",
+                            &err,
+                            opts.dry_run,
+                            dry_run_seen,
+                            retry_counts,
+                        )?;
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_skipped += 1;
+                        continue;
+                    }
+                    let attempts = {
+                        let e = retry_counts.entry(ts.to_string()).or_insert(0);
+                        *e = e.saturating_add(1);
+                        *e
+                    };
+                    if attempts >= MAX_POLL_MESSAGE_RETRIES {
+                        Self::record_poll_dead_letter(
+                            db,
+                            cfg,
+                            &event_keys,
+                            ts,
+                            &monotonic_cursor,
+                            attempts,
+                            "retry_cap_exceeded",
+                            &err,
+                            opts.dry_run,
+                            dry_run_seen,
+                            retry_counts,
+                        )?;
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_skipped += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
-                let res = send_slack_with_transport(
+                match send_slack_with_progress(
                     cfg,
                     Some(channel_id),
                     &reply,
                     Some(reply_thread_ts),
                     opts.dry_run,
                     transport,
-                )?;
-                if !opts.dry_run {
-                    sent_chunks = res.chunks_sent;
+                    stop,
+                    MAX_POLL_RETRY_WAIT_SECS,
+                ) {
+                    Ok(res) => {
+                        if !opts.dry_run {
+                            sent_chunks = res.chunks_sent;
+                        }
+                    }
+                    Err((chunks_ok, err)) if chunks_ok > 0 => {
+                        // Avoid duplicating already-delivered chunk(s) on the next poll.
+                        if opts.dry_run {
+                            dry_run_seen.insert(ts.to_string());
+                            dry_run_seen.insert(slack_msg_key);
+                        } else {
+                            db.record_events_and_advance_cursor(
+                                &cfg.name,
+                                &event_keys,
+                                &monotonic_cursor,
+                                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                            )?;
+                        }
+                        retry_counts.remove(ts);
+                        *cursor = Some(monotonic_cursor);
+                        report.messages_processed += 1;
+                        report.replies_sent += chunks_ok;
+                        return Err(err);
+                    }
+                    Err((_, err)) => {
+                        if is_non_retryable_poll_error(&err) {
+                            Self::record_poll_dead_letter(
+                                db,
+                                cfg,
+                                &event_keys,
+                                ts,
+                                &monotonic_cursor,
+                                1,
+                                "non_retryable",
+                                &err,
+                                opts.dry_run,
+                                dry_run_seen,
+                                retry_counts,
+                            )?;
+                            *cursor = Some(monotonic_cursor);
+                            report.messages_skipped += 1;
+                            continue;
+                        }
+                        let attempts = {
+                            let e = retry_counts.entry(ts.to_string()).or_insert(0);
+                            *e = e.saturating_add(1);
+                            *e
+                        };
+                        if attempts >= MAX_POLL_MESSAGE_RETRIES {
+                            Self::record_poll_dead_letter(
+                                db,
+                                cfg,
+                                &event_keys,
+                                ts,
+                                &monotonic_cursor,
+                                attempts,
+                                "retry_cap_exceeded",
+                                &err,
+                                opts.dry_run,
+                                dry_run_seen,
+                                retry_counts,
+                            )?;
+                            *cursor = Some(monotonic_cursor);
+                            report.messages_skipped += 1;
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
             }
             // Only record event and advance cursor after the turn and outbound reply succeed.
             if opts.dry_run {
                 dry_run_seen.insert(ts.to_string());
+                dry_run_seen.insert(slack_msg_key);
             } else {
-                db.record_event_and_advance_cursor(
+                db.record_events_and_advance_cursor(
                     &cfg.name,
-                    ts,
+                    &event_keys,
                     &monotonic_cursor,
                     CHANNEL_EVENTS_MAX_PER_CHANNEL,
                 )?;
             }
+            retry_counts.remove(ts);
             *cursor = Some(monotonic_cursor);
             report.messages_processed += 1;
             report.replies_sent += sent_chunks;
@@ -2168,9 +2916,9 @@ mod tests {
                 ])
                 .to_string(),
             ),
-            (500, vec![], r#"{"error":"transient"}"#.into()),
-            // Multi-poll retries after transient 500 error and succeeds on poll #2
-            (500, vec![], r#"{"error":"transient"}"#.into()),
+            (403, vec![], r#"{"error":"forbidden"}"#.into()),
+            // Multi-poll records poll error on poll #1 and succeeds on poll #2
+            (403, vec![], r#"{"error":"forbidden"}"#.into()),
             (200, vec![], json!([]).to_string()),
         ]);
         let seed_transport = ChannelTransport::for_test(seed_url, "http://127.0.0.1:1".into());
@@ -2203,13 +2951,13 @@ mod tests {
         );
         assert!(!db.has_channel_event("disc-seed", "2003").unwrap());
 
-        // --once returns error on HTTP 500
+        // --once returns error on HTTP 403
         let once_err = orch
             .channel_listen_with_transport("disc-seed", &opts, &seed_transport)
             .unwrap_err();
         assert!(
-            once_err.to_string().contains("HTTP 500"),
-            "expected HTTP 500 on --once poll, got: {once_err}"
+            once_err.to_string().contains("HTTP 403"),
+            "expected HTTP 403 on --once poll, got: {once_err}"
         );
 
         // Multi-poll loop retries transient error and records poll_errors
@@ -2555,17 +3303,14 @@ mod tests {
             },
         };
 
-        // Pause bot so dispatch_channel_prompt fails.
-        let mut bot = orch.home.load_bot("ops").unwrap();
-        bot.paused = true;
-        orch.home.save_bot(&bot).unwrap();
-
+        // Simulate a retryable outbound send error on poll #1 (non-5xx so it fails immediately).
         let (d_url, _, d_handle) = spawn_mock_server(vec![
             (
                 200,
                 vec![],
                 r#"[{"id":"20","author":{"id":"42","bot":false},"content":"retry disc"}]"#.into(),
             ),
+            (400, vec![], r#"{"message":"bad_request_once"}"#.into()),
             (
                 200,
                 vec![],
@@ -2593,6 +3338,11 @@ mod tests {
             (
                 200,
                 vec![],
+                r#"{"ok":false,"error":"channel_temporarily_unavailable"}"#.into(),
+            ),
+            (
+                200,
+                vec![],
                 r#"{"ok":true,"messages":[{"ts":"1700000020.000100","user":"U1","text":"retry slack"}]}"#
                     .into(),
             ),
@@ -2614,9 +3364,7 @@ mod tests {
             .has_channel_event("slack-retry", "1700000020.000100")
             .unwrap());
 
-        // Unpause bot -> next poll retries and advances cursor.
-        bot.paused = false;
-        orch.home.save_bot(&bot).unwrap();
+        // Next poll retries and advances cursor.
         let dr = orch
             .channel_listen_with_transport("disc-retry", &opts, &dt)
             .unwrap();
@@ -2721,6 +3469,392 @@ mod tests {
             !sentinel.exists(),
             "remote channel dispatch bypassed HITL confirmation!"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn channel_listen_rejects_excess_interval_and_backs_off_then_resets() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_DISC_BACKOFF_TOK", "fake-discord-backoff-token");
+        orch.channel_add(AddChannelParams {
+            name: "disc-backoff".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DISC_BACKOFF_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+
+        let unused_transport =
+            ChannelTransport::for_test("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into());
+        let too_high = ChannelListenOptions {
+            interval_secs: 3601,
+            max_polls: Some(1),
+            ..ChannelListenOptions::default()
+        };
+        assert!(orch
+            .channel_listen_with_transport("disc-backoff", &too_high, &unused_transport)
+            .is_err());
+
+        let (url, _recorded, handle) = spawn_mock_server(vec![
+            (403, vec![], r#"{"message":"err1"}"#.into()),
+            (403, vec![], r#"{"message":"err2"}"#.into()),
+            (200, vec![], "[]".into()),
+            (403, vec![], r#"{"message":"err3"}"#.into()),
+        ]);
+        let transport = ChannelTransport::for_test(url, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs: 5,
+            max_polls: Some(4),
+            dry_run: true,
+            ask_opts: AskOptions::default(),
+        };
+        let mut sleeps = Vec::new();
+        let report = orch
+            .channel_listen_with_transport_stop_and_sleep(
+                "disc-backoff",
+                &opts,
+                &transport,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |wait_secs, _| {
+                    sleeps.push(wait_secs);
+                    true
+                },
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(report.polls, 4);
+        assert_eq!(report.poll_errors, 3);
+        // Error 1 -> 10s, Error 2 -> 20s, Success -> reset to 5s (no sleep after final poll #4)
+        assert_eq!(sleeps, vec![10, 20, 5]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slack_poll_paginates_has_more_without_dropping_older_messages() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_SLACK_PAGE_TOK", "xoxb-page-tok");
+        orch.channel_add(AddChannelParams {
+            name: "slack-page".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_SLACK_PAGE_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C999999".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("slack-page", "1700000000.000000")
+            .unwrap();
+
+        // Build 25 messages returned newest-first across 2 Slack history pages.
+        let page1_msgs: Vec<Value> = (11..=25)
+            .rev()
+            .map(|i| json!({"ts": format!("17000000{i:02}.000100"), "user": "U1", "text": format!("msg {i}")}))
+            .collect();
+        let page2_msgs: Vec<Value> = (1..=10)
+            .rev()
+            .map(|i| json!({"ts": format!("17000000{i:02}.000100"), "user": "U1", "text": format!("msg {i}")}))
+            .collect();
+        let mut responses = vec![
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": page1_msgs,
+                    "has_more": true,
+                    "response_metadata": { "next_cursor": "dXNlcjpVMDk9+/" }
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": page2_msgs,
+                    "has_more": false,
+                    "response_metadata": { "next_cursor": "" }
+                })
+                .to_string(),
+            ),
+        ];
+        for i in 1..=25 {
+            responses.push((
+                200,
+                vec![],
+                json!({"ok": true, "ts": format!("17000001{i:02}.000100")}).to_string(),
+            ));
+        }
+        let (s_url, recorded, s_handle) = spawn_mock_server(responses);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport("slack-page", &opts, &st)
+            .unwrap();
+        s_handle.join().unwrap();
+        assert_eq!(report.messages_seen, 25);
+        assert_eq!(report.messages_processed, 25);
+        assert_eq!(report.replies_sent, 25);
+        assert_eq!(report.cursor.as_deref(), Some("1700000025.000100"));
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[1].target.contains("cursor=dXNlcjpVMDk9%2B%2F"),
+            "cursor must be percent-encoded: {}",
+            reqs[1].target
+        );
+        // Replies must be sent oldest-first starting from message 1 through 25.
+        let first_reply: Value = serde_json::from_str(&reqs[2].body).unwrap();
+        assert_eq!(first_reply["thread_ts"], "1700000001.000100");
+        let last_reply: Value = serde_json::from_str(&reqs[26].body).unwrap();
+        assert_eq!(last_reply["thread_ts"], "1700000025.000100");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn poll_advances_past_poison_message_after_retry_limit() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_POISON_DISC_TOK", "disc-poison-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-poison".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_POISON_DISC_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("disc-poison", "10").unwrap();
+
+        let messages_json = r#"[{"id":"20","author":{"id":"42","bot":false},"content":"poison"},{"id":"21","author":{"id":"42","bot":false},"content":"good"}]"#.to_string();
+        let (d_url, _, d_handle) = spawn_mock_server(vec![
+            // Poll 1: msg 20 reply -> 400 (attempt 1)
+            (200, vec![], messages_json.clone()),
+            (400, vec![], r#"{"message":"bad1"}"#.into()),
+            // Poll 2: msg 20 reply -> 400 (attempt 2)
+            (200, vec![], messages_json.clone()),
+            (400, vec![], r#"{"message":"bad2"}"#.into()),
+            // Poll 3: msg 20 reply -> 400 (attempt 3 -> dead-letter!), then msg 21 succeeds!
+            (200, vec![], messages_json),
+            (400, vec![], r#"{"message":"bad3"}"#.into()),
+            (200, vec![], r#"{"id":"99"}"#.into()),
+        ]);
+        let dt = ChannelTransport::for_test(d_url, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs: 5,
+            max_polls: Some(3),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport_stop_and_sleep(
+                "disc-poison",
+                &opts,
+                &dt,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |_, _| true,
+            )
+            .unwrap();
+        d_handle.join().unwrap();
+        assert_eq!(report.polls, 3);
+        assert_eq!(report.poll_errors, 2);
+        assert_eq!(report.messages_processed, 1);
+        assert_eq!(report.replies_sent, 1);
+        assert_eq!(report.cursor.as_deref(), Some("21"));
+        assert!(db.has_channel_event("disc-poison", "20").unwrap());
+        assert!(db.has_channel_event("disc-poison", "21").unwrap());
+        let audits = db.list_audit_events(20).unwrap();
+        assert!(
+            audits.iter().any(|e| e.action == "poll_dead_letter"),
+            "expected poll_dead_letter audit event: {audits:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transport_retries_503_and_respects_retry_after_and_stop_signal() {
+        let (url, recorded, handle) = spawn_mock_server(vec![
+            (503, vec![], r#"{"error":"unavailable"}"#.into()),
+            (429, vec![("X-RateLimit-Reset-After", "0")], String::new()),
+            (200, vec![], r#"{"ok":true}"#.into()),
+        ]);
+        let transport = ChannelTransport::for_test(url.clone(), "http://127.0.0.1:1".into());
+        let stop = AtomicBool::new(false);
+        let body = transport
+            .get_with_retry_stop(
+                &format!("{url}/test"),
+                "Bot tok",
+                "tok",
+                &stop,
+                MAX_POLL_RETRY_WAIT_SECS,
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(recorded.lock().unwrap().len(), 3);
+
+        // Stop signal cuts Retry-After sleep short promptly.
+        let (s_url, _s_rec, s_handle) =
+            spawn_mock_server(vec![(429, vec![("Retry-After", "60")], String::new())]);
+        let st = ChannelTransport::for_test(s_url.clone(), "http://127.0.0.1:1".into());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop_flag);
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+        let t0 = std::time::Instant::now();
+        let res = st.get_with_retry_stop(
+            &format!("{s_url}/slow"),
+            "Bot tok",
+            "tok",
+            &stop_flag,
+            MAX_POLL_RETRY_WAIT_SECS,
+        );
+        let elapsed = t0.elapsed();
+        starter.join().unwrap();
+        s_handle.join().unwrap();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stop signal failed to interrupt Retry-After wait: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn channel_listen_rejects_duplicate_concurrent_poller_and_dedups_slack_webhook_key() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_DEDUP_SLACK_TOK", "xoxb-dedup-tok");
+        orch.channel_add(AddChannelParams {
+            name: "slack-dedup".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DEDUP_SLACK_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C888888".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("slack-dedup", "1700000000.000000")
+            .unwrap();
+
+        // Duplicate concurrent poller fails fast with StoreError::Conflict.
+        let lease_db = orch.home.open_db().unwrap();
+        assert!(lease_db
+            .try_acquire_lease("channel-listen:slack-dedup", 60_000)
+            .unwrap());
+        let unused =
+            ChannelTransport::for_test("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let err = orch
+            .channel_listen_with_transport("slack-dedup", &opts, &unused)
+            .unwrap_err();
+        assert!(
+            matches!(err, BotsError::Store(StoreError::Conflict(_))),
+            "expected Conflict, got: {err:?}"
+        );
+        lease_db
+            .release_lease("channel-listen:slack-dedup")
+            .unwrap();
+
+        // Pre-record webhook dedup key `slack_msg:{channel_id}:{ts}` -> poll skips reply.
+        let ts = "1700000015.000100";
+        let (s_url, s_rec, s_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": [
+                        {"ts": ts, "user": "U1", "text": "already handled via webhook"},
+                        {"ts": "1700000016.000100", "user": "U1", "text": "fresh message"}
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000099.000100"}"#.into(),
+            ),
+        ]);
+        db.record_channel_events_if_all_new(
+            "slack-dedup",
+            &[format!("slack_msg:C888888:{ts}")],
+            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+        )
+        .unwrap();
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let report = orch
+            .channel_listen_with_transport("slack-dedup", &opts, &st)
+            .unwrap();
+        s_handle.join().unwrap();
+        assert_eq!(report.messages_seen, 2);
+        assert_eq!(report.messages_skipped, 1);
+        assert_eq!(report.messages_processed, 1);
+        assert_eq!(report.replies_sent, 1);
+        assert!(db.has_channel_event("slack-dedup", ts).unwrap());
+        assert!(db
+            .has_channel_event("slack-dedup", "slack_msg:C888888:1700000016.000100")
+            .unwrap());
+        assert_eq!(s_rec.lock().unwrap().len(), 2);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

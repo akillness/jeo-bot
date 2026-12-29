@@ -988,7 +988,13 @@ impl KgDb {
             for row in rows {
                 let (tid, raw) = row?;
                 let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-                disjoint_map.insert(tid, list.into_iter().collect());
+                for other in list {
+                    disjoint_map
+                        .entry(tid.clone())
+                        .or_default()
+                        .insert(other.clone());
+                    disjoint_map.entry(other).or_default().insert(tid.clone());
+                }
             }
         }
 
@@ -1060,7 +1066,11 @@ impl KgDb {
                 }
             }
             if let (Some(st), Some(dt)) = (entity_types.get(src), entity_types.get(dst)) {
-                if disjoint_map.get(st).is_some_and(|s| s.contains(dt)) {
+                let is_disjoint = disjoint_map.iter().any(|(a, set)| {
+                    is_subtype_of(st, a, &parents)
+                        && set.iter().any(|b| is_subtype_of(dt, b, &parents))
+                });
+                if is_disjoint {
                     violations.push(OntologyViolation {
                         kind: "disjoint_types".to_string(),
                         detail: format!("relation '{rid}' links disjoint types '{st}' and '{dt}'"),
@@ -2341,5 +2351,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snap_cnt, 0);
+    }
+
+    #[test]
+    fn disjoint_invariant_catches_symmetric_and_inherited_subtype_violations() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, root_id, pred_id) = db.ensure_bootstrap_ontology("dj").unwrap();
+        let type_a = db
+            .add_ontology_type("dj", "Person", Some(&root_id), &[])
+            .unwrap();
+        let type_b = db
+            .add_ontology_type(
+                "dj",
+                "Server",
+                Some(&root_id),
+                std::slice::from_ref(&type_a),
+            )
+            .unwrap();
+        let child_a = db
+            .add_ontology_type("dj", "Engineer", Some(&type_a), &[])
+            .unwrap();
+        let child_b = db
+            .add_ontology_type("dj", "DbHost", Some(&type_b), &[])
+            .unwrap();
+
+        let ep = db
+            .ingest_episode("dj", "turn", ProvenanceTier::UserDirect, "u", "dj1", "ep")
+            .unwrap();
+        let eng = db
+            .upsert_entity(
+                "dj",
+                "Alice",
+                &child_a,
+                "eng",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let host = db
+            .upsert_entity(
+                "dj",
+                "PgPrimary",
+                &child_b,
+                "db",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        // Reverse direction (child_a -> child_b) while disjoint_with was only declared on type_b -> type_a.
+        db.upsert_relation(
+            "dj",
+            &eng.id,
+            &pred_id,
+            &host.id,
+            None,
+            None,
+            9000,
+            ProvenanceTier::UserDirect,
+            Some(&ep.id),
+            "links",
+        )
+        .unwrap();
+
+        let violations = db.validate_ontology_invariants("dj").unwrap();
+        assert!(
+            violations.iter().any(|v| v.kind == "disjoint_types"),
+            "expected disjoint_types violation, got {violations:?}"
+        );
     }
 }

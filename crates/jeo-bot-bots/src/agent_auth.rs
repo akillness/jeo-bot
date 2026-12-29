@@ -398,6 +398,13 @@ pub(crate) fn resolve_opaque_orca_account(
 }
 
 impl BotOrchestrator {
+    pub(crate) fn with_accounts_lease<T, F>(&self, op: F) -> Result<T, BotsError>
+    where
+        F: FnOnce() -> Result<T, BotsError>,
+    {
+        self.home.with_accounts_lease(|| Ok(op()))?
+    }
+
     pub fn resolve_managed_account_id(
         &self,
         agent: CliAgentKind,
@@ -492,8 +499,8 @@ impl BotOrchestrator {
             }
             _ => None,
         };
-        let mut accounts = self.home.load_accounts_file()?;
-        let existing_for_agent = accounts
+        let accounts_snapshot = self.home.load_accounts_file()?;
+        let existing_for_agent = accounts_snapshot
             .accounts
             .iter()
             .filter(|a| a.agent == params.agent)
@@ -512,7 +519,7 @@ impl BotOrchestrator {
         }
         let mut id = base_id.clone();
         let mut suffix = 2usize;
-        while accounts
+        while accounts_snapshot
             .accounts
             .iter()
             .any(|a| a.agent == params.agent && a.id == id)
@@ -538,61 +545,77 @@ impl BotOrchestrator {
         )?;
         let mut status = mgr.probe_single_with_profile(params.agent, None, Some(&profile_dir));
         let model_count = status.models.iter().filter(|m| m.available).count();
-        let has_active = accounts
-            .accounts
-            .iter()
-            .any(|a| a.agent == params.agent && a.active);
         let login_verified = exit_code == 0 && status.logged_in;
-        let activate = login_verified && (params.select || !has_active);
-        if activate {
-            for a in accounts
-                .accounts
-                .iter_mut()
-                .filter(|a| a.agent == params.agent)
-            {
-                a.active = false;
+        let mut warnings = Vec::new();
+        // Strict lock ordering: router-config outer -> accounts inner.
+        let (saved, activate) = self.with_router_config_lease(|| {
+            let (saved, activate) = self.with_accounts_lease(|| {
+                let mut accounts = self.home.load_accounts_file()?;
+                let has_active = accounts
+                    .accounts
+                    .iter()
+                    .any(|a| a.agent == params.agent && a.active);
+                let activate = login_verified && (params.select || !has_active);
+                if activate {
+                    for a in accounts
+                        .accounts
+                        .iter_mut()
+                        .filter(|a| a.agent == params.agent)
+                    {
+                        a.active = false;
+                    }
+                }
+                let entry = ManagedAccountEntry {
+                    id: id.clone(),
+                    agent: params.agent,
+                    label: label.clone(),
+                    jeo_provider: jeo_provider.clone(),
+                    active: activate,
+                    created_at_ms: now_ms(),
+                    last_verified_at_ms: Some(now_ms()),
+                    last_logged_in: status.logged_in,
+                    last_model_count: model_count,
+                };
+                if let Some(existing) = accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.agent == params.agent && a.id == id)
+                {
+                    *existing = entry;
+                } else {
+                    accounts.accounts.push(entry);
+                }
+                let saved = self.home.save_accounts_file(&accounts)?;
+                Ok((saved, activate))
+            })?;
+            if activate {
+                let prov_name = params.agent.provider_name();
+                if let Ok(Some(mut cfg)) = self.home.load_router_config() {
+                    if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name)
+                    {
+                        let mut changed = false;
+                        if existing.managed_account.take().is_some() {
+                            changed = true;
+                        }
+                        if let Some(notice) = reconcile_route_model_for_status(existing, &status) {
+                            changed = true;
+                            warnings.push(notice);
+                        }
+                        if changed {
+                            validate_router_config(&cfg)
+                                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                            self.home.save_router_config(&cfg)?;
+                        }
+                    }
+                }
             }
-        }
-        let entry = ManagedAccountEntry {
-            id: id.clone(),
-            agent: params.agent,
-            label: label.clone(),
-            jeo_provider: jeo_provider.clone(),
-            active: activate,
-            created_at_ms: now_ms(),
-            last_verified_at_ms: Some(now_ms()),
-            last_logged_in: status.logged_in,
-            last_model_count: model_count,
-        };
-        accounts.accounts.push(entry);
-        let saved = self.home.save_accounts_file(&accounts)?;
+            Ok((saved, activate))
+        })?;
         let (summaries, active_id) =
             build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
         status.managed_accounts = summaries.clone();
         status.active_managed_account = Some(active_id);
         AgentLoginManager::invalidate_cache();
-
-        let mut warnings = Vec::new();
-        if activate {
-            let prov_name = params.agent.provider_name();
-            if let Ok(Some(mut cfg)) = self.home.load_router_config() {
-                if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
-                    let mut changed = false;
-                    if existing.managed_account.take().is_some() {
-                        changed = true;
-                    }
-                    if let Some(notice) = reconcile_route_model_for_status(existing, &status) {
-                        changed = true;
-                        warnings.push(notice);
-                    }
-                    if changed {
-                        validate_router_config(&cfg)
-                            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                        self.home.save_router_config(&cfg)?;
-                    }
-                }
-            }
-        }
 
         let synced_router = if params.sync_router && login_verified {
             Some(self.auth_sync_router_with_bins(bins, None)?)
@@ -695,117 +718,143 @@ impl BotOrchestrator {
                 "account selector cannot be empty".to_string(),
             ));
         }
-        let mut accounts = self.home.load_accounts_file()?;
+        let accounts_snapshot = self.home.load_accounts_file()?;
         let is_system = target_raw.eq_ignore_ascii_case("system");
-        let matched_idx = if is_system {
+        let snapshot_profile = if is_system {
             None
         } else {
-            let idx = accounts.accounts.iter().position(|a| {
-                a.agent == params.agent
-                    && (a.id == target_raw || a.label.eq_ignore_ascii_case(target_raw))
-            });
-            if idx.is_none() {
-                return Err(BotsError::InvalidArg(format!(
-                    "managed account not found for agent '{}'; run `jbs account list --agent {}`",
-                    params.agent.as_str(),
-                    params.agent.as_str()
-                )));
-            }
-            idx
-        };
-
-        for a in accounts
-            .accounts
-            .iter_mut()
-            .filter(|a| a.agent == params.agent)
-        {
-            a.active = false;
-        }
-        let (selected_account, label, profile_dir) = if let Some(idx) = matched_idx {
-            let entry = &mut accounts.accounts[idx];
-            entry.active = true;
+            let entry = accounts_snapshot
+                .accounts
+                .iter()
+                .find(|a| {
+                    a.agent == params.agent
+                        && (a.id == target_raw || a.label.eq_ignore_ascii_case(target_raw))
+                })
+                .ok_or_else(|| {
+                    BotsError::InvalidArg(format!(
+                        "managed account not found for agent '{}'; run `jbs account list --agent {}`",
+                        params.agent.as_str(),
+                        params.agent.as_str()
+                    ))
+                })?;
             let prof = self.home.account_profile_dir(params.agent, &entry.id)?;
             let canon = validate_managed_profile_dir_containment(&self.home.accounts_dir(), &prof)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            (entry.id.clone(), entry.label.clone(), Some(canon))
-        } else {
-            ("system".to_string(), "System default".to_string(), None)
+            Some(canon)
         };
 
         let mgr = AgentLoginManager::new(bins.clone());
         let mut status = mgr.probe_single_with_profile(
             params.agent,
             params.claude_config_dir.as_deref(),
-            profile_dir.as_deref(),
+            snapshot_profile.as_deref(),
         );
         let model_count = status.models.iter().filter(|m| m.available).count();
-        if let Some(idx) = matched_idx {
-            let entry = &mut accounts.accounts[idx];
-            entry.last_verified_at_ms = Some(now_ms());
-            entry.last_logged_in = status.logged_in;
-            entry.last_model_count = model_count;
-        }
-        let saved = self.home.save_accounts_file(&accounts)?;
+        let clean_model = params
+            .model
+            .as_deref()
+            .map(validate_agent_model_id)
+            .transpose()
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+
+        let mut updated_routes = 0usize;
+        let mut warnings = Vec::new();
+        // Strict lock ordering: router-config outer -> accounts inner.
+        let (saved, selected_account, label) = self.with_router_config_lease(|| {
+            let (saved, selected_account, label) = self.with_accounts_lease(|| {
+                let mut accounts = self.home.load_accounts_file()?;
+                let matched_idx = if is_system {
+                    None
+                } else {
+                    let idx = accounts.accounts.iter().position(|a| {
+                        a.agent == params.agent
+                            && (a.id == target_raw || a.label.eq_ignore_ascii_case(target_raw))
+                    });
+                    if idx.is_none() {
+                        return Err(BotsError::InvalidArg(format!(
+                            "managed account not found for agent '{}'; run `jbs account list --agent {}`",
+                            params.agent.as_str(),
+                            params.agent.as_str()
+                        )));
+                    }
+                    idx
+                };
+                for a in accounts
+                    .accounts
+                    .iter_mut()
+                    .filter(|a| a.agent == params.agent)
+                {
+                    a.active = false;
+                }
+                let (selected_account, label) = if let Some(idx) = matched_idx {
+                    let entry = &mut accounts.accounts[idx];
+                    entry.active = true;
+                    entry.last_verified_at_ms = Some(now_ms());
+                    entry.last_logged_in = status.logged_in;
+                    entry.last_model_count = model_count;
+                    (entry.id.clone(), entry.label.clone())
+                } else {
+                    ("system".to_string(), "System default".to_string())
+                };
+                let saved = self.home.save_accounts_file(&accounts)?;
+                Ok((saved, selected_account, label))
+            })?;
+            let prov_name = params.agent.provider_name();
+            if let Ok(Some(mut cfg)) = self.home.load_router_config() {
+                if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
+                    // M1: Leave router routes unpinned on normal account switches so router runs
+                    // track the active account in accounts.json and keep multi-account failover active.
+                    let mut changed = existing.managed_account.take().is_some();
+                    if let Some(ref m) = clean_model {
+                        if existing.model != *m {
+                            existing.model = m.clone();
+                        }
+                        changed = true;
+                    } else if let Some(notice) =
+                        reconcile_route_model_for_status(existing, &status)
+                    {
+                        changed = true;
+                        warnings.push(notice);
+                    }
+                    if let Some(role) = params.role {
+                        let eff_role = if role == AuthSelectRole::Both && !status.supports_chat {
+                            AuthSelectRole::Coding
+                        } else {
+                            role
+                        };
+                        existing.role = match eff_role {
+                            AuthSelectRole::Chat => Some(AgentRole::Chat),
+                            AuthSelectRole::Coding => Some(AgentRole::Coding),
+                            AuthSelectRole::Both => None,
+                        };
+                        changed = true;
+                    }
+                    if changed {
+                        updated_routes = 1;
+                    }
+                } else if params.model.is_some() || params.role.is_some() {
+                    if let Some(mut entry) = default_route_for_provider(prov_name) {
+                        entry.managed_account = None;
+                        if let Some(ref m) = clean_model {
+                            entry.model = m.clone();
+                        }
+                        updated_routes = 1;
+                        cfg.routes.push(entry);
+                    }
+                }
+                if updated_routes > 0 {
+                    validate_router_config(&cfg)
+                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                    self.home.save_router_config(&cfg)?;
+                }
+            }
+            Ok((saved, selected_account, label))
+        })?;
         let (summaries, active_id) =
             build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
         status.managed_accounts = summaries;
         status.active_managed_account = Some(active_id);
         AgentLoginManager::invalidate_cache();
-
-        let mut updated_routes = 0usize;
-        let mut warnings = Vec::new();
-        let prov_name = params.agent.provider_name();
-        if let Ok(Some(mut cfg)) = self.home.load_router_config() {
-            let clean_model = params
-                .model
-                .as_deref()
-                .map(validate_agent_model_id)
-                .transpose()
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
-                // M1: Leave router routes unpinned on normal account switches so router runs
-                // track the active account in accounts.json and keep multi-account failover active.
-                let mut changed = existing.managed_account.take().is_some();
-                if let Some(ref m) = clean_model {
-                    if existing.model != *m {
-                        existing.model = m.clone();
-                    }
-                    changed = true;
-                } else if let Some(notice) = reconcile_route_model_for_status(existing, &status) {
-                    changed = true;
-                    warnings.push(notice);
-                }
-                if let Some(role) = params.role {
-                    let eff_role = if role == AuthSelectRole::Both && !status.supports_chat {
-                        AuthSelectRole::Coding
-                    } else {
-                        role
-                    };
-                    existing.role = match eff_role {
-                        AuthSelectRole::Chat => Some(AgentRole::Chat),
-                        AuthSelectRole::Coding => Some(AgentRole::Coding),
-                        AuthSelectRole::Both => None,
-                    };
-                    changed = true;
-                }
-                if changed {
-                    updated_routes = 1;
-                }
-            } else if params.model.is_some() || params.role.is_some() {
-                if let Some(mut entry) = default_route_for_provider(prov_name) {
-                    entry.managed_account = None;
-                    if let Some(ref m) = clean_model {
-                        entry.model = m.clone();
-                    }
-                    updated_routes = 1;
-                    cfg.routes.push(entry);
-                }
-            }
-            if updated_routes > 0 {
-                validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                self.home.save_router_config(&cfg)?;
-            }
-        }
         if let Ok(db) = self.home.open_db() {
             let _ = db.append_audit_event(
                 "account",
@@ -858,75 +907,89 @@ impl BotOrchestrator {
                 "cannot remove implicit 'system' account".to_string(),
             ));
         }
-        let mut accounts = self.home.load_accounts_file()?;
-        let pos = accounts
-            .accounts
-            .iter()
-            .position(|a| {
-                a.agent == agent && (a.id == target || a.label.eq_ignore_ascii_case(target))
-            })
-            .ok_or_else(|| {
-                BotsError::InvalidArg(format!(
-                    "managed account not found for agent '{}'",
-                    agent.as_str()
-                ))
-            })?;
-        let removed = accounts.accounts.remove(pos);
-        let profile_dir_deleted = self.home.remove_account_profile_dir(agent, &removed.id)?;
-        self.home.save_accounts_file(&accounts)?;
-        // M1: Clear matching managed_account pins from both router.json routes and bot.json bots.
-        // R4-L1: Reconcile incompatible jeo route models against the newly active account / system login.
         let mut warnings = Vec::new();
-        let matches_removed = |pin: &str| {
-            let trimmed = pin.trim();
-            trimmed == removed.id || trimmed.eq_ignore_ascii_case(&removed.label)
-        };
-        if let Ok(Some(mut cfg)) = self.home.load_router_config() {
-            let mut router_dirty = false;
-            let mut has_agent_route = false;
-            for r in &mut cfg.routes {
-                let route_agent = r
-                    .agent
-                    .or_else(|| CliAgentKind::from_provider_name(&r.provider));
-                if route_agent == Some(agent) {
-                    has_agent_route = true;
-                    if r.managed_account.as_deref().is_some_and(matches_removed) {
-                        r.managed_account = None;
-                        router_dirty = true;
-                    }
-                }
-            }
-            if has_agent_route {
-                let next_profile = accounts
-                    .accounts
-                    .iter()
-                    .find(|a| a.agent == agent && a.active)
-                    .and_then(|a| self.home.account_profile_dir(agent, &a.id).ok())
-                    .and_then(|p| {
-                        validate_managed_profile_dir_containment(&self.home.accounts_dir(), &p).ok()
-                    });
-                let next_status = AgentLoginManager::new(bins.clone()).probe_single_with_profile(
-                    agent,
-                    None,
-                    next_profile.as_deref(),
-                );
+        // Strict lock ordering: router-config outer -> accounts inner.
+        let (removed, profile_dir_deleted) = self.with_router_config_lease(|| {
+            let (removed, profile_dir_deleted, remaining_accounts) =
+                self.with_accounts_lease(|| {
+                    let mut accounts = self.home.load_accounts_file()?;
+                    let pos = accounts
+                        .accounts
+                        .iter()
+                        .position(|a| {
+                            a.agent == agent
+                                && (a.id == target || a.label.eq_ignore_ascii_case(target))
+                        })
+                        .ok_or_else(|| {
+                            BotsError::InvalidArg(format!(
+                                "managed account not found for agent '{}'",
+                                agent.as_str()
+                            ))
+                        })?;
+                    let removed = accounts.accounts.remove(pos);
+                    let profile_dir_deleted =
+                        self.home.remove_account_profile_dir(agent, &removed.id)?;
+                    self.home.save_accounts_file(&accounts)?;
+                    Ok((removed, profile_dir_deleted, accounts))
+                })?;
+            // M1: Clear matching managed_account pins from router.json routes.
+            // R4-L1: Reconcile incompatible jeo route models against the newly active account / system login.
+            let matches_removed = |pin: &str| {
+                let trimmed = pin.trim();
+                trimmed == removed.id || trimmed.eq_ignore_ascii_case(&removed.label)
+            };
+            if let Ok(Some(mut cfg)) = self.home.load_router_config() {
+                let mut router_dirty = false;
+                let mut has_agent_route = false;
                 for r in &mut cfg.routes {
                     let route_agent = r
                         .agent
                         .or_else(|| CliAgentKind::from_provider_name(&r.provider));
                     if route_agent == Some(agent) {
-                        if let Some(notice) = reconcile_route_model_for_status(r, &next_status) {
+                        has_agent_route = true;
+                        if r.managed_account.as_deref().is_some_and(matches_removed) {
+                            r.managed_account = None;
                             router_dirty = true;
-                            warnings.push(notice);
                         }
                     }
                 }
+                if has_agent_route {
+                    let next_profile = remaining_accounts
+                        .accounts
+                        .iter()
+                        .find(|a| a.agent == agent && a.active)
+                        .and_then(|a| self.home.account_profile_dir(agent, &a.id).ok())
+                        .and_then(|p| {
+                            validate_managed_profile_dir_containment(&self.home.accounts_dir(), &p)
+                                .ok()
+                        });
+                    let next_status = AgentLoginManager::new(bins.clone())
+                        .probe_single_with_profile(agent, None, next_profile.as_deref());
+                    for r in &mut cfg.routes {
+                        let route_agent = r
+                            .agent
+                            .or_else(|| CliAgentKind::from_provider_name(&r.provider));
+                        if route_agent == Some(agent) {
+                            if let Some(notice) = reconcile_route_model_for_status(r, &next_status)
+                            {
+                                router_dirty = true;
+                                warnings.push(notice);
+                            }
+                        }
+                    }
+                }
+                if router_dirty {
+                    validate_router_config(&cfg)
+                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                    self.home.save_router_config(&cfg)?;
+                }
             }
-            if router_dirty {
-                validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-                self.home.save_router_config(&cfg)?;
-            }
-        }
+            Ok((removed, profile_dir_deleted))
+        })?;
+        let matches_removed = |pin: &str| {
+            let trimmed = pin.trim();
+            trimmed == removed.id || trimmed.eq_ignore_ascii_case(&removed.label)
+        };
         if let Ok(bots) = self.home.list_bots() {
             for mut bot in bots {
                 let bot_agent = bot.agent.or_else(|| {
@@ -998,7 +1061,7 @@ impl BotOrchestrator {
             claude_config_dir,
             &active_profiles,
         );
-        let mut dirty = false;
+        let mut updates: Vec<(CliAgentKind, String, bool, usize)> = Vec::new();
         for st in &mut snap.agents {
             let (summaries, active_id) =
                 build_managed_summaries_for_agent(st.agent, &accounts.accounts, st);
@@ -1014,15 +1077,38 @@ impl BotOrchestrator {
                         entry.last_logged_in = st.logged_in;
                         entry.last_model_count = avail_count;
                         entry.last_verified_at_ms = Some(now_ms());
-                        dirty = true;
+                        updates.push((st.agent, active_id.clone(), st.logged_in, avail_count));
                     }
                 }
             }
             st.managed_accounts = summaries;
             st.active_managed_account = Some(active_id);
         }
-        if dirty {
-            let _ = self.home.save_accounts_file(&accounts);
+        if !updates.is_empty() {
+            let _ = self.with_accounts_lease(|| {
+                let mut latest = self.home.load_accounts_file()?;
+                let mut changed = false;
+                for (agent, active_id, logged_in, avail_count) in &updates {
+                    if let Some(entry) = latest
+                        .accounts
+                        .iter_mut()
+                        .find(|e| e.agent == *agent && e.id == *active_id && e.active)
+                    {
+                        if entry.last_logged_in != *logged_in
+                            || entry.last_model_count != *avail_count
+                        {
+                            entry.last_logged_in = *logged_in;
+                            entry.last_model_count = *avail_count;
+                            entry.last_verified_at_ms = Some(now_ms());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.home.save_accounts_file(&latest)?;
+                }
+                Ok(())
+            });
         }
         snap
     }
@@ -1333,74 +1419,77 @@ impl BotOrchestrator {
             .or_else(|| default_route_for_provider(params.agent.provider_name()).map(|r| r.model))
             .unwrap_or_else(|| "default".to_string());
 
-        let mut cfg = self
-            .home
-            .load_router_config()?
-            .unwrap_or_else(|| RouterConfig {
-                version: 1,
-                strategy: RoutingStrategy::TaskAuto,
-                default_profile: RouterProfile::Default,
-                default_thinking: ThinkingLevel::Auto,
-                max_fallback_hops: 5,
-                default_timeout_secs: None,
-                routes: Vec::new(),
-                updated_at: String::new(),
-            });
-        cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
+        let updated_routes = self.with_router_config_lease(|| {
+            let mut cfg = self
+                .home
+                .load_router_config()?
+                .unwrap_or_else(|| RouterConfig {
+                    version: 1,
+                    strategy: RoutingStrategy::TaskAuto,
+                    default_profile: RouterProfile::Default,
+                    default_thinking: ThinkingLevel::Auto,
+                    max_fallback_hops: 5,
+                    default_timeout_secs: None,
+                    routes: Vec::new(),
+                    updated_at: String::new(),
+                });
+            cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
 
-        let prov_name = params.agent.provider_name();
-        let route_role = match effective_role {
-            AuthSelectRole::Chat => Some(AgentRole::Chat),
-            AuthSelectRole::Coding => Some(AgentRole::Coding),
-            AuthSelectRole::Both => None,
-        };
-        let apply_role_profiles = |profiles: &mut Vec<RouterProfile>| match effective_role {
-            AuthSelectRole::Chat => {
-                profiles.retain(|p| *p != RouterProfile::Coding);
-                if !profiles.contains(&RouterProfile::Default) {
-                    profiles.push(RouterProfile::Default);
+            let prov_name = params.agent.provider_name();
+            let route_role = match effective_role {
+                AuthSelectRole::Chat => Some(AgentRole::Chat),
+                AuthSelectRole::Coding => Some(AgentRole::Coding),
+                AuthSelectRole::Both => None,
+            };
+            let apply_role_profiles = |profiles: &mut Vec<RouterProfile>| match effective_role {
+                AuthSelectRole::Chat => {
+                    profiles.retain(|p| *p != RouterProfile::Coding);
+                    if !profiles.contains(&RouterProfile::Default) {
+                        profiles.push(RouterProfile::Default);
+                    }
                 }
-            }
-            AuthSelectRole::Coding => {
-                profiles.clear();
-                profiles.push(RouterProfile::Coding);
-            }
-            AuthSelectRole::Both => {
-                if status.supports_chat && !profiles.contains(&RouterProfile::Default) {
-                    profiles.push(RouterProfile::Default);
-                }
-                if !profiles.contains(&RouterProfile::Coding) {
+                AuthSelectRole::Coding => {
+                    profiles.clear();
                     profiles.push(RouterProfile::Coding);
                 }
-            }
-        };
+                AuthSelectRole::Both => {
+                    if status.supports_chat && !profiles.contains(&RouterProfile::Default) {
+                        profiles.push(RouterProfile::Default);
+                    }
+                    if !profiles.contains(&RouterProfile::Coding) {
+                        profiles.push(RouterProfile::Coding);
+                    }
+                }
+            };
 
-        let mut updated_routes = 0usize;
-        if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
-            existing.model = model_to_save.clone();
-            existing.enabled = true;
-            existing.agent = Some(params.agent);
-            existing.role = route_role;
-            apply_role_profiles(&mut existing.profiles);
-            if orca_account_persisted.is_some() {
-                existing.orca_account = orca_account_persisted.clone();
+            let mut updated_routes = 0usize;
+            if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
+                existing.model = model_to_save.clone();
+                existing.enabled = true;
+                existing.agent = Some(params.agent);
+                existing.role = route_role;
+                apply_role_profiles(&mut existing.profiles);
+                if orca_account_persisted.is_some() {
+                    existing.orca_account = orca_account_persisted.clone();
+                }
+                updated_routes = 1;
+            } else if let Some(mut entry) = default_route_for_provider(prov_name) {
+                entry.model = model_to_save.clone();
+                entry.enabled = true;
+                entry.agent = Some(params.agent);
+                entry.role = route_role;
+                apply_role_profiles(&mut entry.profiles);
+                if orca_account_persisted.is_some() {
+                    entry.orca_account = orca_account_persisted.clone();
+                }
+                cfg.routes.push(entry);
+                updated_routes = 1;
             }
-            updated_routes = 1;
-        } else if let Some(mut entry) = default_route_for_provider(prov_name) {
-            entry.model = model_to_save.clone();
-            entry.enabled = true;
-            entry.agent = Some(params.agent);
-            entry.role = route_role;
-            apply_role_profiles(&mut entry.profiles);
-            if orca_account_persisted.is_some() {
-                entry.orca_account = orca_account_persisted.clone();
-            }
-            cfg.routes.push(entry);
-            updated_routes = 1;
-        }
 
-        validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        self.home.save_router_config(&cfg)?;
+            validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            self.home.save_router_config(&cfg)?;
+            Ok(updated_routes)
+        })?;
 
         Ok(AuthSelectResult {
             agent: params.agent,
@@ -1427,95 +1516,97 @@ impl BotOrchestrator {
         bins: &AgentBinaryOverrides,
         claude_config_dir: Option<&str>,
     ) -> Result<SyncRouterResult, BotsError> {
-        let accounts = self.home.load_accounts_file()?;
         let snap = self.auth_status_with_bins(bins, true, claude_config_dir);
-        let mut cfg = self
-            .home
-            .load_router_config()?
-            .unwrap_or_else(|| RouterConfig {
-                version: 1,
-                strategy: RoutingStrategy::TaskAuto,
-                default_profile: RouterProfile::Default,
-                default_thinking: ThinkingLevel::Auto,
-                max_fallback_hops: 5,
-                default_timeout_secs: None,
-                routes: Vec::new(),
-                updated_at: String::new(),
-            });
-        cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
+        self.with_router_config_lease(|| {
+            let accounts = self.home.load_accounts_file()?;
+            let mut cfg = self
+                .home
+                .load_router_config()?
+                .unwrap_or_else(|| RouterConfig {
+                    version: 1,
+                    strategy: RoutingStrategy::TaskAuto,
+                    default_profile: RouterProfile::Default,
+                    default_thinking: ThinkingLevel::Auto,
+                    max_fallback_hops: 5,
+                    default_timeout_secs: None,
+                    routes: Vec::new(),
+                    updated_at: String::new(),
+                });
+            cfg.max_fallback_hops = clamp_fallback_hops(cfg.max_fallback_hops);
 
-        let mut added_routes = Vec::new();
-        let mut skipped_logged_out = Vec::new();
-        let mut warnings = Vec::new();
-        let mut kept_existing_routes = 0usize;
-        let mut seen_providers = BTreeSet::new();
+            let mut added_routes = Vec::new();
+            let mut skipped_logged_out = Vec::new();
+            let mut warnings = Vec::new();
+            let mut kept_existing_routes = 0usize;
+            let mut seen_providers = BTreeSet::new();
 
-        for r in &cfg.routes {
-            if CliAgentKind::from_provider_name(&r.provider).is_none() {
-                kept_existing_routes += 1;
-            }
-            seen_providers.insert(r.provider.clone());
-        }
-
-        for st in &snap.agents {
-            let prov_name = st.agent.provider_name();
-            if !st.logged_in {
-                skipped_logged_out.push(st.agent);
-                continue;
-            }
-            let model = st
-                .default_model
-                .clone()
-                .or_else(|| st.models.iter().find(|m| m.available).map(|m| m.id.clone()))
-                .or_else(|| default_route_for_provider(prov_name).map(|r| r.model))
-                .unwrap_or_else(|| "default".to_string());
-
-            if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
-                // L1: Preserve existing `enabled` flag and custom `profiles` on already-present routes.
-                if existing.agent.is_none() {
-                    existing.agent = Some(st.agent);
+            for r in &cfg.routes {
+                if CliAgentKind::from_provider_name(&r.provider).is_none() {
+                    kept_existing_routes += 1;
                 }
-                if let Some(pin) = existing.managed_account.as_deref() {
-                    let pin_valid = pin.eq_ignore_ascii_case("system")
-                        || accounts.accounts.iter().any(|a| {
-                            a.agent == st.agent
-                                && (a.id == pin || a.label.eq_ignore_ascii_case(pin))
-                        });
-                    if !pin_valid {
-                        existing.managed_account = None;
+                seen_providers.insert(r.provider.clone());
+            }
+
+            for st in &snap.agents {
+                let prov_name = st.agent.provider_name();
+                if !st.logged_in {
+                    skipped_logged_out.push(st.agent);
+                    continue;
+                }
+                let model = st
+                    .default_model
+                    .clone()
+                    .or_else(|| st.models.iter().find(|m| m.available).map(|m| m.id.clone()))
+                    .or_else(|| default_route_for_provider(prov_name).map(|r| r.model))
+                    .unwrap_or_else(|| "default".to_string());
+
+                if let Some(existing) = cfg.routes.iter_mut().find(|r| r.provider == prov_name) {
+                    // L1: Preserve existing `enabled` flag and custom `profiles` on already-present routes.
+                    if existing.agent.is_none() {
+                        existing.agent = Some(st.agent);
                     }
+                    if let Some(pin) = existing.managed_account.as_deref() {
+                        let pin_valid = pin.eq_ignore_ascii_case("system")
+                            || accounts.accounts.iter().any(|a| {
+                                a.agent == st.agent
+                                    && (a.id == pin || a.label.eq_ignore_ascii_case(pin))
+                            });
+                        if !pin_valid {
+                            existing.managed_account = None;
+                        }
+                    }
+                    if let Some(notice) = reconcile_route_model_for_status(existing, st) {
+                        warnings.push(notice);
+                    } else if existing.model.trim().is_empty() || existing.model == "default" {
+                        existing.model = model.clone();
+                    }
+                    kept_existing_routes += 1;
+                } else if let Some(mut entry) = default_route_for_provider(prov_name) {
+                    entry.model = model.clone();
+                    entry.agent = Some(st.agent);
+                    entry.enabled = true;
+                    if st.supports_chat && !entry.profiles.contains(&RouterProfile::Default) {
+                        entry.profiles.push(RouterProfile::Default);
+                    }
+                    if !entry.profiles.contains(&RouterProfile::Coding) {
+                        entry.profiles.push(RouterProfile::Coding);
+                    }
+                    added_routes.push(format!("{prov_name}/{model}"));
+                    cfg.routes.push(entry);
                 }
-                if let Some(notice) = reconcile_route_model_for_status(existing, st) {
-                    warnings.push(notice);
-                } else if existing.model.trim().is_empty() || existing.model == "default" {
-                    existing.model = model.clone();
-                }
-                kept_existing_routes += 1;
-            } else if let Some(mut entry) = default_route_for_provider(prov_name) {
-                entry.model = model.clone();
-                entry.agent = Some(st.agent);
-                entry.enabled = true;
-                if st.supports_chat && !entry.profiles.contains(&RouterProfile::Default) {
-                    entry.profiles.push(RouterProfile::Default);
-                }
-                if !entry.profiles.contains(&RouterProfile::Coding) {
-                    entry.profiles.push(RouterProfile::Coding);
-                }
-                added_routes.push(format!("{prov_name}/{model}"));
-                cfg.routes.push(entry);
             }
-        }
 
-        validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        self.home.save_router_config(&cfg)?;
+            validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            self.home.save_router_config(&cfg)?;
 
-        Ok(SyncRouterResult {
-            added_routes,
-            kept_existing_routes,
-            skipped_logged_out,
-            total_routes: cfg.routes.len(),
-            router_path: self.home.router_config_path().to_string_lossy().to_string(),
-            warnings,
+            Ok(SyncRouterResult {
+                added_routes,
+                kept_existing_routes,
+                skipped_logged_out,
+                total_routes: cfg.routes.len(),
+                router_path: self.home.router_config_path().to_string_lossy().to_string(),
+                warnings,
+            })
         })
     }
 
@@ -4413,6 +4504,143 @@ esac"#,
             post_rm_chat.text
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_cli_failover_recovers_from_not_authenticated_and_reconciles_jeo_model() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-direct-failover-{}",
+            random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let jeo_stub = bin_dir.join("jeo");
+        let script = r#"#!/bin/sh
+CFG="${JEO_CONFIG_DIR:-SYSTEM}"
+PROV="anthropic"
+MODEL="anthropic/m-anthropic"
+if [ -f "$CFG/prov.txt" ]; then
+  PROV="$(cat "$CFG/prov.txt")"
+fi
+if [ "$PROV" = "openai" ]; then
+  MODEL="openai/m-openai"
+fi
+if [ "$1" = "--version" ]; then
+  echo "jeo 1.0.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  echo "${3:-anthropic}" > "$CFG/prov.txt"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  if [ -f "$CFG/logged_out.flag" ]; then
+    echo '{"version":"1.0.0","providers":[]}'
+    exit 0
+  fi
+  echo "{\"version\":\"1.0.0\",\"defaultModel\":\"$MODEL\",\"providers\":[{\"name\":\"$PROV\",\"ready\":true,\"authKind\":\"oauth\"}]}"
+  exit 0
+fi
+if [ "$1" = "provider" ] && [ "$2" = "list" ]; then
+  echo "$PROV"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -f "$CFG/logged_out.flag" ]; then
+    echo "Not signed in"
+    exit 1
+  fi
+  echo "Signed in ($PROV)"
+  exit 0
+fi
+PASSED_MODEL=""
+PREV=""
+for ARG in "$@"; do
+  if [ "$PREV" = "--model" ] || [ "$PREV" = "-m" ]; then
+    PASSED_MODEL="$ARG"
+  fi
+  PREV="$ARG"
+done
+echo "{\"result\":\"JEO_DIRECT_OK:$PROV:${PASSED_MODEL:-$MODEL}\",\"model\":\"${PASSED_MODEL:-$MODEL}\",\"is_error\":false}"
+exit 0
+"#;
+        fs::write(&jeo_stub, script).unwrap();
+        fs::set_permissions(&jeo_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = jeo_bot_store::BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Jeo, jeo_stub.to_string_lossy().into_owned())
+            .with_orca_bin("/nonexistent-orca-bin");
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins);
+
+        let ant = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("jeo-ant".into()),
+                jeo_provider: Some("anthropic".into()),
+                device_auth: false,
+                select: true,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        let _oai = orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("jeo-oai".into()),
+                jeo_provider: Some("openai".into()),
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        orch.create_bot(crate::CreateBotParams {
+            name: "direct-jeo".into(),
+            slug: Some("direct-jeo".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: Some("anthropic/m-anthropic".into()),
+            provider: Some("jeo-cli".into()),
+            agent: Some(CliAgentKind::Jeo),
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        // Mark active anthropic account logged out so direct preflight returns NotAuthenticated
+        let ant_prof = home
+            .account_profile_dir(CliAgentKind::Jeo, &ant.account.id)
+            .unwrap();
+        fs::write(ant_prof.join("logged_out.flag"), "1").unwrap();
+        AgentLoginManager::invalidate_cache();
+
+        let reply = orch
+            .ask("direct-jeo", "hello", &crate::AskOptions::default())
+            .unwrap();
+        assert!(
+            reply.text.contains("JEO_DIRECT_OK:openai:openai/m-openai"),
+            "expected direct failover with reconciled openai model, got {}",
+            reply.text
+        );
+        AgentLoginManager::invalidate_cache();
         let _ = fs::remove_dir_all(&base);
     }
 }

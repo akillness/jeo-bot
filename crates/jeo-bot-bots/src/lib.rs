@@ -38,13 +38,14 @@ use jeo_bot_mcp::{
     McpError, McpServerSummary, OpenOntologiesBridge,
 };
 use jeo_bot_policy::{
-    build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
-    is_mcp_allowed, is_minute_bucket_fresh, is_never_read_import_path, is_quiet_reply,
-    plan_tick_batch, redact_and_collapse_single_line, redact_secrets, scan_risk_findings,
-    should_deliver, slugify_bot_name, transition_after_failure, validate_env_var_name,
-    CandidateJob, ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding,
-    CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES,
-    DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT, MIN_INTERVAL_MS,
+    build_bot_child_env, can_session_transition, effective_due_timestamp, extract_room_mentions,
+    hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh, is_never_read_import_path,
+    is_quiet_reply, plan_tick_batch, redact_and_collapse_single_line, redact_secrets,
+    scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
+    validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr, CuaSecurityContext,
+    RiskFinding, CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT,
+    MAX_SESSION_TITLE_CHARS, MIN_INTERVAL_MS,
 };
 use jeo_bot_store::{now_iso, BotHome, StopRoomResult, StoreError, BOT_MEMORY_LINE_CAP};
 use jeo_bot_types::{
@@ -1184,10 +1185,13 @@ impl BotOrchestrator {
                     && pinned_managed_account.is_none()
                     && matches!(
                         first_err,
-                        BotsError::Ai(AiError::Cli {
-                            retryable: true,
-                            ..
-                        })
+                        BotsError::Ai(
+                            AiError::Cli {
+                                retryable: true,
+                                ..
+                            } | AiError::NotAuthenticated { .. }
+                                | AiError::Timeout { .. }
+                        )
                     );
                 if can_failover {
                     if let Some(kind) = direct_cli_kind {
@@ -1216,7 +1220,27 @@ impl BotOrchestrator {
                                     continue;
                                 };
                                 let mut alt_req = req.clone();
-                                alt_req.profile_dir = Some(canon_prof);
+                                alt_req.profile_dir = Some(canon_prof.clone());
+                                if kind == CliAgentKind::Jeo {
+                                    let st = AgentLoginManager::new(self.binary_overrides.clone())
+                                        .probe_single_with_profile(
+                                            kind,
+                                            opts.claude_config_dir.as_deref(),
+                                            Some(canon_prof.as_path()),
+                                        );
+                                    if !st.logged_in {
+                                        continue;
+                                    }
+                                    if let Some(ref cur_model) = alt_req.model {
+                                        if let Some((rep, _)) =
+                                            jeo_bot_types::reconcile_model_for_status(
+                                                cur_model, &st,
+                                            )
+                                        {
+                                            alt_req.model = Some(rep);
+                                        }
+                                    }
+                                }
                                 if let Ok(r) = self.complete_chat(&alt_req) {
                                     recovered = Some(r);
                                     break;
@@ -1226,8 +1250,34 @@ impl BotOrchestrator {
                         if recovered.is_none() && active_id.is_some() {
                             let mut sys_req = req.clone();
                             sys_req.profile_dir = None;
-                            if let Ok(r) = self.complete_chat(&sys_req) {
-                                recovered = Some(r);
+                            let sys_ok = if kind == CliAgentKind::Jeo {
+                                let st = AgentLoginManager::new(self.binary_overrides.clone())
+                                    .probe_single_with_profile(
+                                        kind,
+                                        opts.claude_config_dir.as_deref(),
+                                        None,
+                                    );
+                                if st.logged_in {
+                                    if let Some(ref cur_model) = sys_req.model {
+                                        if let Some((rep, _)) =
+                                            jeo_bot_types::reconcile_model_for_status(
+                                                cur_model, &st,
+                                            )
+                                        {
+                                            sys_req.model = Some(rep);
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                true
+                            };
+                            if sys_ok {
+                                if let Ok(r) = self.complete_chat(&sys_req) {
+                                    recovered = Some(r);
+                                }
                             }
                         }
                     }
@@ -1483,13 +1533,36 @@ impl BotOrchestrator {
         let mut rec = db
             .get_session(id)?
             .ok_or_else(|| BotsError::Store(StoreError::InvalidArg("session not found".into())))?;
+        let prev_status = rec.status;
+        let next_status = params.status.unwrap_or(prev_status);
+        if next_status != prev_status && !can_session_transition(prev_status, next_status) {
+            return Err(BotsError::Store(StoreError::Conflict(format!(
+                "invalid session status transition: {prev_status} -> {next_status}"
+            ))));
+        }
+        let has_non_status_edit = params.title.is_some()
+            || params.bot_slug.is_some()
+            || params.room_id.is_some()
+            || params.channel_name.is_some()
+            || params.external_thread_id.is_some()
+            || params.mode.is_some()
+            || params.thinking.is_some()
+            || params.workspace.is_some();
+        if prev_status == SessionStatus::Archived
+            && next_status != SessionStatus::Active
+            && has_non_status_edit
+        {
+            return Err(BotsError::Store(StoreError::Conflict(
+                "cannot edit an archived session; restore status to 'active' first".to_string(),
+            )));
+        }
         if let Some(title_raw) = params.title {
             let title = redact_secrets(title_raw.trim()).text;
             let len = title.chars().count();
-            if len == 0 || len > 120 {
-                return Err(BotsError::InvalidArg(
-                    "session title must be 1..=120 characters".to_string(),
-                ));
+            if len == 0 || len > MAX_SESSION_TITLE_CHARS as usize {
+                return Err(BotsError::InvalidArg(format!(
+                    "session title must be 1..={MAX_SESSION_TITLE_CHARS} characters"
+                )));
             }
             rec.title = title;
         }
@@ -1595,11 +1668,13 @@ impl BotOrchestrator {
                 update_handoff_list(&mut all_handoffs, handoff);
                 continue;
             }
+            let mut handoff_guard = HandoffCleanupGuard::new(&db, handoff.id.clone());
             if let Err(err) =
                 loop_guard.record_step(&format!("{}:{}", handoff.to_bot, handoff.source_seq))
             {
                 let err_msg = err.to_string();
                 db.fail_handoff(&handoff.id, &err_msg)?;
+                handoff_guard.disarm();
                 let _ = db.append_audit_event(
                     "room",
                     "loop_guard_tripped",
@@ -1644,12 +1719,14 @@ impl BotOrchestrator {
                     }
                     Err(e) => {
                         let _ = db.fail_handoff(&handoff.id, &e.to_string());
+                        handoff_guard.disarm();
                         return Err(e.into());
                     }
                 }
             }
             if !acquired {
                 db.fail_handoff(&handoff.id, "bot_busy_lease_held")?;
+                handoff_guard.disarm();
                 let mut failed = handoff;
                 failed.status = HandoffStatus::DeadMail;
                 failed.error = Some("bot_busy_lease_held".to_string());
@@ -1786,11 +1863,10 @@ impl BotOrchestrator {
                     }
                 }
             };
-            drop(_lease);
-
             match outcome {
                 Err(err_msg) => {
                     db.fail_handoff(&handoff.id, &err_msg)?;
+                    handoff_guard.disarm();
                     let mut failed = handoff;
                     failed.status = HandoffStatus::DeadMail;
                     failed.error = Some(err_msg);
@@ -1798,10 +1874,14 @@ impl BotOrchestrator {
                 }
                 Ok((reply_text, trace_opt)) => {
                     let quiet = is_quiet_reply(&reply_text);
+                    let active_members = db
+                        .get_room(room_id)
+                        .map(|r| r.members)
+                        .unwrap_or_else(|_| room.members.clone());
                     let followups = if quiet {
                         Vec::new()
                     } else {
-                        extract_room_mentions(&reply_text, &room.members, Some(&handoff.to_bot))
+                        extract_room_mentions(&reply_text, &active_members, Some(&handoff.to_bot))
                     };
                     let (final_status, maybe_msg, reserved) = match db
                         .append_bot_reply_and_reserve_followups(
@@ -1810,9 +1890,13 @@ impl BotOrchestrator {
                             quiet,
                             &followups,
                         ) {
-                        Ok(res) => res,
+                        Ok(res) => {
+                            handoff_guard.disarm();
+                            res
+                        }
                         Err(e) => {
                             let _ = db.fail_handoff(&handoff.id, &e.to_string());
+                            handoff_guard.disarm();
                             return Err(e.into());
                         }
                     };
@@ -1834,6 +1918,7 @@ impl BotOrchestrator {
                     update_handoff_list(&mut all_handoffs, updated);
                 }
             }
+            drop(_lease);
         }
 
         Ok(RoomPostOutcome {
@@ -2781,6 +2866,34 @@ impl Drop for LeaseGuard<'_> {
     }
 }
 
+struct HandoffCleanupGuard<'a> {
+    db: &'a jeo_bot_store::StateDb,
+    handoff_id: String,
+    armed: bool,
+}
+
+impl<'a> HandoffCleanupGuard<'a> {
+    fn new(db: &'a jeo_bot_store::StateDb, handoff_id: String) -> Self {
+        Self {
+            db,
+            handoff_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HandoffCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.db.fail_handoff(&self.handoff_id, "room_post_aborted");
+        }
+    }
+}
+
 fn strip_memory_prefix(line: &str) -> String {
     let mut s = line.trim();
     if let Some(rest) = s.strip_prefix("- ") {
@@ -3376,6 +3489,108 @@ mod tests {
         assert_eq!(msgs_after.len(), msgs_before.len());
         assert_eq!(handoffs_after.len(), persisted.len());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_stop_unblocks_subsequent_post_without_lease_starvation() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let room = orch
+            .room_create("unblock", &["alpha".into()], 2, 4)
+            .unwrap();
+        let db = orch.home.open_db().unwrap();
+        // Simulate a stale/fenced lease held on room-bot:{room_id}:alpha by a live process.
+        let lease_key = format!("room-bot:{}:alpha", room.id);
+        assert!(db.try_acquire_lease(&lease_key, 60_000).unwrap());
+        let stopped = db.stop_room(&room.id).unwrap();
+        assert_eq!(stopped.room_id, room.id);
+        // Subsequent room_post must acquire the lease and succeed immediately.
+        let out = orch
+            .room_post(
+                &room.id,
+                "human",
+                "@alpha are you unblocked?",
+                &AskOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out.bot_messages.len(), 1);
+        assert_eq!(out.handoffs[0].status, HandoffStatus::Done);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_post_marks_claimed_handoff_dead_mail_on_abort() {
+        let (base, ws, orch) = temp_orch();
+        orch.create_bot(CreateBotParams {
+            name: "alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let room = orch
+            .room_create("abort-test", &["alpha".into()], 2, 4)
+            .unwrap();
+        let db = orch.home.open_db().unwrap();
+        let (human, reserved) = db
+            .post_human_message_and_reserve(&room.id, "human", "@alpha test", &["alpha".into()])
+            .unwrap();
+        let claimed = db
+            .claim_next_handoff(&room.id, human.sequence)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.status, HandoffStatus::Running);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = HandoffCleanupGuard::new(&db, claimed.id.clone());
+            panic!("simulated abort");
+        }));
+        let handoffs = db.room_handoffs(&room.id).unwrap();
+        let ho = handoffs
+            .iter()
+            .find(|h| h.id == reserved[0].handoff.id)
+            .unwrap();
+        assert_eq!(ho.status, HandoffStatus::DeadMail);
+        assert_eq!(ho.error.as_deref(), Some("room_post_aborted"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -5068,7 +5283,9 @@ mod tests {
         assert!(orch.blocked_skills_for_prompt("sec").is_err());
         assert!(orch.ask("sec", "run draft-secret", &dry).is_err());
 
-        // 2. Restore valid kg.db and hold a write lock past busy_timeout -> blocked_skills_for_prompt fails closed.
+        // 2. Restore valid kg.db and hold a write lock: because steady-state KgDb::open()
+        //    acquires zero write locks, WAL readers proceed immediately without blocking
+        //    and still exclude the drafted skill from prompt assembly.
         fs::write(&kg_path, backup).unwrap();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -5084,8 +5301,22 @@ mod tests {
                 .unwrap();
         });
         locked_rx.recv().unwrap();
-        // Hold EXCLUSIVE lock by writing a row inside the uncommitted immediate tx so reads also block.
-        assert!(orch.ask("sec", "run draft-secret", &dry).is_err());
+        let blocked = orch
+            .blocked_skills_for_prompt("sec")
+            .expect("WAL reader should succeed without blocking on writer lock");
+        assert!(
+            blocked.contains("draft-secret"),
+            "draft-secret must remain blocked while writer holds BEGIN IMMEDIATE: {blocked:?}"
+        );
+        let res = orch
+            .ask("sec", "run draft-secret", &dry)
+            .expect("ask should succeed via non-blocking WAL read while writer holds lock");
+        assert!(
+            !res.text
+                .contains("Never load when kg.db is locked or corrupt"),
+            "drafted skill leaked into reply: {}",
+            res.text
+        );
         let _ = release_tx.send(());
         lock_thread.join().unwrap();
 

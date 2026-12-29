@@ -139,12 +139,14 @@ pub struct McpServerSummary {
     pub tools_allow: Option<Vec<String>>,
 }
 
-struct ChildGuard(Child);
+struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -770,36 +772,77 @@ pub fn read_jsonrpc_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, M
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_str) = trimmed
+        let starts_header = trimmed
             .get(..15)
-            .filter(|p| p.eq_ignore_ascii_case("content-length:"))
-            .and_then(|_| trimmed.get(15..))
-        {
-            if line.len() > MAX_MCP_HEADER_BYTES {
-                return Err(McpError::Protocol("headers exceed 16 KiB cap".to_string()));
-            }
-            let content_len: usize = len_str
-                .trim()
-                .parse()
-                .map_err(|_| McpError::Protocol("invalid Content-Length header".to_string()))?;
-            if content_len > MAX_MCP_FRAME_BYTES {
-                return Err(McpError::Protocol("frame exceeds 4 MiB cap".to_string()));
-            }
-            let mut hdr_bytes = line.len();
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+            || trimmed
+                .get(..13)
+                .is_some_and(|p| p.eq_ignore_ascii_case("content-type:"));
+        if starts_header {
+            let mut content_len: Option<usize> = None;
+            let mut hdr_bytes = 0usize;
+            let mut cur_line = line;
             loop {
-                let Some(hdr) = read_bounded_line(reader, MAX_MCP_HEADER_BYTES)? else {
-                    break;
-                };
-                hdr_bytes += hdr.len();
-                if hdr_bytes > MAX_MCP_HEADER_BYTES {
+                let remaining_before = MAX_MCP_HEADER_BYTES.saturating_sub(hdr_bytes);
+                if cur_line.len() > remaining_before {
                     return Err(McpError::Protocol("headers exceed 16 KiB cap".to_string()));
                 }
-                if hdr.trim().is_empty() {
+                hdr_bytes += cur_line.len();
+                let hdr_trimmed = cur_line.trim();
+                if hdr_trimmed.is_empty() {
                     break;
                 }
+                if let Some(len_str) = hdr_trimmed
+                    .get(..15)
+                    .filter(|p| p.eq_ignore_ascii_case("content-length:"))
+                    .and_then(|_| hdr_trimmed.get(15..))
+                {
+                    let len_trim = len_str.trim();
+                    if len_trim.is_empty() || !len_trim.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(McpError::Protocol(
+                            "invalid Content-Length header".to_string(),
+                        ));
+                    }
+                    let parsed: usize = len_trim.parse().map_err(|_| {
+                        McpError::Protocol("invalid Content-Length header".to_string())
+                    })?;
+                    if parsed > MAX_MCP_FRAME_BYTES {
+                        return Err(McpError::Protocol("frame exceeds 4 MiB cap".to_string()));
+                    }
+                    if content_len.is_some() {
+                        return Err(McpError::Protocol(
+                            "duplicate Content-Length header".to_string(),
+                        ));
+                    }
+                    content_len = Some(parsed);
+                }
+                let remaining = MAX_MCP_HEADER_BYTES.saturating_sub(hdr_bytes);
+                if remaining == 0 {
+                    return Err(McpError::Protocol("headers exceed 16 KiB cap".to_string()));
+                }
+                let next_hdr = read_bounded_line(reader, remaining).map_err(|e| match e {
+                    McpError::Protocol(ref m) if m.contains("line exceeds") => {
+                        McpError::Protocol("headers exceed 16 KiB cap".to_string())
+                    }
+                    other => other,
+                })?;
+                let Some(hdr) = next_hdr else {
+                    return Err(McpError::Protocol(
+                        "unexpected EOF in JSON-RPC headers".to_string(),
+                    ));
+                };
+                cur_line = hdr;
             }
-            let mut buf = vec![0u8; content_len];
-            reader.read_exact(&mut buf)?;
+            let len = content_len
+                .ok_or_else(|| McpError::Protocol("missing Content-Length header".to_string()))?;
+            let mut buf = Vec::with_capacity(len.min(65536));
+            let n = reader.take(len as u64).read_to_end(&mut buf)?;
+            if n != len {
+                return Err(McpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("truncated JSON-RPC frame body: expected {len} bytes, got {n}"),
+                )));
+            }
             return Ok(Some(serde_json::from_slice(&buf)?));
         }
         return Ok(Some(serde_json::from_str(trimmed)?));
@@ -813,7 +856,7 @@ struct FrameReader {
 
 impl FrameReader {
     fn spawn<R: Read + Send + 'static>(reader: R) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(16);
         let handle = thread::spawn(move || {
             let mut buf_reader = BufReader::new(reader);
             loop {
@@ -937,13 +980,26 @@ impl StdioSession {
 
     fn shutdown(self) {
         let StdioSession {
-            child,
+            mut child,
             writer,
             reader,
             ..
         } = self;
-        drop(child);
+        // Close stdin first so well-behaved servers exit gracefully on EOF before SIGKILL.
         drop(writer);
+        if let Some(ref mut proc_child) = child.0 {
+            for _ in 0..5 {
+                match proc_child.try_wait() {
+                    Ok(Some(_)) => {
+                        child.0 = None;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(child);
         drop(reader);
     }
 }
@@ -984,7 +1040,7 @@ fn spawn_stdio_session(
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
     let deadline = Instant::now() + timeout;
     let env = build_mcp_stdio_env(env_refs);
-    let mut child = ChildGuard(
+    let mut child = ChildGuard(Some(
         Command::new(command)
             .args(args)
             .env_clear()
@@ -993,17 +1049,17 @@ fn spawn_stdio_session(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?,
-    );
+    ));
 
     let stdin = child
         .0
-        .stdin
-        .take()
+        .as_mut()
+        .and_then(|c| c.stdin.take())
         .ok_or_else(|| McpError::Protocol("failed to open stdio stdin".to_string()))?;
     let stdout = child
         .0
-        .stdout
-        .take()
+        .as_mut()
+        .and_then(|c| c.stdout.take())
         .ok_or_else(|| McpError::Protocol("failed to open stdio stdout".to_string()))?;
     let writer = FrameWriter::spawn(stdin);
     let reader = FrameReader::spawn(stdout);
@@ -1237,21 +1293,29 @@ pub fn call_stdio_tool(
     )
 }
 
-fn build_mcp_http_agent(deadline: Instant) -> Result<ureq::Agent, McpError> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| McpError::Timeout("HTTP MCP deadline exceeded".to_string()))?;
-    Ok(ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(remaining)
-        .timeout_connect(remaining)
-        .timeout_read(remaining)
-        .timeout_write(remaining)
-        .build())
+fn build_mcp_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
+}
+
+fn flush_sse_event(data_lines: &mut Vec<String>, want_id: u64) -> Option<Value> {
+    if data_lines.is_empty() {
+        return None;
+    }
+    let candidate = data_lines.join("\n");
+    data_lines.clear();
+    if candidate.is_empty() || candidate == "[DONE]" {
+        return None;
+    }
+    let frame = serde_json::from_str::<Value>(&candidate).ok()?;
+    if frame.get("method").is_none() && frame.get("id").and_then(Value::as_u64) == Some(want_id) {
+        Some(frame)
+    } else {
+        None
+    }
 }
 
 fn post_mcp_http_rpc(
+    agent: &ureq::Agent,
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
     session_id: &mut Option<String>,
@@ -1261,9 +1325,13 @@ fn post_mcp_http_rpc(
 ) -> Result<Option<Value>, McpError> {
     assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
     assert_resolved_mcp_host_safe(url)?;
-    let agent = build_mcp_http_agent(deadline)?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| McpError::Timeout("HTTP MCP deadline exceeded".to_string()))?;
     let mut req = agent
         .post(url)
+        .timeout(remaining)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream");
     if let Some(ref sid) = session_id {
@@ -1327,14 +1395,18 @@ fn post_mcp_http_rpc(
         .to_ascii_lowercase();
 
     if expected_id.is_none() {
+        // Drain small notification body so keep-alive connections can be reused.
+        let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
         return Ok(None);
     }
     let want_id = expected_id.unwrap();
 
-    // L6: Stream SSE responses line-by-line and return immediately when matching id arrives.
+    // L6: Stream SSE responses line-by-line (buffering multi-line `data:` events)
+    // and return immediately when matching id arrives.
     if content_type.contains("text/event-stream") {
         let mut reader = BufReader::new(resp.into_reader().take((MAX_MCP_FRAME_BYTES as u64) + 1));
         let mut line = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
         let mut total = 0usize;
         loop {
             if Instant::now() >= deadline {
@@ -1358,6 +1430,9 @@ fn post_mcp_http_rpc(
                 Err(e) => return Err(McpError::Io(e)),
             };
             if n == 0 {
+                if let Some(frame) = flush_sse_event(&mut data_lines, want_id) {
+                    return Ok(Some(frame));
+                }
                 break;
             }
             total = total.saturating_add(n);
@@ -1366,18 +1441,14 @@ fn post_mcp_http_rpc(
                     "HTTP MCP SSE response exceeds 4 MiB cap".to_string(),
                 ));
             }
-            if let Some(data) = line.trim().strip_prefix("data:") {
-                let candidate = data.trim();
-                if candidate.is_empty() || candidate == "[DONE]" {
-                    continue;
+            let no_eol = line.trim_end_matches(['\r', '\n']);
+            if no_eol.is_empty() {
+                if let Some(frame) = flush_sse_event(&mut data_lines, want_id) {
+                    return Ok(Some(frame));
                 }
-                if let Ok(frame) = serde_json::from_str::<Value>(candidate) {
-                    if frame.get("method").is_none()
-                        && frame.get("id").and_then(Value::as_u64) == Some(want_id)
-                    {
-                        return Ok(Some(frame));
-                    }
-                }
+            } else if let Some(raw_data) = no_eol.strip_prefix("data:") {
+                let piece = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+                data_lines.push(piece.to_string());
             }
         }
         return Err(McpError::Protocol(format!(
@@ -1424,20 +1495,20 @@ fn post_mcp_http_rpc(
         )));
     }
     // Support SSE-formatted body even without text/event-stream content-type.
+    let mut data_lines: Vec<String> = Vec::new();
     for line in trimmed.lines() {
-        if let Some(data) = line.trim().strip_prefix("data:") {
-            let candidate = data.trim();
-            if candidate.is_empty() || candidate == "[DONE]" {
-                continue;
+        let no_eol = line.trim_end_matches('\r');
+        if no_eol.is_empty() {
+            if let Some(frame) = flush_sse_event(&mut data_lines, want_id) {
+                return Ok(Some(frame));
             }
-            if let Ok(frame) = serde_json::from_str::<Value>(candidate) {
-                if frame.get("method").is_none()
-                    && frame.get("id").and_then(Value::as_u64) == Some(want_id)
-                {
-                    return Ok(Some(frame));
-                }
-            }
+        } else if let Some(raw_data) = no_eol.strip_prefix("data:") {
+            let piece = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+            data_lines.push(piece.to_string());
         }
+    }
+    if let Some(frame) = flush_sse_event(&mut data_lines, want_id) {
+        return Ok(Some(frame));
     }
     Err(McpError::Protocol(format!(
         "HTTP MCP stream did not contain response for id={want_id}"
@@ -1445,6 +1516,7 @@ fn post_mcp_http_rpc(
 }
 
 fn exchange_http_initialize_and_list(
+    agent: &ureq::Agent,
     server_name: &str,
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
@@ -1462,6 +1534,7 @@ fn exchange_http_initialize_and_list(
         }
     });
     let init_resp = post_mcp_http_rpc(
+        agent,
         url,
         header_secret_refs,
         session_id,
@@ -1481,6 +1554,7 @@ fn exchange_http_initialize_and_list(
         "params": {}
     });
     let _ = post_mcp_http_rpc(
+        agent,
         url,
         header_secret_refs,
         session_id,
@@ -1496,6 +1570,7 @@ fn exchange_http_initialize_and_list(
         "params": {}
     });
     let list_resp = post_mcp_http_rpc(
+        agent,
         url,
         header_secret_refs,
         session_id,
@@ -1522,8 +1597,10 @@ pub fn probe_http_server_with_timeout(
     validate_server_name(server_name)?;
     assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
     let deadline = Instant::now() + timeout;
+    let agent = build_mcp_http_agent();
     let mut session_id = None;
     let descriptors = exchange_http_initialize_and_list(
+        &agent,
         server_name,
         url,
         header_secret_refs,
@@ -1574,8 +1651,10 @@ pub fn call_http_tool_with_timeout(
         )));
     }
     let deadline = Instant::now() + timeout;
+    let agent = build_mcp_http_agent();
     let mut session_id = None;
     let descriptors = exchange_http_initialize_and_list(
+        &agent,
         server_name,
         url,
         header_secret_refs,
@@ -1623,6 +1702,7 @@ pub fn call_http_tool_with_timeout(
         }
     });
     let call_resp = post_mcp_http_rpc(
+        &agent,
         url,
         header_secret_refs,
         &mut session_id,
@@ -2348,5 +2428,238 @@ done"#;
         );
         assert!(!err_s.contains('\x1b'));
         assert!(!err_s.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn read_jsonrpc_frame_handles_content_type_first_duplicate_cl_and_header_eof() {
+        // Content-Type before Content-Length
+        let body = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+        let msg = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut cur = std::io::Cursor::new(msg.into_bytes());
+        let frame = read_jsonrpc_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(frame["id"], 7);
+
+        // Duplicate Content-Length rejected
+        let dup = format!(
+            "Content-Length: {}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+            body.len()
+        );
+        let mut cur_dup = std::io::Cursor::new(dup.into_bytes());
+        assert!(matches!(
+            read_jsonrpc_frame(&mut cur_dup),
+            Err(McpError::Protocol(ref m)) if m.contains("duplicate")
+        ));
+
+        // Conflicting Content-Length rejected
+        let conflict = format!(
+            "Content-Length: {}\r\nContent-Length: 99\r\n\r\n{body}",
+            body.len()
+        );
+        let mut cur_conf = std::io::Cursor::new(conflict.into_bytes());
+        assert!(matches!(
+            read_jsonrpc_frame(&mut cur_conf),
+            Err(McpError::Protocol(ref m)) if m.contains("duplicate")
+        ));
+
+        // Premature header EOF rejected
+        let eof_hdr = "Content-Type: application/json\r\nContent-Length: 10\r\n";
+        let mut cur_eof = std::io::Cursor::new(eof_hdr.as_bytes());
+        assert!(matches!(
+            read_jsonrpc_frame(&mut cur_eof),
+            Err(McpError::Protocol(ref m)) if m.contains("EOF")
+        ));
+
+        // Oversized Content-Length header total rejected without reading body
+        let huge_hdr = format!(
+            "Content-Type: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "a".repeat(MAX_MCP_HEADER_BYTES)
+        );
+        let mut cur_huge = std::io::Cursor::new(huge_hdr.into_bytes());
+        assert!(matches!(
+            read_jsonrpc_frame(&mut cur_huge),
+            Err(McpError::Protocol(ref m)) if m.contains("16 KiB")
+        ));
+    }
+
+    #[test]
+    fn frame_reader_applies_sync_channel_backpressure() {
+        struct CountingReader {
+            remaining: usize,
+            emitted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let idx = self
+                    .emitted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.remaining -= 1;
+                let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{idx}}}\n");
+                let bytes = line.as_bytes();
+                assert!(buf.len() >= bytes.len());
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let emitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fr = FrameReader::spawn(CountingReader {
+            remaining: 40,
+            emitted: std::sync::Arc::clone(&emitted),
+        });
+        thread::sleep(Duration::from_millis(80));
+        let buffered_before_drain = emitted.load(std::sync::atomic::Ordering::SeqCst);
+        // With sync_channel(16), at most 16 queued + 1 blocked send + 1 BufReader prefetch can exist.
+        assert!(
+            buffered_before_drain <= 18,
+            "expected bounded backpressure <= 18 emitted frames, got {buffered_before_drain}"
+        );
+        let mut received = 0usize;
+        for _ in 0..40 {
+            if let Ok(Some(_)) =
+                fr.recv_with_deadline(Instant::now() + Duration::from_secs(2), "backpressure")
+            {
+                received += 1;
+            }
+        }
+        assert_eq!(received, 40);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_clean_shutdown_sends_eof_before_sigkill() {
+        let marker = std::env::temp_dir().join(format!(
+            "jeo-mcp-eof-exit-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "while IFS= read -r line; do :; done; echo clean_eof > '{}'",
+            marker.display()
+        );
+        let session = spawn_stdio_session(
+            "eof-test",
+            "sh",
+            &["-c".to_string(), script],
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        session.shutdown();
+        let content = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            content.trim(),
+            "clean_eof",
+            "child should exit via stdin EOF before SIGKILL"
+        );
+    }
+
+    #[test]
+    fn http_mcp_reuses_keepalive_connection_and_parses_multiline_sse() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepted_c.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut handled = 0usize;
+            while handled < 4 {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut cl = 0usize;
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                            for l in hdr_str.lines() {
+                                if let Some(v) =
+                                    l.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    cl = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = hdr_end {
+                        if raw.len() >= end + cl {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = hdr_end else { break };
+                let req: Value = serde_json::from_slice(&raw[end..end + cl]).unwrap_or(Value::Null);
+                let method = req["method"].as_str().unwrap_or("");
+                handled += 1;
+                let (ctype, body) = match method {
+                    "initialize" => (
+                        "application/json",
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#.to_string(),
+                    ),
+                    "notifications/initialized" => ("application/json", "{}".to_string()),
+                    "tools/list" => (
+                        "text/event-stream",
+                        "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\r\ndata: \"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"ok\",\"inputSchema\":{}}]}}\r\n\r\n".to_string(),
+                    ),
+                    "tools/call" => (
+                        "text/event-stream",
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}\n\n".to_string(),
+                    ),
+                    _ => ("application/json", "{}".to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nMcp-Session-Id: sess-keep\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let res = call_http_tool_with_timeout(
+            "keepalive-srv",
+            &url,
+            &BTreeMap::new(),
+            "ping",
+            &json!({}),
+            None,
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let _ = srv.join();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "expected single keep-alive TCP connection across 4 JSON-RPC requests"
+        );
+        assert_eq!(res["result"]["content"][0]["text"], "pong");
     }
 }

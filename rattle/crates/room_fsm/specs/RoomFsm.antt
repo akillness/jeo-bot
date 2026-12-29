@@ -2,14 +2,52 @@
 -- Specification for jeo-bot room_fsm (mirrors crates/jeo-bot-policy/src/room_fsm.rs)
 
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use Bool, cond, false, leb, max, true, ◌+◌
-from Rattle.room_fsm.types use CancelledByStop, CappedHop, CappedTurns, HandoffOutcome, Queue
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, max, true, ◌+◌
+from Rattle.room_fsm.types use Active, Archived, CancelledByStop, CappedHop, CappedTurns, HandoffOutcome, Paused, Queue, SessionStatus
 
 abbrev pub default_room_max_hops : ℕ
 default_room_max_hops = 4
 
 abbrev pub default_room_max_turns : ℕ
 default_room_max_turns = 12
+
+abbrev pub max_room_hops_limit : ℕ
+max_room_hops_limit = 20
+
+abbrev pub max_room_turns_limit : ℕ
+max_room_turns_limit = 64
+
+abbrev pub max_session_title_chars : ℕ
+max_session_title_chars = 120
+
+abbrev pub clamp_max_hops_spec : ℕ → ℕ
+clamp_max_hops_spec requested =
+  cond (ltb requested 1)
+    1
+    (cond (ltb max_room_hops_limit requested)
+      max_room_hops_limit
+      requested)
+
+abbrev pub clamp_max_turns_spec : ℕ → ℕ
+clamp_max_turns_spec requested =
+  cond (ltb requested 1)
+    1
+    (cond (ltb max_room_turns_limit requested)
+      max_room_turns_limit
+      requested)
+
+abbrev pub can_session_transition_spec : SessionStatus → SessionStatus → Bool
+can_session_transition_spec Active Paused = true
+can_session_transition_spec Active Archived = true
+can_session_transition_spec Paused Active = true
+can_session_transition_spec Paused Archived = true
+can_session_transition_spec Archived Active = true
+can_session_transition_spec _ _ = false
+
+abbrev pub can_dispatch_in_session_spec : SessionStatus → Bool
+can_dispatch_in_session_spec Active = true
+can_dispatch_in_session_spec Paused = false
+can_dispatch_in_session_spec Archived = false
 
 abbrev pub max_cutoff : ℕ → ℕ → ℕ
 max_cutoff current_cutoff latest_seq = max current_cutoff latest_seq

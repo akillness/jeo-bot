@@ -5,7 +5,10 @@
 use crate::channels::{validate_env_var_name, ChannelPolicyError};
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, is_exact_loopback_host, parse_http_url_host, PolicyGateError,
-    MAX_ROUTER_FALLBACK_HOPS, ROUTER_CIRCUIT_BREAKER_THRESHOLD,
+    MAX_ROUTER_FALLBACK_HOPS,
+};
+pub use crate::policy_gate::{
+    clamp_fallback_hops, should_trip_circuit_breaker, MAX_ROUTER_COOLDOWN_SECS,
 };
 use jeo_bot_types::{
     ApiAuthSource, ProviderCredentialEntry, RouterConfig, RouterProfile, TaskKind,
@@ -44,7 +47,6 @@ pub const API_VAULT_PROVIDERS: [&str; 7] = [
 pub const MAX_API_KEY_LEN: usize = 512;
 
 pub const MAX_ROUTER_MODEL_LEN: usize = 128;
-pub const MAX_ROUTER_COOLDOWN_SECS: u64 = 86_400;
 pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -254,14 +256,6 @@ pub fn validate_provider_credential_entry(
             Ok(())
         }
     }
-}
-
-pub fn clamp_fallback_hops(hops: u32) -> u32 {
-    hops.clamp(1, MAX_ROUTER_FALLBACK_HOPS)
-}
-
-pub fn should_trip_circuit_breaker(consecutive_failures: u32) -> bool {
-    consecutive_failures >= ROUTER_CIRCUIT_BREAKER_THRESHOLD
 }
 
 /// Deterministic zero-LLM prompt classifier returning `Fast | Balanced | Coding | Reasoning`.

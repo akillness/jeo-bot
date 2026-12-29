@@ -146,23 +146,66 @@ fn detect_language(path: &Path) -> &'static str {
 
 fn detect_definition_symbol(line: &str) -> Option<String> {
     let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("impl<") {
+        let mut depth = 1usize;
+        let mut after_idx = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        after_idx = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(idx) = after_idx {
+            let after = rest[idx..].trim_start();
+            let ident: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
     for prefix in [
-        "pub fn ",
+        "pub(crate) async fn ",
+        "pub(super) async fn ",
+        "pub async fn ",
+        "pub(crate) const fn ",
+        "pub const fn ",
+        "pub(super) fn ",
         "pub(crate) fn ",
-        "fn ",
+        "pub fn ",
         "async fn ",
+        "fn ",
+        "pub(crate) type ",
+        "pub type ",
+        "type ",
+        "pub(crate) struct ",
         "pub struct ",
         "struct ",
+        "pub(crate) enum ",
         "pub enum ",
         "enum ",
         "pub trait ",
         "trait ",
         "pub const ",
         "impl ",
+        "async def ",
         "def ",
         "class ",
+        "export default function ",
+        "export async function ",
         "export function ",
+        "async function ",
         "function ",
+        "export const ",
         "export class ",
         "export interface ",
         "interface ",
@@ -178,6 +221,32 @@ fn detect_definition_symbol(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn contains_ident_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack_lower[cursor..].find(needle_lower) {
+        let start = cursor + rel;
+        let end = start + needle_lower.len();
+        let prev_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let next_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if prev_ok && next_ok {
+            return true;
+        }
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        cursor = start + step;
+    }
+    false
 }
 
 fn chunk_source(redacted_text: &str) -> Vec<RawChunk> {
@@ -646,8 +715,8 @@ impl KgDb {
                 rrf += w_vec / (CODE_RRF_K + *r as f64);
             }
             let def_boost = if is_definition
-                && !symbol_name.is_empty()
-                && query_lower.contains(&symbol_name.to_ascii_lowercase())
+                && symbol_name.len() >= 2
+                && contains_ident_token(&query_lower, &symbol_name.to_ascii_lowercase())
             {
                 CODE_DEFINITION_BOOST
             } else {
@@ -1030,6 +1099,81 @@ mod tests {
         assert_eq!(target_hit.start_line, 36);
         assert_eq!(target_hit.end_line, 36);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_definition_symbol_covers_async_and_boost_uses_token_boundaries() {
+        assert_eq!(
+            detect_definition_symbol("pub async fn run_worker() {}").as_deref(),
+            Some("run_worker")
+        );
+        assert_eq!(
+            detect_definition_symbol("pub(crate) async fn sync_state() {}").as_deref(),
+            Some("sync_state")
+        );
+        assert_eq!(
+            detect_definition_symbol("pub const fn max_cap() -> usize { 1 }").as_deref(),
+            Some("max_cap")
+        );
+        assert_eq!(
+            detect_definition_symbol("pub(super) fn helper() {}").as_deref(),
+            Some("helper")
+        );
+        assert_eq!(
+            detect_definition_symbol("pub type BotResult<T> = Result<T, ()>;").as_deref(),
+            Some("BotResult")
+        );
+        assert_eq!(
+            detect_definition_symbol("type LocalId = String;").as_deref(),
+            Some("LocalId")
+        );
+        assert_eq!(
+            detect_definition_symbol("export async function fetchData() {}").as_deref(),
+            Some("fetchData")
+        );
+        assert_eq!(
+            detect_definition_symbol("export default function App() {}").as_deref(),
+            Some("App")
+        );
+        assert_eq!(
+            detect_definition_symbol("export const CONFIG = {};").as_deref(),
+            Some("CONFIG")
+        );
+        assert_eq!(
+            detect_definition_symbol("async def handle_event():").as_deref(),
+            Some("handle_event")
+        );
+        assert_eq!(
+            detect_definition_symbol("impl<T: Send> QueueWorker<T> {").as_deref(),
+            Some("QueueWorker")
+        );
+
+        assert!(contains_ident_token("find run_worker()", "run_worker"));
+        assert!(!contains_ident_token("run_worker_helper", "run_worker"));
+        assert!(!contains_ident_token("my_run_worker", "run_worker"));
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-codeidx-bound-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/a.rs"),
+            "pub fn a() -> i32 { 1 }\npub async fn compute_token_exact() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/b.rs"),
+            "pub fn compute_token_exact_helper() -> i32 { 3 }\n",
+        )
+        .unwrap();
+        let db = KgDb::open_in_memory().unwrap();
+        let _ = db.index_workspace_code(&base, "sec", None).unwrap();
+        let hits = db
+            .search_code_chunks("sec", "compute_token_exact_helper", None, 5)
+            .unwrap();
+        assert_eq!(hits[0].symbol_name, "compute_token_exact_helper");
         let _ = fs::remove_dir_all(&base);
     }
 }

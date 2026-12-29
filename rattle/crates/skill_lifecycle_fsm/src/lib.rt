@@ -316,3 +316,51 @@ pub fn can_permanently_retire(
         SkillState::Rejected => false,
     }
 }
+
+#[total]
+pub fn can_quarantine_skill(
+    state: SkillState,
+    is_protected: bool,
+    has_live_refs: bool,
+) -> bool
+    ensures {
+        result ≡ specs.can_quarantine_skill_spec state is_protected has_live_refs
+    }
+{
+    if is_protected || has_live_refs {
+        false
+    } else {
+        match state {
+            SkillState::Observed => true,
+            SkillState::Drafted => true,
+            SkillState::Linted => true,
+            SkillState::SandboxedEval => true,
+            SkillState::NeedsConfirm => true,
+            SkillState::Active => true,
+            SkillState::Stale => true,
+            SkillState::Quarantined => false,
+            SkillState::Retired => false,
+            SkillState::Rejected => true,
+        }
+    }
+}
+
+#[total]
+pub fn resolve_quarantine_restore_state(pre_state: SkillState) -> SkillState
+    ensures {
+        result ≡ specs.resolve_quarantine_restore_state_spec pre_state
+    }
+{
+    match pre_state {
+        SkillState::Observed => SkillState::Observed,
+        SkillState::Drafted => SkillState::Drafted,
+        SkillState::Linted => SkillState::Linted,
+        SkillState::SandboxedEval => SkillState::SandboxedEval,
+        SkillState::NeedsConfirm => SkillState::NeedsConfirm,
+        SkillState::Active => SkillState::Active,
+        SkillState::Stale => SkillState::Stale,
+        SkillState::Quarantined => SkillState::Drafted,
+        SkillState::Retired => SkillState::Drafted,
+        SkillState::Rejected => SkillState::Rejected,
+    }
+}

@@ -1,8 +1,8 @@
 //! Symmetric `int8_sym` vector codec (1,024 B for 1024-d) and offline 256-d signed
 //! Korean-particle-aware hashing embedder (`hash-ngram-v1`).
 
-use crate::{KgDb, KgError};
-use jeo_bot_store::{now_iso, strip_ko_particle};
+use crate::{has_cjk, split_script_boundaries, strip_ko_suffix_2pass, KgDb, KgError};
+use jeo_bot_store::now_iso;
 use jeo_bot_types::{EmbeddingProvider, JevError};
 use rusqlite::params;
 use std::time::Instant;
@@ -125,16 +125,22 @@ impl OfflineDeterministicHash {
 
     pub fn embed_sync(&self, text: &str) -> Vec<f32> {
         let mut vec = vec![0.0f32; HASH_NGRAM_DIM];
-        let lower = text.to_lowercase();
+        let lower = split_script_boundaries(&text.to_lowercase());
 
         for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
             let trimmed = raw.trim_matches(|c| c == '-' || c == '_');
             if trimmed.is_empty() {
                 continue;
             }
-            let stem = strip_ko_particle(trimmed);
+            let stem = strip_ko_suffix_2pass(trimmed);
             add_signed_feature(&mut vec, stem.as_bytes(), 1.5);
             let chars: Vec<char> = stem.chars().collect();
+            if has_cjk(stem) && chars.len() >= 2 {
+                for w in chars.windows(2) {
+                    let s: String = w.iter().collect();
+                    add_signed_feature(&mut vec, s.as_bytes(), 0.8);
+                }
+            }
             for n in [3usize, 4usize] {
                 if chars.len() >= n {
                     for w in chars.windows(n) {
@@ -280,5 +286,51 @@ impl KgDb {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored.truncate(top_k);
         Ok(scored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_hash_matches_two_char_korean_nouns_inside_compounds_and_mixed_script() {
+        let embedder = OfflineDeterministicHash::new();
+
+        // 2-char Korean noun matches inside compound and with compound particles.
+        let q = embedder.embed_sync("서울");
+        let compound = embedder.embed_sync("서울역에서는");
+        assert!(cosine_f32(&q, &compound) > 0.15);
+
+        // Mixed ASCII <-> Hangul splits boundaries cleanly so ASCII term matches standalone.
+        let api_only = embedder.embed_sync("api");
+        let mixed = embedder.embed_sync("API서버에서");
+        assert!(cosine_f32(&api_only, &mixed) > 0.25);
+
+        // Pure ASCII vector remains bit-identical to original 3/4-gram-only hashing formula.
+        let mut expected = vec![0.0f32; HASH_NGRAM_DIM];
+        for tok in ["widget", "parser"] {
+            add_signed_feature(&mut expected, tok.as_bytes(), 1.5);
+            let chars: Vec<char> = tok.chars().collect();
+            for n in [3usize, 4usize] {
+                for w in chars.windows(n) {
+                    let s: String = w.iter().collect();
+                    add_signed_feature(&mut expected, s.as_bytes(), 0.7);
+                }
+            }
+        }
+        let norm = expected
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
+        for x in &mut expected {
+            *x *= (1.0 / norm) as f32;
+        }
+        let actual = embedder.embed_sync("Widget Parser");
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

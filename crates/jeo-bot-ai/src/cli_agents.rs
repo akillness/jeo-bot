@@ -12,11 +12,12 @@
 
 use crate::{
     build_claude_args, build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress,
-    is_retryable_cli_error_raw,
+    is_cli_auth_error_raw, is_retryable_cli_error_raw,
     orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
-    parse_first_json_object, probe_claude_cli_with_bin, run_cli_bounded, AiError, AiRouter,
-    ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
-    MAX_CLI_OUTPUT_BYTES, MAX_CLI_TIMEOUT_SECS,
+    parse_first_json_array, parse_first_json_object, probe_claude_cli_with_bin,
+    probe_claude_cli_with_bin_mode, run_cli_bounded, AiError, AiRouter, ChatRequest, ChatResponse,
+    PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS, MAX_CLI_OUTPUT_BYTES,
+    MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -307,6 +308,14 @@ pub trait CliAgentAdapter: Send + Sync {
         claude_config_dir: Option<&str>,
         profile_dir: Option<&Path>,
     ) -> AgentProbeResult;
+    fn probe_preflight(
+        &self,
+        bin: &str,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        self.probe_with_profile(bin, claude_config_dir, profile_dir)
+    }
     fn login_argv(&self, device_auth: bool) -> Vec<String>;
     fn login_argv_for_profile(
         &self,
@@ -772,6 +781,9 @@ fn parse_ndjson_cli_output(
         } else {
             "CLI exited with non-zero status"
         };
+        if is_cli_auth_error_raw(err_raw) {
+            AgentLoginManager::invalidate_cache();
+        }
         let retryable = if is_coding {
             false
         } else {
@@ -1217,24 +1229,34 @@ const AGY_CATALOG: &[(&str, &str, bool)] = &[
     ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", true),
 ];
 
-impl CliAgentAdapter for AgyAdapter {
-    fn kind(&self) -> CliAgentKind {
-        CliAgentKind::Agy
+fn has_positive_auth_evidence(clean: &str) -> bool {
+    if let Some(val) = parse_first_json_object(clean) {
+        if let Some(logged_in) = val.get("loggedIn").and_then(Value::as_bool) {
+            return logged_in;
+        }
     }
-
-    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
-        AGY_CATALOG
+    let lower = clean.to_ascii_lowercase();
+    const NEGATIVE: &[&str] = &[
+        "not signed in",
+        "not logged in",
+        "signed out",
+        "expired",
+        "unauthenticated",
+        "usage:",
+    ];
+    if NEGATIVE.iter().any(|m| lower.contains(m)) {
+        return false;
     }
+    const POSITIVE: &[&str] = &["signed in", "logged in", "authenticated"];
+    POSITIVE.iter().any(|m| lower.contains(m))
+}
 
-    fn default_model_hint(&self) -> &'static str {
-        "gemini-4-neon-high"
-    }
-
-    fn probe_with_profile(
+impl AgyAdapter {
+    fn probe_inner(
         &self,
         bin: &str,
-        _claude_config_dir: Option<&str>,
         profile_dir: Option<&Path>,
+        include_models: bool,
     ) -> AgentProbeResult {
         let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Agy, None, profile_dir) else {
             return unavailable_probe(true, true, true);
@@ -1259,11 +1281,14 @@ impl CliAgentAdapter for AgyAdapter {
                     String::from_utf8_lossy(&out.stderr)
                 );
                 let clean = sanitize_output(&text);
-                let is_ok =
-                    out.status.success() && !clean.to_ascii_lowercase().contains("not signed in");
+                let is_ok = out.status.success() && has_positive_auth_evidence(&clean);
                 (
                     is_ok,
-                    extract_auth_method_paren(&clean),
+                    if is_ok {
+                        extract_auth_method_paren(&clean)
+                    } else {
+                        None
+                    },
                     if is_ok {
                         extract_signed_in_account(&clean)
                     } else {
@@ -1275,7 +1300,7 @@ impl CliAgentAdapter for AgyAdapter {
         };
 
         let mut models = Vec::new();
-        if logged_in {
+        if logged_in && include_models {
             let model_args = vec!["models".to_string()];
             if let Ok(out) = run_cli_bounded(
                 "agy-cli",
@@ -1292,7 +1317,7 @@ impl CliAgentAdapter for AgyAdapter {
                 }
             }
         }
-        if models.is_empty() {
+        if include_models && models.is_empty() {
             models = build_catalog_models(CliAgentKind::Agy, AGY_CATALOG, logged_in, None);
         }
         let default_model = models.first().map(|m| m.id.clone());
@@ -1314,6 +1339,38 @@ impl CliAgentAdapter for AgyAdapter {
             supports_model_discovery: true,
             auth_note: None,
         }
+    }
+}
+
+impl CliAgentAdapter for AgyAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Agy
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        AGY_CATALOG
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "gemini-4-neon-high"
+    }
+
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        self.probe_inner(bin, profile_dir, true)
+    }
+
+    fn probe_preflight(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        self.probe_inner(bin, profile_dir, false)
     }
 
     fn login_argv(&self, device_auth: bool) -> Vec<String> {
@@ -1535,6 +1592,36 @@ impl CliAgentAdapter for ClaudeAdapter {
         }
     }
 
+    fn probe_preflight(
+        &self,
+        bin: &str,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let effective_cfg = profile_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| claude_config_dir.map(str::to_string));
+        let st = probe_claude_cli_with_bin_mode(bin, effective_cfg.as_deref(), false);
+        AgentProbeResult {
+            installed: st.available,
+            version: st.version,
+            cli_session_logged_in: st.logged_in,
+            auth_source: if st.logged_in {
+                AuthSource::CliSession
+            } else {
+                AuthSource::None
+            },
+            auth_method: st.auth_method,
+            account_label: None,
+            default_model: None,
+            models: Vec::new(),
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: None,
+        }
+    }
+
     fn login_argv(&self, _device_auth: bool) -> Vec<String> {
         vec!["auth".to_string(), "login".to_string()]
     }
@@ -1712,6 +1799,12 @@ impl CliAgentAdapter for ClaudeAdapter {
             }
             if !changed {
                 break;
+            }
+            if Instant::now() >= deadline {
+                return Err(AiError::Timeout {
+                    provider: "claude-cli",
+                    timeout_secs,
+                });
             }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
@@ -1947,6 +2040,9 @@ impl CliAgentAdapter for CodexAdapter {
                 stdout_s.trim()
             };
             let retryable = is_retryable_cli_error_raw(err_raw);
+            if is_cli_auth_error_raw(err_raw) {
+                AgentLoginManager::invalidate_cache();
+            }
             return Err(AiError::Cli {
                 provider: "codex-cli",
                 message: sanitize_output(err_raw),
@@ -2495,8 +2591,7 @@ impl CliAgentAdapter for GeminiAdapter {
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     ));
-                    let lower = text.to_ascii_lowercase();
-                    if !lower.contains("not signed in") && !lower.contains("not logged in") {
+                    if has_positive_auth_evidence(&text) {
                         logged_in = true;
                         auth_method = extract_auth_method_paren(&text)
                             .or_else(|| Some("cli_session".to_string()));
@@ -2716,7 +2811,7 @@ impl CliAgentAdapter for OpenCodeAdapter {
                 return false;
             }
             let raw = String::from_utf8_lossy(&out.stdout);
-            matches!(serde_json::from_str::<Value>(raw.trim()), Ok(Value::Array(arr)) if !arr.is_empty())
+            matches!(parse_first_json_array(&raw), Some(Value::Array(arr)) if !arr.is_empty())
         };
         let logged_in = if profile_dir.is_some() {
             match run_cli_bounded(
@@ -2963,8 +3058,7 @@ impl CliAgentAdapter for PiAdapter {
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     ));
-                    let lower = text.to_ascii_lowercase();
-                    if !lower.contains("not signed in") && !lower.contains("not logged in") {
+                    if has_positive_auth_evidence(&text) {
                         logged_in = true;
                         auth_method = extract_auth_method_paren(&text)
                             .or_else(|| Some("cli_session".to_string()));
@@ -3230,6 +3324,9 @@ fn parse_generic_cli_output_inner(
                     }
                 })
                 .unwrap_or_else(|| format!("{provider_label} exited with status {}", out.status));
+            if is_cli_auth_error_raw(&raw_err) || is_cli_auth_error_raw(&stderr_s) {
+                AgentLoginManager::invalidate_cache();
+            }
             let retryable = if is_coding {
                 false
             } else {
@@ -3302,6 +3399,9 @@ fn parse_generic_cli_output_inner(
     } else {
         "CLI exited without output"
     };
+    if is_cli_auth_error_raw(err_raw) {
+        AgentLoginManager::invalidate_cache();
+    }
     let retryable = if is_coding {
         false
     } else {
@@ -3317,6 +3417,14 @@ fn parse_generic_cli_output_inner(
 fn global_login_cache() -> &'static Mutex<Option<(Instant, LoginRouterSnapshot)>> {
     static CACHE: OnceLock<Mutex<Option<(Instant, LoginRouterSnapshot)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+type PreflightProbeKey = (CliAgentKind, String, Option<String>, Option<PathBuf>);
+type PreflightProbeCache = BTreeMap<PreflightProbeKey, (Instant, AgentAuthStatus)>;
+
+fn global_preflight_probe_cache() -> &'static Mutex<PreflightProbeCache> {
+    static CACHE: OnceLock<Mutex<PreflightProbeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3374,6 +3482,10 @@ impl AgentLoginManager {
         *global_login_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        global_preflight_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn discover_uncached(
@@ -3501,6 +3613,56 @@ impl AgentLoginManager {
         let bin = self.overrides.resolve_bin(kind);
         let probe = adapter.probe_with_profile(&bin, claude_config_dir, profile_dir);
         merge_probe_and_orca(kind, probe, orca_snap.by_agent.get(&kind))
+    }
+
+    pub fn probe_single_cached_for_preflight(
+        &self,
+        kind: CliAgentKind,
+        claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentAuthStatus {
+        let is_default_env = self.overrides.bins.is_empty()
+            && self.overrides.orca_bin == DEFAULT_ORCA_BIN
+            && claude_config_dir.is_none()
+            && profile_dir.is_none();
+        if is_default_env {
+            if let Some((ts, snap)) = global_login_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if ts.elapsed() < LOGIN_CACHE_TTL {
+                    if let Some(st) = snap.agents.iter().find(|a| a.agent == kind) {
+                        return st.clone();
+                    }
+                }
+            }
+        }
+        let bin = self.overrides.resolve_bin(kind);
+        let key: PreflightProbeKey = (
+            kind,
+            bin.clone(),
+            claude_config_dir.map(str::to_string),
+            profile_dir.map(Path::to_path_buf),
+        );
+        if let Some((ts, st)) = global_preflight_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            if ts.elapsed() < LOGIN_CACHE_TTL {
+                return st.clone();
+            }
+        }
+        let adapter = adapter_for(kind);
+        let probe = adapter.probe_preflight(&bin, claude_config_dir, profile_dir);
+        let status = merge_probe_and_orca(kind, probe, None);
+        let mut cache = global_preflight_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (ts, _)| ts.elapsed() < LOGIN_CACHE_TTL);
+        cache.insert(key, (Instant::now(), status.clone()));
+        status
     }
 
     pub fn run_login_in_profile(
@@ -4773,6 +4935,136 @@ esac"#,
         .expect("env-shebang script should succeed via appended fallback dir in PATH");
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("codex-cli 0.99.0"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_probe_handles_leading_banner_before_json_array() {
+        let base = make_stub_dir("opencode-banner");
+        let stub = write_exec(
+            &base,
+            "opencode",
+            r#"if [ "$1" = "--version" ]; then echo "opencode 1.0.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  echo "INFO loading credentials..."
+  echo '[{"provider":"anthropic","status":"connected"}]'
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  echo "anthropic/claude-sonnet-4"
+  exit 0
+fi
+exit 1"#,
+        );
+        let probe = OpenCodeAdapter.probe_with_profile(&stub, None, None);
+        assert!(probe.installed);
+        assert!(
+            probe.cli_session_logged_in,
+            "opencode probe should parse JSON array after leading banner"
+        );
+        assert_eq!(
+            probe.default_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_gemini_pi_probes_reject_empty_or_signed_out_exit_zero() {
+        let base = make_stub_dir("pos-auth-probes");
+        let prof = base.join("profile");
+        fs::create_dir_all(&prof).unwrap();
+
+        // Check helper cases directly plus full adapter probes
+        assert!(!has_positive_auth_evidence(""));
+        assert!(!has_positive_auth_evidence("Usage: auth status [--json]"));
+        assert!(!has_positive_auth_evidence("Not signed in"));
+        assert!(!has_positive_auth_evidence("Not logged in"));
+        assert!(!has_positive_auth_evidence("Status: signed out"));
+        assert!(!has_positive_auth_evidence("Session expired"));
+        assert!(!has_positive_auth_evidence("Unauthenticated"));
+        assert!(!has_positive_auth_evidence(r#"{"loggedIn":false}"#));
+        assert!(has_positive_auth_evidence("Signed in as alice@example.com"));
+        assert!(has_positive_auth_evidence("Logged in (oauth)"));
+        assert!(has_positive_auth_evidence("Authenticated via Google"));
+        assert!(has_positive_auth_evidence(r#"{"loggedIn":true}"#));
+
+        let empty_stub = write_exec(
+            &base,
+            "empty-cli",
+            r#"if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+exit 0"#,
+        );
+        let help_stub = write_exec(
+            &base,
+            "help-cli",
+            r#"if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+echo "Usage: cli login --status"
+exit 0"#,
+        );
+        let signed_in_stub = write_exec(
+            &base,
+            "ok-cli",
+            r#"if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+if [ "$1" = "models" ]; then exit 0; fi
+echo "Signed in as bob@example.com (oauth)"
+exit 0"#,
+        );
+
+        let empty_s = empty_stub.as_str();
+        let help_s = help_stub.as_str();
+        let ok_s = signed_in_stub.as_str();
+
+        assert!(
+            !AgyAdapter
+                .probe_with_profile(empty_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            !AgyAdapter
+                .probe_with_profile(help_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            AgyAdapter
+                .probe_with_profile(ok_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+
+        assert!(
+            !GeminiAdapter
+                .probe_with_profile(empty_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            !GeminiAdapter
+                .probe_with_profile(help_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            GeminiAdapter
+                .probe_with_profile(ok_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+
+        assert!(
+            !PiAdapter
+                .probe_with_profile(empty_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            !PiAdapter
+                .probe_with_profile(help_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
+        assert!(
+            PiAdapter
+                .probe_with_profile(ok_s, None, Some(&prof))
+                .cli_session_logged_in
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -11,6 +11,7 @@ use jeo_bot_ai::{
 use jeo_bot_policy::{
     clamp_fallback_hops, validate_env_var_name, validate_provider_base_url, validate_router_config,
     validate_router_model_name, validate_router_provider_name, MAX_ROUTER_FALLBACK_HOPS,
+    ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS,
 };
 use jeo_bot_types::{
     AgentAuthStatus, ApiAuthSource, ApiProviderStatus, CostTier, ProviderRouteEntry, RouteDecision,
@@ -535,12 +536,29 @@ impl BotOrchestrator {
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         }
         let base_default = default_route_for_provider(&norm_provider);
+        let uses_vault_stored_or_local = self
+            .home
+            .load_provider_credentials()
+            .ok()
+            .and_then(|f| f.providers.get(&norm_provider).cloned())
+            .is_some_and(|e| {
+                e.enabled
+                    && (matches!(
+                        e.auth_source,
+                        jeo_bot_types::ApiAuthSource::StoredKey
+                            | jeo_bot_types::ApiAuthSource::Local
+                    ) || e.has_stored_key())
+            });
         let entry = ProviderRouteEntry {
             provider: norm_provider.clone(),
             model: params.model.trim().to_string(),
-            api_key_env: params
-                .api_key_env
-                .or_else(|| base_default.as_ref().and_then(|d| d.api_key_env.clone())),
+            api_key_env: params.api_key_env.or_else(|| {
+                if uses_vault_stored_or_local {
+                    None
+                } else {
+                    base_default.as_ref().and_then(|d| d.api_key_env.clone())
+                }
+            }),
             base_url: params
                 .base_url
                 .or_else(|| base_default.as_ref().and_then(|d| d.base_url.clone())),
@@ -558,7 +576,9 @@ impl BotOrchestrator {
                 .priority
                 .unwrap_or_else(|| base_default.as_ref().map_or(100, |d| d.priority)),
             enabled: true,
-            cooldown_secs: params.cooldown_secs.unwrap_or(60),
+            cooldown_secs: params
+                .cooldown_secs
+                .unwrap_or(ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS),
             profiles: if params.profiles.is_empty() {
                 vec![RouterProfile::Default]
             } else {
@@ -981,6 +1001,112 @@ mod tests {
         assert_eq!(resp_live.provider, ProviderKind::Mock);
         assert!(resp_live.router_trace.is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_auth_sync_and_router_add_preserve_all_routes() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-router-race-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        orch.router_init(RoutingStrategy::Priority, &["mock".to_string()], true)
+            .unwrap();
+
+        let empty_bins =
+            crate::AgentBinaryOverrides::default().with_orca_bin("/nonexistent-orca-bin");
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let h = home.clone();
+                let bins = empty_bins.clone();
+                std::thread::spawn(move || {
+                    let o = BotOrchestrator::new(h);
+                    if i % 2 == 0 {
+                        o.router_add(AddRouteParams {
+                            provider: "openai".into(),
+                            model: format!("gpt-test-{i}"),
+                            api_key_env: None,
+                            base_url: None,
+                            cost_tier: None,
+                            max_context_tokens: None,
+                            priority: None,
+                            cooldown_secs: None,
+                            profiles: vec![],
+                        })
+                        .unwrap();
+                    } else {
+                        o.auth_sync_router_with_bins(&bins, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cfg = home.load_router_config().unwrap().unwrap();
+        assert!(cfg.routes.iter().any(|r| r.provider == "mock"));
+        for i in [0, 2, 4] {
+            let expected = format!("gpt-test-{i}");
+            assert!(
+                cfg.routes
+                    .iter()
+                    .any(|r| r.provider == "openai" && r.model == expected),
+                "missing route {expected} in {:?}",
+                cfg.routes
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_add_leaves_api_key_env_none_when_stored_key_exists() {
+        use jeo_bot_types::{ApiAuthSource, ProviderCredentialEntry, ProviderCredentialsFile};
+
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-router-stored-key-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let mut creds = ProviderCredentialsFile::default();
+        creds.providers.insert(
+            "openai".into(),
+            ProviderCredentialEntry {
+                provider: "openai".into(),
+                auth_source: ApiAuthSource::StoredKey,
+                api_key: Some("sk-stored-vault-key-1234".into()),
+                api_key_env: None,
+                base_url: None,
+                default_model: "gpt-4o-mini".into(),
+                enabled: true,
+                updated_at: String::new(),
+            },
+        );
+        home.save_provider_credentials(&creds).unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let cfg = orch
+            .router_add(AddRouteParams {
+                provider: "openai".into(),
+                model: "gpt-4o-mini".into(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: None,
+                max_context_tokens: None,
+                priority: None,
+                cooldown_secs: None,
+                profiles: vec![],
+            })
+            .unwrap();
+        let route = cfg
+            .routes
+            .iter()
+            .find(|r| r.provider == "openai" && r.model == "gpt-4o-mini")
+            .unwrap();
+        assert_eq!(
+            route.api_key_env, None,
+            "api_key_env should stay None when vault stored key exists"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

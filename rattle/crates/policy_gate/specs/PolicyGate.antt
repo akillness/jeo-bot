@@ -2,7 +2,7 @@
 -- Specification for jeo-bot policy_gate (mirrors crates/jeo-bot-policy/src/policy_gate.rs)
 
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use Bool, false, true
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌+◌
 from Rattle.policy_gate.types use AccessMode, Full, Readonly, WorktreeWrite
 from Rattle.policy_gate.types use Bash, Find, Jeox, Ls, Other, Read, Search, ToolKind, Write
 
@@ -45,6 +45,15 @@ webhook_replay_window_secs = 300
 abbrev pub channel_poll_min_interval_secs : ℕ
 channel_poll_min_interval_secs = 5
 
+abbrev pub channel_poll_max_interval_secs : ℕ
+channel_poll_max_interval_secs = 3600
+
+abbrev pub channel_poll_max_backoff_secs : ℕ
+channel_poll_max_backoff_secs = 300
+
+abbrev pub max_channel_listeners : ℕ
+max_channel_listeners = 16
+
 abbrev pub max_channel_webhook_body_bytes : ℕ
 max_channel_webhook_body_bytes = 262144
 
@@ -56,6 +65,9 @@ router_circuit_breaker_threshold = 3
 
 abbrev pub router_circuit_breaker_cooldown_secs : ℕ
 router_circuit_breaker_cooldown_secs = 60
+
+abbrev pub max_router_cooldown_secs : ℕ
+max_router_cooldown_secs = 86400
 
 abbrev pub max_proxy_request_body_bytes : ℕ
 max_proxy_request_body_bytes = 1048576
@@ -83,3 +95,62 @@ is_mcp_allowed_spec _ true _ = false
 is_mcp_allowed_spec Readonly false allow_ro = allow_ro
 is_mcp_allowed_spec WorktreeWrite false _ = true
 is_mcp_allowed_spec Full false _ = true
+
+abbrev pub clamp_fallback_hops_spec : ℕ → ℕ
+clamp_fallback_hops_spec hops =
+  cond (ltb hops 1)
+    1
+    (cond (ltb max_router_fallback_hops hops)
+      max_router_fallback_hops
+      hops)
+
+abbrev pub should_trip_circuit_breaker_spec : ℕ → Bool
+should_trip_circuit_breaker_spec consecutive_failures =
+  leb router_circuit_breaker_threshold consecutive_failures
+
+abbrev pub clamp_router_cooldown_secs_spec : ℕ → ℕ
+clamp_router_cooldown_secs_spec secs =
+  cond (ltb max_router_cooldown_secs secs)
+    max_router_cooldown_secs
+    secs
+
+abbrev pub is_valid_channel_poll_interval_spec : ℕ → Bool
+is_valid_channel_poll_interval_spec secs =
+  leb channel_poll_min_interval_secs secs && leb secs channel_poll_max_interval_secs
+
+abbrev pub scale_backoff_spec : ℕ → ℕ → ℕ
+scale_backoff_spec base consecutive_errors =
+  cond (eqb consecutive_errors 0)
+    base
+    (cond (eqb consecutive_errors 1)
+      (base + base)
+      (cond (eqb consecutive_errors 2)
+        ((base + base) + (base + base))
+        (cond (eqb consecutive_errors 3)
+          (((base + base) + (base + base)) + ((base + base) + (base + base)))
+          ((((base + base) + (base + base)) + ((base + base) + (base + base)))
+            + (((base + base) + (base + base)) + ((base + base) + (base + base)))))))
+
+abbrev pub next_channel_poll_backoff_secs_spec : ℕ → ℕ → ℕ
+next_channel_poll_backoff_secs_spec base_interval consecutive_errors =
+  let effective_base =
+    cond (ltb base_interval channel_poll_min_interval_secs)
+      channel_poll_min_interval_secs
+      (cond (ltb channel_poll_max_interval_secs base_interval)
+        channel_poll_max_interval_secs
+        base_interval)
+  in
+  let scaled = scale_backoff_spec effective_base consecutive_errors in
+  let ceil_backoff =
+    cond (ltb channel_poll_max_backoff_secs effective_base)
+      effective_base
+      channel_poll_max_backoff_secs
+  in
+  let clamped = cond (ltb ceil_backoff scaled) ceil_backoff scaled in
+  cond (ltb channel_poll_max_interval_secs clamped)
+    channel_poll_max_interval_secs
+    clamped
+
+abbrev pub is_within_replay_window_spec : ℕ → Bool
+is_within_replay_window_spec delta_secs =
+  leb delta_secs webhook_replay_window_secs

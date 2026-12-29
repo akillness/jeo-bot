@@ -816,7 +816,34 @@ pub struct SkillLifecycleRecord {
     pub telemetry: SkillTelemetryCounters,
     pub stale_days: u32,
     pub quarantine_days: u32,
+    #[serde(default)]
+    pub pre_quarantine_state: Option<SkillState>,
     pub pending_confirm_intent: ConfirmIntent,
+}
+
+pub fn can_quarantine_skill(state: SkillState, is_protected: bool, has_live_refs: bool) -> bool {
+    if is_protected || has_live_refs {
+        false
+    } else {
+        match state {
+            SkillState::Observed
+            | SkillState::Drafted
+            | SkillState::Linted
+            | SkillState::SandboxedEval
+            | SkillState::NeedsConfirm
+            | SkillState::Active
+            | SkillState::Stale
+            | SkillState::Rejected => true,
+            SkillState::Quarantined | SkillState::Retired => false,
+        }
+    }
+}
+
+pub fn resolve_quarantine_restore_state(pre_state: SkillState) -> SkillState {
+    match pre_state {
+        SkillState::Quarantined | SkillState::Retired => SkillState::Drafted,
+        other => other,
+    }
 }
 
 impl SkillLifecycleRecord {
@@ -836,6 +863,7 @@ impl SkillLifecycleRecord {
             telemetry: SkillTelemetryCounters::default(),
             stale_days: 0,
             quarantine_days: 0,
+            pre_quarantine_state: None,
             pending_confirm_intent: ConfirmIntent::NoConfirm,
         }
     }
@@ -947,6 +975,7 @@ impl SkillLifecycleRecord {
         }
         self.stale_days = days_in_stale;
         if days_in_stale >= STALE_TO_QUARANTINE_DAYS {
+            self.pre_quarantine_state = Some(self.state);
             self.state = SkillState::Quarantined;
             self.quarantine_days = 0;
             true
@@ -957,14 +986,26 @@ impl SkillLifecycleRecord {
 
     pub fn restore_to_active(&mut self) -> Result<(), &'static str> {
         match self.state {
-            SkillState::Stale | SkillState::Quarantined => {
+            SkillState::Stale => {
                 self.state = SkillState::Active;
                 self.stale_days = 0;
                 self.quarantine_days = 0;
+                self.pre_quarantine_state = None;
                 self.pending_confirm_intent = ConfirmIntent::NoConfirm;
                 Ok(())
             }
-            _ => Err("only Stale or Quarantined skills can be restored to Active"),
+            SkillState::Quarantined => {
+                let target = resolve_quarantine_restore_state(
+                    self.pre_quarantine_state.unwrap_or(SkillState::Drafted),
+                );
+                self.state = target;
+                self.stale_days = 0;
+                self.quarantine_days = 0;
+                self.pre_quarantine_state = None;
+                self.pending_confirm_intent = ConfirmIntent::NoConfirm;
+                Ok(())
+            }
+            _ => Err("only Stale or Quarantined skills can be restored"),
         }
     }
 
@@ -1177,9 +1218,52 @@ mod tests {
             .is_err());
         assert_eq!(fresh.state, SkillState::Quarantined);
 
-        // RestoreSkill returns Quarantined -> Active.
+        // Restoring from Quarantined restores pre_quarantine_state (Stale), never unconditionally Active.
+        assert!(fresh.restore_to_active().is_ok());
+        assert_eq!(fresh.state, SkillState::Stale);
+        // Restoring from Stale returns to Active.
         assert!(fresh.restore_to_active().is_ok());
         assert_eq!(fresh.state, SkillState::Active);
+
+        // Exhaustive check across all 10 SkillState variants.
+        for state in [
+            SkillState::Observed,
+            SkillState::Drafted,
+            SkillState::Linted,
+            SkillState::SandboxedEval,
+            SkillState::NeedsConfirm,
+            SkillState::Active,
+            SkillState::Stale,
+            SkillState::Quarantined,
+            SkillState::Retired,
+            SkillState::Rejected,
+        ] {
+            assert!(!can_quarantine_skill(state, true, false));
+            assert!(!can_quarantine_skill(state, false, true));
+            assert!(!can_quarantine_skill(state, true, true));
+            let expected_quarantine =
+                !matches!(state, SkillState::Quarantined | SkillState::Retired);
+            assert_eq!(
+                can_quarantine_skill(state, false, false),
+                expected_quarantine
+            );
+
+            let expected_restore = match state {
+                SkillState::Quarantined | SkillState::Retired => SkillState::Drafted,
+                other => other,
+            };
+            assert_eq!(resolve_quarantine_restore_state(state), expected_restore);
+        }
+
+        // Restoring a Quarantined record without pre_quarantine_state falls back to Drafted.
+        let mut orphan = SkillLifecycleRecord::new(
+            "orphan-skill",
+            SkillOrigin::AutoLearned,
+            SkillState::Quarantined,
+            false,
+        );
+        assert!(orphan.restore_to_active().is_ok());
+        assert_eq!(orphan.state, SkillState::Drafted);
 
         // Decay sanity check.
         assert_eq!(decay_score_14d_milli(1000, 0), 1000);

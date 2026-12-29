@@ -28,7 +28,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -103,10 +103,24 @@ impl Drop for ActiveConnGuard {
 }
 
 pub fn probe_tmux() -> bool {
-    Command::new("tmux")
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(30);
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok)) = *guard {
+            if at.elapsed() < TTL {
+                return ok;
+            }
+        }
+    }
+    let ok = Command::new("tmux")
         .arg("-V")
         .output()
-        .is_ok_and(|out| out.status.success())
+        .is_ok_and(|out| out.status.success());
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), ok));
+    ok
 }
 
 /// Resolve native standalone backend.
@@ -138,7 +152,10 @@ pub fn resolve_backend(
 }
 
 pub fn list_backends() -> Vec<BackendDescriptor> {
-    let tmux_ok = probe_tmux();
+    list_backends_for_tmux(probe_tmux())
+}
+
+pub(crate) fn list_backends_for_tmux(tmux_ok: bool) -> Vec<BackendDescriptor> {
     vec![
         BackendDescriptor {
             kind: OrchBackendKind::Tmux,
@@ -158,9 +175,14 @@ pub fn list_backends() -> Vec<BackendDescriptor> {
     ]
 }
 
-pub fn orch_status(home: &BotHome, requested: Option<OrchBackendKind>) -> OrchStatus {
+pub(crate) fn orch_status_with_counts(
+    home: &BotHome,
+    requested: Option<OrchBackendKind>,
+    tmux_available: bool,
+    bot_count: usize,
+    room_count: usize,
+) -> OrchStatus {
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let tmux_available = probe_tmux();
     let configured = requested
         .or_else(|| {
             env.get("JEO_BOT_ORCH_BACKEND")
@@ -169,11 +191,6 @@ pub fn orch_status(home: &BotHome, requested: Option<OrchBackendKind>) -> OrchSt
         })
         .unwrap_or(OrchBackendKind::Auto);
     let resolved = resolve_backend(requested, &env, tmux_available);
-    let bot_count = home.list_bots().map_or(0, |b| b.len());
-    let room_count = home
-        .open_db()
-        .and_then(|db| db.list_rooms())
-        .map_or(0, |r| r.len());
     OrchStatus {
         home: home.root.to_string_lossy().to_string(),
         configured,
@@ -182,6 +199,16 @@ pub fn orch_status(home: &BotHome, requested: Option<OrchBackendKind>) -> OrchSt
         bot_count,
         room_count,
     }
+}
+
+pub fn orch_status(home: &BotHome, requested: Option<OrchBackendKind>) -> OrchStatus {
+    let tmux_available = probe_tmux();
+    let bot_count = home.list_bots().map_or(0, |b| b.len());
+    let room_count = home
+        .open_db()
+        .and_then(|db| db.count_rooms())
+        .map_or(0, |c| c as usize);
+    orch_status_with_counts(home, requested, tmux_available, bot_count, room_count)
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +351,10 @@ impl Drop for RoomCompletionGuard {
             cvar.notify_all();
         }
     }
+}
+
+pub(crate) fn room_pool_key(room_id: &str) -> String {
+    format!("room:{room_id}")
 }
 
 pub(crate) struct ChannelWorkerPool {
@@ -696,15 +727,42 @@ fn serve_with_runtime(
         true
     };
 
+    listener.set_nonblocking(false)?;
     if let Some(ref shutdown) = runtime.shutdown {
-        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let wake_addr = match local_addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), local_addr.port())
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), local_addr.port())
+            }
+            _ => local_addr,
+        };
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher_stop_c = Arc::clone(&watcher_stop);
+        let shutdown_c = Arc::clone(shutdown);
+        let watcher = thread::spawn(move || loop {
+            if watcher_stop_c.load(Ordering::Relaxed) {
+                return;
+            }
+            if shutdown_c.load(Ordering::Relaxed) {
+                let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        });
+
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = stream.set_nodelay(true);
                     if dispatch(stream) {
                         handled += 1;
                         if let Some(limit) = max_requests {
@@ -715,9 +773,6 @@ fn serve_with_runtime(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                }
                 Err(_) => {
                     if shutdown.load(Ordering::Relaxed) {
                         break;
@@ -726,6 +781,8 @@ fn serve_with_runtime(
                 }
             }
         }
+        watcher_stop.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
     } else {
         for incoming in listener.incoming() {
             let stream = match incoming {
@@ -736,6 +793,7 @@ fn serve_with_runtime(
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             if dispatch(stream) {
                 handled += 1;
                 if let Some(limit) = max_requests {
@@ -783,18 +841,44 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid_utf8"))
 }
 
-fn read_exact_with_deadline<R: Read>(
+pub(crate) fn read_exact_body_with_deadline<R: Read>(
     reader: &mut R,
-    buf: &mut [u8],
+    content_len: usize,
     deadline: Instant,
-) -> Result<(), std::io::Error> {
+) -> Result<Vec<u8>, std::io::Error> {
+    if content_len == 0 {
+        return Ok(Vec::new());
+    }
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
             ErrorKind::TimedOut,
             "request_deadline_exceeded",
         ));
     }
-    reader.read_exact(buf)
+    let mut body = Vec::with_capacity(content_len.min(8192));
+    let mut limited = reader.take(content_len as u64);
+    let mut chunk = [0u8; 8192];
+    while body.len() < content_len {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request_deadline_exceeded",
+            ));
+        }
+        let want = (content_len - body.len()).min(chunk.len());
+        match limited.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected_eof",
+                ));
+            }
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(body)
 }
 
 fn try_acquire_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
@@ -1149,9 +1233,9 @@ fn handle_connection(
                 runtime.drain_deadline,
             );
         }
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 {
-            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+        let body = match read_exact_body_with_deadline(&mut reader, content_len, deadline) {
+            Ok(b) => b,
+            Err(e) => {
                 if is_timeout_error(&e) {
                     return write_http_json_and_close(
                         &stream,
@@ -1164,7 +1248,7 @@ fn handle_connection(
                 }
                 return Err(e);
             }
-        }
+        };
         if is_slack_ingress {
             return handle_slack_events(
                 home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,
@@ -1274,9 +1358,9 @@ fn handle_connection(
         } else {
             None
         };
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 {
-            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+        let body = match read_exact_body_with_deadline(&mut reader, content_len, deadline) {
+            Ok(b) => b,
+            Err(e) => {
                 if is_timeout_error(&e) {
                     return write_http_json_and_close(
                         &stream,
@@ -1294,7 +1378,7 @@ fn handle_connection(
                 }
                 return Err(e);
             }
-        }
+        };
         return proxy::handle_proxy_request(home, runtime, method, path, &body, &stream);
     }
 
@@ -1345,9 +1429,9 @@ fn handle_connection(
             runtime.drain_deadline,
         );
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+    let body = match read_exact_body_with_deadline(&mut reader, content_len, deadline) {
+        Ok(b) => b,
+        Err(e) => {
             if is_timeout_error(&e) {
                 return write_http_json_and_close(
                     &stream,
@@ -1360,7 +1444,7 @@ fn handle_connection(
             }
             return Err(e);
         }
-    }
+    };
 
     let orch = match runtime.ui {
         Some(ref ui_state) => {
@@ -2128,8 +2212,13 @@ fn handle_slack_events(
     }
 
     let home_bg = home.clone();
+    let bins_bg = runtime
+        .ui
+        .as_ref()
+        .map(|u| u.agent_bins.clone())
+        .unwrap_or_default();
     let ch_bg = channel.clone();
-    let room_key = channel.room_id.as_ref().map(|r| format!("room:{r}"));
+    let room_key = channel.room_id.as_deref().map(room_pool_key);
     let event_channel_bg = event_channel.to_string();
     let user_id_bg = user_id.to_string();
     let text_bg = text.to_string();
@@ -2161,7 +2250,7 @@ fn handle_slack_events(
             if let Some(ms) = turn_delay_bg {
                 thread::sleep(Duration::from_millis(ms));
             }
-            let orch = BotOrchestrator::new(home_bg.clone());
+            let orch = BotOrchestrator::new(home_bg.clone()).with_binary_overrides(bins_bg);
             let ask_opts = AskOptions {
                 fail_on_unconfigured_provider: true,
                 #[cfg(test)]
@@ -2545,8 +2634,13 @@ fn handle_discord_interactions(
     let prompt = extract_discord_command_prompt(cmd_name, &parsed["data"]);
 
     let home_bg = home.clone();
+    let bins_bg = runtime
+        .ui
+        .as_ref()
+        .map(|u| u.agent_bins.clone())
+        .unwrap_or_default();
     let ch_bg = channel.clone();
-    let room_key = channel.room_id.as_ref().map(|r| format!("room:{r}"));
+    let room_key = channel.room_id.as_deref().map(room_pool_key);
     let author_id_bg = author_id.to_string();
     let app_id_bg = application_id.to_string();
     let tok_bg = interaction_token.to_string();
@@ -2571,7 +2665,7 @@ fn handle_discord_interactions(
             if let Some(ms) = turn_delay_bg {
                 thread::sleep(Duration::from_millis(ms));
             }
-            let orch = BotOrchestrator::new(home_bg.clone());
+            let orch = BotOrchestrator::new(home_bg.clone()).with_binary_overrides(bins_bg);
             let ask_opts = AskOptions {
                 fail_on_unconfigured_provider: true,
                 #[cfg(test)]
@@ -2701,16 +2795,18 @@ fn write_http_json(
     extra_header: Option<(&str, &str)>,
 ) -> Result<(), std::io::Error> {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut header = format!(
+    let mut buf = Vec::with_capacity(256 + body.len());
+    let _ = write!(
+        buf,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
     if let Some((k, v)) = extra_header {
-        header.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(buf, "{k}: {v}\r\n");
     }
-    header.push_str("\r\n");
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&body)?;
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(&body);
+    stream.write_all(&buf)?;
     stream.flush()
 }
 
@@ -4798,5 +4894,151 @@ mod tests {
 
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_server_accept_latency_under_5ms_and_exits_on_shutdown() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-accept-lat-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let cfg = UiServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            token: Some("tok_accept_latency_test_1234567890ab".to_string()),
+            no_executor: true,
+            dry_run: true,
+            ..Default::default()
+        };
+        let (listener, addr, token, _) = bind_ui_server(home.clone(), &cfg).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_c = Arc::clone(&shutdown);
+        let srv = thread::spawn(move || {
+            let _ = serve_ui_with_listener(
+                home,
+                listener,
+                addr,
+                token,
+                None,
+                cfg.dry_run,
+                None,
+                cfg.rate_limit_per_min,
+                None,
+                shutdown_c,
+            );
+        });
+
+        let req = format!(
+            "GET /api/ui/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        // Warm up once, then verify blocking accept serves loopback requests in < 5ms.
+        let _ = send_raw(addr, &req);
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let resp = send_raw(addr, &req);
+            let elapsed = start.elapsed();
+            assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+            samples.push(elapsed);
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        assert!(
+            median < Duration::from_millis(5),
+            "median accept+response latency {:?} >= 5ms (samples={samples:?})",
+            median
+        );
+
+        let shutdown_start = Instant::now();
+        shutdown.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_millis(500),
+            "server took {:?} to exit after shutdown",
+            shutdown_start.elapsed()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn truncated_declared_content_length_does_not_preallocate_full_cap() {
+        let mut zero_reader = std::io::Cursor::new(b"ignored");
+        let empty = read_exact_body_with_deadline(
+            &mut zero_reader,
+            0,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let mut truncated = std::io::Cursor::new(b"hello");
+        let err = read_exact_body_with_deadline(
+            &mut truncated,
+            MAX_BODY_BYTES,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        let payload: Vec<u8> = (0..20_000usize).map(|i| (i % 251) as u8).collect();
+        let mut full = std::io::Cursor::new(payload.clone());
+        let read = read_exact_body_with_deadline(
+            &mut full,
+            payload.len(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(read, payload);
+
+        let mut expired = std::io::Cursor::new(b"abc");
+        let timeout_err = read_exact_body_with_deadline(
+            &mut expired,
+            3,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn room_pool_key_serializes_webhook_and_ui_posts_fifo() {
+        use std::sync::atomic::AtomicUsize;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        {
+            let pool = ChannelWorkerPool::new(4, 16);
+            let webhook_key = room_pool_key("room-shared");
+            let ui_key = room_pool_key("room-shared");
+            assert_eq!(webhook_key, "room:room-shared");
+            assert_eq!(webhook_key, ui_key);
+            for (idx, key) in [
+                (0, webhook_key.clone()),
+                (1, ui_key.clone()),
+                (2, webhook_key),
+                (3, ui_key),
+            ] {
+                let ord = Arc::clone(&order);
+                let inf = Arc::clone(&in_flight);
+                let max_o = Arc::clone(&max_overlap);
+                pool.try_submit(
+                    Some(key),
+                    Box::new(move || {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_o.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(15));
+                        ord.lock().unwrap().push(idx);
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                    }),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(max_overlap.load(Ordering::SeqCst), 1);
     }
 }

@@ -8,6 +8,7 @@ pub const DEFAULT_ROOM_MAX_HOPS: u32 = 4;
 pub const DEFAULT_ROOM_MAX_TURNS: u32 = 12;
 pub const MAX_ROOM_HOPS_LIMIT: u32 = 20;
 pub const MAX_ROOM_TURNS_LIMIT: u32 = 64;
+pub const MAX_SESSION_TITLE_CHARS: u32 = 120;
 
 #[derive(Drop, Copy)]
 pub enum HandoffOutcome {
@@ -15,6 +16,85 @@ pub enum HandoffOutcome {
     CappedHop,
     CappedTurns,
     CancelledByStop,
+}
+
+#[derive(Drop, Copy)]
+pub enum SessionStatus {
+    Active,
+    Paused,
+    Archived,
+}
+
+#[total]
+pub fn clamp_max_hops(requested: u32) -> u32
+    ensures {
+        result ≥ 1
+        × result ≤ types.MAX_ROOM_HOPS_LIMIT
+        × result ≡ specs.clamp_max_hops_spec requested
+    }
+{
+    if requested < 1 {
+        1
+    } else if requested > MAX_ROOM_HOPS_LIMIT {
+        MAX_ROOM_HOPS_LIMIT
+    } else {
+        requested
+    }
+}
+
+#[total]
+pub fn clamp_max_turns(requested: u32) -> u32
+    ensures {
+        result ≥ 1
+        × result ≤ types.MAX_ROOM_TURNS_LIMIT
+        × result ≡ specs.clamp_max_turns_spec requested
+    }
+{
+    if requested < 1 {
+        1
+    } else if requested > MAX_ROOM_TURNS_LIMIT {
+        MAX_ROOM_TURNS_LIMIT
+    } else {
+        requested
+    }
+}
+
+#[total]
+pub fn can_session_transition(from: SessionStatus, to: SessionStatus) -> bool
+    ensures {
+        result ≡ specs.can_session_transition_spec from to
+    }
+{
+    match from {
+        SessionStatus::Active => match to {
+            SessionStatus::Active => false,
+            SessionStatus::Paused => true,
+            SessionStatus::Archived => true,
+        },
+        SessionStatus::Paused => match to {
+            SessionStatus::Active => true,
+            SessionStatus::Paused => false,
+            SessionStatus::Archived => true,
+        },
+        SessionStatus::Archived => match to {
+            SessionStatus::Active => true,
+            SessionStatus::Paused => false,
+            SessionStatus::Archived => false,
+        },
+    }
+}
+
+#[total]
+pub fn can_dispatch_in_session(status: SessionStatus) -> bool
+    ensures {
+        result ≡ specs.can_dispatch_in_session_spec status
+    }
+{
+    match status {
+        SessionStatus::Active => true,
+        SessionStatus::Paused => false,
+        SessionStatus::Archived => false,
+    }
 }
 
 #[total]

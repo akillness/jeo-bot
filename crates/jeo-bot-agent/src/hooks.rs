@@ -86,7 +86,7 @@ impl TurnHook for EpisodicTurnHook {
 pub fn classify_skill_failure_kind(error_text: &str) -> SkillFailureKind {
     let lower = error_text.to_ascii_lowercase();
     let has_http_code = [
-        "429", "500", "502", "503", "504", "520", "522", "524", "529",
+        "401", "403", "429", "500", "502", "503", "504", "520", "522", "524", "529",
     ]
     .iter()
     .any(|code| {
@@ -96,13 +96,25 @@ pub fn classify_skill_failure_kind(error_text: &str) -> SkillFailureKind {
             || lower.contains(&format!("status {code}"))
             || lower.contains(&format!("status={code}"))
             || lower.contains(&format!("status: {code}"))
-    }) || lower.contains("429 too many requests")
+    }) || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+        || lower.contains("429 too many requests")
         || lower.contains("500 internal server error")
         || lower.contains("502 bad gateway")
         || lower.contains("503 service unavailable")
         || lower.contains("504 gateway timeout")
         || lower.contains("529 overloaded");
     if has_http_code
+        || lower.contains("unauthorized")
+        || lower.contains("not authenticated")
+        || lower.contains("not installed")
+        || lower.contains("missing api key")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("fetch failed")
         || lower.contains("overloaded")
         || lower.contains("service unavailable")
         || lower.contains("bad gateway")
@@ -224,6 +236,42 @@ mod tests {
         );
         assert_eq!(
             classify_skill_failure_kind("tcp connect failed: connection refused"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("HTTP 401 Unauthorized"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("status=403 forbidden"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("expected 401 in unit test"),
+            SkillFailureKind::Quality
+        );
+        assert_eq!(
+            classify_skill_failure_kind("cli is not installed"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("missing api key for provider"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("insufficient_quota: quota exceeded"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("fetch failed: ECONNREFUSED"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("socket ECONNRESET / ETIMEDOUT"),
+            SkillFailureKind::Infra
+        );
+        assert_eq!(
+            classify_skill_failure_kind("not authenticated with remote registry"),
             SkillFailureKind::Infra
         );
     }

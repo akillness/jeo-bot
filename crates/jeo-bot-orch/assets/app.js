@@ -20,6 +20,10 @@
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
   const TOAST_TTL_MS = 4200;
+  const MAX_VISIBLE_TOASTS = 4;
+  const STALE_AFTER_MS = 3000;
+  const SEARCH_DEBOUNCE_MS = 120;
+  const MAX_TERMINAL_TASKS = 500;
   const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua"];
   const SESSION_FILTERS = ["all", "direct", "discord", "slack", "room", "archived"];
   const JEV_MODES = ["off", "shadow", "advisory", "enforce"];
@@ -1134,7 +1138,52 @@
     sseRetryTimer: null,
     sseProbing: false,
     modeSelectSig: "",
-    thinkingSelectSig: ""
+    thinkingSelectSig: "",
+    sessionsBarSig: "",
+    formSigs: {
+      botThinking: "",
+      scThinking: "",
+      scBot: "",
+      ccBot: "",
+      scChannel: "",
+      scRoom: "",
+      ccRoom: "",
+      scMembers: "",
+      rcMembers: ""
+    },
+    dirty: {
+      sidebar: false,
+      topbar: false,
+      sessions: false,
+      channels: false,
+      chat: false,
+      tasks: false,
+      detail: false,
+      jev: false,
+      skills: false,
+      ontology: false,
+      cua: false,
+      forceScrollThread: false
+    },
+    renderRafId: null,
+    hasTasksSnapshot: false,
+    orchFetchSeq: 0,
+    orchInFlight: null,
+    lastOrchAt: 0,
+    providersFetchSeq: 0,
+    providersInFlight: null,
+    lastProvidersAt: 0,
+    providersStale: false,
+    archivedFetchSeq: 0,
+    archivedInFlight: null,
+    lastArchivedAt: 0,
+    lastEvolveAt: 0,
+    evolveInFlight: null,
+    evolveInFlightBot: "",
+    taskDetailFetchSeq: 0,
+    lastRenderedDetailTaskId: null,
+    searchComposing: false,
+    searchTimer: null
   };
 
   function byId(id) {
@@ -1425,6 +1474,7 @@
     inspectorTitle: byId("inspector-title"),
     inspectorHeaderId: byId("inspector-header-id"),
     inspectorCloseBtn: byId("inspector-close-btn"),
+    inspectorScroll: byId("inspector-scroll"),
     detailEmpty: byId("detail-empty"),
     detailContent: byId("detail-content")
   };
@@ -1619,7 +1669,7 @@
     btn.addEventListener("click", function () {
       if (state.expandedHashes.has(full)) state.expandedHashes.delete(full);
       else state.expandedHashes.add(full);
-      renderEvolveViews();
+      scheduleRender({ jev: true, skills: true, ontology: true, cua: true });
     });
     wrap.appendChild(btn);
     return wrap;
@@ -1732,12 +1782,17 @@
   }
 
   function showToast(message, kind) {
+    while (dom.toastContainer.children.length >= MAX_VISIBLE_TOASTS) {
+      dom.toastContainer.removeChild(dom.toastContainer.firstChild);
+    }
     const toast = el("div", "toast" + (kind ? " is-" + kind : ""), message);
     toast.setAttribute("role", kind === "error" ? "alert" : "status");
-    dom.toastContainer.appendChild(toast);
-    window.setTimeout(function () {
+    const dismiss = function () {
       if (toast.parentNode) toast.parentNode.removeChild(toast);
-    }, TOAST_TTL_MS);
+    };
+    toast.addEventListener("click", dismiss);
+    dom.toastContainer.appendChild(toast);
+    window.setTimeout(dismiss, TOAST_TTL_MS);
   }
 
   function copyText(text) {
@@ -2007,6 +2062,8 @@
     syncComposerRoleUi();
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
+    state.sessionsBarSig = "";
+    resetFormSigs();
     syncSelectors();
   }
 
@@ -2111,7 +2168,47 @@
     }
   }
 
+  function resetFormSigs() {
+    state.formSigs = {
+      botThinking: "",
+      scThinking: "",
+      scBot: "",
+      ccBot: "",
+      scChannel: "",
+      scRoom: "",
+      ccRoom: "",
+      scMembers: "",
+      rcMembers: ""
+    };
+  }
+
+  function clearDirtyFlags() {
+    const d = state.dirty;
+    d.sidebar = false;
+    d.topbar = false;
+    d.sessions = false;
+    d.channels = false;
+    d.chat = false;
+    d.tasks = false;
+    d.detail = false;
+    d.jev = false;
+    d.skills = false;
+    d.ontology = false;
+    d.cua = false;
+    d.forceScrollThread = false;
+  }
+
   function clearSessionData() {
+    if (state.renderRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(state.renderRafId);
+      state.renderRafId = null;
+    }
+    if (state.searchTimer !== null) {
+      window.clearTimeout(state.searchTimer);
+      state.searchTimer = null;
+    }
+    state.searchComposing = false;
+    clearDirtyFlags();
     state.csrfToken = "";
     state.bots = [];
     state.activeBot = null;
@@ -2124,6 +2221,24 @@
     state.sessionsCount = 0;
     state.channelsCount = 0;
     state.roomsCount = 0;
+    state.archivedSessions = [];
+    state.archivedSessionsLoaded = false;
+    state.hasTasksSnapshot = false;
+    state.orchFetchSeq += 1;
+    state.orchInFlight = null;
+    state.lastOrchAt = 0;
+    state.providersFetchSeq += 1;
+    state.providersInFlight = null;
+    state.lastProvidersAt = 0;
+    state.providersStale = false;
+    state.archivedFetchSeq += 1;
+    state.archivedInFlight = null;
+    state.lastArchivedAt = 0;
+    state.lastEvolveAt = 0;
+    state.evolveInFlight = null;
+    state.evolveInFlightBot = "";
+    state.taskDetailFetchSeq += 1;
+    state.lastRenderedDetailTaskId = null;
     state.selectedSessionId = null;
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
@@ -2162,6 +2277,8 @@
     state.counts = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
+    state.sessionsBarSig = "";
+    resetFormSigs();
     if (dom.promptInput) dom.promptInput.value = "";
     closeInspector();
     closeDrawer();
@@ -2218,9 +2335,30 @@
     }
   }
 
-  function upsertTask(task) {
+  function pruneTerminalTasks() {
+    if (state.tasksById.size <= MAX_TERMINAL_TASKS) return;
+    let terminalCount = 0;
+    const evictable = [];
+    state.tasksById.forEach(function (task) {
+      if (!task || !isTerminalState(task.state)) return;
+      terminalCount += 1;
+      if (task.id !== state.selectedTaskId) evictable.push(task);
+    });
+    if (terminalCount <= MAX_TERMINAL_TASKS) return;
+    let excess = terminalCount - MAX_TERMINAL_TASKS;
+    evictable.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
+    for (let i = 0; i < evictable.length && excess > 0; i += 1) {
+      const tid = evictable[i].id;
+      state.tasksById.delete(tid);
+      state.taskEventsById.delete(tid);
+      excess -= 1;
+    }
+  }
+
+  function upsertTask(task, skipPrune) {
     if (!task || typeof task.id !== "number") return;
     state.tasksById.set(task.id, task);
+    if (!skipPrune) pruneTerminalTasks();
   }
 
   function appendTaskEvent(taskId, evt) {
@@ -2313,20 +2451,26 @@
     if (payload.evolve && typeof payload.evolve === "object") {
       if (!state.selectedBot || !payload.evolve.bot || payload.evolve.bot === state.selectedBot) {
         state.evolve = payload.evolve;
+        state.lastEvolveAt = Date.now();
       }
     }
     if (typeof payload.latest_event_id === "number" && payload.latest_event_id > state.latestEventId) {
       state.latestEventId = payload.latest_event_id;
     }
     if (Array.isArray(payload.tasks)) {
+      state.hasTasksSnapshot = true;
       if (replaceTasks) state.tasksById.clear();
       for (let i = 0; i < payload.tasks.length; i += 1) {
-        upsertTask(payload.tasks[i]);
+        upsertTask(payload.tasks[i], true);
       }
+      pruneTerminalTasks();
     }
     if (payload.counts) applyCounts(payload.counts);
     else if (Array.isArray(payload.tasks)) applyCounts(null);
 
+    if (Array.isArray(payload.sessions) || Array.isArray(payload.channels) || Array.isArray(payload.rooms)) {
+      state.lastOrchAt = Date.now();
+    }
     applyOrchPayload(payload);
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
@@ -2342,13 +2486,40 @@
     updateExecutorUi();
     syncSelectors();
     syncFormOptions();
-    renderAll(false);
+    scheduleRender({
+      sidebar: true,
+      topbar: true,
+      sessions: true,
+      channels: true,
+      chat: true,
+      tasks: true,
+      detail: state.inspectorOpen,
+      jev: true,
+      skills: true,
+      ontology: true,
+      cua: true
+    });
   }
 
   function syncFormOptions() {
-    // Bot creation thinking selector
+    const activeEl = document.activeElement;
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const fillThinking = function (sel, includeEmpty) {
+    const levelsSig = levels.join("\x1f");
+    const botsSig = state.bots.map(function (b) {
+      return safeStr(b.slug) + "\x1e" + safeStr(b.name);
+    }).join("\x1f") + "|" + safeStr(state.selectedBot);
+    const channelsSig = state.channels.map(function (ch) {
+      return safeStr(ch.name) + "\x1e" + safeStr(ch.kind);
+    }).join("\x1f");
+    const roomsSig = state.rooms.map(function (rm) {
+      return safeStr(rm.id) + "\x1e" + safeStr(rm.name) + "\x1e" + (Array.isArray(rm.members) ? rm.members.join(",") : "");
+    }).join("\x1f");
+    const langTag = state.lang;
+
+    const fillThinking = function (sel, sigKey, includeEmpty) {
+      if (!sel || activeEl === sel) return;
+      const sig = langTag + "|" + (includeEmpty ? "1" : "0") + "|" + levelsSig;
+      if (state.formSigs[sigKey] === sig && sel.options.length > 0) return;
       const prev = sel.value;
       clearNode(sel);
       if (includeEmpty) {
@@ -2362,11 +2533,15 @@
         sel.appendChild(opt);
       }
       if (prev) sel.value = prev;
+      state.formSigs[sigKey] = sig;
     };
-    fillThinking(dom.botCreateThinking, true);
-    fillThinking(dom.scThinking, true);
+    fillThinking(dom.botCreateThinking, "botThinking", true);
+    fillThinking(dom.scThinking, "scThinking", true);
 
-    const fillBots = function (sel) {
+    const fillBots = function (sel, sigKey) {
+      if (!sel || activeEl === sel) return;
+      const sig = botsSig;
+      if (state.formSigs[sigKey] === sig && (sel.options.length > 0 || state.bots.length === 0)) return;
       const prev = sel.value;
       clearNode(sel);
       for (let i = 0; i < state.bots.length; i += 1) {
@@ -2377,30 +2552,40 @@
       }
       if (prev && state.bots.some(function (b) { return b.slug === prev; })) sel.value = prev;
       else if (state.selectedBot) sel.value = state.selectedBot;
+      state.formSigs[sigKey] = sig;
     };
-    fillBots(dom.scBot);
-    fillBots(dom.ccBot);
+    fillBots(dom.scBot, "scBot");
+    fillBots(dom.ccBot, "ccBot");
 
     // Channel selector in session form
     const scKind = dom.scKind.value;
-    const prevChan = dom.scChannel.value;
-    clearNode(dom.scChannel);
-    const emptyChan = el("option", "", t("scNoChannelOpt"));
-    emptyChan.value = "";
-    dom.scChannel.appendChild(emptyChan);
-    for (let i = 0; i < state.channels.length; i += 1) {
-      const ch = state.channels[i];
-      if (scKind === "discord" || scKind === "slack") {
-        if (ch.kind !== scKind) continue;
+    if (dom.scChannel && activeEl !== dom.scChannel) {
+      const scChanSig = langTag + "|" + scKind + "|" + channelsSig;
+      if (state.formSigs.scChannel !== scChanSig || dom.scChannel.options.length === 0) {
+        const prevChan = dom.scChannel.value;
+        clearNode(dom.scChannel);
+        const emptyChan = el("option", "", t("scNoChannelOpt"));
+        emptyChan.value = "";
+        dom.scChannel.appendChild(emptyChan);
+        for (let i = 0; i < state.channels.length; i += 1) {
+          const ch = state.channels[i];
+          if (scKind === "discord" || scKind === "slack") {
+            if (ch.kind !== scKind) continue;
+          }
+          const opt = el("option", "", ch.name + " (" + ch.kind + ")");
+          opt.value = ch.name;
+          dom.scChannel.appendChild(opt);
+        }
+        if (prevChan) dom.scChannel.value = prevChan;
+        state.formSigs.scChannel = scChanSig;
       }
-      const opt = el("option", "", ch.name + " (" + ch.kind + ")");
-      opt.value = ch.name;
-      dom.scChannel.appendChild(opt);
     }
-    if (prevChan) dom.scChannel.value = prevChan;
 
     // Room selectors
-    const fillRooms = function (sel, includeNew) {
+    const fillRooms = function (sel, sigKey, includeNew) {
+      if (!sel || activeEl === sel) return;
+      const sig = langTag + "|" + (includeNew ? "1" : "0") + "|" + roomsSig;
+      if (state.formSigs[sigKey] === sig && sel.options.length > 0) return;
       const prev = sel.value;
       clearNode(sel);
       const noneOpt = el("option", "", includeNew ? t("scRoomNewOpt") : t("scNoChannelOpt"));
@@ -2413,12 +2598,16 @@
         sel.appendChild(opt);
       }
       if (prev) sel.value = prev;
+      state.formSigs[sigKey] = sig;
     };
-    fillRooms(dom.scRoomSelect, true);
-    fillRooms(dom.ccRoom, false);
+    fillRooms(dom.scRoomSelect, "scRoom", true);
+    fillRooms(dom.ccRoom, "ccRoom", false);
 
     // Member checkboxes (preserve checked state)
-    const renderMemberChecks = function (container, prefix) {
+    const renderMemberChecks = function (container, sigKey, prefix) {
+      if (!container || (activeEl && container.contains(activeEl))) return;
+      const sig = langTag + "|" + botsSig;
+      if (state.formSigs[sigKey] === sig && container.childNodes.length > 0) return;
       const prevChecked = new Set();
       const existing = container.querySelectorAll("input[type='checkbox']");
       for (let i = 0; i < existing.length; i += 1) {
@@ -2427,6 +2616,7 @@
       clearNode(container);
       if (state.bots.length === 0) {
         container.appendChild(el("span", "form-hint", t("fleetBotsEmpty")));
+        state.formSigs[sigKey] = sig;
         return;
       }
       for (let i = 0; i < state.bots.length; i += 1) {
@@ -2441,9 +2631,10 @@
         lbl.appendChild(el("span", "", "@" + b.slug));
         container.appendChild(lbl);
       }
+      state.formSigs[sigKey] = sig;
     };
-    renderMemberChecks(dom.scMembersChecks, "sc");
-    renderMemberChecks(dom.rcMembersChecks, "rc");
+    renderMemberChecks(dom.scMembersChecks, "scMembers", "sc");
+    renderMemberChecks(dom.rcMembersChecks, "rcMembers", "rc");
     syncSessionCreateKindFields();
   }
 
@@ -2716,6 +2907,7 @@
     dom.navSidebar.classList.add("is-open");
     dom.sidebarBackdrop.hidden = false;
     dom.mobileMenuBtn.setAttribute("aria-expanded", "true");
+    if (dom.mobNavMore) dom.mobNavMore.setAttribute("aria-expanded", "true");
     syncModalInert();
     dom.sidebarCloseBtn.focus();
   }
@@ -2726,6 +2918,7 @@
     dom.navSidebar.classList.remove("is-open");
     dom.sidebarBackdrop.hidden = true;
     dom.mobileMenuBtn.setAttribute("aria-expanded", "false");
+    if (dom.mobNavMore) dom.mobNavMore.setAttribute("aria-expanded", "false");
     syncModalInert();
     if (wasOpen && lastDrawerTrigger && lastDrawerTrigger.isConnected && typeof lastDrawerTrigger.focus === "function") {
       lastDrawerTrigger.focus();
@@ -2813,13 +3006,15 @@
     }
 
     if (window.innerWidth < 1024) closeDrawer();
-    if (!state.authenticated) return;
-    if (next === "sessions" || next === "channels") loadOrch();
     if (next === "chat") {
       const s = getActiveSession();
-      if (s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
-      renderThread(true);
+      if (state.authenticated && s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
+      state.dirty.chat = true;
+      state.dirty.forceScrollThread = true;
     }
+    flushRender();
+    if (!state.authenticated) return;
+    if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
     if (next === "jev") loadProviders(false);
   }
@@ -2835,12 +3030,14 @@
     }
     if (slug === state.selectedBot) {
       if (window.innerWidth < 1024) closeDrawer();
-      renderChatSessionBar();
-      renderThread(true);
+      scheduleRender({ chat: true, forceScrollThread: true });
       return;
     }
     state.selectedBot = slug;
     state.evolveFetchSeq += 1;
+    state.evolveInFlight = null;
+    state.evolveInFlightBot = "";
+    state.lastEvolveAt = 0;
     state.evolve = null;
     state.replyParentId = null;
     state.parentCleared = false;
@@ -2851,13 +3048,21 @@
     state.thinkingSelectSig = "";
     syncSelectors();
     syncCodingWorkspaceDefault();
-    renderEvolveViews();
-    renderThread(true);
-    renderTaskList();
+    markDirty({
+      sidebar: true,
+      topbar: true,
+      chat: true,
+      forceScrollThread: true,
+      tasks: true,
+      jev: true,
+      skills: true,
+      ontology: true,
+      cua: true
+    });
+    flushRender();
     if (window.innerWidth < 1024) closeDrawer();
     if (state.authenticated) {
       connectSse();
-      loadEvolveOverview();
     }
   }
 
@@ -2871,41 +3076,107 @@
     state.parentClearedAfterId = 0;
     if (sess.kind === "room") {
       state.composerRole = "chat";
+      markDirty({
+        sidebar: true,
+        topbar: true,
+        sessions: true,
+        channels: true,
+        chat: true,
+        forceScrollThread: true,
+        tasks: true,
+        jev: true,
+        skills: true,
+        ontology: true,
+        cua: true
+      });
       setActiveView("chat");
-      renderAll(true);
     } else {
       if (sess.bot_slug && state.bots.some(function (b) { return b.slug === sess.bot_slug; })) {
-        state.selectedBot = sess.bot_slug;
-        connectSse();
-        loadEvolveOverview();
+        if (state.selectedBot !== sess.bot_slug) {
+          state.selectedBot = sess.bot_slug;
+          state.evolveFetchSeq += 1;
+          state.evolveInFlight = null;
+          state.evolveInFlightBot = "";
+          state.lastEvolveAt = 0;
+          state.evolve = null;
+          connectSse();
+        }
       }
+      markDirty({
+        sidebar: true,
+        topbar: true,
+        sessions: true,
+        channels: true,
+        chat: true,
+        forceScrollThread: true,
+        tasks: true,
+        jev: true,
+        skills: true,
+        ontology: true,
+        cua: true
+      });
       setActiveView("chat");
       syncSelectors();
       if (sess.thinking && dom.thinkingSelect) dom.thinkingSelect.value = sess.thinking;
       if (sess.workspace && dom.codingWorkspaceInput) dom.codingWorkspaceInput.value = sess.workspace;
-      renderAll(true);
     }
   }
 
   /* Orch API Calls */
-  async function loadArchivedSessions() {
-    const res = await apiFetch("/api/ui/sessions?include_archived=1");
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    const all = (res.data && Array.isArray(res.data.sessions)) ? res.data.sessions : [];
-    state.archivedSessions = all.filter(function (s) { return s.status === "archived"; });
-    state.archivedSessionsLoaded = true;
-    renderSessionsView();
+  async function loadArchivedSessions(opts) {
+    const force = Boolean(opts && opts.force);
+    if (!force) {
+      if (state.archivedInFlight) return state.archivedInFlight;
+      if (state.archivedSessionsLoaded && state.lastArchivedAt > 0 && Date.now() - state.lastArchivedAt < STALE_AFTER_MS) {
+        return;
+      }
+    }
+    const seq = ++state.archivedFetchSeq;
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/sessions?include_archived=1");
+      if (seq !== state.archivedFetchSeq) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      const all = (res.data && Array.isArray(res.data.sessions)) ? res.data.sessions : [];
+      state.archivedSessions = all.filter(function (s) { return s.status === "archived"; });
+      state.archivedSessionsLoaded = true;
+      state.lastArchivedAt = Date.now();
+      scheduleRender({ sessions: true });
+    })();
+    state.archivedInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (seq === state.archivedFetchSeq) state.archivedInFlight = null;
+    }
   }
 
-  async function loadOrch() {
-    const res = await apiFetch("/api/ui/orch");
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    applyOrchPayload(res.data);
-    syncFormOptions();
-    renderOrchDependentViews();
-    if (state.sessionFilter === "archived" || !state.archivedSessionsLoaded) loadArchivedSessions();
+  async function loadOrch(opts) {
+    const force = Boolean(opts && opts.force);
+    if (!force) {
+      if (state.orchInFlight) return state.orchInFlight;
+      if (state.lastOrchAt > 0 && Date.now() - state.lastOrchAt < STALE_AFTER_MS) {
+        return;
+      }
+    }
+    const seq = ++state.orchFetchSeq;
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/orch");
+      if (seq !== state.orchFetchSeq) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      state.lastOrchAt = Date.now();
+      applyOrchPayload(res.data);
+      syncFormOptions();
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
+      if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
+    })();
+    state.orchInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (seq === state.orchFetchSeq) state.orchInFlight = null;
+    }
   }
 
   async function createBot(e) {
@@ -2944,7 +3215,7 @@
     syncFormOptions();
     syncSelectors();
     renderAll(false);
-    loadOrch();
+    loadOrch({ force: true });
   }
 
   async function toggleBotPause(slug, paused) {
@@ -2972,7 +3243,7 @@
     syncFormOptions();
     syncSelectors();
     renderAll(false);
-    loadOrch();
+    loadOrch({ force: true });
   }
 
   async function createSession(e) {
@@ -3000,7 +3271,7 @@
         payload.members = checked;
         payload.bot_slug = checked[0];
         payload.max_hops = Number(dom.scMaxHops.value || 4);
-        payload.max_turns = Number(dom.scMaxTurns.value || 8);
+        payload.max_turns = Number(dom.scMaxTurns.value || 12);
       }
     } else {
       payload.bot_slug = dom.scBot.value || state.selectedBot;
@@ -3024,7 +3295,7 @@
     dom.sessionCreateCard.hidden = true;
     dom.sessionCreateToggle.setAttribute("aria-expanded", "false");
     showToast(t("sessionToastCreated") + title, "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function updateSession(sessionId, patch) {
@@ -3034,9 +3305,14 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    delete state.sessionDrafts[String(sessionId)];
+    const sid = String(sessionId);
+    if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
+      state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
+    } else {
+      delete state.sessionDrafts[sid];
+    }
     showToast(t("sessionToastUpdated"), "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function deleteSession(sessionId) {
@@ -3047,12 +3323,13 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;
+    delete state.sessionDrafts[String(sessionId)];
     if (String(state.selectedSessionId) === String(sessionId)) {
       state.selectedSessionId = null;
       state.activeRoomDetail = null;
     }
     showToast(t("sessionToastDeleted"), "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function dispatchSession(sessionId, prompt, action) {
@@ -3065,8 +3342,8 @@
       method: "POST",
       body: body
     });
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     if (res.data && res.data.task) {
       upsertTask(res.data.task);
       applyCounts(null);
@@ -3078,8 +3355,9 @@
     } else {
       showToast(t("sessionToastDispatched"), "success");
     }
-    await loadOrch();
-    renderAll(false);
+    await loadOrch({ force: true });
+    scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, tasks: true });
+    return true;
   }
 
   async function createRoom(e) {
@@ -3100,7 +3378,7 @@
         name: name,
         members: members,
         max_hops: Number(dom.rcMaxHops.value || 4),
-        max_turns: Number(dom.rcMaxTurns.value || 8)
+        max_turns: Number(dom.rcMaxTurns.value || 12)
       }
     });
     dom.roomCreateSubmit.disabled = false;
@@ -3110,7 +3388,7 @@
     dom.roomCreateCard.hidden = true;
     dom.roomCreateToggle.setAttribute("aria-expanded", "false");
     showToast(t("roomToastCreated") + name, "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function loadRoomDetail(roomId) {
@@ -3134,7 +3412,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     showToast(t("roomToastPosted"), "success");
     await loadRoomDetail(roomId);
-    loadOrch();
+    loadOrch({ force: true });
     return true;
   }
 
@@ -3149,7 +3427,7 @@
     if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
       await loadRoomDetail(roomId);
     }
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function removeRoom(roomId) {
@@ -3165,7 +3443,7 @@
       state.selectedSessionId = null;
     }
     showToast(t("roomToastRemoved"), "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   function openChannelCreateForm(existingChannel) {
@@ -3250,7 +3528,7 @@
     dom.channelCreateCard.hidden = true;
     dom.channelCreateToggle.setAttribute("aria-expanded", "false");
     showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
-    await loadOrch();
+    await loadOrch({ force: true });
   }
 
   async function channelAction(name, suffix, body, okMsg) {
@@ -3261,7 +3539,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     showToast(okMsg, "success");
-    await loadOrch();
+    await loadOrch({ force: true });
     return true;
   }
 
@@ -3284,7 +3562,7 @@
     if (res.data && res.data.jev) state.evolve.jev = res.data.jev;
     else if (state.evolve.jev) state.evolve.jev.mode = mode;
     showToast(t("jevModeToastUpdated") + mode.toUpperCase(), "success");
-    renderEvolveViews();
+    scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
   }
 
   /* Renderers */
@@ -3313,6 +3591,7 @@
       const btn = el("button", "bot-card" + (selected ? " is-selected" : ""));
       btn.type = "button";
       btn.setAttribute("role", "option");
+      btn.setAttribute("data-bot-slug", bot.slug);
       btn.setAttribute("aria-selected", selected ? "true" : "false");
 
       const avatar = el("span", "bot-avatar bot-av-" + botColorIndex(bot.slug), botMonogram(bot));
@@ -3645,7 +3924,12 @@
       thinkSel.appendChild(opt);
     }
     const saveDraft = function () {
-      state.sessionDrafts[sid] = { bot_slug: botSel.value, mode: modeInp.value, thinking: thinkSel.value };
+      const prev = state.sessionDrafts[sid] || {};
+      state.sessionDrafts[sid] = Object.assign({}, prev, {
+        bot_slug: botSel.value,
+        mode: modeInp.value,
+        thinking: thinkSel.value
+      });
     };
     botSel.addEventListener("change", saveDraft);
     modeInp.addEventListener("input", saveDraft);
@@ -3660,13 +3944,39 @@
     const dispInp = el("input", "text-input input-sm");
     dispInp.type = "text";
     dispInp.placeholder = t("sessionDispatchPlaceholder");
+    dispInp.setAttribute("aria-label", safeStr(s.title) + " " + t("sessionDispatchPlaceholder"));
+    dispInp.value = typeof draft.dispatch === "string" ? draft.dispatch : "";
+    dispInp.addEventListener("input", function () {
+      const prev = state.sessionDrafts[sid] || {};
+      state.sessionDrafts[sid] = Object.assign({}, prev, { dispatch: dispInp.value });
+    });
     const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
     dispBtn.type = "button";
-    dispBtn.addEventListener("click", function () {
+    const submitDispatch = async function () {
       const prompt = dispInp.value.trim();
       if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
-      dispInp.value = "";
-      dispatchSession(s.id, prompt, "send");
+      dispBtn.disabled = true;
+      let ok = false;
+      try {
+        ok = await dispatchSession(s.id, prompt, "send");
+      } finally {
+        dispBtn.disabled = false;
+      }
+      if (ok) {
+        dispInp.value = "";
+        if (state.sessionDrafts[sid]) {
+          delete state.sessionDrafts[sid].dispatch;
+          if (Object.keys(state.sessionDrafts[sid]).length === 0) delete state.sessionDrafts[sid];
+        }
+      }
+    };
+    dispBtn.addEventListener("click", submitDispatch);
+    dispInp.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitDispatch();
+      }
     });
     dispRow.appendChild(dispInp);
     dispRow.appendChild(dispBtn);
@@ -4042,13 +4352,35 @@
     const sendInp = el("input", "text-input input-sm");
     sendInp.type = "text";
     sendInp.placeholder = t("channelSendPlaceholder");
+    sendInp.setAttribute("aria-label", safeStr(ch.name) + " " + t("channelSendPlaceholder"));
+    sendInp.value = typeof state.channelDrafts[ch.name] === "string" ? state.channelDrafts[ch.name] : "";
+    sendInp.addEventListener("input", function () {
+      state.channelDrafts[ch.name] = sendInp.value;
+    });
     const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
     sendBtn.type = "button";
-    sendBtn.addEventListener("click", function () {
+    const submitSend = async function () {
       const txt = sendInp.value.trim();
       if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
-      sendInp.value = "";
-      channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
+      sendBtn.disabled = true;
+      let ok = false;
+      try {
+        ok = await channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
+      } finally {
+        sendBtn.disabled = false;
+      }
+      if (ok) {
+        sendInp.value = "";
+        delete state.channelDrafts[ch.name];
+      }
+    };
+    sendBtn.addEventListener("click", submitSend);
+    sendInp.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitSend();
+      }
     });
     sendRow.appendChild(sendInp);
     sendRow.appendChild(sendBtn);
@@ -4091,7 +4423,7 @@
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
       showToast(t("sessionToastCreated") + ch.name, "success");
-      await loadOrch();
+      await loadOrch({ force: true });
       if (res.data && res.data.session) openSessionInChat(res.data.session.id);
     });
     leftActs.appendChild(mkSessBtn);
@@ -4174,11 +4506,17 @@
     dom.chatSessionKindPill.className = "kind-badge is-" + (["direct", "discord", "slack", "room"].indexOf(kind) >= 0 ? kind : "direct");
     dom.chatSessionKindPill.textContent = kindLabel(kind);
 
+    if (document.activeElement === dom.chatSessionSelect) return;
+    const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
+      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.title);
+    }).join("\x1f");
+    if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
+
     clearNode(dom.chatSessionSelect);
     const noneOpt = el("option", "", t("chatNoSessionOpt"));
     noneOpt.value = "";
     dom.chatSessionSelect.appendChild(noneOpt);
-    const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
       const opt = el("option", "", "[" + kindLabel(s.kind) + "] " + safeStr(s.title));
@@ -4187,6 +4525,7 @@
       dom.chatSessionSelect.appendChild(opt);
     }
     dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : "";
+    state.sessionsBarSig = sig;
   }
 
   function getSortedTasks() {
@@ -4644,22 +4983,9 @@
     return hay.indexOf(q) >= 0;
   }
 
-  function renderTaskList() {
-    renderTasksKpiBar();
-    const allSorted = getSortedTasks();
-    const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
-    clearNode(dom.tasksConfirmList);
-    if (pending.length === 0) {
-      dom.tasksConfirmSection.hidden = true;
-    } else {
-      dom.tasksConfirmSection.hidden = false;
-      dom.confirmSectionCount.textContent = String(pending.length);
-      for (let i = 0; i < pending.length; i += 1) {
-        dom.tasksConfirmList.appendChild(buildConfirmCard(pending[i], false));
-      }
-    }
-
-    const filtered = allSorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+  function renderTaskRowsOnly(allSorted) {
+    const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
+    const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     clearNode(dom.taskList);
     if (filtered.length === 0) {
       dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
@@ -4725,6 +5051,23 @@
     }
   }
 
+  function renderTaskList() {
+    renderTasksKpiBar();
+    const allSorted = getSortedTasks();
+    const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
+    clearNode(dom.tasksConfirmList);
+    if (pending.length === 0) {
+      dom.tasksConfirmSection.hidden = true;
+    } else {
+      dom.tasksConfirmSection.hidden = false;
+      dom.confirmSectionCount.textContent = String(pending.length);
+      for (let i = 0; i < pending.length; i += 1) {
+        dom.tasksConfirmList.appendChild(buildConfirmCard(pending[i], false));
+      }
+    }
+    renderTaskRowsOnly(allSorted);
+  }
+
   function addKv(grid, label, value, asButtonHandler) {
     if (value === null || value === undefined || value === "") return;
     const card = el("div", "kv-card");
@@ -4765,12 +5108,15 @@
   function renderDetail() {
     const id = state.selectedTaskId;
     if (id === null || !state.tasksById.has(id)) {
+      state.lastRenderedDetailTaskId = null;
       dom.inspectorHeaderId.textContent = "";
       dom.detailEmpty.hidden = false;
       dom.detailContent.hidden = true;
       clearNode(dom.detailContent);
       return;
     }
+    const preserveScroll = state.lastRenderedDetailTaskId === id && Boolean(dom.inspectorScroll);
+    const savedScrollTop = preserveScroll ? dom.inspectorScroll.scrollTop : 0;
     const task = state.tasksById.get(id);
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
@@ -4905,6 +5251,8 @@
       evtSec.appendChild(timeline);
     }
     dom.detailContent.appendChild(evtSec);
+    state.lastRenderedDetailTaskId = id;
+    if (dom.inspectorScroll) dom.inspectorScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
   }
 
   /* Self-Evolving Views */
@@ -5581,7 +5929,6 @@
     }
 
     clearNode(headerSlot);
-    clearNode(oauthSlot);
 
     const headerCard = el("div", "glass-card");
     const head = el("div", "card-head");
@@ -5659,20 +6006,39 @@
       clearNode(apiSlot);
     }
 
-    const oauthSub = el("div", "providers-subhead");
+    let oauthSub = oauthSlot.querySelector(".providers-subhead");
+    let oauthEmpty = oauthSlot.querySelector(".empty-state");
+    let oauthGrid = oauthSlot.querySelector(".agents-grid");
+    if (!oauthSub) {
+      oauthSub = el("div", "providers-subhead");
+      oauthSlot.insertBefore(oauthSub, oauthSlot.firstChild);
+    }
+    clearNode(oauthSub);
     oauthSub.appendChild(el("h4", "providers-subhead-title", t("providersOauthSubhead")));
     oauthSub.appendChild(el("span", "badge badge-neutral", loggedInCount + " / " + agentsList.length));
-    oauthSlot.appendChild(oauthSub);
 
     if (agentsList.length === 0) {
-      oauthSlot.appendChild(el("div", "empty-state", t("agentsEmpty")));
+      if (oauthGrid && oauthGrid.parentNode === oauthSlot) oauthSlot.removeChild(oauthGrid);
+      if (!oauthEmpty) {
+        oauthEmpty = el("div", "empty-state", t("agentsEmpty"));
+        oauthSlot.appendChild(oauthEmpty);
+      } else {
+        oauthEmpty.textContent = t("agentsEmpty");
+      }
       return;
     }
 
-    const grid = el("div", "agents-grid");
-    for (let i = 0; i < agentsList.length; i += 1) {
-      const ag = agentsList[i];
+    if (oauthEmpty && oauthEmpty.parentNode === oauthSlot) oauthSlot.removeChild(oauthEmpty);
+    if (!oauthGrid) {
+      oauthGrid = el("div", "agents-grid");
+      oauthSlot.appendChild(oauthGrid);
+    }
+    patchOAuthAgentsGrid(oauthGrid, agentsList, snap, forceAll, forceCard);
+  }
+
+  function buildOAuthAgentCard(ag, snap) {
       const card = el("div", "glass-card agent-card" + (ag.logged_in ? " is-online" : ""));
+      card.setAttribute("data-agent-card", safeStr(ag.agent));
       const cHead = el("div", "agent-card-head");
       const nameWrap = el("div", "agent-title-wrap");
       nameWrap.appendChild(el("span", "badge badge-neutral", t("providersOauthBadge")));
@@ -5837,9 +6203,33 @@
         }
         card.appendChild(cmdBox);
       }
-      grid.appendChild(card);
+      return card;
+  }
+
+  function patchOAuthAgentsGrid(grid, agentsList, snap, forceAll, forceAgent) {
+    const existingByAgent = Object.create(null);
+    const oldChildren = Array.prototype.slice.call(grid.children);
+    for (let i = 0; i < oldChildren.length; i += 1) {
+      const aid = oldChildren[i].getAttribute("data-agent-card");
+      if (aid) existingByAgent[aid] = oldChildren[i];
     }
-    oauthSlot.appendChild(grid);
+    const desiredIds = new Set();
+    const activeEl = document.activeElement;
+    for (let i = 0; i < agentsList.length; i += 1) {
+      const ag = agentsList[i];
+      const aid = safeStr(ag.agent);
+      desiredIds.add(aid);
+      const existing = existingByAgent[aid] || null;
+      const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
+      if (existing && isFocused && !forceAll && forceAgent !== aid) continue;
+      const nextCard = buildOAuthAgentCard(ag, snap);
+      if (existing) grid.replaceChild(nextCard, existing);
+      else grid.appendChild(nextCard);
+    }
+    for (let i = 0; i < oldChildren.length; i += 1) {
+      const aid = oldChildren[i].getAttribute("data-agent-card");
+      if (aid && !desiredIds.has(aid) && oldChildren[i].parentNode === grid) grid.removeChild(oldChildren[i]);
+    }
   }
 
   function buildApiProviderCard(ap) {
@@ -5886,7 +6276,7 @@
 
     const form = el("div", "provider-form-grid");
     const modelField = el("div", "provider-field");
-    modelField.appendChild(el("label", "compact-label", t("providersModelLabel")));
+    modelField.appendChild(el("span", "compact-label", t("providersModelLabel")));
     const modelSel = el("select", "select-input");
     modelSel.setAttribute("aria-label", provKey + " model preset");
     const curated = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
@@ -5919,7 +6309,7 @@
 
     if (supportsApiKey) {
       const authField = el("div", "provider-field");
-      authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
+      authField.appendChild(el("span", "compact-label", t("providersAuthSourceLabel")));
       authSel = el("select", "select-input");
       authSel.setAttribute("aria-label", provKey + " auth source");
       if (supportsKeylessLocal) {
@@ -5940,7 +6330,7 @@
       form.appendChild(authField);
 
       const keyField = el("div", "provider-field");
-      keyField.appendChild(el("label", "compact-label", t("providersApiKeyLabel")));
+      keyField.appendChild(el("span", "compact-label", t("providersApiKeyLabel")));
       keyInput = el("input", "text-input");
       keyInput.type = "password";
       keyInput.autocomplete = "new-password";
@@ -5951,7 +6341,7 @@
       form.appendChild(keyField);
 
       const envField = el("div", "provider-field");
-      envField.appendChild(el("label", "compact-label", t("providersEnvVarLabel")));
+      envField.appendChild(el("span", "compact-label", t("providersEnvVarLabel")));
       envInput = el("input", "text-input");
       envInput.type = "text";
       envInput.autocomplete = "off";
@@ -5977,7 +6367,7 @@
     }
 
     const baseField = el("div", "provider-field");
-    baseField.appendChild(el("label", "compact-label", t("providersBaseUrlLabel")));
+    baseField.appendChild(el("span", "compact-label", t("providersBaseUrlLabel")));
     const baseInput = el("input", "text-input");
     baseInput.type = "text";
     baseInput.autocomplete = "off";
@@ -6119,23 +6509,42 @@
   }
 
   async function loadProviders(forceRefresh, opts) {
-    const query = forceRefresh ? "?refresh=1" : "";
-    const res = await apiFetch("/api/ui/providers" + query);
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) {
-      const errMsg = extractErrMsg(res.data, res.status);
-      showToast(errMsg, "error");
-      if (res.data && typeof res.data === "object" && (res.data.vault_error || res.data.oauth_providers || Array.isArray(res.data.oauth_agents))) {
-        applyProvidersPayload(Object.assign({}, res.data, { vault_error: safeStr(res.data.vault_error || errMsg), api_providers: [] }), opts);
-      } else if (!state.agents) {
-        state.providersVaultError = errMsg;
-        state.apiProviders = [];
-        state.agents = { agents: [], logged_in_agents: [], orca_available: false, total_available_models: 0, ready_router_profiles: [] };
-        renderAgentsSection(opts);
+    const force = Boolean(forceRefresh || (opts && (opts.force || opts.forceCard || opts.forceAll)));
+    if (!force) {
+      if (state.providersInFlight) return state.providersInFlight;
+      if (!state.providersStale && state.agents && state.lastProvidersAt > 0 && Date.now() - state.lastProvidersAt < STALE_AFTER_MS) {
+        return;
       }
-      return;
     }
-    applyProvidersPayload(res.data, opts);
+    const seq = ++state.providersFetchSeq;
+    const query = forceRefresh ? "?refresh=1" : "";
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/providers" + query);
+      if (seq !== state.providersFetchSeq) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) {
+        const errMsg = extractErrMsg(res.data, res.status);
+        showToast(errMsg, "error");
+        if (res.data && typeof res.data === "object" && (res.data.vault_error || res.data.oauth_providers || Array.isArray(res.data.oauth_agents))) {
+          applyProvidersPayload(Object.assign({}, res.data, { vault_error: safeStr(res.data.vault_error || errMsg), api_providers: [] }), opts);
+        } else if (!state.agents) {
+          state.providersVaultError = errMsg;
+          state.apiProviders = [];
+          state.agents = { agents: [], logged_in_agents: [], orca_available: false, total_available_models: 0, ready_router_profiles: [] };
+          renderAgentsSection(opts);
+        }
+        return;
+      }
+      state.lastProvidersAt = Date.now();
+      state.providersStale = false;
+      applyProvidersPayload(res.data, opts);
+    })();
+    state.providersInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (seq === state.providersFetchSeq) state.providersInFlight = null;
+    }
   }
 
   async function configureApiProvider(payload, keyInputEl) {
@@ -6212,7 +6621,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers);
-    else await loadProviders(false);
+    else await loadProviders(false, { force: true });
     const sel = res.data && res.data.selection ? res.data.selection : payload;
     showToast(t("providersToastSelected") + safeStr(sel.provider) + "/" + safeStr(sel.model || ""), "success");
   }
@@ -6299,22 +6708,42 @@
   }
 
   /* Evolve API Actions */
-  async function loadEvolveOverview() {
+  async function loadEvolveOverview(opts) {
+    const force = Boolean(opts && opts.force);
     const targetBot = state.selectedBot;
+    if (!force) {
+      if (state.evolveInFlight && state.evolveInFlightBot === targetBot) return state.evolveInFlight;
+      if (state.evolve && (!targetBot || state.evolve.bot === targetBot) && state.lastEvolveAt > 0 && Date.now() - state.lastEvolveAt < STALE_AFTER_MS) {
+        return;
+      }
+    }
     const seq = ++state.evolveFetchSeq;
     const query = targetBot ? "?bot=" + encodeURIComponent(targetBot) : "";
-    const res = await apiFetch("/api/ui/evolve/overview" + query);
-    if (seq !== state.evolveFetchSeq || targetBot !== state.selectedBot) return;
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) {
-      state.evolve = null;
-      renderEvolveViews();
-      showToast(extractErrMsg(res.data, res.status), "error");
-      return;
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/evolve/overview" + query);
+      if (seq !== state.evolveFetchSeq || targetBot !== state.selectedBot) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) {
+        state.evolve = null;
+        scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
+        showToast(extractErrMsg(res.data, res.status), "error");
+        return;
+      }
+      if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) return;
+      state.evolve = res.data;
+      state.lastEvolveAt = Date.now();
+      scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
+    })();
+    state.evolveInFlight = p;
+    state.evolveInFlightBot = targetBot;
+    try {
+      await p;
+    } finally {
+      if (seq === state.evolveFetchSeq) {
+        state.evolveInFlight = null;
+        state.evolveInFlightBot = "";
+      }
     }
-    if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) return;
-    state.evolve = res.data;
-    renderEvolveViews();
   }
 
   async function submitSkillDecision(botSlug, skillName, expectedSha, action, key) {
@@ -6335,7 +6764,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
     state.evolveOwnerChecks.delete(key);
     showToast(t("evolveToastSkillDone") + skillName + " (" + action + ")", "success");
-    await loadEvolveOverview();
+    await loadEvolveOverview({ force: true });
   }
 
   async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
@@ -6356,7 +6785,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
     state.evolveOwnerChecks.delete(key);
     showToast(t("evolveToastRestored") + batchId, "success");
-    await loadEvolveOverview();
+    await loadEvolveOverview({ force: true });
   }
 
   async function submitOntologyRollback(botSlug, version, key) {
@@ -6373,21 +6802,22 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderOntologyView(state.evolve); return; }
     showToast(t("evolveToastRollback") + version, "success");
-    await loadEvolveOverview();
+    await loadEvolveOverview({ force: true });
   }
 
   /* Task Actions */
   async function selectTask(taskId) {
     state.selectedTaskId = taskId;
-    renderTaskList();
-    renderThread(false);
-    renderDetail();
+    const seq = ++state.taskDetailFetchSeq;
+    markDirty({ detail: state.inspectorOpen, tasks: true, chat: true });
+    flushRender();
     const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
+    if (seq !== state.taskDetailFetchSeq || state.selectedTaskId !== taskId) return;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     if (res.data && res.data.task) upsertTask(res.data.task);
     if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
-    if (state.selectedTaskId === taskId) renderAll(false);
+    scheduleRender({ detail: state.inspectorOpen, tasks: true, chat: true });
   }
 
   async function confirmTask(taskId, choiceIndex) {
@@ -6644,34 +7074,99 @@
     if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
 
+  function markDirty(flags) {
+    if (!flags || typeof flags !== "object") return;
+    const d = state.dirty;
+    if (flags.sidebar) d.sidebar = true;
+    if (flags.topbar) d.topbar = true;
+    if (flags.sessions) d.sessions = true;
+    if (flags.channels) d.channels = true;
+    if (flags.chat) d.chat = true;
+    if (flags.tasks) d.tasks = true;
+    if (flags.detail) d.detail = true;
+    if (flags.jev) d.jev = true;
+    if (flags.skills) d.skills = true;
+    if (flags.ontology) d.ontology = true;
+    if (flags.cua) d.cua = true;
+    if (flags.forceScrollThread) d.forceScrollThread = true;
+  }
+
+  function flushRender() {
+    if (state.renderRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(state.renderRafId);
+      state.renderRafId = null;
+    }
+    const d = state.dirty;
+    const active = state.activeView;
+    if (d.sidebar) { d.sidebar = false; renderSidebar(); }
+    if (d.topbar) { d.topbar = false; renderTopbar(); }
+    if (d.sessions && active === "sessions") { d.sessions = false; renderSessionsView(); }
+    if (d.channels && active === "channels") { d.channels = false; renderChannelsView(); }
+    if (d.chat && active === "chat") {
+      const forceScroll = d.forceScrollThread;
+      d.chat = false;
+      d.forceScrollThread = false;
+      renderThread(forceScroll);
+      renderCodingPlanCard();
+    }
+    if (d.tasks && active === "tasks") { d.tasks = false; renderTaskList(); }
+    if (d.detail && state.inspectorOpen) { d.detail = false; renderDetail(); }
+    if (d.jev && active === "jev") {
+      d.jev = false;
+      if (state.authenticated && state.providersStale && !state.providersInFlight) {
+        state.providersStale = false;
+        loadProviders(false, { force: true });
+      }
+      renderAgentsSection();
+      renderJevView(state.evolve);
+    }
+    if (d.skills && active === "skills") { d.skills = false; renderSkillsView(state.evolve); }
+    if (d.ontology && active === "ontology") { d.ontology = false; renderOntologyView(state.evolve); }
+    if (d.cua && active === "cua") { d.cua = false; renderCuaView(state.evolve); }
+  }
+
+  function scheduleRender(flags) {
+    markDirty(flags);
+    if (state.renderRafId !== null) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      state.renderRafId = window.requestAnimationFrame(function () {
+        state.renderRafId = null;
+        flushRender();
+      });
+    } else {
+      state.renderRafId = window.setTimeout(function () {
+        state.renderRafId = null;
+        flushRender();
+      }, 16);
+    }
+  }
+
   function renderOrchDependentViews() {
-    renderSidebar();
-    renderSessionsView();
-    renderChannelsView();
-    renderChatSessionBar();
-    renderTopbar();
+    markDirty({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
+    flushRender();
   }
 
   function renderEvolveViews() {
-    renderSkillsView(state.evolve);
-    renderOntologyView(state.evolve);
-    renderAgentsSection();
-    renderJevView(state.evolve);
-    renderCuaView(state.evolve);
-    renderSidebar();
-    renderTopbar();
+    markDirty({ jev: true, skills: true, ontology: true, cua: true });
+    flushRender();
   }
 
   function renderAll(forceScrollThread) {
-    renderSidebar();
-    renderTopbar();
-    renderSessionsView();
-    renderChannelsView();
-    renderThread(forceScrollThread === true);
-    renderTaskList();
-    renderDetail();
-    renderCodingPlanCard();
-    renderEvolveViews();
+    markDirty({
+      sidebar: true,
+      topbar: true,
+      sessions: true,
+      channels: true,
+      chat: true,
+      tasks: true,
+      detail: state.inspectorOpen,
+      jev: true,
+      skills: true,
+      ontology: true,
+      cua: true,
+      forceScrollThread: forceScrollThread === true
+    });
+    flushRender();
   }
 
   /* SSE */
@@ -6680,6 +7175,7 @@
     try { payload = JSON.parse(rawData); } catch (_err) { return; }
     if (eventName === "snapshot") {
       applySnapshot(payload, true);
+      if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
@@ -6691,18 +7187,27 @@
         state.notifiedConfirmIds.add(payload.task.id);
         showToast(t("toastNeedsConfirm") + payload.task.id, "warn");
       }
-      renderAll(false);
+      scheduleRender({
+        sidebar: true,
+        topbar: true,
+        sessions: true,
+        chat: true,
+        tasks: true,
+        detail: Boolean(payload.task && payload.task.id === state.selectedTaskId)
+      });
       return;
     }
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
-      loadProviders(false);
+      state.providersStale = true;
+      if (state.activeView === "jev") loadProviders(false, { force: true });
       return;
     }
     if (eventName === "orch_update") {
+      state.lastOrchAt = Date.now();
       applyOrchPayload(payload);
       syncFormOptions();
-      renderOrchDependentViews();
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
       if (state.activeView === "chat") {
         const s = getActiveSession();
         const rid = (s && s.kind === "room" && s.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
@@ -6715,7 +7220,8 @@
         return;
       }
       state.evolve = payload;
-      renderEvolveViews();
+      state.lastEvolveAt = Date.now();
+      scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
       return;
     }
     if (eventName === "ping") {
@@ -6740,8 +7246,14 @@
     try {
       const res = await apiFetch("/api/ui/state");
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-      if (res.status === 403) { updateSseBadge("disconnected"); return; }
+      if (res.status === 403) {
+        updateSseBadge("disconnected");
+        showToast(extractErrMsg(res.data, 403), "error");
+        scheduleSseReconnect();
+        return;
+      }
       if (res.ok && res.data) applySnapshot(res.data, false);
+      if (!state.hasTasksSnapshot) loadTasksInitial();
       scheduleSseReconnect();
     } catch (_err) {
       scheduleSseReconnect();
@@ -6785,8 +7297,10 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return true; }
     if (res.data && Array.isArray(res.data.tasks)) {
+      state.hasTasksSnapshot = true;
       state.tasksById.clear();
-      for (let i = 0; i < res.data.tasks.length; i += 1) upsertTask(res.data.tasks[i]);
+      for (let i = 0; i < res.data.tasks.length; i += 1) upsertTask(res.data.tasks[i], true);
+      pruneTerminalTasks();
     }
     if (res.data && res.data.counts) applyCounts(res.data.counts);
     renderAll(true);
@@ -6794,6 +7308,7 @@
   }
 
   async function bootstrapSession() {
+    state.hasTasksSnapshot = false;
     updateSseBadge("connecting");
     try {
       const res = await apiFetch("/api/ui/state");
@@ -6801,12 +7316,10 @@
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); updateSseBadge("disconnected"); return; }
       hideAuthOverlay();
       applySnapshot(res.data, false);
-      const ok = await loadTasksInitial();
-      if (ok && state.authenticated) {
+      if (state.authenticated) {
         connectSse();
-        loadOrch();
-        loadEvolveOverview();
-        loadProviders(false);
+        if (state.activeView === "jev") loadProviders(false);
+        if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {
       updateSseBadge("disconnected");
@@ -7022,7 +7535,10 @@
       const res = await apiFetch("/api/ui/state");
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
       if (res.ok && res.data) applySnapshot(res.data, false);
-      await Promise.all([loadTasksInitial(), loadOrch(), loadEvolveOverview(), loadProviders(false)]);
+      const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
+      if (state.activeView === "jev") jobs.push(loadProviders(false, { force: true }));
+      else state.providersStale = true;
+      await Promise.all(jobs);
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -7045,9 +7561,79 @@
       updateBotConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
 
-    dom.taskSearchInput.addEventListener("input", function () {
-      state.searchQuery = dom.taskSearchInput.value;
-      renderTaskList();
+    const flushSearchQuery = function (val) {
+      if (state.searchTimer !== null) {
+        window.clearTimeout(state.searchTimer);
+        state.searchTimer = null;
+      }
+      state.searchQuery = val;
+      renderTaskRowsOnly();
+    };
+    dom.taskSearchInput.addEventListener("compositionstart", function () {
+      state.searchComposing = true;
+    });
+    dom.taskSearchInput.addEventListener("compositionend", function () {
+      state.searchComposing = false;
+      flushSearchQuery(dom.taskSearchInput.value);
+    });
+    dom.taskSearchInput.addEventListener("input", function (e) {
+      const val = dom.taskSearchInput.value;
+      if (val === "") {
+        flushSearchQuery("");
+        return;
+      }
+      if (e.isComposing || state.searchComposing) return;
+      if (state.searchTimer !== null) window.clearTimeout(state.searchTimer);
+      state.searchTimer = window.setTimeout(function () {
+        state.searchTimer = null;
+        state.searchQuery = dom.taskSearchInput.value;
+        renderTaskRowsOnly();
+      }, SEARCH_DEBOUNCE_MS);
+    });
+
+    const bindRovingTablist = function (container) {
+      if (!container) return;
+      container.addEventListener("keydown", function (e) {
+        const tabs = Array.prototype.slice.call(container.querySelectorAll("[role='tab']"));
+        if (tabs.length === 0) return;
+        const curIdx = tabs.indexOf(document.activeElement);
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = curIdx < 0 ? tabs.length - 1 : (curIdx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx < 0) return;
+        e.preventDefault();
+        tabs[nextIdx].click();
+        const rebuilt = container.querySelectorAll("[role='tab']");
+        if (rebuilt[nextIdx] && typeof rebuilt[nextIdx].focus === "function") rebuilt[nextIdx].focus();
+      });
+    };
+    bindRovingTablist(dom.sessionsFilterBar);
+    bindRovingTablist(dom.tasksKpiBar);
+
+    dom.botSwitcher.addEventListener("keydown", function (e) {
+      const opts = Array.prototype.slice.call(dom.botSwitcher.querySelectorAll("[role='option']"));
+      if (opts.length === 0) return;
+      const curIdx = opts.indexOf(document.activeElement);
+      let nextIdx = -1;
+      if (e.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % opts.length;
+      else if (e.key === "ArrowUp") nextIdx = curIdx < 0 ? opts.length - 1 : (curIdx - 1 + opts.length) % opts.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = opts.length - 1;
+      if (nextIdx < 0) return;
+      e.preventDefault();
+      const targetSlug = opts[nextIdx].getAttribute("data-bot-slug") || "";
+      opts[nextIdx].click();
+      if (targetSlug) {
+        const rebuilt = dom.botSwitcher.querySelectorAll("[role='option']");
+        for (let i = 0; i < rebuilt.length; i += 1) {
+          if (rebuilt[i].getAttribute("data-bot-slug") === targetSlug && typeof rebuilt[i].focus === "function") {
+            rebuilt[i].focus();
+            break;
+          }
+        }
+      }
     });
 
     dom.roleChatBtn.addEventListener("click", function () {
@@ -7089,13 +7675,38 @@
     });
     dom.resetChatBtn.addEventListener("click", resetChat);
 
+    let resizeRafId = null;
     window.addEventListener("resize", function () {
-      if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
-      else syncModalInert();
-      const isNarrow = window.innerWidth <= 768;
-      if (isNarrow !== state.lastWasNarrowMobile) {
-        state.lastWasNarrowMobile = isNarrow;
-        renderThread(false);
+      if (resizeRafId !== null) return;
+      const runResize = function () {
+        resizeRafId = null;
+        if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
+        else syncModalInert();
+        const isNarrow = window.innerWidth <= 768;
+        if (isNarrow !== state.lastWasNarrowMobile) {
+          state.lastWasNarrowMobile = isNarrow;
+          if (state.activeView === "chat") renderThread(false);
+          else state.dirty.chat = true;
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        resizeRafId = window.requestAnimationFrame(runResize);
+      } else {
+        resizeRafId = window.setTimeout(runResize, 16);
+      }
+    });
+
+    window.addEventListener("pagehide", closeSse);
+    window.addEventListener("online", function () {
+      if (state.authenticated && !state.sseSource) {
+        state.sseAttempt = 0;
+        connectSse();
+      }
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible" && state.authenticated && !state.sseSource) {
+        state.sseAttempt = 0;
+        connectSse();
       }
     });
 

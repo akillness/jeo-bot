@@ -1,4 +1,5 @@
 use jeo_bot_store::{strip_ko_particle, SkillDocument, SkillFormat};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BODY_INDEX_CHARS: usize = 2000;
@@ -282,10 +283,28 @@ pub fn split_script_boundaries(input: &str) -> String {
     out
 }
 
-pub fn strip_ko_suffix(token: &str) -> &str {
+fn strip_ko_suffix_once(token: &str) -> &str {
     const SUFFIXES: &[&str] = &[
         "해주세요",
         "해줘요",
+        "에서는",
+        "으로는",
+        "에서도",
+        "으로의",
+        "에게서",
+        "에게는",
+        "에게도",
+        "한테서",
+        "까지는",
+        "까지도",
+        "부터는",
+        "부터도",
+        "처럼은",
+        "보다는",
+        "보다도",
+        "입니다",
+        "이에요",
+        "예요",
         "합니다",
         "해줘",
         "에서",
@@ -296,6 +315,9 @@ pub fn strip_ko_suffix(token: &str) -> &str {
         "부터",
         "처럼",
         "보다",
+        "들은",
+        "들이",
+        "들을",
         "하고",
         "이랑",
         "이나",
@@ -308,6 +330,7 @@ pub fn strip_ko_suffix(token: &str) -> &str {
         "어줘",
         "아줘",
         "줘",
+        "들",
         "을",
         "를",
         "이",
@@ -333,26 +356,54 @@ pub fn strip_ko_suffix(token: &str) -> &str {
     strip_ko_particle(token)
 }
 
-pub fn fold_english_plural(token: &str) -> &str {
-    if token.len() >= 4
-        && token.is_ascii()
-        && token.bytes().all(|b| b.is_ascii_lowercase())
-        && token.ends_with('s')
+pub fn strip_ko_suffix(token: &str) -> &str {
+    let mut cur = token;
+    for _ in 0..2 {
+        let next = strip_ko_suffix_once(cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+pub fn fold_english_plural(token: &str) -> Cow<'_, str> {
+    if token.len() < 4 || !token.is_ascii() || !token.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Cow::Borrowed(token);
+    }
+    if token.len() >= 5 && token.ends_with("ies") {
+        let mut s = token[..token.len() - 3].to_string();
+        s.push('y');
+        return Cow::Owned(s);
+    }
+    if token.len() >= 5
+        && (token.ends_with("ches")
+            || token.ends_with("shes")
+            || token.ends_with("xes")
+            || token.ends_with("zes")
+            || token.ends_with("sses"))
+    {
+        return Cow::Borrowed(&token[..token.len() - 2]);
+    }
+    if token.len() >= 4 && (token.ends_with("xes") || token.ends_with("zes")) {
+        return Cow::Borrowed(&token[..token.len() - 2]);
+    }
+    if token.ends_with('s')
         && !token.ends_with("ss")
         && !token.ends_with("us")
         && !token.ends_with("is")
         && !token.ends_with("os")
     {
-        &token[..token.len() - 1]
-    } else {
-        token
+        return Cow::Borrowed(&token[..token.len() - 1]);
     }
+    Cow::Borrowed(token)
 }
 
 fn normalize_term(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let stripped = strip_ko_suffix(&lower);
-    fold_english_plural(stripped).to_string()
+    fold_english_plural(stripped).into_owned()
 }
 
 fn extract_raw_tokens(text: &str) -> Vec<String> {
@@ -432,9 +483,26 @@ impl<'a> IndexedDoc<'a> {
         let content_slice: String = doc.content.chars().take(MAX_BODY_INDEX_CHARS).collect();
         let is_cjk = has_cjk(&doc.name) || has_cjk(&content_slice);
 
+        let mut in_frontmatter = false;
         for (idx, line) in content_slice.lines().enumerate() {
             let trimmed = line.trim();
-            let is_header = idx < 6
+            if idx == 0 && trimmed == "---" {
+                in_frontmatter = true;
+                continue;
+            }
+            if in_frontmatter && (trimmed == "---" || idx >= 24) {
+                in_frontmatter = false;
+                if trimmed == "---" {
+                    continue;
+                }
+            }
+            let lower_trimmed = trimmed.to_ascii_lowercase();
+            let is_yaml_meta = lower_trimmed.starts_with("description:")
+                || lower_trimmed.starts_with("tags:")
+                || lower_trimmed.starts_with("triggers:");
+            let is_header = in_frontmatter
+                || idx < 6
+                || is_yaml_meta
                 || trimmed.starts_with("N:")
                 || trimmed.starts_with("D:")
                 || trimmed.starts_with("G:")
@@ -539,16 +607,30 @@ impl SkillRouter for Bm25SkillRouter {
                     .any(|t| is_rare(t, self.name_share));
             let named = exact_name || all_name_rare;
 
-            let has_anchor = content_terms.iter().any(|t| {
-                (idx_doc.meta_terms.contains(t.as_str()) && is_rare(t, self.rare_share))
-                    || (idx_doc.name_terms.contains(t.as_str()) && is_rare(t, self.name_share))
-            });
-            let has_body_anchor = !has_anchor
-                && content_terms.iter().any(|t| {
-                    has_cjk(t)
-                        && idx_doc.all_terms.contains(t.as_str())
-                        && is_rare(t, self.rare_share)
-                });
+            let rare_anchor_hits = content_terms
+                .iter()
+                .filter(|t| {
+                    (idx_doc.meta_terms.contains(t.as_str()) && is_rare(t, self.rare_share))
+                        || (idx_doc.name_terms.contains(t.as_str()) && is_rare(t, self.name_share))
+                })
+                .count();
+            let has_anchor = rare_anchor_hits > 0;
+            let matched_name_term = content_terms
+                .iter()
+                .any(|t| idx_doc.name_terms.contains(t.as_str()));
+            let rare_body_hits = if has_anchor {
+                0
+            } else {
+                content_terms
+                    .iter()
+                    .filter(|t| {
+                        has_cjk(t)
+                            && idx_doc.all_terms.contains(t.as_str())
+                            && is_rare(t, self.rare_share)
+                    })
+                    .count()
+            };
+            let has_body_anchor = rare_body_hits > 0;
             let coverage = if content_terms.is_empty() {
                 0.0
             } else {
@@ -560,8 +642,11 @@ impl SkillRouter for Bm25SkillRouter {
             };
 
             let qualifies = named
-                || (has_anchor && coverage >= self.coverage_min)
-                || (has_body_anchor && coverage >= 1.0 - f64::EPSILON);
+                || (has_anchor
+                    && (coverage >= self.coverage_min
+                        || rare_anchor_hits >= 2
+                        || (rare_anchor_hits == 1 && matched_name_term)))
+                || (has_body_anchor && (coverage >= 0.75 || rare_body_hits >= 2));
             if !qualifies {
                 continue;
             }
@@ -704,5 +789,81 @@ mod tests {
         let rare = router.route(&docs, "terraform state", 3);
         assert_eq!(rare.len(), 1);
         assert_eq!(rare[0].name, "tf-infra");
+    }
+
+    #[test]
+    fn bm25_routes_realistic_multiword_prompt_while_still_abstaining_on_generic_noise() {
+        let mut docs: Vec<SkillDocument> = (0..30)
+            .map(|i| {
+                mk_doc(
+                    &format!("service-{i:02}"),
+                    &format!("N:service-{i:02}\nD:deploy service {i:02} pipeline\n"),
+                )
+            })
+            .collect();
+        docs.push(mk_doc(
+            "tf-infra",
+            "N:tf-infra\nD:Manage terraform state and remote backends\n",
+        ));
+
+        let router = Bm25SkillRouter::default();
+        let routed = router.route(
+            &docs,
+            "please inspect our terraform state migration plan before applying changes tomorrow",
+            3,
+        );
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].name, "tf-infra");
+
+        let noise = router.route(&docs, "deploy pipeline something quickly today", 3);
+        assert!(noise.is_empty(), "generic noise should still abstain");
+    }
+
+    #[test]
+    fn fold_english_plural_handles_ies_and_xes_and_korean_compound_particles() {
+        assert_eq!(fold_english_plural("policies"), "policy");
+        assert_eq!(fold_english_plural("queries"), "query");
+        assert_eq!(fold_english_plural("boxes"), "box");
+        assert_eq!(fold_english_plural("indexes"), "index");
+        assert_eq!(fold_english_plural("patches"), "patch");
+        assert_eq!(fold_english_plural("hashes"), "hash");
+        assert_eq!(fold_english_plural("classes"), "class");
+        assert_eq!(fold_english_plural("cases"), "case");
+        assert_eq!(fold_english_plural("ties"), "tie");
+
+        assert_eq!(strip_ko_suffix("서버에서는"), "서버");
+        assert_eq!(strip_ko_suffix("설정으로는"), "설정");
+        assert_eq!(strip_ko_suffix("로컬에서도"), "로컬");
+        assert_eq!(strip_ko_suffix("데이터입니다"), "데이터");
+        assert_eq!(strip_ko_suffix("정책이에요"), "정책");
+        assert_eq!(strip_ko_suffix("메모리예요"), "메모리");
+        assert_eq!(strip_ko_suffix("백업들까지도"), "백업");
+        assert_eq!(strip_ko_suffix("내일부터는"), "내일");
+        assert_eq!(strip_ko_suffix("서버"), "서버");
+    }
+
+    #[test]
+    fn yaml_frontmatter_past_line_6_remains_in_meta_terms() {
+        let content = [
+            "---",
+            "name: deep-meta",
+            "owner: team",
+            "version: 1",
+            "category: ops",
+            "maturity: stable",
+            "description: Handles zephyr orchestration",
+            "tags: [kestrel, parchment]",
+            "triggers: [runbook]",
+            "---",
+            "# Deep Meta",
+            "Body text here.",
+        ]
+        .join("\n");
+        let doc = mk_doc("deep-meta", &content);
+        let idx = IndexedDoc::build(&doc);
+        assert!(idx.meta_terms.contains("zephyr"));
+        assert!(idx.meta_terms.contains("kestrel"));
+        assert!(idx.meta_terms.contains("parchment"));
+        assert!(idx.meta_terms.contains("runbook"));
     }
 }

@@ -95,6 +95,12 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/policy_gate.rs", "WEBHOOK_REPLAY_WINDOW_SECS: u64 = 300;", "WEBHOOK_REPLAY_WINDOW_SECS"],
   ["rattle/crates/policy_gate/src/lib.rt", "CHANNEL_POLL_MIN_INTERVAL_SECS: u64 = 5;", "CHANNEL_POLL_MIN_INTERVAL_SECS"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "CHANNEL_POLL_MIN_INTERVAL_SECS: u64 = 5;", "CHANNEL_POLL_MIN_INTERVAL_SECS"],
+  ["rattle/crates/policy_gate/src/lib.rt", "CHANNEL_POLL_MAX_INTERVAL_SECS: u64 = 3600;", "CHANNEL_POLL_MAX_INTERVAL_SECS"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "CHANNEL_POLL_MAX_INTERVAL_SECS: u64 = 3600;", "CHANNEL_POLL_MAX_INTERVAL_SECS"],
+  ["rattle/crates/policy_gate/src/lib.rt", "CHANNEL_POLL_MAX_BACKOFF_SECS: u64 = 300;", "CHANNEL_POLL_MAX_BACKOFF_SECS"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "CHANNEL_POLL_MAX_BACKOFF_SECS: u64 = 300;", "CHANNEL_POLL_MAX_BACKOFF_SECS"],
+  ["rattle/crates/policy_gate/src/lib.rt", "MAX_CHANNEL_LISTENERS: u32 = 16;", "MAX_CHANNEL_LISTENERS"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "MAX_CHANNEL_LISTENERS: u32 = 16;", "MAX_CHANNEL_LISTENERS"],
   ["rattle/crates/policy_gate/src/lib.rt", "MAX_CHANNEL_WEBHOOK_BODY_BYTES: u32 = 262144;", "MAX_CHANNEL_WEBHOOK_BODY_BYTES"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "MAX_CHANNEL_WEBHOOK_BODY_BYTES: u32 = 262144;", "MAX_CHANNEL_WEBHOOK_BODY_BYTES"],
   ["rattle/crates/policy_gate/src/lib.rt", "MAX_ROUTER_FALLBACK_HOPS: u32 = 5;", "MAX_ROUTER_FALLBACK_HOPS"],
@@ -103,10 +109,24 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/policy_gate.rs", "ROUTER_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;", "ROUTER_CIRCUIT_BREAKER_THRESHOLD"],
   ["rattle/crates/policy_gate/src/lib.rt", "ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 60;", "ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 60;", "ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS"],
+  ["rattle/crates/policy_gate/src/lib.rt", "MAX_ROUTER_COOLDOWN_SECS: u64 = 86400;", "MAX_ROUTER_COOLDOWN_SECS"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "MAX_ROUTER_COOLDOWN_SECS: u64 = 86400;", "MAX_ROUTER_COOLDOWN_SECS"],
   ["rattle/crates/policy_gate/src/lib.rt", "MAX_PROXY_REQUEST_BODY_BYTES: u32 = 1048576;", "MAX_PROXY_REQUEST_BODY_BYTES"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "MAX_PROXY_REQUEST_BODY_BYTES: u32 = 1048576;", "MAX_PROXY_REQUEST_BODY_BYTES"],
   ["rattle/crates/policy_gate/src/lib.rt", "MAX_PROXY_MESSAGES: u32 = 128;", "MAX_PROXY_MESSAGES"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", "MAX_PROXY_MESSAGES: u32 = 128;", "MAX_PROXY_MESSAGES"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn clamp_fallback_hops(hops: u32) -> u32", "clamp_fallback_hops"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn clamp_fallback_hops(hops: u32) -> u32", "clamp_fallback_hops"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn should_trip_circuit_breaker(consecutive_failures: u32) -> bool", "should_trip_circuit_breaker"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn should_trip_circuit_breaker(consecutive_failures: u32) -> bool", "should_trip_circuit_breaker"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn clamp_router_cooldown_secs(secs: u64) -> u64", "clamp_router_cooldown_secs"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn clamp_router_cooldown_secs(secs: u64) -> u64", "clamp_router_cooldown_secs"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn is_valid_channel_poll_interval(secs: u64) -> bool", "is_valid_channel_poll_interval"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn is_valid_channel_poll_interval(secs: u64) -> bool", "is_valid_channel_poll_interval"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn next_channel_poll_backoff_secs(base_interval: u64, consecutive_errors: u32) -> u64", "next_channel_poll_backoff_secs"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn next_channel_poll_backoff_secs(base_interval: u64, consecutive_errors: u32) -> u64", "next_channel_poll_backoff_secs"],
+  ["rattle/crates/policy_gate/src/lib.rt", "pub fn is_within_replay_window(delta_secs: u64) -> bool", "is_within_replay_window"],
+  ["crates/jeo-bot-policy/src/policy_gate.rs", "pub fn is_within_replay_window(delta_secs: u64) -> bool", "is_within_replay_window"],
   ["crates/jeo-bot-policy/src/env_filter.rs", '"CLAUDE_CONFIG_DIR"', "CLAUDE_CONFIG_DIR allowlist"],
   ["crates/jeo-bot-policy/src/policy_gate.rs", '["read", "find", "search", "ls", "jeox"]', "READONLY_BOT_TOOLS"],
   ["rattle/crates/room_fsm/src/lib.rt", "DEFAULT_ROOM_MAX_HOPS: u32 = 4;", "DEFAULT_ROOM_MAX_HOPS"],
@@ -117,6 +137,18 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/room_fsm.rs", "MAX_ROOM_HOPS_LIMIT: u32 = 20;", "MAX_ROOM_HOPS_LIMIT"],
   ["rattle/crates/room_fsm/src/lib.rt", "MAX_ROOM_TURNS_LIMIT: u32 = 64;", "MAX_ROOM_TURNS_LIMIT"],
   ["crates/jeo-bot-policy/src/room_fsm.rs", "MAX_ROOM_TURNS_LIMIT: u32 = 64;", "MAX_ROOM_TURNS_LIMIT"],
+  ["rattle/crates/room_fsm/src/lib.rt", "MAX_SESSION_TITLE_CHARS: u32 = 120;", "MAX_SESSION_TITLE_CHARS"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "MAX_SESSION_TITLE_CHARS: u32 = 120;", "MAX_SESSION_TITLE_CHARS"],
+  ["rattle/crates/room_fsm/src/lib.rt", "pub enum SessionStatus", "SessionStatus enum"],
+  ["crates/jeo-bot-types/src/lib.rs", "pub enum SessionStatus", "SessionStatus enum"],
+  ["rattle/crates/room_fsm/src/lib.rt", "pub fn clamp_max_hops(requested: u32) -> u32", "clamp_max_hops"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "pub fn clamp_max_hops(requested: u32) -> u32", "clamp_max_hops"],
+  ["rattle/crates/room_fsm/src/lib.rt", "pub fn clamp_max_turns(requested: u32) -> u32", "clamp_max_turns"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "pub fn clamp_max_turns(requested: u32) -> u32", "clamp_max_turns"],
+  ["rattle/crates/room_fsm/src/lib.rt", "pub fn can_session_transition(from: SessionStatus, to: SessionStatus) -> bool", "can_session_transition"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "pub fn can_session_transition(from: SessionStatus, to: SessionStatus) -> bool", "can_session_transition"],
+  ["rattle/crates/room_fsm/src/lib.rt", "pub fn can_dispatch_in_session(status: SessionStatus) -> bool", "can_dispatch_in_session"],
+  ["crates/jeo-bot-policy/src/room_fsm.rs", "pub fn can_dispatch_in_session(status: SessionStatus) -> bool", "can_dispatch_in_session"],
   ["rattle/crates/env_filter/src/lib.rt", "LD_B0: u8 = 76;", "LD_ byte 0"],
   ["rattle/crates/env_filter/src/lib.rt", "LD_B1: u8 = 68;", "LD_ byte 1"],
   ["rattle/crates/env_filter/src/lib.rt", "LD_B2: u8 = 95;", "LD_ byte 2"],
@@ -127,6 +159,12 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;", "DEFAULT_SCHEDULER_MAX_CONCURRENT"],
   ["rattle/crates/scheduler_fsm/src/lib.rt", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
   ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "CATCHUP_WINDOW_SECS: u64 = 300;", "CATCHUP_WINDOW_SECS"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "MIN_INTERVAL_MS: u64 = 1000;", "MIN_INTERVAL_MS"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "MIN_INTERVAL_MS: u64 = 1000;", "MIN_INTERVAL_MS"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "pub enum FailureAction", "FailureAction enum"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "pub enum FailureAction", "FailureAction enum"],
+  ["rattle/crates/scheduler_fsm/src/lib.rt", "pub fn next_failure_state(current_failures: u32, max_failures: u32) -> FailureAction", "next_failure_state"],
+  ["crates/jeo-bot-policy/src/scheduler_fsm.rs", "pub fn next_failure_state(current_failures: u32, max_failures: u32) -> FailureAction", "next_failure_state"],
   ["rattle/crates/task_fsm/src/lib.rt", "MAX_CONCURRENT_TASKS: u32 = 4;", "MAX_CONCURRENT_TASKS"],
   ["crates/jeo-bot-policy/src/task_fsm.rs", "MAX_CONCURRENT_TASKS: u32 = 4;", "MAX_CONCURRENT_TASKS"],
   ["rattle/crates/task_fsm/src/lib.rt", "MAX_TASK_QUEUE_DEPTH: u32 = 64;", "MAX_TASK_QUEUE_DEPTH"],
@@ -209,6 +247,10 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_propose_retire(", "can_propose_retire"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn can_permanently_retire(", "can_permanently_retire"],
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_permanently_retire(", "can_permanently_retire"],
+  ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn can_quarantine_skill(", "can_quarantine_skill"],
+  ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_quarantine_skill(", "can_quarantine_skill"],
+  ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
+  ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -260,7 +302,103 @@ if (rtTransitions && rsTransitions) {
   }
 }
 
-// 5. Zero unsafe across all Rust crates (especially policy and bots)
+// 5. Exact `can_session_transition` matrix parity (all 9 `(from, to) => bool` pairs) between `.rt` and `.rs`
+function parseCanSessionTransitionMap(relPath) {
+  const src = read(relPath);
+  const fnIdx = src.indexOf("pub fn can_session_transition(");
+  if (fnIdx < 0) {
+    errors.push(`${relPath}: missing pub fn can_session_transition`);
+    return null;
+  }
+  const bodySlice = src.slice(fnIdx, src.indexOf("\n}\n", fnIdx) + 3);
+  const states = ["Active", "Paused", "Archived"];
+  const map = new Map();
+  const outerRe = /SessionStatus::(\w+)\s*=>\s*(true|false|match\s+to\s*\{([^}]*)\})/g;
+  let outer;
+  while ((outer = outerRe.exec(bodySlice)) !== null) {
+    const fromState = outer[1];
+    if (outer[2] === "true" || outer[2] === "false") {
+      const val = outer[2] === "true";
+      for (const toState of states) map.set(`${fromState}->${toState}`, val);
+    } else {
+      const innerRe = /SessionStatus::(\w+)\s*=>\s*(true|false)/g;
+      let inner;
+      while ((inner = innerRe.exec(outer[3])) !== null) {
+        map.set(`${fromState}->${inner[1]}`, inner[2] === "true");
+      }
+    }
+  }
+  if (map.size !== 9) {
+    errors.push(`${relPath}: expected 9 can_session_transition pairs, parsed ${map.size}`);
+    return null;
+  }
+  return map;
+}
+
+const rtSessionTransitions = parseCanSessionTransitionMap("rattle/crates/room_fsm/src/lib.rt");
+const rsSessionTransitions = parseCanSessionTransitionMap("crates/jeo-bot-policy/src/room_fsm.rs");
+let sessionTransitionChecks = 0;
+if (rtSessionTransitions && rsSessionTransitions) {
+  for (const [edge, rtVal] of rtSessionTransitions.entries()) {
+    sessionTransitionChecks += 1;
+    const rsVal = rsSessionTransitions.get(edge);
+    if (rsVal !== rtVal) {
+      errors.push(`room_fsm can_session_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVal}`);
+    }
+  }
+}
+
+// 6. Bidirectional `.antt` spec constant parity against `.rt`
+let anttSpecChecks = 0;
+for (const crate of RATTLE_CRATES) {
+  const rtPath = `rattle/crates/${crate}/src/lib.rt`;
+  const rtSrc = read(rtPath);
+  const rtConsts = new Map();
+  const rtConstRe = /pub const ([A-Z0-9_]+):\s*u(?:8|16|32|64)\s*=\s*(\d+);/g;
+  let m;
+  while ((m = rtConstRe.exec(rtSrc)) !== null) {
+    rtConsts.set(m[1], m[2]);
+  }
+  const specsDir = path.join(root, `rattle/crates/${crate}/specs`);
+  const specFiles = fs.readdirSync(specsDir).filter((f) => f.endsWith(".antt") && f !== "Lib.antt");
+  const anttConsts = new Map();
+  for (const sf of specFiles) {
+    const anttPath = `rattle/crates/${crate}/specs/${sf}`;
+    const anttSrc = read(anttPath);
+    const anttConstRe = /abbrev pub ([a-z0-9_]+)\s*:\s*ℕ\s*\n\1\s*=\s*(\d+)/g;
+    let am;
+    while ((am = anttConstRe.exec(anttSrc)) !== null) {
+      anttConsts.set(am[1].toUpperCase(), am[2]);
+    }
+  }
+  for (const [name, rtVal] of rtConsts.entries()) {
+    anttSpecChecks += 1;
+    if (!anttConsts.has(name)) {
+      errors.push(`${crate}: .rt constant ${name}=${rtVal} missing from specs/*.antt`);
+    } else if (anttConsts.get(name) !== rtVal) {
+      errors.push(`${crate}: constant ${name} mismatch (.rt=${rtVal} vs .antt=${anttConsts.get(name)})`);
+    }
+  }
+  for (const [name, anttVal] of anttConsts.entries()) {
+    if (!rtConsts.has(name)) {
+      errors.push(`${crate}: specs/*.antt constant ${name}=${anttVal} missing from src/lib.rt`);
+    }
+  }
+}
+
+// 7. Ensure rattle/BUILD.bazel and rattle/README.md list every crate in RATTLE_CRATES
+const rattleBuild = read("rattle/BUILD.bazel");
+const rattleReadme = read("rattle/README.md");
+for (const crate of RATTLE_CRATES) {
+  if (!rattleBuild.includes(`//crates/${crate}:${crate}_files`)) {
+    errors.push(`rattle/BUILD.bazel: missing //crates/${crate}:${crate}_files`);
+  }
+  if (!rattleReadme.includes(`crates/${crate}`)) {
+    errors.push(`rattle/README.md: missing crates/${crate}`);
+  }
+}
+
+// 8. Zero unsafe across all Rust crates (especially policy and bots)
 for (const entry of fs.readdirSync(path.join(root, "crates"), { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
   const crateDir = path.join(root, "crates", entry.name, "src");
@@ -292,6 +430,8 @@ console.log(
       pinnedCommit: EXPECTED_COMMIT,
       constantChecks: constantChecks.length,
       transitionChecks,
+      sessionTransitionChecks,
+      anttSpecChecks,
       rattleCompilerExecuted: false,
       note: "Static parity verified; formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel.",
     },

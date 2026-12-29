@@ -1399,9 +1399,7 @@ pub fn strip_negative_clauses(doc: &str) -> (String, Vec<String>) {
             };
             line_pos.push_str(&slice[..rel_idx]);
             let after_marker = &slice[rel_idx + marker_len..];
-            let clause_end = after_marker
-                .find(['.', ';'])
-                .map_or(after_marker.len(), |idx| idx);
+            let clause_end = find_clause_end(after_marker);
             let clause = &after_marker[..clause_end];
             collect_negative_terms(clause, &mut neg_terms, &mut seen);
 
@@ -1423,12 +1421,12 @@ pub fn strip_negative_clauses(doc: &str) -> (String, Vec<String>) {
 
 /// Return `true` (veto/suppress) when the query explicitly matches any negated term phrase.
 pub fn apply_negative_polarity_filter(query: &str, neg_terms: &[String]) -> bool {
-    let query_norm = collapse_whitespace(&query.to_ascii_lowercase());
+    let query_norm = collapse_whitespace(&query.to_lowercase());
     if query_norm.is_empty() {
         return false;
     }
     neg_terms.iter().any(|raw_term| {
-        let term = collapse_whitespace(&raw_term.to_ascii_lowercase());
+        let term = collapse_whitespace(&raw_term.to_lowercase());
         !term.is_empty() && contains_term_phrase(&query_norm, &term)
     })
 }
@@ -1492,13 +1490,100 @@ fn take_suffix_units(text: &str, max_units: usize) -> String {
     rev.into_iter().rev().collect()
 }
 
+fn find_clause_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b';' {
+            return idx;
+        }
+        if b == b'.' && s[idx + 1..].chars().next().is_none_or(char::is_whitespace) {
+            return idx;
+        }
+    }
+    s.len()
+}
+
+fn is_hangul_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+    )
+}
+
+const KO_BOUNDARY_PARTICLES: &[&str] = &[
+    "에서는",
+    "으로는",
+    "에서도",
+    "으로의",
+    "에게서",
+    "에게는",
+    "에게도",
+    "한테서",
+    "까지는",
+    "까지도",
+    "부터는",
+    "부터도",
+    "처럼은",
+    "보다는",
+    "보다도",
+    "마다의",
+    "이라도",
+    "이라면",
+    "이나마",
+    "입니다",
+    "이에요",
+    "예요",
+    "이고",
+    "이랑",
+    "까지",
+    "부터",
+    "처럼",
+    "만큼",
+    "보다",
+    "마다",
+    "들은",
+    "들이",
+    "들을",
+    "조차",
+    "마저",
+    "밖에",
+    "으로",
+    "에서",
+    "에게",
+    "한테",
+    "랑",
+    "들",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "에",
+    "의",
+    "로",
+    "도",
+    "만",
+    "과",
+    "와",
+];
+
+fn has_ko_particle_right_boundary(after: &str) -> bool {
+    KO_BOUNDARY_PARTICLES.iter().any(|p| {
+        after
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    })
+}
+
 fn collect_negative_terms(clause: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
     for raw in clause.split([',', ';', '/']) {
-        for piece in raw.split(" or ") {
+        let lower_raw = raw.to_lowercase();
+        for piece in lower_raw.split(" or ") {
             let trimmed = piece.trim().trim_matches(|c: char| {
                 matches!(c, '.' | ':' | '(' | ')' | '[' | ']' | '"' | '\'')
             });
-            let normalized = collapse_whitespace(&trimmed.to_ascii_lowercase());
+            let normalized = collapse_whitespace(trimmed);
             if !normalized.is_empty() && seen.insert(normalized.clone()) {
                 out.push(normalized);
             }
@@ -1511,18 +1596,25 @@ fn collapse_whitespace(input: &str) -> String {
 }
 
 fn contains_term_phrase(haystack: &str, needle: &str) -> bool {
+    let first_ascii_alnum = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let last_ascii_alnum = needle
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
     let mut cursor = 0usize;
     while let Some(rel) = haystack[cursor..].find(needle) {
         let start = cursor + rel;
         let end = start + needle.len();
-        let prev_ok = haystack[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let next_ok = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let prev_ch = haystack[..start].chars().next_back();
+        let prev_ok = prev_ch.is_none_or(|c| !c.is_alphanumeric())
+            || (first_ascii_alnum && prev_ch.is_some_and(is_hangul_char));
+        let next_ch = haystack[end..].chars().next();
+        let next_ok = next_ch.is_none_or(|c| !c.is_alphanumeric())
+            || (last_ascii_alnum && next_ch.is_some_and(is_hangul_char))
+            || has_ko_particle_right_boundary(&haystack[end..]);
         if prev_ok && next_ok {
             return true;
         }
@@ -2475,5 +2567,29 @@ mod tests {
         assert_eq!(scores.len(), 2);
         assert!(scores[0].probability > scores[1].probability);
         println!("live rerank ok: {scores:?}");
+    }
+
+    #[test]
+    fn negative_polarity_handles_uppercase_or_dotted_names_and_korean_particles() {
+        let (pos, neg) = strip_negative_clauses(
+            "Use Rust services. DO NOT USE FOR: Node.js OR Python v2.0, 배포. Safe for CLI.",
+        );
+        assert!(pos.contains("Use Rust services."));
+        assert!(pos.contains("Safe for CLI."));
+        assert!(neg.contains(&"node.js".to_string()));
+        assert!(neg.contains(&"python v2.0".to_string()));
+        assert!(neg.contains(&"배포".to_string()));
+
+        assert!(apply_negative_polarity_filter("deploy Node.js app", &neg));
+        assert!(apply_negative_polarity_filter("python v2.0에서 실행", &neg));
+        assert!(apply_negative_polarity_filter(
+            "배포에서는 사용하지 마",
+            &neg
+        ));
+        assert!(!apply_negative_polarity_filter(
+            "python v2.00 upgrade",
+            &neg
+        ));
+        assert!(!apply_negative_polarity_filter("rust cli tool", &neg));
     }
 }

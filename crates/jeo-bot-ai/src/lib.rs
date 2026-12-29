@@ -26,7 +26,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -356,7 +356,7 @@ pub(crate) fn emit_progress(req: &ChatRequest, signal: TaskProgressSignal) {
 
 #[derive(Debug, Clone)]
 pub struct AiRouter {
-    agent: ureq::Agent,
+    default_timeout_secs: u64,
     claude_bin: String,
     agent_bins: AgentBinaryOverrides,
     home: Option<BotHome>,
@@ -633,17 +633,13 @@ impl AiRouter {
     pub fn with_claude_bin_and_timeout(claude_bin: impl Into<String>, timeout_secs: u64) -> Self {
         let cb = claude_bin.into();
         let clamped = timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(clamped))
-            .redirects(0)
-            .build();
         let agent_bins = if cb == DEFAULT_CLAUDE_BIN {
             AgentBinaryOverrides::default()
         } else {
             AgentBinaryOverrides::default().with_bin(CliAgentKind::Claude, cb.clone())
         };
         Self {
-            agent,
+            default_timeout_secs: clamped,
             claude_bin: cb,
             agent_bins,
             home: None,
@@ -652,6 +648,24 @@ impl AiRouter {
             #[cfg(any(test, feature = "test-loopback"))]
             test_env: None,
         }
+    }
+
+    pub(crate) fn agent_for_duration(&self, base_url: &str, timeout: Duration) -> ureq::Agent {
+        let allow_loopback = jeo_bot_policy::parse_http_url_host(base_url)
+            .is_some_and(|(_, h, _)| jeo_bot_policy::is_exact_loopback_host(&h));
+        #[cfg(any(test, feature = "test-loopback"))]
+        let allow_loopback = allow_loopback || self.test_loopback;
+        crate::router::build_ssrf_safe_agent(
+            timeout.max(Duration::from_millis(100)),
+            allow_loopback,
+        )
+    }
+
+    pub fn agent_for_request(&self, base_url: &str, timeout_secs: Option<u64>) -> ureq::Agent {
+        let clamped = timeout_secs
+            .unwrap_or(self.default_timeout_secs)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        self.agent_for_duration(base_url, Duration::from_secs(clamped))
     }
 
     pub fn with_home(mut self, home: BotHome) -> Self {
@@ -1044,10 +1058,9 @@ impl AiRouter {
         if self.has_any_ready_cloud_api_provider()? {
             return Ok(true);
         }
-        if self.has_configured_ollama()? {
-            return self.is_ollama_reachable_for_auto();
-        }
-        Ok(false)
+        Ok(self
+            .first_reachable_local_api_provider_for_auto()?
+            .is_some())
     }
 
     pub fn has_any_configured_api_provider(&self) -> bool {
@@ -1228,13 +1241,14 @@ impl AiRouter {
     }
 
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
-        if req.require_agent_login_even_in_dry_run || req.dry_run {
+        if req.require_agent_login_even_in_dry_run {
             if let Some(kind) = req.provider.and_then(ProviderKind::cli_agent) {
-                let st = AgentLoginManager::new(self.agent_bins.clone()).probe_single_with_profile(
-                    kind,
-                    req.claude_config_dir.as_deref(),
-                    req.profile_dir.as_deref(),
-                );
+                let st = AgentLoginManager::new(self.agent_bins.clone())
+                    .probe_single_cached_for_preflight(
+                        kind,
+                        req.claude_config_dir.as_deref(),
+                        req.profile_dir.as_deref(),
+                    );
                 if !st.logged_in {
                     let message = st.remediation.unwrap_or_else(|| {
                         format!(
@@ -1328,7 +1342,8 @@ impl AiRouter {
         if eff_req.model.is_none() {
             eff_req.model = cred_model;
         }
-        self.complete_anthropic_with_target(&self.agent, &eff_req, &base, &key)
+        let agent = self.agent_for_request(&base, req.timeout_secs);
+        self.complete_anthropic_with_target(&agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_anthropic_with_target(
@@ -1338,7 +1353,12 @@ impl AiRouter {
         base: &str,
         key: &str,
     ) -> Result<ChatResponse, AiError> {
-        let url = format!("{}/v1/messages", base.trim_end_matches('/'));
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/v1") {
+            format!("{trimmed}/messages")
+        } else {
+            format!("{trimmed}/v1/messages")
+        };
         let model = req
             .model
             .clone()
@@ -1629,6 +1649,12 @@ impl AiRouter {
             if !changed {
                 break;
             }
+            if Instant::now() >= deadline {
+                return Err(AiError::Timeout {
+                    provider: "claude-cli",
+                    timeout_secs,
+                });
+            }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_secs()
@@ -1686,6 +1712,9 @@ impl AiRouter {
                     .unwrap_or("claude CLI exited with error");
                 let retryable =
                     is_retryable_cli_error_raw(raw_err) || is_retryable_cli_error_raw(&stderr_str);
+                if is_cli_auth_error_raw(raw_err) || is_cli_auth_error_raw(&stderr_str) {
+                    AgentLoginManager::invalidate_cache();
+                }
                 return Err(AiError::Cli {
                     provider: "claude-cli",
                     message: redact_secrets(raw_err).text,
@@ -1745,6 +1774,12 @@ impl AiRouter {
         let retryable = is_retryable_cli_error_raw(&err_detail)
             || is_retryable_cli_error_raw(&stderr_str)
             || is_retryable_cli_error_raw(trimmed_out);
+        if is_cli_auth_error_raw(&err_detail)
+            || is_cli_auth_error_raw(&stderr_str)
+            || is_cli_auth_error_raw(trimmed_out)
+        {
+            AgentLoginManager::invalidate_cache();
+        }
         Err(AiError::Cli {
             provider: "claude-cli",
             message: redact_secrets(&err_detail).text,
@@ -1761,7 +1796,8 @@ impl AiRouter {
         if eff_req.model.is_none() {
             eff_req.model = cred_model;
         }
-        self.complete_openai_with_target(&self.agent, &eff_req, &base, &key)
+        let agent = self.agent_for_request(&base, req.timeout_secs);
+        self.complete_openai_with_target(&agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_openai_with_target(
@@ -1878,7 +1914,8 @@ impl AiRouter {
         if eff_req.model.is_none() {
             eff_req.model = cred_model;
         }
-        self.complete_openrouter_with_target(&self.agent, &eff_req, &base, &key)
+        let agent = self.agent_for_request(&base, req.timeout_secs);
+        self.complete_openrouter_with_target(&agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_openrouter_with_target(
@@ -1970,7 +2007,8 @@ impl AiRouter {
         if eff_req.model.is_none() {
             eff_req.model = cred_model;
         }
-        self.complete_gemini_with_target(&self.agent, &eff_req, &base, &key)
+        let agent = self.agent_for_request(&base, req.timeout_secs);
+        self.complete_gemini_with_target(&agent, &eff_req, &base, &key)
     }
 
     pub(crate) fn complete_gemini_with_target(
@@ -2001,10 +2039,12 @@ impl AiRouter {
                 message: format!("calling gemini ({model})"),
             },
         );
-        let url = format!(
-            "{}/v1beta/models/{model}:generateContent",
-            base.trim_end_matches('/')
-        );
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/v1beta") {
+            format!("{trimmed}/models/{model}:generateContent")
+        } else {
+            format!("{trimmed}/v1beta/models/{model}:generateContent")
+        };
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
         let thinking_budget: Option<u32> = match requested_thinking {
             ThinkingLevel::Off => Some(0),
@@ -2089,7 +2129,8 @@ impl AiRouter {
             eff_req.model =
                 cred_model.or_else(|| Some(api_provider_default_model("ollama").to_string()));
         }
-        self.complete_ollama_with_target(&self.agent, &eff_req, &host)
+        let agent = self.agent_for_request(&host, req.timeout_secs);
+        self.complete_ollama_with_target(&agent, &eff_req, &host)
     }
 
     pub(crate) fn complete_ollama_with_target(
@@ -2098,7 +2139,14 @@ impl AiRouter {
         req: &ChatRequest,
         host: &str,
     ) -> Result<ChatResponse, AiError> {
-        let url = format!("{}/v1/chat/completions", host.trim_end_matches('/'));
+        let trimmed = host.trim_end_matches('/');
+        let url = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        };
         let model = req.model.clone().unwrap_or_else(|| "llama3.2".to_string());
         emit_progress(
             req,
@@ -2163,17 +2211,8 @@ impl AiRouter {
         let (key_opt, base, cred_model) =
             self.resolve_direct_api_provider("llama-cpp", req.model.as_deref())?;
         self.verify_api_url("llama-cpp", &base)?;
-        let is_loopback = jeo_bot_policy::parse_http_url_host(&base)
-            .is_some_and(|(_, h, _)| jeo_bot_policy::is_exact_loopback_host(&h));
         let eff_key = key_opt;
-        let safe_agent = crate::router::build_ssrf_safe_agent(
-            Duration::from_secs(
-                req.timeout_secs
-                    .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
-                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
-            ),
-            is_loopback,
-        );
+        let safe_agent = self.agent_for_request(&base, req.timeout_secs);
         let mut eff_req = req.clone();
         if eff_req.model.is_none() {
             eff_req.model =
@@ -2204,17 +2243,8 @@ impl AiRouter {
         let (key_opt, base, cred_model) =
             self.resolve_direct_api_provider("vllm", req.model.as_deref())?;
         self.verify_api_url("vllm", &base)?;
-        let is_loopback = jeo_bot_policy::parse_http_url_host(&base)
-            .is_some_and(|(_, h, _)| jeo_bot_policy::is_exact_loopback_host(&h));
         let eff_key = key_opt;
-        let safe_agent = crate::router::build_ssrf_safe_agent(
-            Duration::from_secs(
-                req.timeout_secs
-                    .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
-                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
-            ),
-            is_loopback,
-        );
+        let safe_agent = self.agent_for_request(&base, req.timeout_secs);
         let mut eff_req = req.clone();
         if eff_req.model.is_none() {
             eff_req.model =
@@ -2518,6 +2548,16 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
         "auth",
         "unauthorized",
         "login",
+        "token expired",
+        "invalid_grant",
+        "re-authenticate",
+        "sign in",
+        "401",
+        "403",
+        "502",
+        "504",
+        "bad gateway",
+        "gateway timeout",
         "you've hit your limit",
         "hit your limit",
         "hit your session limit",
@@ -2553,6 +2593,31 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+pub(crate) fn is_cli_auth_error_raw(raw: &str) -> bool {
+    let lower = raw
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_ascii_lowercase();
+    [
+        "token expired",
+        "invalid_grant",
+        "re-authenticate",
+        "unauthorized",
+        "not signed in",
+        "not logged in",
+        "signed out",
+        "please sign in",
+        "sign in again",
+        "auth expired",
+        "session expired",
+        "authentication failed",
+        "unauthenticated",
+        "401",
+        "403",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn map_ureq_err(
     provider: &'static str,
     err: ureq::Error,
@@ -2564,7 +2629,8 @@ fn map_ureq_err(
             let mut buf = Vec::new();
             let _ = resp.into_reader().take(4096).read_to_end(&mut buf);
             let raw_body = String::from_utf8_lossy(&buf);
-            let context_overflow = status == 400 && is_context_overflow_raw(&raw_body);
+            let context_overflow = status == 413
+                || (matches!(status, 400 | 422) && is_context_overflow_raw(&raw_body));
             let scrubbed = match key {
                 Some(k) => scrub_key(&raw_body, k),
                 None => raw_body.into_owned(),
@@ -2612,6 +2678,14 @@ pub fn probe_claude_cli(claude_config_dir: Option<&str>) -> ClaudeCliStatus {
 }
 
 pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> ClaudeCliStatus {
+    probe_claude_cli_with_bin_mode(bin, claude_config_dir, true)
+}
+
+pub(crate) fn probe_claude_cli_with_bin_mode(
+    bin: &str,
+    claude_config_dir: Option<&str>,
+    check_effort: bool,
+) -> ClaudeCliStatus {
     let unavailable = ClaudeCliStatus {
         available: false,
         version: None,
@@ -2672,21 +2746,25 @@ pub fn probe_claude_cli_with_bin(bin: &str, claude_config_dir: Option<&str>) -> 
         _ => (false, None),
     };
 
-    let help_args = vec!["--help".to_string()];
-    let supports_effort = run_cli_bounded(
-        "claude-cli",
-        bin,
-        &help_args,
-        &clean_env,
-        None,
-        None,
-        PROBE_CLI_TIMEOUT_SECS,
-    )
-    .is_ok_and(|out| {
-        out.status.success()
-            && (String::from_utf8_lossy(&out.stdout).contains("--effort")
-                || String::from_utf8_lossy(&out.stderr).contains("--effort"))
-    });
+    let supports_effort = if check_effort {
+        let help_args = vec!["--help".to_string()];
+        run_cli_bounded(
+            "claude-cli",
+            bin,
+            &help_args,
+            &clean_env,
+            None,
+            None,
+            PROBE_CLI_TIMEOUT_SECS,
+        )
+        .is_ok_and(|out| {
+            out.status.success()
+                && (String::from_utf8_lossy(&out.stdout).contains("--effort")
+                    || String::from_utf8_lossy(&out.stderr).contains("--effort"))
+        })
+    } else {
+        false
+    };
 
     ClaudeCliStatus {
         available: true,
@@ -2903,7 +2981,17 @@ const CLAUDE_CLI_STRIPPED_KEYS: &[&str] = &[
     "MOONSHOT_API_KEY",
     "OLLAMA_HOST",
     "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "PI_CODING_AGENT_DIR",
     "JEO_GEMINI_CREDS_PATH",
+    "JEO_BOT_HOME",
+    "JEO_BOTS_HOME",
+    "JEO_BOT_TURN_SLUG",
+    "JEO_SESSION_DIR",
+    "JEO_WIKI_ROOT",
+    "JEO_NO_MEMORY",
+    "JEO_STATIC_MEMORY",
+    "JEO_CONFIG_DIR",
 ];
 
 fn build_claude_cli_env_from_base(
@@ -2937,16 +3025,86 @@ fn build_claude_cli_env_from_base(
     Ok(filtered)
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    let _ = reader.by_ref().take(limit).read_to_end(&mut buf);
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-        (buf, true)
-    } else {
-        (buf, false)
-    }
+struct StreamBuffer {
+    buf: Vec<u8>,
+    truncated: bool,
+    done: bool,
+}
+
+type SharedStream = Arc<(Mutex<StreamBuffer>, Condvar)>;
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> SharedStream {
+    let state = Arc::new((
+        Mutex::new(StreamBuffer {
+            buf: Vec::new(),
+            truncated: false,
+            done: pipe.is_none(),
+        }),
+        Condvar::new(),
+    ));
+    let Some(mut reader) = pipe else {
+        return state;
+    };
+    let worker_state = Arc::clone(&state);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let (lock, _) = &*worker_state;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.buf.len() < max_bytes {
+                        let rem = max_bytes - st.buf.len();
+                        let take = n.min(rem);
+                        st.buf.extend_from_slice(&chunk[..take]);
+                        if n > rem {
+                            st.truncated = true;
+                        }
+                    } else {
+                        st.truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, cvar) = &*worker_state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.done = true;
+        cvar.notify_all();
+    });
+    state
+}
+
+fn wait_for_streams_eof(stdout: &SharedStream, stderr: &SharedStream, deadline: Instant) -> bool {
+    let wait_one = |stream: &SharedStream| {
+        let (lock, cvar) = &**stream;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = cvar
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+        true
+    };
+    let out_done = wait_one(stdout);
+    let err_done = wait_one(stderr);
+    out_done && err_done
+}
+
+fn take_stream_output(stream: &SharedStream) -> (Vec<u8>, bool) {
+    let (lock, _) = &**stream;
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    (std::mem::take(&mut st.buf), st.truncated)
 }
 
 pub(crate) fn run_cli_bounded(
@@ -2994,6 +3152,7 @@ pub(crate) fn run_cli_bounded(
             }
         }
     })?;
+    let child_pgid = spawned.id();
     let mut guard = ChildGuard::new(spawned);
 
     if let Some(bytes) = stdin_bytes {
@@ -3007,23 +3166,14 @@ pub(crate) fn run_cli_bounded(
         }
     }
 
-    let stdout_pipe = guard.as_mut().and_then(|c| c.stdout.take());
-    let stderr_pipe = guard.as_mut().and_then(|c| c.stderr.take());
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let res = stdout_pipe
-            .map(|p| read_bounded(p, MAX_CLI_OUTPUT_BYTES))
-            .unwrap_or_default();
-        let _ = stdout_tx.send(res);
-    });
-    thread::spawn(move || {
-        let res = stderr_pipe
-            .map(|p| read_bounded(p, MAX_CLI_OUTPUT_BYTES))
-            .unwrap_or_default();
-        let _ = stderr_tx.send(res);
-    });
+    let stdout_state = spawn_bounded_reader(
+        guard.as_mut().and_then(|c| c.stdout.take()),
+        MAX_CLI_OUTPUT_BYTES,
+    );
+    let stderr_state = spawn_bounded_reader(
+        guard.as_mut().and_then(|c| c.stderr.take()),
+        MAX_CLI_OUTPUT_BYTES,
+    );
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let status = loop {
@@ -3034,7 +3184,9 @@ pub(crate) fn run_cli_bounded(
         })?;
         match child.try_wait() {
             Ok(Some(st)) => {
-                guard.mark_reaped();
+                // Clear direct child handle while keeping the PGID watchdog armed until
+                // any leaked grandchildren holding stdout/stderr pipes are cleaned up.
+                guard.child = None;
                 break st;
             }
             Ok(None) => {
@@ -3060,10 +3212,39 @@ pub(crate) fn run_cli_bounded(
         }
     };
 
-    // Wait briefly for pipe EOF after direct child exits so orphaned grandchildren cannot hang forever.
-    let pipe_wait = Duration::from_millis(500);
-    let (stdout, stdout_truncated) = stdout_rx.recv_timeout(pipe_wait).unwrap_or_default();
-    let (stderr, stderr_truncated) = stderr_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    // Wait up to 250ms for clean pipe EOF after direct child exits. If a grandchild still
+    // holds stdout/stderr open, terminate the child's private process group (TERM -> ~100ms
+    // grace -> KILL) so we never hang or discard bytes already captured from the direct child.
+    let eof_clean = wait_for_streams_eof(
+        &stdout_state,
+        &stderr_state,
+        Instant::now() + Duration::from_millis(250),
+    );
+    if !eof_clean {
+        #[cfg(unix)]
+        if child_pgid > 0 {
+            let _ = signal_process_group(child_pgid, "TERM");
+            let term_clean = wait_for_streams_eof(
+                &stdout_state,
+                &stderr_state,
+                Instant::now() + Duration::from_millis(100),
+            );
+            if !term_clean {
+                let _ = signal_process_group(child_pgid, "KILL");
+                let _ = wait_for_streams_eof(
+                    &stdout_state,
+                    &stderr_state,
+                    Instant::now() + Duration::from_millis(150),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = child_pgid;
+    }
+    guard.mark_reaped();
+
+    let (stdout, stdout_truncated) = take_stream_output(&stdout_state);
+    let (stderr, stderr_truncated) = take_stream_output(&stderr_state);
 
     Ok(CliOutput {
         status,
@@ -3074,16 +3255,63 @@ pub(crate) fn run_cli_bounded(
     })
 }
 
-pub(crate) fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
+fn parse_first_json_matching(
+    s: &str,
+    open: char,
+    pred: fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
     let trimmed = s.trim_start();
-    if !trimmed.starts_with('{') {
-        return None;
+    if trimmed.starts_with(open) {
+        if let Some(val) = serde_json::Deserializer::from_str(trimmed)
+            .into_iter::<serde_json::Value>()
+            .next()
+            .and_then(Result::ok)
+            .filter(pred)
+        {
+            return Some(val);
+        }
     }
-    serde_json::Deserializer::from_str(trimmed)
-        .into_iter::<serde_json::Value>()
-        .next()
-        .and_then(Result::ok)
-        .filter(serde_json::Value::is_object)
+    const MAX_CANDIDATES: usize = 64;
+    let mut line_starts = Vec::new();
+    let mut inline = Vec::new();
+    let mut at_line_start = true;
+    for (idx, ch) in s.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            at_line_start = true;
+            continue;
+        }
+        if at_line_start {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == open && line_starts.len() < MAX_CANDIDATES {
+                line_starts.push(idx);
+            }
+            at_line_start = false;
+        } else if ch == open && inline.len() < MAX_CANDIDATES {
+            inline.push(idx);
+        }
+    }
+    let candidates = line_starts.into_iter().chain(inline).take(MAX_CANDIDATES);
+    for pos in candidates {
+        if let Some(val) = serde_json::Deserializer::from_str(&s[pos..])
+            .into_iter::<serde_json::Value>()
+            .next()
+            .and_then(Result::ok)
+            .filter(pred)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
+    parse_first_json_matching(s, '{', serde_json::Value::is_object)
+}
+
+pub(crate) fn parse_first_json_array(s: &str) -> Option<serde_json::Value> {
+    parse_first_json_matching(s, '[', serde_json::Value::is_array)
 }
 
 fn has_env(name: &str) -> bool {
@@ -3203,6 +3431,41 @@ mod tests {
             assert!(
                 !inherited.contains_key(blocked),
                 "{blocked} must be stripped"
+            );
+        }
+
+        // Also verify internal JEO_* and cross-agent config dirs are stripped
+        let mut extra_base = base.clone();
+        for key in [
+            "GEMINI_CLI_HOME",
+            "PI_CODING_AGENT_DIR",
+            "JEO_BOT_HOME",
+            "JEO_BOTS_HOME",
+            "JEO_BOT_TURN_SLUG",
+            "JEO_SESSION_DIR",
+            "JEO_WIKI_ROOT",
+            "JEO_NO_MEMORY",
+            "JEO_STATIC_MEMORY",
+            "JEO_CONFIG_DIR",
+        ] {
+            extra_base.insert(key.into(), "/tmp/leak".into());
+        }
+        let stripped = build_claude_cli_env_from_base(&extra_base, None).unwrap();
+        for blocked in [
+            "GEMINI_CLI_HOME",
+            "PI_CODING_AGENT_DIR",
+            "JEO_BOT_HOME",
+            "JEO_BOTS_HOME",
+            "JEO_BOT_TURN_SLUG",
+            "JEO_SESSION_DIR",
+            "JEO_WIKI_ROOT",
+            "JEO_NO_MEMORY",
+            "JEO_STATIC_MEMORY",
+            "JEO_CONFIG_DIR",
+        ] {
+            assert!(
+                !stripped.contains_key(blocked),
+                "{blocked} must be stripped from claude-cli env"
             );
         }
 
@@ -3834,7 +4097,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (tx, rx) = mpsc::channel();
         let resp = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
@@ -3866,7 +4129,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url2, cap2, h2) = spawn_capture_http(body_resp.clone());
         let resp2 = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
@@ -3893,7 +4156,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url_auto, cap_auto, h_auto) = spawn_capture_http(body_resp.clone());
         let resp_auto = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "hello".into(),
@@ -3917,7 +4180,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url3, cap3, h3) = spawn_capture_http(body_resp.clone());
         let resp3 = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
@@ -3942,7 +4205,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url4, cap4, h4) = spawn_capture_http(body_resp.clone());
         let resp4 = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
@@ -3966,7 +4229,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url5, cap5, h5) = spawn_capture_http(body_resp);
         let resp5 = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "think".into(),
@@ -3995,7 +4258,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url, cap, h) = spawn_capture_http(ok.clone());
         let resp = router
             .complete_openai_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "solve".into(),
@@ -4025,7 +4288,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url_off, cap_off, h_off) = spawn_capture_http(ok.clone());
         let resp_off = router
             .complete_openai_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "solve".into(),
@@ -4051,7 +4314,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         let (url2, cap2, h2) = spawn_capture_http(ok);
         let resp2 = router
             .complete_openai_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "hi".into(),
@@ -4103,7 +4366,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             let (url, cap, h) = spawn_capture_http(ok.clone());
             let resp = router
                 .complete_gemini_with_target(
-                    &router.agent,
+                    &router.agent_for_request("http://127.0.0.1", Some(5)),
                     &ChatRequest {
                         bot_slug: "b".into(),
                         user_prompt: "hi".into(),
@@ -4142,7 +4405,7 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             let (url, cap, h) = spawn_capture_http(ok.clone());
             let resp = router
                 .complete_ollama_with_target(
-                    &router.agent,
+                    &router.agent_for_request("http://127.0.0.1", Some(5)),
                     &ChatRequest {
                         bot_slug: "b".into(),
                         user_prompt: "hi".into(),
@@ -4299,7 +4562,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             let (url, cap, h) = spawn_capture_http(body_resp.clone());
             let resp = router
                 .complete_anthropic_with_target(
-                    &router.agent,
+                    &router.agent_for_request("http://127.0.0.1", Some(5)),
                     &ChatRequest {
                         bot_slug: "b".into(),
                         user_prompt: "hi".into(),
@@ -4325,7 +4588,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         let (url_old, cap_old, h_old) = spawn_capture_http(body_resp);
         let resp_old = router
             .complete_anthropic_with_target(
-                &router.agent,
+                &router.agent_for_request("http://127.0.0.1", Some(5)),
                 &ChatRequest {
                     bot_slug: "b".into(),
                     user_prompt: "hi".into(),
@@ -4771,5 +5034,356 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert!(!reqs[0].to_ascii_lowercase().contains("authorization:"));
         assert!(reqs[1].starts_with("POST /v1/chat/completions "));
         assert!(reqs[1].contains("vllm-test-token-999"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_bounded_preserves_stdout_when_grandchild_holds_pipe_open() {
+        let env = BTreeMap::new();
+        let args = vec![
+            "-c".to_string(),
+            "printf 'DIRECT_CHILD_PAYLOAD\\n'; (sleep 30) & exit 0".to_string(),
+        ];
+        let start = Instant::now();
+        let out = run_cli_bounded("test-cli", "/bin/sh", &args, &env, None, None, 5).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "should reap grandchild promptly, took {:?}",
+            start.elapsed()
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("DIRECT_CHILD_PAYLOAD"),
+            "expected preserved stdout, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    fn direct_http_respects_req_timeout_secs_and_dedups_v1_v1beta_paths() {
+        // 1. req.timeout_secs overrides AiRouter default timeout
+        let slow_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_srv.local_addr().unwrap().port();
+        let slow_handle = thread::spawn(move || {
+            if let Ok((_stream, _)) = slow_srv.accept() {
+                thread::sleep(Duration::from_millis(2500));
+            }
+        });
+        let ai_slow = AiRouter::with_timeout(30).with_test_loopback(true);
+        let agent = ai_slow.agent_for_request(&format!("http://127.0.0.1:{slow_port}"), Some(1));
+        let start = Instant::now();
+        let err = ai_slow
+            .complete_openai_with_target(
+                &agent,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(1),
+                    ..Default::default()
+                },
+                &format!("http://127.0.0.1:{slow_port}"),
+                "sk-test",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, AiError::Timeout { .. }),
+            "expected Timeout, got {err}"
+        );
+        assert!(start.elapsed() < Duration::from_millis(2200));
+        let _ = slow_handle.join();
+
+        // 2. Verify /v1, /v1beta, and Ollama /v1 path deduplication across direct calls and probes
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_paths);
+        let srv_handle = thread::spawn(move || {
+            let responses = [
+                r#"{"content":[{"type":"text","text":"ant-ok"}]}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"gem-ok"}]}}]}"#,
+                r#"{"models":[{"name":"qwen2.5"}]}"#,
+                r#"{"choices":[{"message":{"content":"ollama-ok"}}]}"#,
+            ];
+            for body in responses {
+                if let Ok((mut stream, _)) = srv.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_bytes = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) =
+                                        req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdr = String::from_utf8_lossy(&req_bytes[..end]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len =
+                                                        v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if req_bytes.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let first_line = String::from_utf8_lossy(&req_bytes)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    seen_clone.lock().unwrap().push(first_line);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+        let base_v1 = format!("http://127.0.0.1:{port}/v1");
+        let base_v1beta = format!("http://127.0.0.1:{port}/v1beta");
+        let ai = AiRouter::with_timeout(5).with_test_loopback(true);
+        let a = ai.agent_for_request(&base_v1, Some(5));
+        let req = ChatRequest {
+            bot_slug: "sec".into(),
+            user_prompt: "hi".into(),
+            model: Some("gemini-2.5-flash".into()),
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            ai.complete_anthropic_with_target(&a, &req, &base_v1, "sk-ant-test")
+                .unwrap()
+                .text,
+            "ant-ok"
+        );
+        assert_eq!(
+            ai.complete_gemini_with_target(&a, &req, &base_v1beta, "gem-test")
+                .unwrap()
+                .text,
+            "gem-ok"
+        );
+        assert!(crate::router::probe_ollama_models(&base_v1, 1000).0);
+        assert_eq!(
+            ai.complete_ollama_with_target(&a, &req, &base_v1)
+                .unwrap()
+                .text,
+            "ollama-ok"
+        );
+        let _ = srv_handle.join();
+
+        let paths = seen_paths.lock().unwrap();
+        assert_eq!(paths.len(), 4, "{paths:?}");
+        assert!(paths[0].starts_with("POST /v1/messages "), "{:?}", paths[0]);
+        assert!(
+            paths[1].starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent "),
+            "{:?}",
+            paths[1]
+        );
+        assert!(paths[2].starts_with("GET /api/tags "), "{:?}", paths[2]);
+        assert!(
+            paths[3].starts_with("POST /v1/chat/completions "),
+            "{:?}",
+            paths[3]
+        );
+
+        assert_eq!(
+            crate::router::cloud_probe_models_url("anthropic", "https://api.anthropic.com/v1/")
+                .unwrap(),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            crate::router::cloud_probe_models_url(
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/"
+            )
+            .unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=50"
+        );
+    }
+
+    #[test]
+    fn parse_first_json_object_skips_leading_cli_warning_lines() {
+        let noisy = "Warning: deprecated config flag\n[info] starting runtime\nNote: {not-json}\n{\"result\":\"ok\",\"is_error\":false}\ntrailing text";
+        let val = parse_first_json_object(noisy).expect("should find JSON object after warnings");
+        assert_eq!(val["result"].as_str(), Some("ok"));
+        assert_eq!(val["is_error"].as_bool(), Some(false));
+
+        let arr_noisy = "Warning: [cache] rebuilding index\n[{\"provider\":\"openai\"}]\n";
+        let arr = parse_first_json_array(arr_noisy).expect("should find JSON array after banner");
+        assert_eq!(arr[0]["provider"].as_str(), Some("openai"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_cli_complete_uses_cached_probe_and_dry_run_honors_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-cache-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("invocations.log");
+        let stub = dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"--version\" ]; then\n  echo \"claude 2.0.0\"\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ]; then\n  echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--help\" ]; then\n  echo \"--effort\"\n  exit 0\nfi\necho '{{\"result\":\"hello-live\",\"is_error\":false}}'\nexit 0\n",
+            count_file.display()
+        );
+        fs::write(&stub, script).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        AgentLoginManager::invalidate_cache();
+        let ai = AiRouter::with_claude_bin(stub.to_string_lossy().into_owned());
+
+        // 1. dry_run=true && require_agent_login_even_in_dry_run=false spawns 0 subprocesses
+        let dry = ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "ping".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                dry_run: true,
+                require_agent_login_even_in_dry_run: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(dry.dry_run);
+        assert!(!count_file.exists(), "dry_run must spawn 0 subprocesses");
+
+        // 2. First live turn probes (version + auth only, skipping --help) + executes chat
+        let live1 = ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi 1".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                dry_run: false,
+                require_agent_login_even_in_dry_run: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(live1.text, "hello-live");
+        let lines_after_first = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(
+            lines_after_first,
+            3,
+            "expected version + auth + chat (no --help), got:\n{}",
+            fs::read_to_string(&count_file).unwrap()
+        );
+
+        // 3. Second live turn within 30s TTL reuses cached preflight (only 1 chat subprocess)
+        let live2 = ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi 2".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                dry_run: false,
+                require_agent_login_even_in_dry_run: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(live2.text, "hello-live");
+        let lines_after_second = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(
+            lines_after_second, 4,
+            "second live turn must reuse cached probe"
+        );
+
+        AgentLoginManager::invalidate_cache();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_any_ready_api_provider_detects_reachable_llama_cpp_and_vllm() {
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = srv.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"object":"list","data":[{"id":"local-m"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let mut llama_env = BTreeMap::new();
+        llama_env.insert("LLAMA_CPP_BASE_URL".into(), format!("127.0.0.1:{port}"));
+        let ai_llama = AiRouter::with_timeout(5)
+            .with_test_loopback(true)
+            .with_test_env(llama_env);
+        assert!(ai_llama.has_any_ready_api_provider().unwrap());
+
+        let mut vllm_env = BTreeMap::new();
+        vllm_env.insert("VLLM_BASE_URL".into(), format!("127.0.0.1:{port}"));
+        let ai_vllm = AiRouter::with_timeout(5)
+            .with_test_loopback(true)
+            .with_test_env(vllm_env);
+        assert!(ai_vllm.has_any_ready_api_provider().unwrap());
+        let _ = srv_handle.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_claude_cli_stops_flag_retries_when_deadline_expired() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-claude-deadline-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("calls.log");
+        let stub = dir.join("claude");
+        // Exit with unknown option --safe-mode after ~0.75s while a grandchild holds stderr
+        // open so run_cli_bounded finishes cleanly (~1.1s total) past the 1s deadline.
+        let script = format!(
+            "#!/bin/sh\necho call >> \"{}\"\necho \"error: unknown option '--safe-mode'\" >&2\n(sleep 5) &\nsleep 0.75\nexit 1\n",
+            count_file.display()
+        );
+        fs::write(&stub, script).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ai = AiRouter::with_claude_bin(stub.to_string_lossy().into_owned());
+        let err = ai
+            .complete(&ChatRequest {
+                bot_slug: "sec".into(),
+                user_prompt: "hi".into(),
+                provider: Some(ProviderKind::ClaudeCli),
+                dry_run: false,
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, AiError::Timeout { .. }),
+            "expected Timeout when deadline expired before flag retry, got {err}"
+        );
+        let calls = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls, 1, "must not spawn flag-fallback retry past deadline");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

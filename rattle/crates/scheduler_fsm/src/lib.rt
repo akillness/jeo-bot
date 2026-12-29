@@ -7,6 +7,7 @@
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 pub const DEFAULT_SCHEDULER_MAX_CONCURRENT: u32 = 2;
 pub const CATCHUP_WINDOW_SECS: u64 = 300;
+pub const MIN_INTERVAL_MS: u64 = 1000;
 
 #[derive(Drop, Copy)]
 pub enum FailureAction {

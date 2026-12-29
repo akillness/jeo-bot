@@ -54,21 +54,99 @@ pub struct KgPackedContext {
     pub used_chars: usize,
 }
 
+fn find_clause_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b';' {
+            return idx;
+        }
+        if b == b'.' && s[idx + 1..].chars().next().is_none_or(char::is_whitespace) {
+            return idx;
+        }
+    }
+    s.len()
+}
+
+fn has_ko_particle_right_boundary(after: &str) -> bool {
+    crate::KO_COMPOUND_SUFFIXES.iter().any(|p| {
+        after
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    })
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn contains_term_phrase(haystack: &str, needle: &str) -> bool {
+    let first_ascii_alnum = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let last_ascii_alnum = needle
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        let prev_ch = haystack[..start].chars().next_back();
+        let prev_ok = prev_ch.is_none_or(|c| !c.is_alphanumeric())
+            || (first_ascii_alnum && prev_ch.is_some_and(jeo_bot_store::is_hangul_char));
+        let next_ch = haystack[end..].chars().next();
+        let next_ok = next_ch.is_none_or(|c| !c.is_alphanumeric())
+            || (last_ascii_alnum && next_ch.is_some_and(jeo_bot_store::is_hangul_char))
+            || has_ko_particle_right_boundary(&haystack[end..]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        cursor = start + step;
+    }
+    false
+}
+
 fn has_negated_term_match(query_lower: &str, text: &str) -> bool {
     const MARKERS: [&str; 3] = ["do not use for:", "not for:", "not when:"];
+    let query_norm = collapse_whitespace(&query_lower.to_lowercase());
+    if query_norm.is_empty() {
+        return false;
+    }
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        for marker in MARKERS {
-            if let Some(pos) = lower.find(marker) {
-                let tail = &lower[pos + marker.len()..];
-                let clause_end = tail.find(['.', ';']).unwrap_or(tail.len());
-                for raw in tail[..clause_end].split([',', ';', '/']) {
-                    let term = raw.trim();
-                    if !term.is_empty() && query_lower.contains(term) {
+        let mut cursor = 0usize;
+        while cursor < line.len() {
+            let slice = &line[cursor..];
+            let lower = slice.to_ascii_lowercase();
+            let found = MARKERS
+                .iter()
+                .filter_map(|m| lower.find(m).map(|idx| (idx, m.len())))
+                .min_by_key(|(idx, _)| *idx);
+            let Some((rel_idx, marker_len)) = found else {
+                break;
+            };
+            let after_marker = &slice[rel_idx + marker_len..];
+            let clause_end = find_clause_end(after_marker);
+            let clause = &after_marker[..clause_end];
+            for raw in clause.split([',', ';', '/']) {
+                let lower_raw = raw.to_lowercase();
+                for piece in lower_raw.split(" or ") {
+                    let trimmed = piece.trim().trim_matches(|c: char| {
+                        matches!(c, '.' | ':' | '(' | ')' | '[' | ']' | '"' | '\'')
+                    });
+                    let term = collapse_whitespace(trimmed);
+                    if !term.is_empty() && contains_term_phrase(&query_norm, &term) {
                         return true;
                     }
                 }
             }
+            let next_offset = if clause_end < after_marker.len() {
+                rel_idx + marker_len + clause_end + 1
+            } else {
+                slice.len()
+            };
+            cursor += next_offset;
         }
     }
     false
@@ -291,17 +369,20 @@ impl KgDb {
             }
         }
 
-        // Stage 4: 90-day half-life decay + confidence weighting.
+        // Stage 4: 90-day half-life decay + confidence weighting + bounded trust multipliers.
         for c in &mut cands {
             let decay = decay_90d_factor(&c.updated_at);
-            c.final_score *= (0.5 + 0.5 * decay) * (0.5 + 0.5 * c.confidence);
+            let trust = match c.provenance_tier {
+                ProvenanceTier::UserDirect => 1.15,
+                ProvenanceTier::LocalWorkspace => 1.05,
+                ProvenanceTier::Untrusted => 0.85,
+                _ => 1.0,
+            };
+            c.final_score *= (0.5 + 0.5 * decay) * (0.5 + 0.5 * c.confidence) * trust;
         }
-        // M9: Reserve priority ordering so higher-trust UserDirect facts are never evicted by untrusted noise.
         cands.sort_by(|a, b| {
-            let a_ud = a.provenance_tier == ProvenanceTier::UserDirect;
-            let b_ud = b.provenance_tier == ProvenanceTier::UserDirect;
-            b_ud.cmp(&a_ud)
-                .then_with(|| b.final_score.total_cmp(&a.final_score))
+            b.final_score
+                .total_cmp(&a.final_score)
                 .then_with(|| a.entity_id.cmp(&b.entity_id))
         });
 
@@ -314,38 +395,55 @@ impl KgDb {
             let mut has_conflict = false;
             if idx < 4 {
                 let mut hop1_dsts = Vec::new();
+                let mut hop1_seen = BTreeSet::new();
+                let mut visited_nodes = BTreeSet::new();
+                let mut seen_edges = BTreeSet::new();
+                visited_nodes.insert(cand.entity_id.clone());
                 {
                     let mut stmt = self.conn.prepare(
-                        "SELECT p.name, e2.canonical_name, r.dst_entity_id, r.valid_from, r.valid_to,
-                                r.weight, r.contradiction_group
+                        "SELECT r.id, p.name, e_nbr.canonical_name, e_nbr.id,
+                                r.valid_from, r.valid_to, r.weight, r.contradiction_group
                          FROM kg_relations r
                          JOIN ontology_predicates p ON p.id = r.predicate_id
-                         JOIN kg_entities e2 ON e2.id = r.dst_entity_id
-                         WHERE r.bot_slug = ?1 AND r.src_entity_id = ?2
-                           AND e2.bot_slug = ?1
+                         JOIN kg_entities e_nbr
+                           ON e_nbr.id = CASE WHEN r.src_entity_id = ?2 THEN r.dst_entity_id ELSE r.src_entity_id END
+                         WHERE r.bot_slug = ?1
+                           AND (r.src_entity_id = ?2 OR (p.is_symmetric != 0 AND r.dst_entity_id = ?2))
+                           AND e_nbr.bot_slug = ?1
                            AND r.tombstoned_at IS NULL AND r.retracted_at IS NULL
-                           AND e2.tombstoned_at IS NULL
+                           AND e_nbr.tombstoned_at IS NULL
+                           AND (r.valid_from IS NULL OR r.valid_from <= ?3)
+                           AND (r.valid_to IS NULL OR r.valid_to > ?3)
                          ORDER BY CASE WHEN r.provenance_tier = 'user_direct' THEN 0 ELSE 1 END,
                                   r.confidence DESC, r.weight DESC
-                         LIMIT ?3",
+                         LIMIT ?4",
                     )?;
                     let rows = stmt.query_map(
-                        params![bot_slug, cand.entity_id, MAX_ONE_HOP_EDGES_PER_SEED as i64],
+                        params![
+                            bot_slug,
+                            cand.entity_id,
+                            qtime,
+                            MAX_ONE_HOP_EDGES_PER_SEED as i64
+                        ],
                         |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, String>(3)?,
                                 r.get::<_, Option<String>>(4)?,
-                                r.get::<_, f64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, f64>(6)?,
+                                r.get::<_, Option<String>>(7)?,
                             ))
                         },
                     )?;
                     for row in rows {
-                        let (pname, dname, did, vf, vt, weight, cg) = row?;
+                        let (rel_id, pname, dname, did, vf, vt, weight, cg) = row?;
                         if !temporal_valid(vf.as_deref(), vt.as_deref(), qtime) {
+                            continue;
+                        }
+                        if !seen_edges.insert(rel_id) {
                             continue;
                         }
                         if let Some(grp) = cg {
@@ -354,9 +452,13 @@ impl KgDb {
                         } else {
                             edges.push(format!("--{pname}--> {dname}"));
                         }
-                        if weight >= TWO_HOP_MIN_WEIGHT {
-                            hop1_dsts.push(did);
+                        if weight >= TWO_HOP_MIN_WEIGHT
+                            && did != cand.entity_id
+                            && hop1_seen.insert(did.clone())
+                        {
+                            hop1_dsts.push(did.clone());
                         }
+                        visited_nodes.insert(did);
                     }
                 }
                 let mut two_hop_count = 0usize;
@@ -365,35 +467,51 @@ impl KgDb {
                         break;
                     }
                     let mut stmt = self.conn.prepare(
-                        "SELECT p.name, e3.canonical_name, r.valid_from, r.valid_to, r.weight, r.contradiction_group
+                        "SELECT r.id, p.name, e_nbr.canonical_name, e_nbr.id,
+                                r.valid_from, r.valid_to, r.weight, r.contradiction_group
                          FROM kg_relations r
                          JOIN ontology_predicates p ON p.id = r.predicate_id
-                         JOIN kg_entities e3 ON e3.id = r.dst_entity_id
-                         WHERE r.bot_slug = ?1 AND r.src_entity_id = ?2
-                           AND e3.bot_slug = ?1
+                         JOIN kg_entities e_nbr
+                           ON e_nbr.id = CASE WHEN r.src_entity_id = ?2 THEN r.dst_entity_id ELSE r.src_entity_id END
+                         WHERE r.bot_slug = ?1
+                           AND (r.src_entity_id = ?2 OR (p.is_symmetric != 0 AND r.dst_entity_id = ?2))
+                           AND e_nbr.bot_slug = ?1
                            AND r.tombstoned_at IS NULL AND r.retracted_at IS NULL
-                           AND e3.tombstoned_at IS NULL AND r.weight >= ?3
+                           AND e_nbr.tombstoned_at IS NULL AND r.weight >= ?3
+                           AND (r.valid_from IS NULL OR r.valid_from <= ?4)
+                           AND (r.valid_to IS NULL OR r.valid_to > ?4)
                          ORDER BY CASE WHEN r.provenance_tier = 'user_direct' THEN 0 ELSE 1 END,
                                   r.confidence DESC, r.weight DESC
-                         LIMIT ?4",
+                         LIMIT ?5",
                     )?;
-                    let rem = (MAX_TWO_HOP_EDGES - two_hop_count) as i64;
-                    let rows =
-                        stmt.query_map(params![bot_slug, mid, TWO_HOP_MIN_WEIGHT, rem], |r| {
+                    let fetch_lim = ((MAX_TWO_HOP_EDGES - two_hop_count) * 2).max(4) as i64;
+                    let rows = stmt.query_map(
+                        params![bot_slug, mid, TWO_HOP_MIN_WEIGHT, qtime, fetch_lim],
+                        |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                                r.get::<_, f64>(4)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<String>>(4)?,
                                 r.get::<_, Option<String>>(5)?,
+                                r.get::<_, f64>(6)?,
+                                r.get::<_, Option<String>>(7)?,
                             ))
-                        })?;
+                        },
+                    )?;
                     for row in rows {
-                        let (pname, dname, vf, vt, _w, cg) = row?;
+                        if two_hop_count >= MAX_TWO_HOP_EDGES {
+                            break;
+                        }
+                        let (rel_id, pname, dname, did, vf, vt, _w, cg) = row?;
                         if !temporal_valid(vf.as_deref(), vt.as_deref(), qtime) {
                             continue;
                         }
+                        if !seen_edges.insert(rel_id) || visited_nodes.contains(&did) {
+                            continue;
+                        }
+                        visited_nodes.insert(did);
                         if let Some(grp) = cg {
                             has_conflict = true;
                             edges.push(format!("[CONFLICT: {grp}] (2-hop) --{pname}--> {dname}"));
@@ -577,5 +695,319 @@ mod tests {
         for hit in &packed.hits {
             assert!(hit.edges.len() <= MAX_ONE_HOP_EDGES_PER_SEED + MAX_TWO_HOP_EDGES);
         }
+    }
+
+    #[test]
+    fn temporal_valid_edge_not_crowded_out_by_expired_edges() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, pr) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "t1", "ep")
+            .unwrap();
+        let root = db
+            .upsert_entity(
+                "sec",
+                "TemporalRoot",
+                &ty,
+                "root",
+                &[],
+                9900,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        for i in 0..12 {
+            let old = db
+                .upsert_entity(
+                    "sec",
+                    &format!("ExpiredLeaf{i}"),
+                    &ty,
+                    "old",
+                    &[],
+                    9900,
+                    ProvenanceTier::UserDirect,
+                    Some(&ep.id),
+                )
+                .unwrap();
+            db.upsert_relation(
+                "sec",
+                &root.id,
+                &pr,
+                &old.id,
+                Some("2020-01-01T00:00:00Z"),
+                Some("2021-01-01T00:00:00Z"),
+                9900,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "expired",
+            )
+            .unwrap();
+        }
+        let valid_leaf = db
+            .upsert_entity(
+                "sec",
+                "ActiveCurrentLeaf",
+                &ty,
+                "active",
+                &[],
+                7000,
+                ProvenanceTier::LocalWorkspace,
+                Some(&ep.id),
+            )
+            .unwrap();
+        db.upsert_relation(
+            "sec",
+            &root.id,
+            &pr,
+            &valid_leaf.id,
+            Some("2025-01-01T00:00:00Z"),
+            None,
+            7000,
+            ProvenanceTier::LocalWorkspace,
+            Some(&ep.id),
+            "active",
+        )
+        .unwrap();
+
+        let packed = db
+            .hybrid_search_and_pack(
+                "sec",
+                "TemporalRoot",
+                None,
+                None,
+                Some("2026-06-01T00:00:00Z"),
+                &[],
+                4000,
+            )
+            .unwrap();
+        let root_hit = packed
+            .hits
+            .iter()
+            .find(|h| h.entity_id == root.id)
+            .expect("TemporalRoot hit");
+        assert!(
+            root_hit
+                .edges
+                .iter()
+                .any(|e| e.contains("ActiveCurrentLeaf")),
+            "valid edge crowded out: {:?}",
+            root_hit.edges
+        );
+        assert!(root_hit.edges.iter().all(|e| !e.contains("ExpiredLeaf")));
+    }
+
+    #[test]
+    fn exact_local_workspace_match_not_evicted_by_unrelated_user_direct_entities() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep_ud = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "ud", "ud")
+            .unwrap();
+        let ep_lw = db
+            .ingest_episode(
+                "sec",
+                "file",
+                ProvenanceTier::LocalWorkspace,
+                "f",
+                "lw",
+                "lw",
+            )
+            .unwrap();
+        let hash_emb = OfflineDeterministicHash::new();
+        let exact = db
+            .upsert_entity(
+                "sec",
+                "QuantumWidgetSpec",
+                &ty,
+                "QuantumWidgetSpec calibration constants",
+                &[],
+                9000,
+                ProvenanceTier::LocalWorkspace,
+                Some(&ep_lw.id),
+            )
+            .unwrap();
+        let exact_vec = hash_emb.embed_sync("QuantumWidgetSpec calibration constants");
+        db.upsert_vector(
+            "entity",
+            &exact.id,
+            "sec",
+            HASH_NGRAM_MODEL_ID,
+            &exact_vec,
+            "h-exact",
+        )
+        .unwrap();
+        let mut caller_ids = Vec::new();
+        for i in 0..10 {
+            let unrelated = db
+                .upsert_entity(
+                    "sec",
+                    &format!("UnrelatedOwnerNote{i}"),
+                    &ty,
+                    "different topic entirely",
+                    &[],
+                    9500,
+                    ProvenanceTier::UserDirect,
+                    Some(&ep_ud.id),
+                )
+                .unwrap();
+            let u_vec = hash_emb.embed_sync("different topic entirely");
+            db.upsert_vector(
+                "entity",
+                &unrelated.id,
+                "sec",
+                HASH_NGRAM_MODEL_ID,
+                &u_vec,
+                &format!("h-u-{i}"),
+            )
+            .unwrap();
+            caller_ids.push(unrelated.id);
+        }
+        let packed = db
+            .hybrid_search_and_pack(
+                "sec",
+                "QuantumWidgetSpec",
+                None,
+                None,
+                None,
+                &caller_ids,
+                4000,
+            )
+            .unwrap();
+        let exact_hit = packed
+            .hits
+            .iter()
+            .find(|h| h.entity_id == exact.id)
+            .unwrap_or_else(|| panic!("exact LocalWorkspace match was evicted: {:?}", packed.hits));
+        let max_unrelated = packed
+            .hits
+            .iter()
+            .filter(|h| h.entity_id != exact.id)
+            .map(|h| h.score)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            exact_hit.score > max_unrelated,
+            "exact LocalWorkspace hit should outscore unrelated UserDirect hits: exact={} max_unrelated={}",
+            exact_hit.score,
+            max_unrelated
+        );
+    }
+
+    #[test]
+    fn symmetric_predicate_traverses_reverse_and_two_hop_avoids_cycles_and_dups() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let sym_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "peered_with",
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "sym", "sym")
+            .unwrap();
+        let a = db
+            .upsert_entity(
+                "sec",
+                "NodeAlpha",
+                &ty,
+                "alpha",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let b = db
+            .upsert_entity(
+                "sec",
+                "NodeBeta",
+                &ty,
+                "beta",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let c = db
+            .upsert_entity(
+                "sec",
+                "NodeGamma",
+                &ty,
+                "gamma",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        // Store reverse edges B -> A and C -> B; query from A must see B (1-hop) and C (2-hop) once, no cycle back to A.
+        db.upsert_relation(
+            "sec",
+            &b.id,
+            &sym_pred,
+            &a.id,
+            None,
+            None,
+            9500,
+            ProvenanceTier::UserDirect,
+            Some(&ep.id),
+            "e1",
+        )
+        .unwrap();
+        db.upsert_relation(
+            "sec",
+            &c.id,
+            &sym_pred,
+            &b.id,
+            None,
+            None,
+            9500,
+            ProvenanceTier::UserDirect,
+            Some(&ep.id),
+            "e2",
+        )
+        .unwrap();
+
+        let packed = db
+            .hybrid_search_and_pack("sec", "NodeAlpha", None, None, None, &[], 4000)
+            .unwrap();
+        let hit = packed.hits.iter().find(|h| h.entity_id == a.id).unwrap();
+        assert_eq!(
+            hit.edges.iter().filter(|e| e.contains("NodeBeta")).count(),
+            1,
+            "edges={:?}",
+            hit.edges
+        );
+        assert_eq!(
+            hit.edges.iter().filter(|e| e.contains("NodeGamma")).count(),
+            1,
+            "edges={:?}",
+            hit.edges
+        );
+        assert!(
+            hit.edges.iter().all(|e| !e.contains("NodeAlpha")),
+            "cycle back to seed leaked: {:?}",
+            hit.edges
+        );
+    }
+
+    #[test]
+    fn negated_term_respects_word_boundaries_and_korean_particles() {
+        let doc = "DO NOT USE FOR: go OR Node.js v2.0, 배포. Safe for Rust.";
+        assert!(!has_negated_term_match("good rust service", doc));
+        assert!(!has_negated_term_match("mongodb cluster", doc));
+        assert!(!has_negated_term_match("node.js v2.00 upgrade", doc));
+        assert!(has_negated_term_match("go service", doc));
+        assert!(has_negated_term_match("node.js v2.0에서 실행", doc));
+        assert!(has_negated_term_match("배포에서는 금지", doc));
+        assert!(!has_negated_term_match("rust service", doc));
     }
 }

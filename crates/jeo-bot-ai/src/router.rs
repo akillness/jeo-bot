@@ -492,11 +492,15 @@ pub fn probe_ollama_models(base_url: &str, timeout_ms: u64) -> (bool, Vec<String
     if validate_provider_base_url("ollama", &normalized).is_err() {
         return (false, Vec::new());
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(timeout_ms.max(50)))
-        .redirects(0)
-        .build();
-    let url = format!("{}/api/tags", normalized.trim_end_matches('/'));
+    let allow_loopback =
+        parse_http_url_host(&normalized).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
+    let agent = build_ssrf_safe_agent(Duration::from_millis(timeout_ms.max(50)), allow_loopback);
+    let trimmed = normalized.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let url = format!("{root}/api/tags");
     let Ok(resp) = agent.get(&url).call() else {
         return (false, Vec::new());
     };
@@ -595,6 +599,32 @@ pub fn probe_openai_compat_models(
     (true, models)
 }
 
+pub(crate) fn cloud_probe_models_url(provider: &str, base_url: &str) -> Result<String, String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    match provider {
+        "openai" | "openrouter" => Ok(
+            if clean_base.ends_with("/v1") || clean_base.ends_with("/api/v1") {
+                format!("{clean_base}/models")
+            } else {
+                format!("{clean_base}/v1/models")
+            },
+        ),
+        "anthropic" => Ok(if clean_base.ends_with("/v1") {
+            format!("{clean_base}/models")
+        } else {
+            format!("{clean_base}/v1/models")
+        }),
+        "gemini" => Ok(if clean_base.ends_with("/v1beta") {
+            format!("{clean_base}/models?pageSize=50")
+        } else {
+            format!("{clean_base}/v1beta/models?pageSize=50")
+        }),
+        _ => Err(format!(
+            "unsupported cloud provider '{provider}' for live model probe"
+        )),
+    }
+}
+
 pub fn probe_cloud_provider_models(
     provider: &str,
     base_url: &str,
@@ -607,34 +637,21 @@ pub fn probe_cloud_provider_models(
     if clean_key.is_empty() {
         return Err(format!("missing API key for provider '{provider}'"));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(timeout_ms.max(100)))
-        .redirects(0)
-        .build();
+    let allow_loopback =
+        parse_http_url_host(clean_base).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
+    let agent = build_ssrf_safe_agent(Duration::from_millis(timeout_ms.max(100)), allow_loopback);
+    let url = cloud_probe_models_url(provider, clean_base)?;
     let call_res = match provider {
-        "openai" | "openrouter" => {
-            let url = if clean_base.ends_with("/v1") || clean_base.ends_with("/api/v1") {
-                format!("{clean_base}/models")
-            } else {
-                format!("{clean_base}/v1/models")
-            };
-            agent
-                .get(&url)
-                .set("authorization", &format!("Bearer {clean_key}"))
-                .call()
-        }
-        "anthropic" => {
-            let url = format!("{clean_base}/v1/models");
-            agent
-                .get(&url)
-                .set("x-api-key", clean_key)
-                .set("anthropic-version", "2023-06-01")
-                .call()
-        }
-        "gemini" => {
-            let url = format!("{clean_base}/v1beta/models?pageSize=50");
-            agent.get(&url).set("x-goog-api-key", clean_key).call()
-        }
+        "openai" | "openrouter" => agent
+            .get(&url)
+            .set("authorization", &format!("Bearer {clean_key}"))
+            .call(),
+        "anthropic" => agent
+            .get(&url)
+            .set("x-api-key", clean_key)
+            .set("anthropic-version", "2023-06-01")
+            .call(),
+        "gemini" => agent.get(&url).set("x-goog-api-key", clean_key).call(),
         _ => {
             return Err(format!(
                 "unsupported cloud provider '{provider}' for live model probe"
@@ -1373,6 +1390,20 @@ impl SmartRouterProvider {
             .map(|r| ((r.provider.clone(), r.model.clone()), r))
             .collect();
         let now = Utc::now();
+        let lookup_cooldown = |entry: &ProviderRouteEntry| {
+            let health = health_map.get(&route_health_key(entry));
+            let cooldown_dt = health
+                .and_then(|h| h.cooldown_until.as_deref())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let in_cooldown = cooldown_dt.is_some_and(|dt| dt > now);
+            let cooldown_until = if in_cooldown {
+                health.and_then(|h| h.cooldown_until.clone())
+            } else {
+                None
+            };
+            (in_cooldown, cooldown_until, cooldown_dt)
+        };
 
         let mut claude_cache = None;
         let mut ollama_cache = BTreeMap::new();
@@ -1414,17 +1445,7 @@ impl SmartRouterProvider {
                 // Dry-run still shows routes in decision chain while recording actual availability.
                 reason = format!("{reason} (dry-run preview)");
             }
-            let health = health_map.get(&(route.provider.clone(), route.model.clone()));
-            let cooldown_dt = health
-                .and_then(|h| h.cooldown_until.as_deref())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-            let in_cooldown = cooldown_dt.is_some_and(|dt| dt > now);
-            let cooldown_until = if in_cooldown {
-                health.and_then(|h| h.cooldown_until.clone())
-            } else {
-                None
-            };
+            let (in_cooldown, cooldown_until, cooldown_dt) = lookup_cooldown(route);
             if in_cooldown {
                 reason = format!(
                     "circuit breaker cooldown until {}",
@@ -1535,12 +1556,22 @@ impl SmartRouterProvider {
                             )
                         };
                         if alt_avail {
+                            let (alt_in_cooldown, alt_cooldown_until, alt_cooldown_dt) =
+                                lookup_cooldown(&alt);
+                            let alt_reason = if alt_in_cooldown {
+                                format!(
+                                    "circuit breaker cooldown until {}",
+                                    alt_cooldown_until.as_deref().unwrap_or("later")
+                                )
+                            } else {
+                                alt_reason
+                            };
                             evaluated.push(EvaluatedRoute {
                                 entry: alt,
                                 available: true,
-                                in_cooldown: false,
-                                cooldown_until: None,
-                                cooldown_dt: None,
+                                in_cooldown: alt_in_cooldown,
+                                cooldown_until: alt_cooldown_until,
+                                cooldown_dt: alt_cooldown_dt,
                                 reason: alt_reason,
                                 failover_rank: 1,
                             });
@@ -1605,12 +1636,22 @@ impl SmartRouterProvider {
                                     )
                                 };
                             if sys_ok {
+                                let (sys_in_cooldown, sys_cooldown_until, sys_cooldown_dt) =
+                                    lookup_cooldown(&sys_alt);
+                                let sys_reason = if sys_in_cooldown {
+                                    format!(
+                                        "circuit breaker cooldown until {}",
+                                        sys_cooldown_until.as_deref().unwrap_or("later")
+                                    )
+                                } else {
+                                    sys_reason
+                                };
                                 evaluated.push(EvaluatedRoute {
                                     entry: sys_alt,
                                     available: true,
-                                    in_cooldown: false,
-                                    cooldown_until: None,
-                                    cooldown_dt: None,
+                                    in_cooldown: sys_in_cooldown,
+                                    cooldown_until: sys_cooldown_until,
+                                    cooldown_dt: sys_cooldown_dt,
                                     reason: sys_reason,
                                     failover_rank: 2,
                                 });
@@ -1980,9 +2021,10 @@ impl SmartRouterProvider {
                         latency_ms: lat_ms,
                     });
                     if let Ok(db) = self.home.open_db() {
+                        let (health_provider, health_model) = route_health_key(route);
                         let _ = db.record_router_success(
-                            &route.provider,
-                            &route.model,
+                            &health_provider,
+                            &health_model,
                             lat_ms,
                             fallback_used,
                         );
@@ -2020,9 +2062,10 @@ impl SmartRouterProvider {
                     match action {
                         FailureAction::FailoverRecordHealth => {
                             if let Ok(db) = self.home.open_db() {
+                                let (health_provider, health_model) = route_health_key(route);
                                 let _ = db.record_router_failure(
-                                    &route.provider,
-                                    &route.model,
+                                    &health_provider,
+                                    &health_model,
                                     &err_code,
                                     lat_ms,
                                     route.cooldown_secs,
@@ -2143,9 +2186,10 @@ impl SmartRouterProvider {
             if let Ok(db) = self.home.open_db() {
                 if let Ok(rows) = db.list_router_health() {
                     let now = Utc::now();
+                    let (health_provider, health_model) = route_health_key(route);
                     if let Some(h) = rows
                         .iter()
-                        .find(|r| r.provider == route.provider && r.model == route.model)
+                        .find(|r| r.provider == health_provider && r.model == health_model)
                     {
                         if let Some(ref until) = h.cooldown_until {
                             if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
@@ -2200,7 +2244,9 @@ impl SmartRouterProvider {
                 let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
                 resp.thinking_level = Some(final_thinking);
                 if let Ok(db) = self.home.open_db() {
-                    let _ = db.record_router_success(&route.provider, &route.model, lat_ms, false);
+                    let (health_provider, health_model) = route_health_key(route);
+                    let _ =
+                        db.record_router_success(&health_provider, &health_model, lat_ms, false);
                     let _ = db.append_router_audit_with_thinking(
                         profile.as_str(),
                         &route.provider,
@@ -2238,9 +2284,10 @@ impl SmartRouterProvider {
                 let err_code = failure_code(&err);
                 if let Ok(db) = self.home.open_db() {
                     if action == FailureAction::FailoverRecordHealth {
+                        let (health_provider, health_model) = route_health_key(route);
                         let _ = db.record_router_failure(
-                            &route.provider,
-                            &route.model,
+                            &health_provider,
+                            &health_model,
                             &err_code,
                             lat_ms,
                             route.cooldown_secs,
@@ -2272,13 +2319,14 @@ impl SmartRouterProvider {
         req.model = Some(route.model.clone());
         req.timeout_secs = Some(remaining.as_secs().max(1));
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(remaining.max(Duration::from_millis(100)))
-            .redirects(0)
-            .build();
-        let ai = AiRouter::with_claude_bin(&self.claude_bin)
-            .with_home(self.home.clone())
-            .with_agent_bins(self.agent_bins.clone());
+        let ai = {
+            let base = AiRouter::with_claude_bin(&self.claude_bin)
+                .with_home(self.home.clone())
+                .with_agent_bins(self.agent_bins.clone());
+            #[cfg(any(test, feature = "test-loopback"))]
+            let base = base.with_test_loopback(self.test_loopback);
+            base
+        };
 
         match route.provider.as_str() {
             "mock" => {
@@ -2328,6 +2376,7 @@ impl SmartRouterProvider {
                     })?;
                 let base = self.resolve_route_base_url("anthropic", route.base_url.as_deref())?;
                 self.verify_url("anthropic", &base)?;
+                let agent = ai.agent_for_duration(&base, remaining);
                 ai.complete_anthropic_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
@@ -2341,6 +2390,7 @@ impl SmartRouterProvider {
                     })?;
                 let base = self.resolve_route_base_url("openai", route.base_url.as_deref())?;
                 self.verify_url("openai", &base)?;
+                let agent = ai.agent_for_duration(&base, remaining);
                 ai.complete_openai_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
@@ -2350,6 +2400,7 @@ impl SmartRouterProvider {
                     .ok_or(AiError::MissingApiKey("GEMINI_API_KEY", "gemini"))?;
                 let base = self.resolve_route_base_url("gemini", route.base_url.as_deref())?;
                 self.verify_url("gemini", &base)?;
+                let agent = ai.agent_for_duration(&base, remaining);
                 ai.complete_gemini_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
@@ -2363,19 +2414,19 @@ impl SmartRouterProvider {
                     })?;
                 let base = self.resolve_route_base_url("openrouter", route.base_url.as_deref())?;
                 self.verify_url("openrouter", &base)?;
+                let agent = ai.agent_for_duration(&base, remaining);
                 ai.complete_openrouter_with_target(&agent, &req, &base, &key)
                     .map_err(|e| scrub_ai_error(e, &key))
             }
             "ollama" => {
                 let base = self.resolve_route_base_url("ollama", route.base_url.as_deref())?;
                 self.verify_url("ollama", &base)?;
+                let agent = ai.agent_for_duration(&base, remaining);
                 ai.complete_ollama_with_target(&agent, &req, &base)
             }
             "llama-cpp" => {
                 let base = self.resolve_route_base_url("llama-cpp", route.base_url.as_deref())?;
                 self.verify_url("llama-cpp", &base)?;
-                let is_loopback =
-                    parse_http_url_host(&base).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
                 let key_opt = self
                     .resolve_route_api_key_for_url(
                         "llama-cpp",
@@ -2383,8 +2434,7 @@ impl SmartRouterProvider {
                         Some(&base),
                     )?
                     .map(|(k, _)| k);
-                let safe_agent =
-                    build_ssrf_safe_agent(remaining.max(Duration::from_millis(100)), is_loopback);
+                let safe_agent = ai.agent_for_duration(&base, remaining);
                 let res =
                     ai.complete_llama_cpp_with_target(&safe_agent, &req, &base, key_opt.as_deref());
                 match key_opt {
@@ -2395,8 +2445,6 @@ impl SmartRouterProvider {
             "vllm" => {
                 let base = self.resolve_route_base_url("vllm", route.base_url.as_deref())?;
                 self.verify_url("vllm", &base)?;
-                let is_loopback =
-                    parse_http_url_host(&base).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
                 let key_opt = self
                     .resolve_route_api_key_for_url(
                         "vllm",
@@ -2404,8 +2452,7 @@ impl SmartRouterProvider {
                         Some(&base),
                     )?
                     .map(|(k, _)| k);
-                let safe_agent =
-                    build_ssrf_safe_agent(remaining.max(Duration::from_millis(100)), is_loopback);
+                let safe_agent = ai.agent_for_duration(&base, remaining);
                 let res =
                     ai.complete_vllm_with_target(&safe_agent, &req, &base, key_opt.as_deref());
                 match key_opt {
@@ -2418,6 +2465,19 @@ impl SmartRouterProvider {
             ))),
         }
     }
+}
+
+pub(crate) fn route_health_key(route: &ProviderRouteEntry) -> (String, String) {
+    let model_key = match route
+        .managed_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(acct) => format!("{}@{acct}", route.model),
+        None => route.model.clone(),
+    };
+    (route.provider.clone(), model_key)
 }
 
 fn is_local_route(route: &ProviderRouteEntry) -> bool {
@@ -2542,11 +2602,9 @@ fn classify_failure(err: &AiError) -> FailureAction {
             context_overflow,
             ..
         } => match *status {
-            401 | 402 | 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504 | 529 => {
-                FailureAction::FailoverRecordHealth
-            }
-            400 => {
-                if *context_overflow || is_context_overflow_raw(message) {
+            401 | 402 | 403 | 404 | 408 | 429 | 500..=599 => FailureAction::FailoverRecordHealth,
+            400 | 413 | 422 => {
+                if *status == 413 || *context_overflow || is_context_overflow_raw(message) {
                     FailureAction::BadRequestCheckContext
                 } else {
                     FailureAction::StopNoRetry
@@ -2554,7 +2612,9 @@ fn classify_failure(err: &AiError) -> FailureAction {
             }
             _ => FailureAction::StopNoRetry,
         },
-        AiError::Timeout { .. } | AiError::Http { .. } => FailureAction::FailoverRecordHealth,
+        AiError::Timeout { .. } | AiError::Http { .. } | AiError::BadResponse { .. } => {
+            FailureAction::FailoverRecordHealth
+        }
         AiError::Cli {
             message, retryable, ..
         } => {
@@ -2567,9 +2627,7 @@ fn classify_failure(err: &AiError) -> FailureAction {
         AiError::MissingApiKey(_, _)
         | AiError::NotInstalled { .. }
         | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
-        AiError::NoProviderConfigured(_) | AiError::BadResponse { .. } | AiError::Router(_) => {
-            FailureAction::StopNoRetry
-        }
+        AiError::NoProviderConfigured(_) | AiError::Router(_) => FailureAction::StopNoRetry,
     }
 }
 
@@ -4221,5 +4279,189 @@ mod tests {
         assert!(ok_cc);
         assert_eq!(models_cc, vec!["vllm-qwen".to_string()]);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn fallback_handles_cloudflare_522_413_overflow_and_bad_response() {
+        assert_eq!(
+            classify_failure(&AiError::HttpStatus {
+                provider: "openai",
+                status: 522,
+                message: "origin connection timed out".into(),
+                context_overflow: false,
+            }),
+            FailureAction::FailoverRecordHealth
+        );
+        assert_eq!(
+            classify_failure(&AiError::HttpStatus {
+                provider: "openai",
+                status: 413,
+                message: "payload too large".into(),
+                context_overflow: false,
+            }),
+            FailureAction::BadRequestCheckContext
+        );
+        assert_eq!(
+            classify_failure(&AiError::HttpStatus {
+                provider: "openai",
+                status: 422,
+                message: "maximum context length exceeded".into(),
+                context_overflow: false,
+            }),
+            FailureAction::BadRequestCheckContext
+        );
+        assert_eq!(
+            classify_failure(&AiError::BadResponse {
+                provider: "openai",
+                message: "invalid json".into(),
+            }),
+            FailureAction::FailoverRecordHealth
+        );
+
+        let (dir, home) = make_temp_home("cf-522-413-badresp");
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_loopback(true)
+            .with_test_env(env);
+        // 522 -> 413 (skips equal context) -> BadResponse -> 200 OK on larger context
+        let (u1, c1, h1) = spawn_mock_http(vec![(522, "Origin Timed Out", "cf 522".into())]);
+        let (u2, c2, h2) = spawn_mock_http(vec![(413, "Payload Too Large", "too big".into())]);
+        let (u3, c3, h3) = spawn_mock_http(vec![(200, "OK", "not-valid-json".into())]);
+        let (u4, c4, h4) = spawn_mock_http(vec![(200, "OK", openai_ok("recovered-ok"))]);
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            max_fallback_hops: 5,
+            routes: vec![
+                make_route("openai", "m-522", Some(u1), 1, CostTier::Low, 32_000),
+                make_route("openai", "m-413", Some(u2), 2, CostTier::Low, 32_000),
+                make_route("openai", "m-bad", Some(u3), 3, CostTier::Low, 128_000),
+                make_route("openai", "m-ok", Some(u4), 4, CostTier::Low, 200_000),
+            ],
+            ..Default::default()
+        };
+        let (resp, _) = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.text, "recovered-ok");
+        assert_eq!(*c1.lock().unwrap(), 1);
+        assert_eq!(*c2.lock().unwrap(), 1);
+        assert_eq!(*c3.lock().unwrap(), 1);
+        assert_eq!(*c4.lock().unwrap(), 1);
+        let _ = (h1.join(), h2.join(), h3.join(), h4.join());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_account_cooldown_tracks_each_managed_account_independently() {
+        use jeo_bot_types::{ManagedAccountEntry, ManagedAccountsFile};
+
+        let (dir, home) = make_temp_home("multi-acct-cd");
+        let prof_a = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-a")
+            .unwrap();
+        let prof_b = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-b")
+            .unwrap();
+        let _ = (prof_a, prof_b);
+        home.save_accounts_file(&ManagedAccountsFile {
+            version: 1,
+            accounts: vec![
+                ManagedAccountEntry {
+                    id: "acct-a".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "Acct A".into(),
+                    jeo_provider: None,
+                    active: true,
+                    created_at_ms: 1,
+                    last_verified_at_ms: Some(1),
+                    last_logged_in: true,
+                    last_model_count: 1,
+                },
+                ManagedAccountEntry {
+                    id: "acct-b".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "Acct B".into(),
+                    jeo_provider: None,
+                    active: false,
+                    created_at_ms: 2,
+                    last_verified_at_ms: Some(2),
+                    last_logged_in: true,
+                    last_model_count: 1,
+                },
+            ],
+            updated_at: String::new(),
+        })
+        .unwrap();
+
+        let route_a = ProviderRouteEntry {
+            managed_account: Some("acct-a".into()),
+            ..make_route("claude-cli", "sonnet", None, 1, CostTier::Medium, 200_000)
+        };
+        let route_b = ProviderRouteEntry {
+            managed_account: Some("acct-b".into()),
+            ..make_route("claude-cli", "sonnet", None, 1, CostTier::Medium, 200_000)
+        };
+        assert_eq!(
+            route_health_key(&route_a),
+            ("claude-cli".to_string(), "sonnet@acct-a".to_string())
+        );
+        assert_eq!(
+            route_health_key(&route_b),
+            ("claude-cli".to_string(), "sonnet@acct-b".to_string())
+        );
+
+        let db = home.open_db().unwrap();
+        for _ in 0..3 {
+            let (hp, hm) = route_health_key(&route_b);
+            db.record_router_failure(&hp, &hm, "cli_error", 10, 120, false)
+                .unwrap();
+        }
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![make_route(
+                "claude-cli",
+                "sonnet",
+                None,
+                1,
+                CostTier::Medium,
+                200_000,
+            )],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_probes(Some(true), None)
+            .with_test_agent_logins([(CliAgentKind::Claude, true)].into_iter().collect());
+        let (decision, ordered) = router.plan_routes(&cfg, "hi", None, false, None).unwrap();
+        let entry_b = decision
+            .candidates
+            .iter()
+            .find(|c| c.provider == "claude-cli" && c.in_cooldown);
+        assert!(
+            entry_b.is_some(),
+            "synthesized failover acct-b must reflect cooldown in health_map: {:?}",
+            decision.candidates
+        );
+        let healthy_primary = decision
+            .candidates
+            .iter()
+            .find(|c| c.provider == "claude-cli" && c.available && !c.in_cooldown);
+        assert!(
+            healthy_primary.is_some(),
+            "primary unpinned route must stay healthy when only sonnet@acct-b cooled down: {:?}",
+            decision.candidates
+        );
+        // Primary unpinned route stays healthy (first in ordered) because only sonnet@acct-b cooled down
+        assert_eq!(ordered[0].provider, "claude-cli");
+        assert_eq!(ordered[0].managed_account, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

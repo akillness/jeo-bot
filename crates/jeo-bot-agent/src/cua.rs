@@ -47,34 +47,47 @@ pub fn split_cua_jev_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
-/// Build the canonical raw pre-redaction action payload string for size caps,
+/// Format the canonical raw pre-redaction action payload string for size caps,
 /// raw receipt digesting, and withheld-content detection.
-pub fn build_cua_raw_payload(req: &CuaActionRequest) -> String {
-    let act = req.action.trim().to_ascii_lowercase();
-    let url_part = req
-        .ctx
+pub(crate) fn format_cua_raw_payload(
+    action: &str,
+    chord: Option<&str>,
+    text: Option<&str>,
+    ctx: &CuaSecurityContext,
+) -> String {
+    let act = action.trim().to_ascii_lowercase();
+    let url_part = ctx
         .browser
         .as_ref()
         .and_then(|b| b.url.as_deref())
         .unwrap_or("");
-    let page_origin = req
-        .ctx
+    let page_origin = ctx
         .browser
         .as_ref()
         .and_then(|b| b.page_origin.as_deref())
         .unwrap_or("");
-    let form_origin = req
-        .ctx
+    let form_origin = ctx
         .browser
         .as_ref()
         .and_then(|b| b.form_action_origin.as_deref())
         .unwrap_or("");
     format!(
         "action={act} app={} bundle_id={} url={url_part} page_origin={page_origin} form_action_origin={form_origin} chord={} text={}",
-        req.ctx.app.as_deref().unwrap_or(""),
-        req.ctx.bundle_id.as_deref().unwrap_or(""),
-        req.chord.as_deref().unwrap_or(""),
-        req.text.as_deref().unwrap_or("")
+        ctx.app.as_deref().unwrap_or(""),
+        ctx.bundle_id.as_deref().unwrap_or(""),
+        chord.unwrap_or(""),
+        text.unwrap_or("")
+    )
+}
+
+/// Build the canonical raw pre-redaction action payload string for size caps,
+/// raw receipt digesting, and withheld-content detection.
+pub fn build_cua_raw_payload(req: &CuaActionRequest) -> String {
+    format_cua_raw_payload(
+        &req.action,
+        req.chord.as_deref(),
+        req.text.as_deref(),
+        &req.ctx,
     )
 }
 
@@ -140,8 +153,9 @@ pub struct CuaExecutionPipeline {
     rate_window: VecDeque<Instant>,
     max_steps: u32,
     max_repeats: u32,
-    /// Per-session `LoopGuard` ONLY (N1).
-    session_loop_guards: BTreeMap<String, LoopGuard>,
+    /// Per-session `LoopGuard` ONLY (N1), tracked with monotonic `last_seen_seq` for LRU eviction.
+    next_session_seq: u64,
+    session_loop_guards: BTreeMap<String, (u64, LoopGuard)>,
 }
 
 impl Default for CuaExecutionPipeline {
@@ -157,6 +171,7 @@ impl CuaExecutionPipeline {
             rate_window: VecDeque::new(),
             max_steps: max_steps.max(1),
             max_repeats: max_repeats.max(1),
+            next_session_seq: 0,
             session_loop_guards: BTreeMap::new(),
         }
     }
@@ -166,6 +181,7 @@ impl CuaExecutionPipeline {
     pub fn reconfigure_loop_guard(&mut self, max_steps: u32, max_repeats: u32) {
         self.max_steps = max_steps.max(1);
         self.max_repeats = max_repeats.max(1);
+        self.next_session_seq = 0;
         self.session_loop_guards.clear();
     }
 
@@ -345,17 +361,28 @@ impl CuaExecutionPipeline {
         } else {
             req.session_id.trim().to_string()
         };
+        self.next_session_seq = self.next_session_seq.wrapping_add(1);
+        let seq = self.next_session_seq;
         if !self.session_loop_guards.contains_key(&session_key)
             && self.session_loop_guards.len() >= MAX_CUA_SESSIONS_PER_BOT
         {
-            self.session_loop_guards.pop_first();
+            if let Some(lru_key) = self
+                .session_loop_guards
+                .iter()
+                .min_by_key(|(_, (last_seq, _))| *last_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.session_loop_guards.remove(&lru_key);
+            }
         }
         let max_steps = self.max_steps;
         let max_repeats = self.max_repeats;
-        let loop_guard = self
+        let entry = self
             .session_loop_guards
             .entry(session_key)
-            .or_insert_with(|| LoopGuard::new(max_steps, max_repeats));
+            .or_insert_with(|| (seq, LoopGuard::new(max_steps, max_repeats)));
+        entry.0 = seq;
+        let loop_guard = &mut entry.1;
         let full_fp_sha = sha256_hex(raw_full_payload.as_bytes());
         let fp = format!(
             "cua:{act}:{}:{}:{}",
@@ -577,7 +604,7 @@ impl CuaExecutionPipeline {
                 attestation_tier,
                 shed: false,
                 fallback_used: false,
-                latency_ms: outcome.response.latency_ms,
+                latency_ms: total_latency_ms,
                 redacted_summary,
             },
         }
@@ -1108,5 +1135,152 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert_ne!(v1.receipt_sha256, v2.receipt_sha256);
+    }
+
+    #[test]
+    fn cua_session_loop_guard_evicts_lru_not_lexicographical_first_and_sums_chunk_latency() {
+        use jeo_bot_jev::serde_json::Value;
+        use jeo_bot_types::{
+            JevAnswer, JevCallContext, JevClient, JevError, JevHealthStatus, JevQuestion,
+            JevRawResponse, JevUsage,
+        };
+        use std::sync::Arc;
+
+        struct LatencyRejectClient;
+        impl JevClient for LatencyRejectClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "latency-reject-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let summary = state.get("summary").and_then(Value::as_str).unwrap_or("");
+                let bad = summary.contains("REJECT_CHUNK2");
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers: BTreeMap::from([(
+                        "safe_to_proceed".to_string(),
+                        JevAnswer::Noul {
+                            probability: if bad { 0.01 } else { 0.99 },
+                            answer: if bad { "no".into() } else { "yes".into() },
+                            confidence: 0.99,
+                        },
+                    )]),
+                    usage: JevUsage::default(),
+                    latency_ms: 11,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let bot = worktree_bot();
+        let cfg = CuaConfigFile {
+            enabled: true,
+            max_actions_per_min: 1000,
+            require_jev_p0_enforce: false,
+            ..Default::default()
+        };
+        let mut pipe = CuaExecutionPipeline::new(10, 5);
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // Fill MAX_CUA_SESSIONS_PER_BOT sessions: "s-000" (lexicographically first), "s-001", ...
+        for i in 0..MAX_CUA_SESSIONS_PER_BOT {
+            let _ = pipe.evaluate_action(
+                &bot,
+                &cfg,
+                &CuaActionRequest {
+                    action: "click".into(),
+                    target_fingerprint: Some(format!("btn-{i}")),
+                    session_id: format!("s-{i:03}"),
+                    ..Default::default()
+                },
+                None,
+                deadline,
+            );
+        }
+        // Touch "s-000" so "s-001" becomes the true LRU entry.
+        let _ = pipe.evaluate_action(
+            &bot,
+            &cfg,
+            &CuaActionRequest {
+                action: "click".into(),
+                target_fingerprint: Some("btn-0-refresh".into()),
+                session_id: "s-000".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        // Adding one more session must evict "s-001", NOT "s-000".
+        let _ = pipe.evaluate_action(
+            &bot,
+            &cfg,
+            &CuaActionRequest {
+                action: "click".into(),
+                target_fingerprint: Some("btn-new".into()),
+                session_id: "s-new".into(),
+                ..Default::default()
+            },
+            None,
+            deadline,
+        );
+        assert!(pipe.session_loop_guards.contains_key("s-000"));
+        assert!(!pipe.session_loop_guards.contains_key("s-001"));
+        assert!(pipe.session_loop_guards.contains_key("s-new"));
+
+        // Multi-chunk reject must report summed latency across inspected chunks.
+        let jev_cfg = CuaConfigFile {
+            enabled: true,
+            max_actions_per_min: 100,
+            require_jev_p0_enforce: true,
+            ..Default::default()
+        };
+        let router = JevRouter::new(vec![Arc::new(LatencyRejectClient)]);
+        let mut pipe_jev = CuaExecutionPipeline::new(10, 5);
+        let verdict = pipe_jev.evaluate_action(
+            &bot,
+            &jev_cfg,
+            &CuaActionRequest {
+                action: "type".into(),
+                text: Some(format!("{} REJECT_CHUNK2", "a".repeat(5000))),
+                session_id: "s-lat".into(),
+                ..Default::default()
+            },
+            Some(&router),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(!verdict.allowed);
+        assert_eq!(verdict.jev_verdict, JevGateVerdict::Reject);
+        assert_eq!(verdict.latency_ms, 22);
     }
 }

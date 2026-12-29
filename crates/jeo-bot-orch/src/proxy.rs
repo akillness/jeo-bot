@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::str::FromStr;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProxyTarget {
@@ -422,6 +423,37 @@ struct ProxyExecutionOutput {
     fallbacks: usize,
 }
 
+const PROXY_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+type ProxyExecError = (u16, &'static str, &'static str, &'static str, String);
+type ProxyExecResult = Result<ProxyExecutionOutput, ProxyExecError>;
+
+fn wait_for_proxy_worker_with_keepalive(
+    stream: &TcpStream,
+    rx: &std::sync::mpsc::Receiver<ProxyExecResult>,
+) -> Option<ProxyExecResult> {
+    let mut s = stream;
+    loop {
+        match rx.recv_timeout(PROXY_SSE_KEEPALIVE_INTERVAL) {
+            Ok(res) => return Some(res),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if s.write_all(b": keepalive\n\n").is_err() || s.flush().is_err() {
+                    return None;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Some(Err((
+                    500,
+                    "Internal Server Error",
+                    "api_error",
+                    "internal_error",
+                    "proxy worker terminated unexpectedly".to_string(),
+                )));
+            }
+        }
+    }
+}
+
 fn execute_proxy_target(
     home: &BotHome,
     runtime: &RuntimeIngressConfig,
@@ -529,17 +561,15 @@ fn execute_proxy_target(
                         .ok()
                 })
                 .unwrap_or_default();
-            let blocked_skills = BotOrchestrator::new(home.clone())
-                .blocked_skills_for_prompt(&bot.slug)
-                .map_err(|e| {
-                    (
-                        503,
-                        "Service Unavailable",
-                        "api_error",
-                        "skill_registry_unavailable",
-                        redact_secrets(&e.to_string()).text,
-                    )
-                })?;
+            let blocked_skills = orch.blocked_skills_for_prompt(&bot.slug).map_err(|e| {
+                (
+                    503,
+                    "Service Unavailable",
+                    "api_error",
+                    "skill_registry_unavailable",
+                    redact_secrets(&e.to_string()).text,
+                )
+            })?;
             let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
                 home,
                 &bot,
@@ -920,6 +950,84 @@ fn handle_openai_chat(
     let system_prompt = system_parts.join("\n\n");
     let prompt_tokens = estimate_prompt_tokens(&system_prompt, &messages);
 
+    if want_stream {
+        let mut s = stream;
+        write_sse_head(s, &[])?;
+        let home_bg = home.clone();
+        let runtime_bg = runtime.clone();
+        let target_bg = target.clone();
+        let router_cfg_bg = router_cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = execute_proxy_target(
+                &home_bg,
+                &runtime_bg,
+                ProxyExecutionInput {
+                    target: &target_bg,
+                    router_cfg: router_cfg_bg.as_ref(),
+                    system_prompt,
+                    messages,
+                    max_tokens,
+                    temperature,
+                    thinking,
+                },
+            );
+            let _ = tx.send(res);
+        });
+        let Some(res) = wait_for_proxy_worker_with_keepalive(stream, &rx) else {
+            return Ok(());
+        };
+        let ProxyExecutionOutput {
+            resp,
+            provider: hdr_provider,
+            model: hdr_model,
+            fallbacks: _,
+        } = match res {
+            Ok(r) => r,
+            Err((_status, _reason, err_type, code, msg)) => {
+                write_sse_event(s, "error", &proxy_error_payload(PATH, err_type, code, &msg))?;
+                s.write_all(b"data: [DONE]\n\n")?;
+                s.flush()?;
+                let _ = stream.shutdown(Shutdown::Write);
+                return Ok(());
+            }
+        };
+        let id = format!(
+            "chatcmpl-{}",
+            random_hex(6).unwrap_or_else(|_| "000000000000".to_string())
+        );
+        let created = unix_now_secs();
+        let model_out = format!("{hdr_provider}/{hdr_model}");
+        let chunk_delta = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_out,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": resp.text },
+                "finish_reason": Value::Null,
+            }]
+        });
+        write_sse_data(s, &chunk_delta)?;
+        let chunk_done = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_out,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+            }]
+        });
+        write_sse_data(s, &chunk_done)?;
+        s.write_all(b"data: [DONE]\n\n")?;
+        s.flush()?;
+        let _ = stream.shutdown(Shutdown::Write);
+        return Ok(());
+    }
+
     let ProxyExecutionOutput {
         resp,
         provider: hdr_provider,
@@ -962,39 +1070,6 @@ fn handle_openai_chat(
     );
     let created = unix_now_secs();
     let model_out = format!("{hdr_provider}/{hdr_model}");
-
-    if want_stream {
-        let mut s = stream;
-        write_sse_head(s, &jeo_headers)?;
-        let chunk_delta = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_out,
-            "choices": [{
-                "index": 0,
-                "delta": { "role": "assistant", "content": resp.text },
-                "finish_reason": Value::Null,
-            }]
-        });
-        write_sse_data(s, &chunk_delta)?;
-        let chunk_done = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_out,
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": "stop",
-            }]
-        });
-        write_sse_data(s, &chunk_done)?;
-        s.write_all(b"data: [DONE]\n\n")?;
-        s.flush()?;
-        let _ = stream.shutdown(Shutdown::Write);
-        return Ok(());
-    }
 
     let completion_tokens = estimate_tokens(&resp.text);
     let payload = json!({
@@ -1176,52 +1251,53 @@ fn handle_anthropic_messages(
     let system_prompt = system_parts.join("\n\n");
     let input_tokens = estimate_prompt_tokens(&system_prompt, &messages);
 
-    let ProxyExecutionOutput {
-        resp,
-        provider: hdr_provider,
-        model: hdr_model,
-        fallbacks: hdr_fallbacks,
-    } = match execute_proxy_target(
-        home,
-        runtime,
-        ProxyExecutionInput {
-            target: &target,
-            router_cfg: router_cfg.as_ref(),
-            system_prompt,
-            messages,
-            max_tokens,
-            temperature,
-            thinking,
-        },
-    ) {
-        Ok(r) => r,
-        Err((status, reason, err_type, code, msg)) => {
-            return write_proxy_json(
-                stream,
-                status,
-                reason,
-                &proxy_error_payload(PATH, err_type, code, &msg),
-                &[],
-            );
-        }
-    };
-
-    let fb_str = hdr_fallbacks.to_string();
-    let jeo_headers = [
-        ("X-Jeo-Provider", hdr_provider.as_str()),
-        ("X-Jeo-Model", hdr_model.as_str()),
-        ("X-Jeo-Fallbacks", fb_str.as_str()),
-    ];
-    let id = format!(
-        "msg_{}",
-        random_hex(6).unwrap_or_else(|_| "000000000000".to_string())
-    );
-    let model_out = format!("{hdr_provider}/{hdr_model}");
-
-    let output_tokens = estimate_tokens(&resp.text);
     if want_stream {
         let mut s = stream;
-        write_sse_head(s, &jeo_headers)?;
+        write_sse_head(s, &[])?;
+        let home_bg = home.clone();
+        let runtime_bg = runtime.clone();
+        let target_bg = target.clone();
+        let router_cfg_bg = router_cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = execute_proxy_target(
+                &home_bg,
+                &runtime_bg,
+                ProxyExecutionInput {
+                    target: &target_bg,
+                    router_cfg: router_cfg_bg.as_ref(),
+                    system_prompt,
+                    messages,
+                    max_tokens,
+                    temperature,
+                    thinking,
+                },
+            );
+            let _ = tx.send(res);
+        });
+        let Some(res) = wait_for_proxy_worker_with_keepalive(stream, &rx) else {
+            return Ok(());
+        };
+        let ProxyExecutionOutput {
+            resp,
+            provider: hdr_provider,
+            model: hdr_model,
+            fallbacks: _,
+        } = match res {
+            Ok(r) => r,
+            Err((_status, _reason, err_type, code, msg)) => {
+                write_sse_event(s, "error", &proxy_error_payload(PATH, err_type, code, &msg))?;
+                s.flush()?;
+                let _ = stream.shutdown(Shutdown::Write);
+                return Ok(());
+            }
+        };
+        let id = format!(
+            "msg_{}",
+            random_hex(6).unwrap_or_else(|_| "000000000000".to_string())
+        );
+        let model_out = format!("{hdr_provider}/{hdr_model}");
+        let output_tokens = estimate_tokens(&resp.text);
         write_sse_event(
             s,
             "message_start",
@@ -1276,6 +1352,50 @@ fn handle_anthropic_messages(
         let _ = stream.shutdown(Shutdown::Write);
         return Ok(());
     }
+
+    let ProxyExecutionOutput {
+        resp,
+        provider: hdr_provider,
+        model: hdr_model,
+        fallbacks: hdr_fallbacks,
+    } = match execute_proxy_target(
+        home,
+        runtime,
+        ProxyExecutionInput {
+            target: &target,
+            router_cfg: router_cfg.as_ref(),
+            system_prompt,
+            messages,
+            max_tokens,
+            temperature,
+            thinking,
+        },
+    ) {
+        Ok(r) => r,
+        Err((status, reason, err_type, code, msg)) => {
+            return write_proxy_json(
+                stream,
+                status,
+                reason,
+                &proxy_error_payload(PATH, err_type, code, &msg),
+                &[],
+            );
+        }
+    };
+
+    let fb_str = hdr_fallbacks.to_string();
+    let jeo_headers = [
+        ("X-Jeo-Provider", hdr_provider.as_str()),
+        ("X-Jeo-Model", hdr_model.as_str()),
+        ("X-Jeo-Fallbacks", fb_str.as_str()),
+    ];
+    let id = format!(
+        "msg_{}",
+        random_hex(6).unwrap_or_else(|_| "000000000000".to_string())
+    );
+    let model_out = format!("{hdr_provider}/{hdr_model}");
+
+    let output_tokens = estimate_tokens(&resp.text);
 
     let payload = json!({
         "id": id,
@@ -1446,16 +1566,18 @@ fn write_proxy_json(
     extra_headers: &[(&str, &str)],
 ) -> Result<(), std::io::Error> {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut header = format!(
+    let mut buf = Vec::with_capacity(256 + body.len());
+    let _ = write!(
+        buf,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
-        header.push_str(&format!("{k}: {}\r\n", sanitize_header_value(v)));
+        let _ = write!(buf, "{k}: {}\r\n", sanitize_header_value(v));
     }
-    header.push_str("\r\n");
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&body)?;
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(&body);
+    stream.write_all(&buf)?;
     stream.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
     Ok(())
@@ -3067,6 +3189,95 @@ exit 0
 
         let _ = srv.join();
         let _ = mock_handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_sse_emits_headers_and_valid_done_frames() {
+        let (u_ok, _cap, h_ok) = spawn_upstream(vec![
+            (200, "OK", openai_ok("sse-frame-ok")),
+            (500, "Internal Server Error", r#"{"error":"boom"}"#.into()),
+        ]);
+        let (base, home) = setup_proxy_env(
+            "sse-done",
+            vec![ProviderRouteEntry {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                api_key_env: Some("OPENAI_API_KEY".into()),
+                base_url: Some(u_ok),
+                cost_tier: CostTier::Low,
+                max_context_tokens: 128_000,
+                priority: 1,
+                enabled: true,
+                cooldown_secs: 60,
+                profiles: vec![RouterProfile::Default],
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+            }],
+        );
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-test-key".into());
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+            enable_ui: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let home_bg = home.clone();
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(
+                home_bg,
+                listener,
+                token,
+                100,
+                Some(2),
+                RuntimeIngressConfig {
+                    router_test_loopback: true,
+                    router_test_env: Some(test_env),
+                    ..Default::default()
+                },
+            );
+        });
+
+        let ok_body = json!({
+            "model": "openai/gpt-test",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+        let r_ok = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        );
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "{r_ok}");
+        assert!(r_ok.contains("Content-Type: text/event-stream"), "{r_ok}");
+        assert!(r_ok.contains("sse-frame-ok"), "{r_ok}");
+        assert!(r_ok.contains("data: [DONE]\n\n"), "{r_ok}");
+
+        // Upstream failure after SSE headers must emit `event: error` + `data: [DONE]`.
+        let r_err = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        );
+        assert!(r_err.starts_with("HTTP/1.1 200 OK"), "{r_err}");
+        assert!(r_err.contains("Content-Type: text/event-stream"), "{r_err}");
+        assert!(r_err.contains("event: error\n"), "{r_err}");
+        assert!(r_err.contains("data: [DONE]\n\n"), "{r_err}");
+
+        let _ = srv.join();
+        let _ = h_ok.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

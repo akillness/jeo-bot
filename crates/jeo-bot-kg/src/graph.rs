@@ -671,6 +671,23 @@ impl KgDb {
                 "UPDATE kg_entities SET canonical_redirect_id = ?1, updated_at = ?2 WHERE id = ?3",
                 params![canonical_entity_id, ts, alias_entity_id],
             )?;
+            conn.execute(
+                "UPDATE kg_relations SET src_entity_id = ?1
+                 WHERE bot_slug = ?2 AND src_entity_id = ?3
+                   AND dst_entity_id != ?1 AND dst_entity_id != ?3",
+                params![canonical_entity_id, bot_slug, alias_entity_id],
+            )?;
+            conn.execute(
+                "UPDATE kg_relations SET dst_entity_id = ?1
+                 WHERE bot_slug = ?2 AND dst_entity_id = ?3
+                   AND src_entity_id != ?1 AND src_entity_id != ?3",
+                params![canonical_entity_id, bot_slug, alias_entity_id],
+            )?;
+            conn.execute(
+                "DELETE FROM kg_vectors
+                 WHERE bot_slug = ?1 AND target_kind = 'entity' AND target_id = ?2",
+                params![bot_slug, alias_entity_id],
+            )?;
             Ok(true)
         })
     }
@@ -690,19 +707,29 @@ impl KgDb {
         evidence: &str,
     ) -> Result<KgRelation, KgError> {
         let _ = self.ensure_quota_headroom()?;
-        let (pred_name, dom_type, rng_type, is_functional, is_acyclic): (
+        let (pred_name, dom_type, rng_type, is_functional, is_acyclic, max_cardinality): (
             String,
             Option<String>,
             Option<String>,
             i64,
             i64,
+            Option<i64>,
         ) = self
             .conn
             .query_row(
-                "SELECT name, domain_type_id, range_type_id, is_functional, is_acyclic
+                "SELECT name, domain_type_id, range_type_id, is_functional, is_acyclic, max_cardinality
                  FROM ontology_predicates WHERE id = ?1 AND bot_slug = ?2 AND status != 'deprecated'",
                 params![predicate_id, bot_slug],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| KgError::NotFound(format!("predicate '{predicate_id}'")))?;
@@ -769,7 +796,8 @@ impl KgDb {
                 }
             }
 
-            // M7: Enforce `is_acyclic` on write via BFS from dst -> src.
+            // M7: Enforce `is_acyclic` on write via bounded BFS from dst -> src (fail-closed at 4096 nodes).
+            const MAX_ACYCLIC_BFS_NODES: usize = 4096;
             if is_acyclic != 0 {
                 if src_entity_id == dst_entity_id {
                     return Err(KgError::CycleDetected(format!(
@@ -796,8 +824,50 @@ impl KgDb {
                             )));
                         }
                         if visited.insert(nxt.clone()) {
+                            if visited.len() > MAX_ACYCLIC_BFS_NODES {
+                                return Err(KgError::CycleDetected(format!(
+                                    "acyclic BFS exceeded {MAX_ACYCLIC_BFS_NODES} nodes on predicate '{pred_name}' (fail-closed)"
+                                )));
+                            }
                             queue.push_back(nxt);
                         }
+                    }
+                }
+            }
+
+            if is_functional == 0 {
+                if let Some(raw_limit) = max_cardinality {
+                    let Ok(limit) = usize::try_from(raw_limit) else {
+                        return Err(KgError::PolicyRejected(format!(
+                            "predicate '{pred_name}' has invalid negative max_cardinality ({raw_limit})"
+                        )));
+                    };
+                    let mut stmt = conn.prepare(
+                        "SELECT dst_entity_id, valid_from, valid_to
+                         FROM kg_relations
+                         WHERE bot_slug = ?1 AND src_entity_id = ?2 AND predicate_id = ?3
+                           AND tombstoned_at IS NULL AND retracted_at IS NULL",
+                    )?;
+                    let mut overlapping_dsts = BTreeSet::new();
+                    let rows =
+                        stmt.query_map(params![bot_slug, src_entity_id, predicate_id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        })?;
+                    for row in rows {
+                        let (edst, evf, evt) = row?;
+                        if windows_overlap(valid_from, valid_to, evf.as_deref(), evt.as_deref()) {
+                            overlapping_dsts.insert(edst);
+                        }
+                    }
+                    overlapping_dsts.insert(dst_entity_id.to_string());
+                    if overlapping_dsts.len() > limit {
+                        return Err(KgError::PolicyRejected(format!(
+                            "predicate '{pred_name}' max_cardinality ({limit}) exceeded for src '{src_entity_id}'"
+                        )));
                     }
                 }
             }
@@ -1944,5 +2014,356 @@ mod tests {
         assert!(db
             .record_episodic_turn("sec", "ask", "user", "fresh user turn after quota pressure")
             .is_ok());
+    }
+
+    #[test]
+    fn merge_entity_alias_repoints_relations_and_removes_stale_vectors() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, pr) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "m1", "ep")
+            .unwrap();
+        let canon = db
+            .upsert_entity(
+                "sec",
+                "CanonicalSvc",
+                &ty,
+                "canon",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let alias = db
+            .upsert_entity(
+                "sec",
+                "AliasSvc",
+                &ty,
+                "alias",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let peer = db
+            .upsert_entity(
+                "sec",
+                "PeerSvc",
+                &ty,
+                "peer",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        db.upsert_vector(
+            "entity",
+            &alias.id,
+            "sec",
+            "hash-ngram-v1",
+            &[0.5, 0.5],
+            "h1",
+        )
+        .unwrap();
+        db.upsert_vector(
+            "entity",
+            &canon.id,
+            "sec",
+            "hash-ngram-v1",
+            &[0.6, 0.8],
+            "h2",
+        )
+        .unwrap();
+
+        let r_out = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &pr,
+                &peer.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "out",
+            )
+            .unwrap();
+        let r_in = db
+            .upsert_relation(
+                "sec",
+                &peer.id,
+                &pr,
+                &alias.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "in",
+            )
+            .unwrap();
+        let r_link = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &pr,
+                &canon.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "link",
+            )
+            .unwrap();
+
+        assert!(db
+            .merge_entity_alias("sec", &alias.id, &canon.id, 0.96)
+            .unwrap());
+
+        let (s1, d1): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT src_entity_id, dst_entity_id FROM kg_relations WHERE id = ?1",
+                params![r_out.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((s1, d1), (canon.id.clone(), peer.id.clone()));
+
+        let (s2, d2): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT src_entity_id, dst_entity_id FROM kg_relations WHERE id = ?1",
+                params![r_in.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((s2, d2), (peer.id.clone(), canon.id.clone()));
+
+        let (s3, d3): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT src_entity_id, dst_entity_id FROM kg_relations WHERE id = ?1",
+                params![r_link.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((s3, d3), (alias.id.clone(), canon.id.clone()));
+
+        let alias_vecs: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_vectors WHERE target_id = ?1",
+                params![alias.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let canon_vecs: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_vectors WHERE target_id = ?1",
+                params![canon.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_vecs, 0);
+        assert_eq!(canon_vecs, 1);
+    }
+
+    #[test]
+    fn upsert_relation_enforces_max_cardinality_and_bounded_acyclic_bfs() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "mc", "ep")
+            .unwrap();
+        let cap_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "assigned_to",
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                Some(2),
+            )
+            .unwrap();
+        let src = db
+            .upsert_entity(
+                "sec",
+                "TaskOne",
+                &ty,
+                "t",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let d1 = db
+            .upsert_entity(
+                "sec",
+                "Dev1",
+                &ty,
+                "d1",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let d2 = db
+            .upsert_entity(
+                "sec",
+                "Dev2",
+                &ty,
+                "d2",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let d3 = db
+            .upsert_entity(
+                "sec",
+                "Dev3",
+                &ty,
+                "d3",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+
+        db.upsert_relation(
+            "sec",
+            &src.id,
+            &cap_pred,
+            &d1.id,
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-06-01T00:00:00Z"),
+            9000,
+            ProvenanceTier::UserDirect,
+            Some(&ep.id),
+            "1",
+        )
+        .unwrap();
+        db.upsert_relation(
+            "sec",
+            &src.id,
+            &cap_pred,
+            &d2.id,
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-06-01T00:00:00Z"),
+            9000,
+            ProvenanceTier::UserDirect,
+            Some(&ep.id),
+            "2",
+        )
+        .unwrap();
+        // Overlapping 3rd target fails.
+        assert!(matches!(
+            db.upsert_relation(
+                "sec",
+                &src.id,
+                &cap_pred,
+                &d3.id,
+                Some("2026-03-01T00:00:00Z"),
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "3"
+            ),
+            Err(KgError::PolicyRejected(_))
+        ));
+        // Non-overlapping window succeeds.
+        assert!(db
+            .upsert_relation(
+                "sec",
+                &src.id,
+                &cap_pred,
+                &d3.id,
+                Some("2026-07-01T00:00:00Z"),
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "3-later"
+            )
+            .is_ok());
+
+        // Bounded acyclic BFS fails closed past 4096 reachable nodes.
+        let acyclic_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "depends_on_chain",
+                None,
+                None,
+                false,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let ts = now_iso();
+        db.conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..=4097usize {
+            db.conn
+                .execute(
+                    "INSERT INTO kg_entities(id, bot_slug, canonical_name, normalized_name, entity_type_id, summary, provenance_tier, created_at, updated_at, last_accessed_at)
+                     VALUES (?1, 'sec', ?2, ?2, ?3, 'chain', 'user_direct', ?4, ?4, ?4)",
+                    params![format!("chain-{i}"), format!("chain-{i}"), ty, ts],
+                )
+                .unwrap();
+        }
+        for i in 0..4097usize {
+            db.conn
+                .execute(
+                    "INSERT INTO kg_relations(id, bot_slug, src_entity_id, predicate_id, dst_entity_id, recorded_at, provenance_tier, confidence, weight)
+                     VALUES (?1, 'sec', ?2, ?3, ?4, ?5, 'user_direct', 0.9, 0.9)",
+                    params![format!("crel-{i}"), format!("chain-{i}"), acyclic_pred, format!("chain-{}", i + 1), ts],
+                )
+                .unwrap();
+        }
+        db.conn.execute_batch("COMMIT;").unwrap();
+
+        let tail = db
+            .upsert_entity(
+                "sec",
+                "ChainHead",
+                &ty,
+                "head",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        assert!(matches!(
+            db.upsert_relation(
+                "sec",
+                &tail.id,
+                &acyclic_pred,
+                "chain-0",
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "cap"
+            ),
+            Err(KgError::CycleDetected(_))
+        ));
     }
 }

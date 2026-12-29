@@ -151,7 +151,6 @@ impl KgDb {
             "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
-             PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA wal_autocheckpoint = {KG_WAL_AUTOCHECKPOINT};
              PRAGMA journal_size_limit = {KG_JOURNAL_SIZE_LIMIT};
              PRAGMA max_page_count = {max_pages};"
@@ -300,8 +299,56 @@ impl KgDb {
                 Ok(())
             })?;
         }
+        let cols_ensured = self
+            .conn
+            .query_row(
+                "SELECT value FROM kg_meta WHERE key = 'v1_cols_v2'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|v| v == "1");
+        if cols_ensured && self.v1_health_ok_readonly() {
+            return Ok(());
+        }
         self.ensure_v1_columns()?;
         Ok(())
+    }
+
+    /// Pure read-only check verifying that FTS5 tables/triggers and bootstrap ontology snapshots
+    /// are intact so steady-state `KgDb::open()` executes zero `BEGIN IMMEDIATE` write locks.
+    fn v1_health_ok_readonly(&self) -> bool {
+        let fts_obj_count: i64 = match self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE (type = 'table' AND name IN ('kg_fts', 'code_chunks_fts', 'skill_catalog_fts'))
+                OR (type = 'trigger' AND name IN (
+                    'trg_kg_entities_ai', 'trg_kg_entities_ad', 'trg_kg_entities_au',
+                    'trg_code_chunks_ai', 'trg_code_chunks_ad', 'trg_code_chunks_au',
+                    'trg_skill_registry_ai', 'trg_skill_registry_ad', 'trg_skill_registry_au'
+                ))",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if fts_obj_count != 12 {
+            return false;
+        }
+        let missing_bootstrap: bool = match self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM ontology_versions v
+                 LEFT JOIN ontology_snapshots s
+                   ON s.version = v.version AND s.bot_slug = v.bot_slug
+                 WHERE v.label = 'v1-bootstrap' AND s.version IS NULL
+             )",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(flag) => flag != 0,
+            Err(_) => return false,
+        };
+        !missing_bootstrap
     }
 
     /// Idempotently add Phase B Pass 2 columns & indexes to pre-existing `kg.db` v1 databases.
@@ -531,6 +578,12 @@ impl KgDb {
                 }
             }
             crate::ontology::backfill_missing_bootstrap_snapshots_conn(conn)?;
+            let ts = now_iso();
+            conn.execute(
+                "INSERT INTO kg_meta(key, value, updated_at) VALUES ('v1_cols_v2', '1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![ts],
+            )?;
             Ok(())
         })
     }
@@ -815,21 +868,286 @@ pub(crate) fn tombstone_key_hash(norm_key: &str) -> String {
     format!("sha256:{}", sha256_hex(norm_key.as_bytes()))
 }
 
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0x3040..=0x30FF).contains(&cp)
+        || (0x3400..=0x9FFF).contains(&cp)
+}
+
+pub(crate) fn has_cjk(s: &str) -> bool {
+    s.chars().any(is_cjk_char)
+}
+
+pub(crate) fn split_script_boundaries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut prev: Option<char> = None;
+    for c in input.chars() {
+        if let Some(p) = prev {
+            let p_ascii = p.is_ascii_alphanumeric();
+            let c_ascii = c.is_ascii_alphanumeric();
+            let p_cjk = is_cjk_char(p);
+            let c_cjk = is_cjk_char(c);
+            if (p_ascii && c_cjk) || (p_cjk && c_ascii) {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+pub(crate) const KO_COMPOUND_SUFFIXES: &[&str] = &[
+    "해주세요",
+    "해줘요",
+    "에서는",
+    "으로는",
+    "에서도",
+    "으로의",
+    "에게서",
+    "에게는",
+    "에게도",
+    "한테서",
+    "까지는",
+    "까지도",
+    "부터는",
+    "부터도",
+    "처럼은",
+    "보다는",
+    "보다도",
+    "마다의",
+    "이라도",
+    "이라면",
+    "이나마",
+    "입니다",
+    "이에요",
+    "예요",
+    "합니다",
+    "해줘",
+    "에서",
+    "으로",
+    "에게",
+    "한테",
+    "까지",
+    "부터",
+    "처럼",
+    "만큼",
+    "보다",
+    "마다",
+    "들은",
+    "들이",
+    "들을",
+    "조차",
+    "마저",
+    "밖에",
+    "이고",
+    "이랑",
+    "이나",
+    "하고",
+    "해서",
+    "하게",
+    "하는",
+    "하기",
+    "하면",
+    "했어",
+    "어줘",
+    "아줘",
+    "줘",
+    "랑",
+    "들",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "에",
+    "의",
+    "로",
+    "도",
+    "만",
+    "과",
+    "와",
+];
+
+fn strip_ko_suffix_once(token: &str) -> &str {
+    for suffix in KO_COMPOUND_SUFFIXES {
+        if let Some(stem) = token.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 {
+                return stem;
+            }
+        }
+    }
+    jeo_bot_store::strip_ko_particle(token)
+}
+
+pub(crate) fn strip_ko_suffix_2pass(token: &str) -> &str {
+    let mut cur = token;
+    for _ in 0..2 {
+        let next = strip_ko_suffix_once(cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+const FTS_STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "from",
+    "have",
+    "has",
+    "had",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "how",
+    "why",
+    "are",
+    "was",
+    "were",
+    "can",
+    "could",
+    "would",
+    "should",
+    "will",
+    "just",
+    "please",
+    "about",
+    "into",
+    "over",
+    "after",
+    "your",
+    "our",
+    "you",
+    "not",
+    "but",
+    "they",
+    "their",
+    "them",
+    "been",
+    "being",
+    "than",
+    "then",
+    "also",
+    "more",
+    "some",
+    "any",
+    "its",
+    "all",
+    "in",
+    "to",
+    "on",
+    "at",
+    "is",
+    "it",
+    "of",
+    "an",
+    "as",
+    "or",
+    "by",
+    "up",
+    "so",
+    "we",
+    "me",
+    "my",
+    "do",
+    "be",
+    "if",
+    "go",
+    "no",
+    "yes",
+    "ok",
+    "okay",
+    "hello",
+    "hey",
+    "hi",
+    "thanks",
+    "thank",
+    "안녕",
+    "하세요",
+    "감사",
+    "고마워",
+    "오늘",
+    "지금",
+    "해주세요",
+    "해줘요",
+    "해줘",
+    "알려줘",
+    "뭐야",
+    "어떻게",
+    "무엇",
+    "그리고",
+    "그냥",
+    "좀",
+    "등",
+    "및",
+    "또는",
+    "위해",
+    "대한",
+    "통해",
+    "관한",
+    "따라",
+    "하고",
+    "있는",
+    "없는",
+];
+
 pub(crate) fn fts_escape_query(raw: &str) -> String {
-    let mut terms = Vec::new();
-    for tok in raw.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+    let split = split_script_boundaries(raw);
+    let mut unfiltered = Vec::new();
+    let mut filtered = Vec::new();
+    let mut seen_unfiltered = std::collections::BTreeSet::new();
+    let mut seen_filtered = std::collections::BTreeSet::new();
+    for tok in split.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let trimmed = tok.trim_matches(|c| c == '-' || c == '_');
         if trimmed.chars().count() < 2 {
             continue;
         }
-        let stem = jeo_bot_store::strip_ko_particle(trimmed);
-        let escaped = stem.replace('"', "\"\"");
-        terms.push(format!("\"{escaped}\""));
-        if terms.len() >= 16 {
-            break;
+        let stem = strip_ko_suffix_2pass(trimmed);
+        if stem.chars().count() < 2 {
+            continue;
+        }
+        let escaped = stem.replace('"', "");
+        if escaped.is_empty() {
+            continue;
+        }
+        let formatted = if has_cjk(stem) {
+            format!("\"{escaped}\"*")
+        } else {
+            format!("\"{escaped}\"")
+        };
+        let raw_lower = trimmed.to_lowercase();
+        let stem_lower = stem.to_lowercase();
+        if unfiltered.len() < 16 && seen_unfiltered.insert(stem_lower.clone()) {
+            unfiltered.push(formatted.clone());
+        }
+        if FTS_STOPWORDS.contains(&raw_lower.as_str())
+            || FTS_STOPWORDS.contains(&stem_lower.as_str())
+        {
+            continue;
+        }
+        if filtered.len() < 16 && seen_filtered.insert(stem_lower) {
+            filtered.push(formatted);
         }
     }
-    terms.join(" OR ")
+    let chosen = if filtered.is_empty() {
+        unfiltered
+    } else {
+        filtered
+    };
+    chosen.join(" OR ")
 }
 
 const KG_SCHEMA_V1_DDL: &str = r#"
@@ -2165,5 +2483,97 @@ END;
             .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_migrated_kg_db_does_not_block_on_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-open-no-write-lock-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kg.db");
+        {
+            let db = KgDb::open(&path).unwrap();
+            let flag: String = db
+                .conn
+                .query_row(
+                    "SELECT value FROM kg_meta WHERE key = 'v1_cols_v2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(flag, "1");
+        }
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = Instant::now();
+        let reader = KgDb::open(&path).expect("migrated KgDb::open must not block on writer");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "KgDb::open stalled waiting for writer lock"
+        );
+        let ver: i64 = reader
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, KG_SCHEMA_VERSION);
+        drop(reader);
+        writer.execute_batch("COMMIT;").unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_escape_query_korean_particles_mixed_script_and_long_prompt_recall() {
+        assert_eq!(fts_escape_query("배포설정은"), "\"배포설정\"*");
+        assert_eq!(fts_escape_query("API서버에서는"), "\"API\" OR \"서버\"*");
+        assert_eq!(fts_escape_query("백업들까지도"), "\"백업\"*");
+        assert_eq!(
+            fts_escape_query("this that with"),
+            "\"this\" OR \"that\" OR \"with\""
+        );
+
+        let long_prompt = "please can you check what the best way is to review our current and also very important 배포설정에서";
+        let escaped = fts_escape_query(long_prompt);
+        assert!(escaped.contains("\"배포설정\"*"), "escaped={escaped}");
+
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, _) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode(
+                "sec",
+                "turn",
+                ProvenanceTier::UserDirect,
+                "u",
+                "ko-fts",
+                "한국어 검색 테스트",
+            )
+            .unwrap();
+        let ent = db
+            .upsert_entity(
+                "sec",
+                "서울역환승센터",
+                &ty,
+                "배포설정과 연동되는 서울역환승센터입니다",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+
+        let packed_exact = db
+            .hybrid_search_and_pack("sec", "서울역환승센터에서는", None, None, None, &[], 2000)
+            .unwrap();
+        assert_eq!(packed_exact.hits[0].entity_id, ent.id);
+        assert_eq!(packed_exact.hits[0].lex_rank, Some(1));
+
+        let packed_inflected = db
+            .hybrid_search_and_pack("sec", "배포설정을", None, None, None, &[], 2000)
+            .unwrap();
+        assert_eq!(packed_inflected.hits[0].entity_id, ent.id);
+        assert_eq!(packed_inflected.hits[0].lex_rank, Some(1));
     }
 }

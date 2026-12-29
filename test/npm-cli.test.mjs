@@ -516,13 +516,20 @@ exit 2
     assert.ok(joinedSlack.includes("&lt;!everyone&gt;"));
     assert.ok(joinedSlack.includes("&lt;!subteam^S12345|@eng&gt;"), "R2-L3: subteam mention must be neutralized");
 
-    // Interval guard < 5s
+    // Interval guard outside 5..=3600
     const badInterval = runCli(
       ["channel", "listen", "ops-slack", "--once", "--interval-secs", "2"],
       chEnv,
     );
     assert.notEqual(badInterval.status, 0);
-    assert.match(badInterval.stderr, /interval-secs must be >= 5/);
+    assert.match(badInterval.stderr, /interval-secs must be in 5\.\.=3600/);
+
+    const highInterval = runCli(
+      ["channel", "listen", "ops-slack", "--once", "--interval-secs", "3601"],
+      chEnv,
+    );
+    assert.notEqual(highInterval.status, 0);
+    assert.match(highInterval.stderr, /interval-secs must be in 5\.\.=3600/);
 
     // remove_bot refused while referenced by channels
     const blockedRm = runCli(["rm", "alpha"], chEnv);
@@ -1370,8 +1377,9 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
       assert.ok(content.includes("skill_lifecycle_fsm"), `${file} missing skill_lifecycle_fsm`);
       assert.ok(content.includes("kg.db"), `${file} missing kg.db`);
       assert.ok(content.includes("rattleCompilerExecuted: false"), `${file} missing honesty note`);
-      assert.ok(content.includes("140"), `${file} missing 140 parity count`);
+      assert.ok(content.includes("182"), `${file} missing 182 parity count`);
       assert.ok(content.includes("36"), `${file} missing 36 transitions count`);
+      assert.ok(content.includes("9"), `${file} missing 9 session transitions count`);
     }
     const evalEn = fs.readFileSync(path.join(root, "docs/EVALUATION.md"), "utf8");
     const evalKo = fs.readFileSync(path.join(root, "docs/EVALUATION.ko.md"), "utf8");

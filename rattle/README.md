@@ -19,11 +19,12 @@
 
 | Rattle Crate | Rust Mirror | Core Invariants |
 |---|---|---|
-| `crates/policy_gate` | `crates/jeo-bot-policy/src/policy_gate.rs` | `READONLY_TOOL_COUNT = 5`, `SKILL_TOON_MAX_BYTES = 1536`, `DEFAULT_SKILL_TOP_K = 3`, `DEFAULT_RECALL_TOP_K = 6`, `DEFAULT_*_BUDGET_CHARS`, `DEFAULT_ROOM_WINDOW_MESSAGES = 16`, `DEFAULT_ROOM_WINDOW_MAX_CHARS = 16384`, `readonly` tool gate, paused/readonly MCP gate |
-| `crates/room_fsm` | `crates/jeo-bot-policy/src/room_fsm.rs` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`, monotonic `stop_room` cutoff, sequence fencing |
+| `crates/policy_gate` | `crates/jeo-bot-policy/src/policy_gate.rs` | `READONLY_TOOL_COUNT = 5`, `SKILL_TOON_MAX_BYTES = 1536`, `DEFAULT_SKILL_TOP_K = 3`, `DEFAULT_RECALL_TOP_K = 6`, `DEFAULT_*_BUDGET_CHARS`, `DEFAULT_ROOM_WINDOW_MESSAGES = 16`, `DEFAULT_ROOM_WINDOW_MAX_CHARS = 16384`, `CHANNEL_POLL_MIN_INTERVAL_SECS = 5`, `CHANNEL_POLL_MAX_INTERVAL_SECS = 3600`, `CHANNEL_POLL_MAX_BACKOFF_SECS = 300`, `MAX_CHANNEL_LISTENERS = 16`, `MAX_ROUTER_COOLDOWN_SECS = 86400`, `clamp_fallback_hops`, `should_trip_circuit_breaker`, `clamp_router_cooldown_secs`, `is_valid_channel_poll_interval`, `next_channel_poll_backoff_secs`, `is_within_replay_window`, `readonly` tool gate, paused/readonly MCP gate |
+| `crates/room_fsm` | `crates/jeo-bot-policy/src/room_fsm.rs` | `DEFAULT_ROOM_MAX_HOPS = 4`, `DEFAULT_ROOM_MAX_TURNS = 12`, `MAX_ROOM_HOPS_LIMIT = 20`, `MAX_ROOM_TURNS_LIMIT = 64`, `MAX_SESSION_TITLE_CHARS = 120`, `clamp_max_hops`, `clamp_max_turns`, `SessionStatus` 9-pair `can_session_transition`, `can_dispatch_in_session`, monotonic `stop_room` cutoff, sequence fencing |
 | `crates/env_filter` | `crates/jeo-bot-policy/src/env_filter.rs` | `LD_` ASCII byte prefix `[76, 68, 95]` strip, strict allowlist-only env class policy |
-| `crates/scheduler_fsm` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | Minute-bucket dedupe, `pending_due` preservation, concurrency slot clamp, `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5` |
+| `crates/scheduler_fsm` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | Minute-bucket dedupe, `pending_due` preservation, concurrency slot clamp, `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5`, `MIN_INTERVAL_MS = 1000`, `FailureAction`, `next_failure_state` |
 | `crates/task_fsm` | `crates/jeo-bot-policy/src/task_fsm.rs` | `MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`, strict task transition graph & confirm option bounds |
+| `crates/skill_lifecycle_fsm` | `crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs` | Draft/lint/eval/confirm/stale/retire gates, `can_quarantine_skill` protection guard, `resolve_quarantine_restore_state` anti-promotion invariant, quarantine grace bounds (`14..=30` days) |
 
 ## Checking Proofs on x86-64 Linux
 

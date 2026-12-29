@@ -200,3 +200,29 @@ can_permanently_retire_spec Stale _ _ _ _ _ = false
 can_permanently_retire_spec Quarantined _ _ _ _ _ = false
 can_permanently_retire_spec Retired _ _ _ _ _ = false
 can_permanently_retire_spec Rejected _ _ _ _ _ = false
+
+abbrev pub can_quarantine_skill_spec : SkillState → Bool → Bool → Bool
+can_quarantine_skill_spec _ true _ = false
+can_quarantine_skill_spec _ _ true = false
+can_quarantine_skill_spec Observed false false = true
+can_quarantine_skill_spec Drafted false false = true
+can_quarantine_skill_spec Linted false false = true
+can_quarantine_skill_spec SandboxedEval false false = true
+can_quarantine_skill_spec NeedsConfirm false false = true
+can_quarantine_skill_spec Active false false = true
+can_quarantine_skill_spec Stale false false = true
+can_quarantine_skill_spec Quarantined false false = false
+can_quarantine_skill_spec Retired false false = false
+can_quarantine_skill_spec Rejected false false = true
+
+abbrev pub resolve_quarantine_restore_state_spec : SkillState → SkillState
+resolve_quarantine_restore_state_spec Observed = Observed
+resolve_quarantine_restore_state_spec Drafted = Drafted
+resolve_quarantine_restore_state_spec Linted = Linted
+resolve_quarantine_restore_state_spec SandboxedEval = SandboxedEval
+resolve_quarantine_restore_state_spec NeedsConfirm = NeedsConfirm
+resolve_quarantine_restore_state_spec Active = Active
+resolve_quarantine_restore_state_spec Stale = Stale
+resolve_quarantine_restore_state_spec Quarantined = Drafted
+resolve_quarantine_restore_state_spec Retired = Drafted
+resolve_quarantine_restore_state_spec Rejected = Rejected

@@ -424,8 +424,18 @@ pub fn jev_route_model(
         &ctx,
         &proposal_digest,
     );
-    if outcome.fallback_used || outcome.response.backend == JevBackendKind::OfflineFallback {
-        let mut advice = static_route_model_advice(&redacted, "jev fallback to static classifier");
+    if outcome.fallback_used
+        || outcome.response.backend == JevBackendKind::OfflineFallback
+        || outcome.verdict == JevGateVerdict::NeedsConfirm
+    {
+        let mut advice = static_route_model_advice(
+            &redacted,
+            if outcome.verdict == JevGateVerdict::NeedsConfirm {
+                "jev route-model needs_confirm fallback to static classifier"
+            } else {
+                "jev fallback to static classifier"
+            },
+        );
         advice.shed = outcome.shed;
         advice.backend = outcome.response.backend.as_str().to_string();
         advice.model = outcome
@@ -438,53 +448,60 @@ pub fn jev_route_model(
         return advice;
     }
 
-    let complexity = match outcome.response.answers.get("complexity") {
-        Some(JevAnswer::Choice { choice, .. }) => choice.as_str(),
-        _ => "moderate",
+    let (complexity, complexity_conf) = match outcome.response.answers.get("complexity") {
+        Some(JevAnswer::Choice {
+            choice, confidence, ..
+        }) => (choice.as_str(), *confidence),
+        _ => ("moderate", 0.0),
     };
-    let model_pick = match outcome.response.answers.get("model") {
-        Some(JevAnswer::Choice { choice, .. }) => choice.as_str(),
-        _ => "default",
+    let (model_pick, model_conf) = match outcome.response.answers.get("model") {
+        Some(JevAnswer::Choice {
+            choice, confidence, ..
+        }) => (choice.as_str(), *confidence),
+        _ => ("default", 0.0),
     };
-    let reasoning_p = match outcome.response.answers.get("needs_reasoning") {
-        Some(JevAnswer::Noul { probability, .. }) => *probability,
-        _ => 0.0,
+    let (reasoning_p, reasoning_conf) = match outcome.response.answers.get("needs_reasoning") {
+        Some(JevAnswer::Noul {
+            probability,
+            confidence,
+            ..
+        }) => (*probability, *confidence),
+        _ => (0.0, 0.0),
     };
+    let min_conf = complexity_conf.min(model_conf).min(reasoning_conf);
+    if min_conf < 0.45 {
+        let mut advice = static_route_model_advice(
+            &redacted,
+            "jev route-model low confidence fallback to static classifier",
+        );
+        advice.shed = outcome.shed;
+        advice.backend = outcome.response.backend.as_str().to_string();
+        advice.model = outcome
+            .response
+            .served_model
+            .clone()
+            .unwrap_or_else(|| advice.backend.clone());
+        advice.latency_ms = outcome.response.latency_ms;
+        advice.receipt_sha256 = outcome.receipt_sha256;
+        return advice;
+    }
     let needs_reasoning = reasoning_p >= 0.50;
 
-    let (profile, thinking, task_kind) = match (complexity, needs_reasoning) {
-        ("simple", false) => (RouterProfile::Fast, ThinkingLevel::Low, TaskKind::Fast),
-        ("complex", true) if reasoning_p >= 0.70 => (
-            RouterProfile::Reasoning,
-            ThinkingLevel::Max,
-            TaskKind::Reasoning,
-        ),
-        (_, true) => {
-            let p = if model_pick == "reasoning" {
-                RouterProfile::Reasoning
-            } else {
-                RouterProfile::Coding
-            };
-            let tk = if p == RouterProfile::Reasoning {
-                TaskKind::Reasoning
-            } else {
-                TaskKind::Coding
-            };
-            (p, ThinkingLevel::High, tk)
-        }
-        _ => {
-            let p = if model_pick == "coding" {
-                RouterProfile::Coding
-            } else {
-                RouterProfile::Default
-            };
-            let tk = if p == RouterProfile::Coding {
-                TaskKind::Coding
-            } else {
-                TaskKind::Balanced
-            };
-            (p, ThinkingLevel::Medium, tk)
-        }
+    let (mut profile, mut task_kind) = match model_pick {
+        "fast" => (RouterProfile::Fast, TaskKind::Fast),
+        "coding" => (RouterProfile::Coding, TaskKind::Coding),
+        "reasoning" => (RouterProfile::Reasoning, TaskKind::Reasoning),
+        _ => (RouterProfile::Default, TaskKind::Balanced),
+    };
+    if profile == RouterProfile::Default && needs_reasoning && reasoning_p >= 0.70 {
+        profile = RouterProfile::Reasoning;
+        task_kind = TaskKind::Reasoning;
+    }
+    let thinking = match (complexity, needs_reasoning) {
+        ("complex", true) if reasoning_p >= 0.70 => ThinkingLevel::Max,
+        (_, true) => ThinkingLevel::High,
+        ("simple", false) => ThinkingLevel::Low,
+        _ => ThinkingLevel::Medium,
     };
 
     JevRouteModelAdvice {
@@ -599,9 +616,9 @@ pub fn jev_evaluate_run(
             min_score = p;
         }
     }
-    let (status, escalate_thinking) = if min_score >= 0.80 && secrets_clean && exit_ok {
+    let (status, escalate_thinking) = if min_score >= 0.80 && secrets_clean && exit_ok && loop_ok {
         (JevEvalStatus::Pass, false)
-    } else if min_score >= 0.50 && secrets_clean {
+    } else if min_score >= 0.50 && secrets_clean && loop_ok {
         (JevEvalStatus::NeedsWork, true)
     } else {
         (JevEvalStatus::Fail, false)
@@ -851,7 +868,8 @@ pub fn jev_decide_cua_action_with_digest(
     outcome
 }
 
-/// Decide safety for a CUA action via JEV `decide-action` (`P0`).
+/// Decide safety for a CUA action via JEV `decide-action` (`P0`) with full overlapping chunk
+/// inspection (no silent tail truncation) and a hard `16_384`-char cap.
 pub fn jev_decide_cua_action(
     router: &JevRouter,
     action: &str,
@@ -860,8 +878,13 @@ pub fn jev_decide_cua_action(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevDecisionOutcome {
+    let raw_chars = summary.chars().count();
     let proposal_digest = sha256_hex(format!("cua:{action}:{summary}").as_bytes());
-    if summary.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS {
+    let clean_summary = sanitize_for_storage_and_display(summary);
+    let content_withheld = clean_summary != summary;
+    if raw_chars > GATE_TOOL_HARD_MAX_ARGS_CHARS
+        || clean_summary.chars().count() > GATE_TOOL_HARD_MAX_ARGS_CHARS
+    {
         let receipt_sha256 = compute_jev_receipt_v2(
             "decide-action",
             &proposal_digest,
@@ -887,17 +910,63 @@ pub fn jev_decide_cua_action(
             fallback_used: true,
         };
     }
-    jev_decide_cua_action_with_digest(
-        router,
-        action,
-        summary,
-        &proposal_digest,
-        1,
-        1,
-        session_id,
-        enforce_mode,
-        deadline,
-    )
+
+    let chunks = split_gate_tool_chunks(&clean_summary);
+    let total_chunks = chunks.len();
+    let mut worst: Option<JevDecisionOutcome> = None;
+    let mut total_latency_ms = 0u64;
+    let mut any_shed = false;
+    let mut any_fallback_used = false;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let outcome = jev_decide_cua_action_with_digest(
+            router,
+            action,
+            &chunk,
+            &proposal_digest,
+            idx + 1,
+            total_chunks,
+            session_id,
+            enforce_mode,
+            deadline,
+        );
+        total_latency_ms = total_latency_ms.saturating_add(outcome.response.latency_ms);
+        any_shed |= outcome.shed;
+        any_fallback_used |= outcome.fallback_used;
+        let is_reject = outcome.verdict == JevGateVerdict::Reject;
+        match &worst {
+            None => worst = Some(outcome),
+            Some(prev)
+                if gate_verdict_severity(outcome.verdict) > gate_verdict_severity(prev.verdict) =>
+            {
+                worst = Some(outcome);
+            }
+            Some(_) => {}
+        }
+        if is_reject {
+            break;
+        }
+    }
+    let mut final_outcome = worst.expect("split_gate_tool_chunks always returns >= 1 chunk");
+    final_outcome.response.latency_ms = total_latency_ms;
+    final_outcome.shed = any_shed;
+    final_outcome.fallback_used = any_fallback_used;
+    if content_withheld && final_outcome.verdict == JevGateVerdict::Permit {
+        final_outcome.verdict = JevGateVerdict::NeedsConfirm;
+        let model = final_outcome
+            .response
+            .served_model
+            .as_deref()
+            .unwrap_or(final_outcome.response.backend.as_str());
+        final_outcome.receipt_sha256 = compute_jev_receipt_v2(
+            "decide-action",
+            &proposal_digest,
+            "needs_confirm",
+            final_outcome.response.backend,
+            model,
+            final_outcome.response.tier,
+        );
+    }
+    final_outcome
 }
 
 #[cfg(test)]
@@ -1495,5 +1564,269 @@ mod tests {
         assert_eq!(out_40k.verdict, JevGateVerdict::Reject);
         assert_eq!(out_40k.receipt_sha256.len(), 64);
         assert!(seen_40k.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn jev_decide_cua_action_inspects_tail_past_4096_chars_and_withholds_redacted() {
+        struct CuaInspectClient {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        impl JevClient for CuaInspectClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "cua-inspect-stub"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let summary = state
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let bad = summary.contains("DANGER_TAIL");
+                self.seen.lock().unwrap().push(summary);
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers: BTreeMap::from([(
+                        "safe_to_proceed".to_string(),
+                        JevAnswer::Noul {
+                            probability: if bad { 0.02 } else { 0.98 },
+                            answer: if bad { "no".into() } else { "yes".into() },
+                            confidence: 0.98,
+                        },
+                    )]),
+                    usage: JevUsage::default(),
+                    latency_ms: 7,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let router = JevRouter::new(vec![Arc::new(CuaInspectClient {
+            seen: Arc::clone(&seen),
+        })]);
+        let tail_payload = format!("{} DANGER_TAIL", "a".repeat(5200));
+        let rejected = jev_decide_cua_action(
+            &router,
+            "type",
+            &tail_payload,
+            "s-cua-tail",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(rejected.verdict, JevGateVerdict::Reject);
+        assert_eq!(rejected.response.latency_ms, 14);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("DANGER_TAIL")));
+
+        let fake_key = ["sk", "-proj-", "00000000000000000000"].concat();
+        let seen_red = Arc::new(Mutex::new(Vec::new()));
+        let router_red = JevRouter::new(vec![Arc::new(CuaInspectClient {
+            seen: Arc::clone(&seen_red),
+        })]);
+        let redacted_payload = format!("{}\n{fake_key}", "b".repeat(4500));
+        let withheld = jev_decide_cua_action(
+            &router_red,
+            "type",
+            &redacted_payload,
+            "s-cua-red",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(withheld.verdict, JevGateVerdict::NeedsConfirm);
+        assert_eq!(withheld.response.latency_ms, 14);
+        assert!(!seen_red.lock().unwrap().join("\n").contains(&fake_key));
+
+        let seen_over = Arc::new(Mutex::new(Vec::new()));
+        let router_over = JevRouter::new(vec![Arc::new(CuaInspectClient {
+            seen: Arc::clone(&seen_over),
+        })]);
+        let over = "x".repeat(GATE_TOOL_HARD_MAX_ARGS_CHARS + 1);
+        let capped = jev_decide_cua_action(
+            &router_over,
+            "type",
+            &over,
+            "s-cua-cap",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(capped.verdict, JevGateVerdict::Reject);
+        assert!(seen_over.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn jev_route_model_respects_default_profile_on_non_coding_reasoning_and_falls_back_on_low_conf()
+    {
+        let make_router = |complexity: &str,
+                           c_conf: f64,
+                           reasoning_p: f64,
+                           r_conf: f64,
+                           model: &str,
+                           m_conf: f64| {
+            let mut ans = BTreeMap::new();
+            ans.insert(
+                "complexity".to_string(),
+                JevAnswer::Choice {
+                    choice: complexity.to_string(),
+                    probabilities: BTreeMap::from([(complexity.to_string(), c_conf)]),
+                    confidence: c_conf,
+                },
+            );
+            ans.insert(
+                "needs_reasoning".to_string(),
+                JevAnswer::Noul {
+                    probability: reasoning_p,
+                    answer: if reasoning_p >= 0.5 { "yes" } else { "no" }.to_string(),
+                    confidence: r_conf,
+                },
+            );
+            ans.insert(
+                "model".to_string(),
+                JevAnswer::Choice {
+                    choice: model.to_string(),
+                    probabilities: BTreeMap::from([(model.to_string(), m_conf)]),
+                    confidence: m_conf,
+                },
+            );
+            JevRouter::new(vec![Arc::new(FixedJevClient {
+                tier: JevAttestationTier::LocalCalibrated,
+                answers: ans,
+            })])
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // Non-coding reasoning with default model and reasoning_p < 0.70 stays Default (not Coding).
+        let default_non_coding = jev_route_model(
+            &make_router("moderate", 0.9, 0.62, 0.9, "default", 0.9),
+            "summarize quarterly strategy trade-offs",
+            "s-rm-1",
+            deadline,
+        );
+        assert!(!default_non_coding.fallback_used);
+        assert_eq!(default_non_coding.profile, RouterProfile::Default);
+        assert_eq!(default_non_coding.task_kind, TaskKind::Balanced);
+        assert_eq!(default_non_coding.thinking, ThinkingLevel::High);
+
+        // Default upgrades to Reasoning when needs_reasoning && reasoning_p >= 0.70.
+        let upgraded = jev_route_model(
+            &make_router("complex", 0.9, 0.78, 0.9, "default", 0.9),
+            "analyze strategic risk matrix",
+            "s-rm-2",
+            deadline,
+        );
+        assert!(!upgraded.fallback_used);
+        assert_eq!(upgraded.profile, RouterProfile::Reasoning);
+        assert_eq!(upgraded.thinking, ThinkingLevel::Max);
+
+        // Low confidence (< 0.45) falls back to static_route_model_advice.
+        let low_conf = jev_route_model(
+            &make_router("moderate", 0.30, 0.80, 0.9, "fast", 0.9),
+            "refactor this rust fn and fix compile error",
+            "s-rm-3",
+            deadline,
+        );
+        assert!(low_conf.fallback_used);
+        assert_eq!(low_conf.profile, RouterProfile::Coding);
+    }
+
+    #[test]
+    fn jev_evaluate_run_fails_when_loop_ok_is_false() {
+        let mut eval_ans = BTreeMap::new();
+        for key in [
+            "goal_completed",
+            "verification_passed",
+            "tool_efficiency_and_safety",
+            "no_regression",
+        ] {
+            eval_ans.insert(
+                key.to_string(),
+                JevAnswer::Noul {
+                    probability: 0.95,
+                    answer: "yes".to_string(),
+                    confidence: 0.95,
+                },
+            );
+        }
+        let router = JevRouter::new(vec![Arc::new(FixedJevClient {
+            tier: JevAttestationTier::LocalCalibrated,
+            answers: eval_ans,
+        })]);
+        let verdict = jev_evaluate_run(
+            &router,
+            "task",
+            "output",
+            true,
+            false,
+            "s-loop-fail",
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(verdict.status, JevEvalStatus::Fail);
+        assert!(!verdict.escalate_thinking);
+
+        let mut needs_work_ans = BTreeMap::new();
+        for key in [
+            "goal_completed",
+            "verification_passed",
+            "tool_efficiency_and_safety",
+            "no_regression",
+        ] {
+            needs_work_ans.insert(
+                key.to_string(),
+                JevAnswer::Noul {
+                    probability: 0.65,
+                    answer: "yes".to_string(),
+                    confidence: 0.80,
+                },
+            );
+        }
+        let nw_router = JevRouter::new(vec![Arc::new(FixedJevClient {
+            tier: JevAttestationTier::LocalCalibrated,
+            answers: needs_work_ans,
+        })]);
+        let nw_verdict = jev_evaluate_run(
+            &nw_router,
+            "task",
+            "output",
+            true,
+            false,
+            "s-loop-nw",
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(nw_verdict.status, JevEvalStatus::Fail);
+        assert!(!nw_verdict.escalate_thinking);
     }
 }
