@@ -1642,18 +1642,42 @@ fn execute_plain_http1_raw_with_deadline(
             }
             head.push_str("\r\n");
             // N7: Retry write/flush across WouldBlock/TimedOut until whole-request deadline.
-            write_all_with_deadline(
-                &mut stream,
-                head.as_bytes(),
-                deadline,
-                provider,
-                timeout_secs_label,
-                &map_io,
-            )?;
+            // Coalesce headers + small (<= 64 KiB) bodies into one write so peers receive the
+            // full request together without split-write races.
             if let Some(ref b) = req.body {
+                if b.len() <= 64 * 1024 {
+                    let mut combined = head.into_bytes();
+                    combined.extend_from_slice(b);
+                    write_all_with_deadline(
+                        &mut stream,
+                        &combined,
+                        deadline,
+                        provider,
+                        timeout_secs_label,
+                        &map_io,
+                    )?;
+                } else {
+                    write_all_with_deadline(
+                        &mut stream,
+                        head.as_bytes(),
+                        deadline,
+                        provider,
+                        timeout_secs_label,
+                        &map_io,
+                    )?;
+                    write_all_with_deadline(
+                        &mut stream,
+                        b,
+                        deadline,
+                        provider,
+                        timeout_secs_label,
+                        &map_io,
+                    )?;
+                }
+            } else {
                 write_all_with_deadline(
                     &mut stream,
-                    b,
+                    head.as_bytes(),
                     deadline,
                     provider,
                     timeout_secs_label,
@@ -4505,16 +4529,52 @@ pub(crate) fn is_context_overflow_raw(raw: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let wb = word.as_bytes();
+    let hb = haystack_lower.as_bytes();
+    if wb.is_empty() || hb.len() < wb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(word) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || {
+            let b = hb[pos - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        let end = pos + wb.len();
+        let after_ok = end == hb.len() || {
+            let b = hb[end];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn looks_like_code_or_test_output(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("tests/")
+    let is_pytest_assert = line.starts_with("E   ")
+        || line.starts_with("E\t")
+        || contains_ascii_word(&lower, "assert")
+        || lower.contains("assertionerror")
+        || lower.contains("assertion failed");
+    let is_cargo_test_result = lower.starts_with("test ")
+        && (lower.ends_with("... failed")
+            || lower.ends_with("... ok")
+            || lower.contains(" ... failed"));
+    let is_test_path_or_node = lower.contains("tests/")
         || lower.contains("test_")
         || lower.contains("_test.")
-        || lower.contains("failed tests/")
-        || lower.contains("::")
-        || lower.contains("expected ")
+        || (lower.starts_with("failed ") && (lower.contains("::") || lower.contains("test")));
+    is_pytest_assert
+        || is_cargo_test_result
+        || is_test_path_or_node
+        || contains_ascii_word(&lower, "expected")
         || lower.contains("got 200")
-        || lower.contains("assertion")
         || lower.contains("panicked at")
         || lower.contains(".rs:")
         || lower.contains(".py:")
@@ -4524,11 +4584,8 @@ fn looks_like_code_or_test_output(line: &str) -> bool {
         || lower.contains("compile error")
 }
 
-/// Single shared classifier for managed-account cooldown rotation (STD-L1, S-M4, N9).
-/// Requires real HTTP/rate-limit/quota/auth context — NEVER matches source line numbers
-/// like `compile error at src/main.rs:429` or coding/test output like
-/// `tests/auth.rs expected 401 unauthorized, got 200` or
-/// `FAILED tests/rate_limit_test.rs::rate_limit_resets`.
+/// Single shared classifier for managed-account cooldown rotation (STD-L1, S-M4, N9, P2).
+/// Matches structured vendor/CLI error shapes while rejecting source line numbers and test output.
 pub fn classify_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
     match err {
         AiError::HttpStatus { status: 429, .. } => Some("http_429"),
@@ -4541,68 +4598,75 @@ pub fn classify_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
                     continue;
                 }
                 let lower = line.to_ascii_lowercase();
-                let is_auth = [
-                    "not authenticated",
-                    "authentication required",
-                    "not logged in",
-                    "not signed in",
-                    "login required",
-                    "please sign in",
-                    "unauthenticated",
-                    "invalid api key",
-                    "invalid x-api-key",
-                    "oauth token expired",
-                    "token expired",
-                    "http 401",
-                    "http/1.1 401",
-                    "http/2 401",
-                    "status 401",
-                    "status: 401",
-                    "status_code: 401",
-                    "api error: 401",
-                    "error: unauthorized",
-                ]
-                .iter()
-                .any(|p| lower.contains(p));
+                let is_auth = lower.starts_with("401 unauthorized")
+                    || [
+                        "unexpected status 401",
+                        "last status: 401",
+                        "401 unauthorized",
+                        "not authenticated",
+                        "authentication required",
+                        "not logged in",
+                        "not signed in",
+                        "login required",
+                        "please sign in",
+                        "unauthenticated",
+                        "invalid api key",
+                        "invalid x-api-key",
+                        "oauth token expired",
+                        "token expired",
+                        "http 401",
+                        "http/1.1 401",
+                        "http/2 401",
+                        "status 401",
+                        "status: 401",
+                        "status_code: 401",
+                        "api error: 401",
+                        "error: unauthorized",
+                    ]
+                    .iter()
+                    .any(|p| lower.contains(p));
                 if is_auth {
                     return Some("not_authenticated");
                 }
-                let is_rate_or_quota = [
-                    "http 429",
-                    "http/1.1 429",
-                    "http/2 429",
-                    "status 429",
-                    "status: 429",
-                    "status_code: 429",
-                    "status_code=429",
-                    "error 429",
-                    "code 429",
-                    "code: 429",
-                    "api error: 429",
-                    "429 too many requests",
-                    "too many requests",
-                    "rate limit exceeded",
-                    "rate_limit_error",
-                    "rate_limit_exceeded",
-                    "ratelimitexceeded",
-                    "quota exceeded",
-                    "insufficient_quota",
-                    "you've hit your limit",
-                    "hit your limit",
-                    "hit your session limit",
-                    "session limit",
-                    "usage limit",
-                    "monthly spend limit",
-                    "spend limit",
-                    "out of usage credits",
-                    "limit reached",
-                    "5-hour limit",
-                    "credit balance too low",
-                    "credit balance is too low",
-                    "credit balance exhausted",
-                ]
-                .iter()
-                .any(|p| lower.contains(p));
+                let is_rate_or_quota = lower.starts_with("429 too many requests")
+                    || [
+                        "unexpected status 429",
+                        "last status: 429",
+                        "http 429",
+                        "http/1.1 429",
+                        "http/2 429",
+                        "status 429",
+                        "status: 429",
+                        "status_code: 429",
+                        "status_code=429",
+                        "error 429",
+                        "code 429",
+                        "code: 429",
+                        "api error: 429",
+                        "429 too many requests",
+                        "too many requests",
+                        "rate limit exceeded",
+                        "rate_limit_error",
+                        "rate_limit_exceeded",
+                        "ratelimitexceeded",
+                        "quota exceeded",
+                        "insufficient_quota",
+                        "you've hit your limit",
+                        "hit your limit",
+                        "hit your session limit",
+                        "session limit",
+                        "usage limit",
+                        "monthly spend limit",
+                        "spend limit",
+                        "out of usage credits",
+                        "limit reached",
+                        "5-hour limit",
+                        "credit balance too low",
+                        "credit balance is too low",
+                        "credit balance exhausted",
+                    ]
+                    .iter()
+                    .any(|p| lower.contains(p));
                 if is_rate_or_quota {
                     return Some("rate_limit");
                 }
@@ -5912,12 +5976,20 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
             };
             {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let srv_deadline = Instant::now() + Duration::from_secs(5);
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut header_end = None;
                 let mut content_len = 0usize;
-                loop {
-                    match stream.read(&mut tmp) {
+                while Instant::now() < srv_deadline {
+                    let rres = {
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        stream.read(&mut tmp)
+                    };
+                    match rres {
                         Ok(0) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&tmp[..n]);
@@ -5944,6 +6016,22 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                                     break;
                                 }
                             }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_spurious_darwin_socket_ebadf(&stream, &e) => {
+                            let rem = srv_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            thread::sleep(rem.min(Duration::from_millis(5)));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
                         }
                         Err(_) => break,
                     }
@@ -6805,12 +6893,20 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             };
             {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let srv_deadline = Instant::now() + Duration::from_secs(5);
                 let mut req_buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut header_end: Option<usize> = None;
                 let mut content_len = 0usize;
-                loop {
-                    match stream.read(&mut tmp) {
+                while Instant::now() < srv_deadline {
+                    let rres = {
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        stream.read(&mut tmp)
+                    };
+                    match rres {
                         Ok(0) => break,
                         Ok(n) => {
                             req_buf.extend_from_slice(&tmp[..n]);
@@ -6833,6 +6929,22 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
                                     break;
                                 }
                             }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_spurious_darwin_socket_ebadf(&stream, &e) => {
+                            let rem = srv_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            thread::sleep(rem.min(Duration::from_millis(5)));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
                         }
                         Err(_) => break,
                     }
@@ -7083,6 +7195,8 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             "compile error at src/main.rs:429",
             "tests/auth.rs expected 401 unauthorized, got 200",
             "FAILED tests/rate_limit_test.rs::rate_limit_resets",
+            "E   assert \"too many requests\" in body",
+            "test rate limiter returns status 429 ... FAILED",
             "unit output mentioned bare unauthorized word",
             "variable rate_limit initialized to 10",
             "authentication failed in mock fixture tests/login.py:42",
@@ -7101,6 +7215,8 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         for auth in [
             "Authentication required",
             "HTTP 401 Unauthorized",
+            "401 Unauthorized",
+            "unexpected status 401 Unauthorized: token expired",
             "not logged in",
         ] {
             let err = AiError::Cli {
@@ -7116,6 +7232,8 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         }
         for rl in [
             "HTTP 429 Too Many Requests",
+            "unexpected status 429 Too Many Requests: slow down",
+            "ERROR codex_api::endpoint: last status: 429 Too Many Requests",
             "rate_limit_exceeded",
             "insufficient_quota",
         ] {
@@ -7177,14 +7295,21 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             if let Ok((mut s, _)) = listener.accept() {
                 // Pause 1.5s before reading so client hits multiple per_io write timeouts!
                 thread::sleep(Duration::from_millis(1500));
-                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let srv_deadline = Instant::now() + Duration::from_secs(10);
                 let mut total = 0usize;
                 let mut buf = [0u8; 65_536];
                 let mut header_end = None;
                 let mut content_len = 0usize;
                 let mut hdr_buf = Vec::new();
-                while total < expected_len + 512 {
-                    match s.read(&mut buf) {
+                while total < expected_len + 512 && Instant::now() < srv_deadline {
+                    let rres = {
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        s.read(&mut buf)
+                    };
+                    match rres {
                         Ok(0) => break,
                         Ok(n) => {
                             if header_end.is_none() {
@@ -7207,6 +7332,22 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
                             if header_end.is_some() && total >= content_len {
                                 break;
                             }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_spurious_darwin_socket_ebadf(&s, &e) => {
+                            let rem = srv_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            thread::sleep(rem.min(Duration::from_millis(5)));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
                         }
                         Err(_) => break,
                     }

@@ -338,8 +338,9 @@ pub fn build_acp_jsonrpc_stdin(
     format!("{init}\n{session_new}\n{session_prompt}\n").into_bytes()
 }
 
-const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
-const MAX_ACP_STDOUT_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACP_PARSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ACP_HARD_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ACP_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_STDERR_BYTES: usize = 65_536;
 const MAX_ACP_ERROR_SNIPPET_CHARS: usize = 2048;
 
@@ -435,20 +436,27 @@ fn detect_local_acp_auth(
             );
         }
     }
-    let home_dir = profile_dir
-        .map(Path::to_path_buf)
-        .or_else(|| env.get("HOME").map(std::path::PathBuf::from));
-    if let Some(home) = home_dir {
-        let candidates: &[&str] = match kind {
-            CliAgentKind::Kimi => &[
-                ".kimi/credentials.json",
-                ".kimi/credentials/kimi-code.json",
-                ".kimi/oauth.json",
-                ".config/kimi/credentials.json",
-                ".kimi/config.toml",
-            ],
-            _ => &[],
-        };
+    let kimi_home_dir = if kind == CliAgentKind::Kimi {
+        profile_dir
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                env.get("KIMI_CODE_HOME")
+                    .filter(|v| !v.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+            })
+            .or_else(|| {
+                env.get("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(".kimi-code"))
+            })
+    } else {
+        None
+    };
+    if let Some(home) = kimi_home_dir {
+        let candidates: &[&str] = &[
+            "credentials/kimi-code.json",
+            "credentials.json",
+            "config.toml",
+        ];
         for rel in candidates {
             let p = home.join(rel);
             let Ok(raw) = std::fs::read_to_string(&p) else {
@@ -744,11 +752,13 @@ impl BoundedStdinWriter {
 
 fn read_bounded_acp_line(
     reader: &mut BufReader<std::process::ChildStdout>,
-    max_line: usize,
-    remaining_total: &mut usize,
+    max_parse_line: usize,
+    max_hard_line: usize,
 ) -> Result<Option<String>, String> {
     use std::io::BufRead;
     let mut line = Vec::new();
+    let mut seen_bytes = 0usize;
+    let mut discarding = false;
     loop {
         let buf = match reader.fill_buf() {
             Ok(b) => b,
@@ -756,43 +766,54 @@ fn read_bounded_acp_line(
             Err(e) => return Err(format!("ACP stdout read error: {e}")),
         };
         if buf.is_empty() {
-            if line.is_empty() {
+            if seen_bytes == 0 {
                 return Ok(None);
             }
             break;
         }
         if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
             let take = nl_pos + 1;
-            if take > *remaining_total {
+            seen_bytes = seen_bytes.saturating_add(nl_pos);
+            if seen_bytes > max_hard_line {
                 reader.consume(take);
                 return Err(format!(
-                    "ACP stdout stream exceeded {MAX_ACP_STDOUT_TOTAL_BYTES} byte limit"
+                    "ACP stdout line exceeded {max_hard_line} byte limit"
                 ));
             }
-            if line.len().saturating_add(nl_pos) > max_line {
-                reader.consume(take);
-                return Err(format!("ACP stdout line exceeded {max_line} byte limit"));
+            if !discarding {
+                if line.len().saturating_add(nl_pos) > max_parse_line {
+                    discarding = true;
+                    line.clear();
+                    line.shrink_to(0);
+                } else {
+                    line.extend_from_slice(&buf[..nl_pos]);
+                }
             }
-            *remaining_total -= take;
-            line.extend_from_slice(&buf[..nl_pos]);
             reader.consume(take);
             break;
         } else {
             let avail = buf.len();
-            if avail > *remaining_total {
+            seen_bytes = seen_bytes.saturating_add(avail);
+            if seen_bytes > max_hard_line {
                 reader.consume(avail);
                 return Err(format!(
-                    "ACP stdout stream exceeded {MAX_ACP_STDOUT_TOTAL_BYTES} byte limit"
+                    "ACP stdout line exceeded {max_hard_line} byte limit"
                 ));
             }
-            if line.len().saturating_add(avail) > max_line {
-                reader.consume(avail);
-                return Err(format!("ACP stdout line exceeded {max_line} byte limit"));
+            if !discarding {
+                if line.len().saturating_add(avail) > max_parse_line {
+                    discarding = true;
+                    line.clear();
+                    line.shrink_to(0);
+                } else {
+                    line.extend_from_slice(buf);
+                }
             }
-            *remaining_total -= avail;
-            line.extend_from_slice(buf);
             reader.consume(avail);
         }
+    }
+    if discarding {
+        return Ok(Some(String::new()));
     }
     if line.last() == Some(&b'\r') {
         line.pop();
@@ -806,10 +827,16 @@ fn spawn_bounded_stdout_reader(
     let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, String>>(256);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut remaining_total = MAX_ACP_STDOUT_TOTAL_BYTES;
         loop {
-            match read_bounded_acp_line(&mut reader, MAX_ACP_LINE_BYTES, &mut remaining_total) {
+            match read_bounded_acp_line(
+                &mut reader,
+                MAX_ACP_PARSE_LINE_BYTES,
+                MAX_ACP_HARD_LINE_BYTES,
+            ) {
                 Ok(Some(line)) => {
+                    if line.is_empty() {
+                        continue;
+                    }
                     if tx.send(Ok(Some(line))).is_err() {
                         break;
                     }
@@ -1048,13 +1075,18 @@ fn make_acp_error(provider: &'static str, msg: String) -> AiError {
     }
 }
 
-/// Fast bounded `initialize`-only handshake to dynamically reflect advertised ACP
-/// capabilities (e.g. `fork`, `resume`, `compact`) in `AgentProbeResult` (S-L8).
+struct AcpInitProbeResult {
+    capabilities: AgentSessionCapabilities,
+    auth_verified: Option<bool>,
+}
+
+/// Fast bounded `initialize` (+ optional non-interactive `authenticate` check for ACP
+/// agents without `auth_status_args` that advertise `authMethods` containing `id: "login"`).
 fn run_acp_initialize_probe(
     spec: &'static AcpDialectSpec,
     bin: &str,
     env: &BTreeMap<String, String>,
-) -> Option<AgentSessionCapabilities> {
+) -> Option<AcpInitProbeResult> {
     if spec.transport != AcpTransport::JsonRpcStdio || spec.acp_args.is_empty() {
         return None;
     }
@@ -1088,8 +1120,11 @@ fn run_acp_initialize_probe(
     writer
         .write_jsonrpc_bounded(&init, deadline, provider, AGENT_PROBE_TIMEOUT_SECS)
         .ok()?;
-    while let Ok(Some(val)) = recv_jsonrpc_value(&rx, deadline, provider, AGENT_PROBE_TIMEOUT_SECS)
-    {
+    let (capabilities, supports_login_auth_probe) = loop {
+        let Ok(Some(val)) = recv_jsonrpc_value(&rx, deadline, provider, AGENT_PROBE_TIMEOUT_SECS)
+        else {
+            return None;
+        };
         if val.get("method").is_some() && val.get("id").is_some() {
             let _ = reply_to_server_request(
                 &writer,
@@ -1105,18 +1140,78 @@ fn run_acp_initialize_probe(
                 return None;
             }
             let res = val.get("result")?;
-            return Some(parse_acp_capabilities(spec.kind, res));
+            let caps = parse_acp_capabilities(spec.kind, res);
+            let has_login_method = spec.auth_status_args.is_empty()
+                && res
+                    .get("authMethods")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|m| m.get("id").and_then(Value::as_str) == Some("login"))
+                    });
+            break (caps, has_login_method);
+        }
+    };
+
+    let mut auth_verified = None;
+    if supports_login_auth_probe && Instant::now() < deadline {
+        let auth_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": { "methodId": "login" }
+        });
+        if writer
+            .write_jsonrpc_bounded(&auth_req, deadline, provider, AGENT_PROBE_TIMEOUT_SECS)
+            .is_ok()
+        {
+            while let Ok(Some(val)) =
+                recv_jsonrpc_value(&rx, deadline, provider, AGENT_PROBE_TIMEOUT_SECS)
+            {
+                if val.get("method").is_some() && val.get("id").is_some() {
+                    let _ = reply_to_server_request(
+                        &writer,
+                        &val,
+                        deadline,
+                        provider,
+                        AGENT_PROBE_TIMEOUT_SECS,
+                    );
+                    continue;
+                }
+                if rpc_id_matches(&val, 2) {
+                    if let Some(err) = val.get("error") {
+                        let code = err.get("code").and_then(Value::as_i64);
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if code == Some(-32000) || is_not_authenticated_text(msg) {
+                            auth_verified = Some(false);
+                        } else {
+                            auth_verified = None;
+                        }
+                    } else {
+                        auth_verified = Some(true);
+                    }
+                    break;
+                }
+            }
         }
     }
-    None
+
+    Some(AcpInitProbeResult {
+        capabilities,
+        auth_verified,
+    })
 }
 
-/// True bidirectional line-delimited JSON-RPC 2.0 ACP session over stdio (S-H2, N1-N6):
+/// True bidirectional line-delimited JSON-RPC 2.0 ACP session over stdio (S-H2, N1-N6, P4-P5):
 /// 1. `initialize` -> waits for `id: 1`, parses `agentCapabilities`
 /// 2. `session/new` -> waits for `id: 2`, requires non-empty `result.sessionId`
 /// 3. `session/prompt` (with `sessionId`) -> loops collecting strictly active-session
-///    `agent_message_chunk` updates, handles `session/request_permission`, inspects
-///    `stopReason`, bounds stdin/stdout/stderr, and ALWAYS propagates JSON-RPC errors.
+///    `agent_message_chunk` updates (applying `MAX_ACP_ANSWER_BYTES` only to kept text),
+///    handles `session/request_permission`, inspects `stopReason`, errors on any denied
+///    permission in coding mode, bounds stdin/stdout/stderr, and ALWAYS propagates JSON-RPC errors.
 #[allow(clippy::too_many_arguments)]
 fn run_acp_jsonrpc_session(
     provider: &'static str,
@@ -1129,6 +1224,7 @@ fn run_acp_jsonrpc_session(
     prompt: &str,
     fallback_model: &str,
     timeout_secs: u64,
+    is_coding: bool,
 ) -> Result<(String, String, i32), AiError> {
     let deadline =
         Instant::now() + Duration::from_secs(timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS));
@@ -1292,11 +1388,11 @@ fn run_acp_jsonrpc_session(
             }
             if let Some(txt) = extract_agent_message_chunk(&val, Some(&session_id)) {
                 answer_bytes = answer_bytes.saturating_add(txt.len());
-                if answer_bytes > MAX_ACP_STDOUT_TOTAL_BYTES {
+                if answer_bytes > MAX_ACP_ANSWER_BYTES {
                     return Err(AiError::Cli {
                         provider,
                         message: format!(
-                            "ACP assistant output exceeded {MAX_ACP_STDOUT_TOTAL_BYTES} byte limit"
+                            "ACP assistant output exceeded {MAX_ACP_ANSWER_BYTES} byte limit"
                         ),
                         retryable: false,
                     });
@@ -1370,6 +1466,19 @@ fn run_acp_jsonrpc_session(
                 retryable: false,
             });
         }
+    }
+    if is_coding && permission_denied {
+        let snippet: String = text.trim().chars().take(240).collect();
+        let message = if snippet.is_empty() {
+            "ACP coding turn aborted after permission request was denied".to_string()
+        } else {
+            format!("ACP coding turn aborted after permission request was denied: {snippet}")
+        };
+        return Err(AiError::Cli {
+            provider,
+            message,
+            retryable: false,
+        });
     }
     if permission_denied && text.trim().is_empty() {
         return Err(AiError::Cli {
@@ -1457,6 +1566,15 @@ impl CliAgentAdapter for GenericAcpAdapter {
             return unavailable_probe(self.spec.supports_chat, true, true);
         };
 
+        // Run bounded ACP initialize (+ non-interactive authenticate probe when supported)
+        // first so P1 and S-L8 reflect real CLI auth & dynamic capabilities honestly.
+        let init_probe = if self.spec.transport == AcpTransport::JsonRpcStdio {
+            run_acp_initialize_probe(self.spec, bin, &env)
+        } else {
+            None
+        };
+        let capabilities_override = init_probe.as_ref().map(|p| p.capabilities.clone());
+
         let (logged_in, auth_method, auth_note_extra) = if !self.spec.auth_status_args.is_empty() {
             let args: Vec<String> = self
                 .spec
@@ -1493,17 +1611,24 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 }
                 Err(_) => (false, None, None),
             }
+        } else if let Some(verified) = init_probe.as_ref().and_then(|p| p.auth_verified) {
+            if verified {
+                (
+                    true,
+                    Some("acp:authenticate".to_string()),
+                    Some("verified via ACP authenticate"),
+                )
+            } else {
+                let hint = if self.spec.kind == CliAgentKind::Kimi {
+                    Some("not authenticated (run `kimi login`)")
+                } else {
+                    Some("not authenticated")
+                };
+                (false, None, hint)
+            }
         } else {
-            // N9: Do NOT report logged_in=true on a clean home for empty-auth_status_args ACP
-            // agents (such as Kimi). Verify real local env/credential tokens instead.
+            // N9/P1: Fallback to real local env/credential tokens ($KIMI_CODE_HOME or ~/.kimi-code).
             detect_local_acp_auth(self.spec.kind, &env, profile_dir)
-        };
-
-        // Keep S-L8 dynamic capability discovery (e.g. Kimi fork=Native) even when logged_in=false.
-        let capabilities_override = if self.spec.transport == AcpTransport::JsonRpcStdio {
-            run_acp_initialize_probe(self.spec, bin, &env)
-        } else {
-            None
         };
 
         let discovered = if logged_in && !self.spec.models_args.is_empty() {
@@ -1691,6 +1816,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                     &prompt,
                     fallback_model,
                     timeout_secs,
+                    false,
                 )?;
                 (t, m)
             }
@@ -1806,6 +1932,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 &prompt,
                 fallback_model,
                 timeout_secs,
+                true,
             )?
         } else {
             let out = run_cli_bounded(
@@ -2135,8 +2262,10 @@ for line in sys.stdin:
     elif method == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-n3a"}}), flush=True)
     elif method == "session/prompt":
-        sys.stdout.write("x" * (2 * 1024 * 1024) + "\n")
-        sys.stdout.flush()
+        chunk = "x" * 65536
+        for _ in range(200):
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
         break
 "#;
         let (dir1, bin1) = make_mock_acp_script("grok-n3-line", py_one);
@@ -2195,11 +2324,15 @@ for line in sys.stdin:
         let pid_file = dir.join("grandchild.pid");
         let py = format!(
             r#"
-import json, signal, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 child = subprocess.Popen(
     ["/bin/sh", "-c", "trap '' TERM; echo $$ > '{pid}'; sleep 30"],
     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
 )
+for _ in range(100):
+    if os.path.exists('{pid}') and os.path.getsize('{pid}') > 0:
+        break
+    time.sleep(0.02)
 def on_term(_s, _f):
     sys.exit(0)
 signal.signal(signal.SIGTERM, on_term)
@@ -2221,7 +2354,7 @@ for line in sys.stdin:
             &ChatRequest {
                 bot_slug: "n4".into(),
                 user_prompt: "hi".into(),
-                timeout_secs: Some(1),
+                timeout_secs: Some(2),
                 ..Default::default()
             },
         );
@@ -2306,5 +2439,221 @@ for line in sys.stdin:
             .expect("N6: 200 KiB stderr must not SIGPIPE-kill agent");
         assert_eq!(resp.text, "STDERR_200K_OK");
         let _ = fs::remove_dir_all(&dir_s);
+    }
+
+    #[test]
+    fn p1_kimi_code_home_detection_and_acp_authenticate_probe() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-p1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Clean home -> false
+        let clean = dir.join("clean");
+        fs::create_dir_all(&clean).unwrap();
+        let mut env_clean = BTreeMap::new();
+        env_clean.insert("HOME".into(), clean.to_string_lossy().into_owned());
+        assert!(!detect_local_acp_auth(CliAgentKind::Kimi, &env_clean, None).0);
+
+        // 2) Leftover ~/.kimi/credentials/kimi-code.json ONLY -> false
+        let stale = dir.join("stale");
+        fs::create_dir_all(stale.join(".kimi/credentials")).unwrap();
+        fs::write(
+            stale.join(".kimi/credentials/kimi-code.json"),
+            r#"{"access_token":"stale-old-tok"}"#,
+        )
+        .unwrap();
+        let mut env_stale = BTreeMap::new();
+        env_stale.insert("HOME".into(), stale.to_string_lossy().into_owned());
+        assert!(!detect_local_acp_auth(CliAgentKind::Kimi, &env_stale, None).0);
+
+        // 3) API key in ~/.kimi-code/config.toml -> true
+        let kc_toml = dir.join("kc_toml");
+        fs::create_dir_all(kc_toml.join(".kimi-code")).unwrap();
+        fs::write(
+            kc_toml.join(".kimi-code/config.toml"),
+            "default_model = \"m\"\n[providers.m]\napi_key = \"sk-fake-123\"\n",
+        )
+        .unwrap();
+        let mut env_toml = BTreeMap::new();
+        env_toml.insert("HOME".into(), kc_toml.to_string_lossy().into_owned());
+        assert!(detect_local_acp_auth(CliAgentKind::Kimi, &env_toml, None).0);
+
+        // 4) OAuth token in ~/.kimi-code/credentials/kimi-code.json -> true
+        let kc_oauth = dir.join("kc_oauth");
+        fs::create_dir_all(kc_oauth.join(".kimi-code/credentials")).unwrap();
+        fs::write(
+            kc_oauth.join(".kimi-code/credentials/kimi-code.json"),
+            r#"{"access_token":"oauth-tok-123"}"#,
+        )
+        .unwrap();
+        let mut env_oauth = BTreeMap::new();
+        env_oauth.insert("HOME".into(), kc_oauth.to_string_lossy().into_owned());
+        assert!(detect_local_acp_auth(CliAgentKind::Kimi, &env_oauth, None).0);
+
+        // 5) $KIMI_CODE_HOME override -> true
+        let custom = dir.join("custom-kimi");
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(custom.join("config.toml"), "api_key = \"sk-custom\"\n").unwrap();
+        let mut env_custom = BTreeMap::new();
+        env_custom.insert("HOME".into(), clean.to_string_lossy().into_owned());
+        env_custom.insert(
+            "KIMI_CODE_HOME".into(),
+            custom.to_string_lossy().into_owned(),
+        );
+        assert!(detect_local_acp_auth(CliAgentKind::Kimi, &env_custom, None).0);
+
+        // 6) ACP initialize+authenticate probe: {} => logged_in=true, -32000 => logged_in=false
+        let py_ok = r#"
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("kimi 0.34.0-mock")
+    sys.exit(0)
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"authMethods":[{"id":"login"}],"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}}), flush=True)
+    elif m == "authenticate":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        sys.exit(0)
+"#;
+        let (dok, bin_ok) = make_mock_acp_script("kimi-auth-ok", py_ok);
+        let adapter = GenericAcpAdapter::new(CliAgentKind::Kimi).unwrap();
+        let p_ok = adapter.probe_with_profile(&bin_ok, None, Some(&clean));
+        assert!(p_ok.installed && p_ok.cli_session_logged_in);
+        assert_eq!(p_ok.auth_method.as_deref(), Some("acp:authenticate"));
+
+        let py_no = r#"
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("kimi 0.34.0-mock")
+    sys.exit(0)
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"authMethods":[{"id":"login"}]}}), flush=True)
+    elif m == "authenticate":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"Authentication required"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (dno, bin_no) = make_mock_acp_script("kimi-auth-no", py_no);
+        let p_no = adapter.probe_with_profile(&bin_no, None, Some(&kc_toml));
+        assert!(p_no.installed && !p_no.cli_session_logged_in);
+
+        let _ = fs::remove_dir_all(&dok);
+        let _ = fs::remove_dir_all(&dno);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p4_acp_allows_long_thought_stream_and_large_tool_diff_line() {
+        // (a) 26,000 thought chunks (>4.4 MiB) + short answer -> succeeds
+        let py_thoughts = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-p4a"}}), flush=True)
+    elif method == "session/prompt":
+        c = '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p4a","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"reasoning step..."}}}}\n'
+        sys.stdout.write(c * 26000)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p4a","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"P4A_OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.stdout.flush()
+        sys.exit(0)
+"#;
+        let (da, ba) = make_mock_acp_script("grok-p4a", py_thoughts);
+        let adapter = GenericAcpAdapter::new(CliAgentKind::Grok).unwrap();
+        let ra = adapter
+            .chat(
+                &ba,
+                &ChatRequest {
+                    bot_slug: "p4a".into(),
+                    user_prompt: "think".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .expect("P4a: 26k thought chunks must succeed");
+        assert_eq!(ra.text, "P4A_OK");
+        let _ = fs::remove_dir_all(&da);
+
+        // (b) 1.2 MiB tool diff line + short answer -> succeeds
+        let py_diff = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-p4b"}}), flush=True)
+    elif method == "session/prompt":
+        diff = "+" * (1200 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p4b","update":{"sessionUpdate":"tool_call_update","content":{"text":diff}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p4b","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"P4B_OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (db, bb) = make_mock_acp_script("grok-p4b", py_diff);
+        let rb = adapter
+            .chat(
+                &bb,
+                &ChatRequest {
+                    bot_slug: "p4b".into(),
+                    user_prompt: "diff".into(),
+                    timeout_secs: Some(10),
+                    ..Default::default()
+                },
+            )
+            .expect("P4b: 1.2 MiB tool diff must succeed");
+        assert_eq!(rb.text, "P4B_OK");
+        let _ = fs::remove_dir_all(&db);
+    }
+
+    #[test]
+    fn p5_acp_denied_coding_run_errors_even_with_prose_and_end_turn() {
+        let py = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-p5"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","id":55,"method":"session/request_permission","params":{"tool":"write_file"}}), flush=True)
+    elif mid == 55:
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p5","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"I was not able to edit the file."}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (dir, bin) = make_mock_acp_script("grok-p5", py);
+        let adapter = GenericAcpAdapter::new(CliAgentKind::Grok).unwrap();
+        let err = adapter
+            .coding(
+                &bin,
+                &CliCodingRequest {
+                    system_prompt: String::new(),
+                    user_prompt: "edit file".into(),
+                    workspace: dir.clone(),
+                    model: None,
+                    thinking: ThinkingLevel::Auto,
+                    timeout_secs: 5,
+                    claude_config_dir: None,
+                    profile_dir: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("permission request was denied"),
+            "P5 expected permission denied error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1237,18 +1237,310 @@ pub fn call_stdio_tool(
     )
 }
 
-fn build_mcp_http_agent(deadline: Instant) -> Result<ureq::Agent, McpError> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| McpError::Timeout("HTTP MCP deadline exceeded".to_string()))?;
-    Ok(ureq::AgentBuilder::new()
-        .redirects(0)
-        .max_idle_connections(0)
-        .timeout_connect(remaining)
-        .timeout_read(remaining)
-        .timeout_write(remaining)
-        .build())
+#[cfg(target_os = "macos")]
+fn is_spurious_darwin_socket_ebadf(stream: &std::net::TcpStream, err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(9) && stream.peer_addr().is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_spurious_darwin_socket_ebadf(_stream: &std::net::TcpStream, _err: &std::io::Error) -> bool {
+    false
+}
+
+fn parse_plain_mcp_http_url(url: &str) -> Result<(String, u16, String, String), McpError> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| McpError::Policy("expected http:// MCP URL".into()))?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let path_clean = path_and_query.split('#').next().unwrap_or("/").to_string();
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| McpError::Policy("malformed IPv6 MCP authority".into()))?;
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| McpError::Policy("invalid MCP URL port".into()))?
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| McpError::Policy("invalid MCP URL port".into()))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() || authority.contains(['\r', '\n']) || path_clean.contains(['\r', '\n']) {
+        return Err(McpError::Policy("invalid HTTP MCP URL".into()));
+    }
+    Ok((host, port, path_clean, authority.to_string()))
+}
+
+fn mcp_write_all_deadline(
+    stream: &mut std::net::TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> Result<(), McpError> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(McpError::Timeout("HTTP MCP write deadline exceeded".into()));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(slice));
+        let end = (written + 64 * 1024).min(data.len());
+        match stream.write(&data[written..end]) {
+            Ok(0) => {
+                return Err(McpError::Http("failed to write HTTP MCP request".into()));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP write deadline exceeded".into()));
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP write deadline exceeded".into()));
+                }
+            }
+            Err(e) => return Err(McpError::Http(format!("HTTP MCP write failed: {e}"))),
+        }
+    }
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(McpError::Timeout("HTTP MCP flush deadline exceeded".into()));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(slice));
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP flush deadline exceeded".into()));
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP flush deadline exceeded".into()));
+                }
+            }
+            Err(e) => return Err(McpError::Http(format!("HTTP MCP flush failed: {e}"))),
+        }
+    }
+}
+
+fn mcp_read_chunk_deadline(
+    stream: &mut std::net::TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, McpError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(buf) {
+            Ok(n) => {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
+                }
+                return Ok(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
+                }
+            }
+            Err(e) => return Err(McpError::Io(e)),
+        }
+    }
+}
+
+fn parse_mcp_sse_frame(line: &str, want_id: u64) -> Option<Value> {
+    let data = line.trim().strip_prefix("data:")?;
+    let candidate = data.trim();
+    if candidate.is_empty() || candidate == "[DONE]" {
+        return None;
+    }
+    let frame = serde_json::from_str::<Value>(candidate).ok()?;
+    if frame.get("method").is_none() && frame.get("id").and_then(Value::as_u64) == Some(want_id) {
+        Some(frame)
+    } else {
+        None
+    }
+}
+
+fn decode_mcp_chunked_body(
+    stream: &mut std::net::TcpStream,
+    initial: &[u8],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, McpError> {
+    let mut raw = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 16 * 1024];
+    let max_raw = max_bytes.saturating_add(64 * 1024);
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if raw.len() >= max_raw {
+                return Err(McpError::Protocol(
+                    "HTTP MCP chunked response exceeds 4 MiB cap".into(),
+                ));
+            }
+            let n = mcp_read_chunk_deadline(stream, &mut tmp, deadline)?;
+            if n == 0 {
+                return Err(McpError::Protocol(
+                    "truncated chunked HTTP MCP response".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..line_end]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| McpError::Protocol("invalid chunk size in HTTP MCP response".into()))?;
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(McpError::Protocol(
+                "HTTP MCP response exceeds 4 MiB cap".into(),
+            ));
+        }
+        let needed = pos.saturating_add(chunk_len).saturating_add(2);
+        while raw.len() < needed {
+            let n = mcp_read_chunk_deadline(stream, &mut tmp, deadline)?;
+            if n == 0 {
+                return Err(McpError::Protocol("truncated chunked HTTP MCP body".into()));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(McpError::Protocol(
+                "malformed chunk terminator in HTTP MCP response".into(),
+            ));
+        }
+        pos += 2;
+        if pos > 65_536 {
+            raw.drain(..pos);
+            pos = 0;
+        }
+    }
+    Ok(out)
+}
+
+fn finish_mcp_body(
+    status: u16,
+    body_bytes: Vec<u8>,
+    content_type: &str,
+    expected_id: Option<u64>,
+    resolved_secrets: &[String],
+) -> Result<Option<Value>, McpError> {
+    if status >= 400 {
+        let mut msg =
+            String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(4096)]).into_owned();
+        for s in resolved_secrets {
+            msg = msg.replace(s, "[REDACTED]");
+        }
+        return Err(McpError::Http(format!(
+            "HTTP {status}: {}",
+            sanitize_mcp_string(&msg)
+                .chars()
+                .take(240)
+                .collect::<String>()
+        )));
+    }
+    let Some(want_id) = expected_id else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(body_bytes)
+        .map_err(|_| McpError::Protocol("non-UTF8 HTTP MCP response".to_string()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::Protocol("empty HTTP MCP response".to_string()));
+    }
+    if !content_type.contains("text/event-stream") && trimmed.starts_with('{') {
+        let frame: Value = serde_json::from_str(trimmed)?;
+        if frame.get("method").is_none() && frame.get("id").and_then(Value::as_u64) == Some(want_id)
+        {
+            return Ok(Some(frame));
+        }
+        return Err(McpError::Protocol(format!(
+            "HTTP MCP response did not match request id={want_id}"
+        )));
+    }
+    for line in trimmed.lines() {
+        if let Some(frame) = parse_mcp_sse_frame(line, want_id) {
+            return Ok(Some(frame));
+        }
+    }
+    Err(McpError::Protocol(format!(
+        "HTTP MCP stream did not contain response for id={want_id}"
+    )))
 }
 
 fn post_mcp_http_rpc(
@@ -1261,13 +1553,15 @@ fn post_mcp_http_rpc(
 ) -> Result<Option<Value>, McpError> {
     assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
     assert_resolved_mcp_host_safe(url)?;
-    let agent = build_mcp_http_agent(deadline)?;
-    let mut req = agent
-        .post(url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json, text/event-stream");
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        (
+            "Accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+    ];
     if let Some(ref sid) = session_id {
-        req = req.set("Mcp-Session-Id", sid);
+        headers.push(("Mcp-Session-Id".to_string(), sid.clone()));
     }
     let mut resolved_secrets = Vec::new();
     for (hdr, cred_ref) in header_secret_refs {
@@ -1277,171 +1571,394 @@ fn post_mcp_http_rpc(
         }
         if let Ok(val) = std::env::var(cred_ref) {
             if !val.trim().is_empty() {
-                req = req.set(hdr, &val);
+                headers.push((hdr.clone(), val.clone()));
                 resolved_secrets.push(val);
             }
         }
     }
+    let body_bytes = serde_json::to_vec(payload)?;
 
-    let resp = match req.send_json(payload.clone()) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(status, r)) => {
-            let mut buf = Vec::new();
-            let _ = r.into_reader().take(4096).read_to_end(&mut buf);
-            let mut msg = String::from_utf8_lossy(&buf).into_owned();
-            for s in &resolved_secrets {
-                msg = msg.replace(s, "[REDACTED]");
-            }
-            return Err(McpError::Http(format!(
-                "HTTP {status}: {}",
-                sanitize_mcp_string(&msg)
-                    .chars()
-                    .take(240)
-                    .collect::<String>()
-            )));
+    // P3: Plain HTTP/1.1 with strict whole-request wall-clock deadline (no ureq `.timeout()`).
+    if url.starts_with("http://") {
+        use std::net::TcpStream;
+        let (host, port, path, host_hdr) = parse_plain_mcp_http_url(url)?;
+        let addrs: Vec<_> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| McpError::Http(format!("DNS resolve failed: {e}")))?
+            .collect();
+        let addr = *addrs
+            .first()
+            .ok_or_else(|| McpError::Http("DNS returned no addresses".into()))?;
+        let conn_timeout = deadline.saturating_duration_since(Instant::now());
+        if conn_timeout.is_zero() {
+            return Err(McpError::Timeout("HTTP MCP deadline exceeded".into()));
         }
-        Err(ureq::Error::Transport(tr)) => {
-            let mut msg = tr.to_string();
-            for s in &resolved_secrets {
-                msg = msg.replace(s, "[REDACTED]");
+        let mut stream = TcpStream::connect_timeout(&addr, conn_timeout).map_err(|e| {
+            if Instant::now() >= deadline
+                || matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            {
+                McpError::Timeout("HTTP MCP connect deadline exceeded".into())
+            } else {
+                McpError::Http(format!("HTTP MCP connect failed: {e}"))
             }
-            let clean = sanitize_mcp_string(&msg);
-            let lower = clean.to_ascii_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
-                return Err(McpError::Timeout(clean));
+        })?;
+        let _ = stream.set_nodelay(true);
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        );
+        for (k, v) in &headers {
+            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return Err(McpError::Policy("invalid HTTP MCP header".into()));
             }
-            return Err(McpError::Http(clean));
+            head.push_str(&format!("{k}: {v}\r\n"));
         }
-    };
+        head.push_str("\r\n");
+        mcp_write_all_deadline(&mut stream, head.as_bytes(), deadline)?;
+        mcp_write_all_deadline(&mut stream, &body_bytes, deadline)?;
 
-    // M13: Preserve Mcp-Session-Id across initialize -> notifications/initialized -> tools/list -> tools/call.
-    if let Some(sid) = resp.header("mcp-session-id") {
-        let trimmed = sid.trim();
-        if !trimmed.is_empty() && !trimmed.contains(['\r', '\n']) {
-            *session_id = Some(trimmed.to_string());
-        }
-    }
-    let content_type = resp
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if expected_id.is_none() {
-        return Ok(None);
-    }
-    let want_id = expected_id.unwrap();
-
-    // L6: Stream SSE responses line-by-line and return immediately when matching id arrives.
-    if content_type.contains("text/event-stream") {
-        let mut reader = BufReader::new(resp.into_reader().take((MAX_MCP_FRAME_BYTES as u64) + 1));
-        let mut line = String::new();
-        let mut total = 0usize;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(McpError::Timeout(
-                    "HTTP MCP SSE stream deadline exceeded".to_string(),
-                ));
-            }
-            line.clear();
-            let n = match reader.read_line(&mut line) {
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Err(McpError::Timeout(format!(
-                        "HTTP MCP SSE read timed out: {e}"
-                    )));
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 16 * 1024];
+        let mut interim = 0usize;
+        let (status, hdr_end, content_length, is_chunked, content_type) = loop {
+            let hdr_end = loop {
+                if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
                 }
-                Err(e) => return Err(McpError::Io(e)),
+                if raw.len() > 64 * 1024 {
+                    return Err(McpError::Protocol(
+                        "HTTP MCP response headers exceeded safety limit".into(),
+                    ));
+                }
+                let n = mcp_read_chunk_deadline(&mut stream, &mut tmp, deadline)?;
+                if n == 0 {
+                    return Err(McpError::Protocol(
+                        "EOF before HTTP MCP response headers".into(),
+                    ));
+                }
+                raw.extend_from_slice(&tmp[..n]);
             };
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if total > MAX_MCP_FRAME_BYTES {
-                return Err(McpError::Protocol(
-                    "HTTP MCP SSE response exceeds 4 MiB cap".to_string(),
-                ));
-            }
-            if let Some(data) = line.trim().strip_prefix("data:") {
-                let candidate = data.trim();
-                if candidate.is_empty() || candidate == "[DONE]" {
-                    continue;
+            let hdr_txt = String::from_utf8_lossy(&raw[..hdr_end]);
+            let mut lines = hdr_txt.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| McpError::Protocol("malformed HTTP MCP status line".into()))?;
+            if (100..200).contains(&status) {
+                interim += 1;
+                if interim > 4 {
+                    return Err(McpError::Protocol(
+                        "too many interim 1xx HTTP MCP responses".into(),
+                    ));
                 }
-                if let Ok(frame) = serde_json::from_str::<Value>(candidate) {
-                    if frame.get("method").is_none()
-                        && frame.get("id").and_then(Value::as_u64) == Some(want_id)
+                raw.drain(..hdr_end);
+                continue;
+            }
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Err(McpError::Http(format!(
+                    "HTTP redirect {status} refused (redirects disabled)"
+                )));
+            }
+            let mut content_length = None;
+            let mut is_chunked = false;
+            let mut content_type = String::new();
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim();
+                    let vl = v.trim();
+                    if kl.eq_ignore_ascii_case("content-length") {
+                        content_length = vl.parse::<usize>().ok();
+                    } else if kl.eq_ignore_ascii_case("transfer-encoding")
+                        && vl.to_ascii_lowercase().contains("chunked")
                     {
-                        return Ok(Some(frame));
+                        is_chunked = true;
+                    } else if kl.eq_ignore_ascii_case("content-type") {
+                        content_type = vl.to_ascii_lowercase();
+                    } else if kl.eq_ignore_ascii_case("mcp-session-id")
+                        && !vl.is_empty()
+                        && !vl.contains(['\r', '\n'])
+                    {
+                        *session_id = Some(vl.to_string());
                     }
                 }
             }
-        }
-        return Err(McpError::Protocol(format!(
-            "HTTP MCP stream did not contain response for id={want_id}"
-        )));
-    }
+            break (status, hdr_end, content_length, is_chunked, content_type);
+        };
 
-    let mut buf = Vec::new();
-    match resp
-        .into_reader()
-        .take((MAX_MCP_FRAME_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-    {
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return Err(McpError::Timeout(format!("HTTP MCP read timed out: {e}")));
+        if status < 400 && expected_id.is_none() {
+            return Ok(None);
         }
-        Err(e) => return Err(McpError::Io(e)),
-    }
-    if buf.len() > MAX_MCP_FRAME_BYTES {
-        return Err(McpError::Protocol(
-            "HTTP MCP response exceeds 4 MiB cap".to_string(),
-        ));
-    }
-    let text = String::from_utf8(buf)
-        .map_err(|_| McpError::Protocol("non-UTF8 HTTP MCP response".to_string()))?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(McpError::Protocol("empty HTTP MCP response".to_string()));
-    }
-    if trimmed.starts_with('{') {
-        let frame: Value = serde_json::from_str(trimmed)?;
-        if frame.get("method").is_none() && frame.get("id").and_then(Value::as_u64) == Some(want_id)
-        {
-            return Ok(Some(frame));
-        }
-        return Err(McpError::Protocol(format!(
-            "HTTP MCP response did not match request id={want_id}"
-        )));
-    }
-    // Support SSE-formatted body even without text/event-stream content-type.
-    for line in trimmed.lines() {
-        if let Some(data) = line.trim().strip_prefix("data:") {
-            let candidate = data.trim();
-            if candidate.is_empty() || candidate == "[DONE]" {
-                continue;
+
+        // Stream SSE incrementally so responses return immediately without waiting for EOF.
+        if status < 400 && content_type.contains("text/event-stream") && !is_chunked {
+            let want_id = expected_id.unwrap();
+            let mut sse_buf = raw[hdr_end..].to_vec();
+            let mut total = sse_buf.len();
+            let mut scan = 0usize;
+            loop {
+                while let Some(nl) = sse_buf[scan..].iter().position(|&b| b == b'\n') {
+                    let end = scan + nl;
+                    let line = String::from_utf8_lossy(&sse_buf[scan..end]);
+                    if let Some(frame) = parse_mcp_sse_frame(&line, want_id) {
+                        return Ok(Some(frame));
+                    }
+                    scan = end + 1;
+                }
+                if scan > 0 {
+                    sse_buf.drain(..scan);
+                    scan = 0;
+                }
+                let n = mcp_read_chunk_deadline(&mut stream, &mut tmp, deadline)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n);
+                if total > MAX_MCP_FRAME_BYTES {
+                    return Err(McpError::Protocol(
+                        "HTTP MCP SSE response exceeds 4 MiB cap".into(),
+                    ));
+                }
+                sse_buf.extend_from_slice(&tmp[..n]);
             }
-            if let Ok(frame) = serde_json::from_str::<Value>(candidate) {
-                if frame.get("method").is_none()
-                    && frame.get("id").and_then(Value::as_u64) == Some(want_id)
-                {
+            if !sse_buf.is_empty() {
+                let line = String::from_utf8_lossy(&sse_buf);
+                if let Some(frame) = parse_mcp_sse_frame(&line, want_id) {
                     return Ok(Some(frame));
                 }
             }
+            return Err(McpError::Protocol(format!(
+                "HTTP MCP stream did not contain response for id={want_id}"
+            )));
         }
+
+        let cap = if status >= 400 {
+            4096
+        } else {
+            MAX_MCP_FRAME_BYTES
+        };
+        let resp_body = if is_chunked {
+            decode_mcp_chunked_body(&mut stream, &raw[hdr_end..], cap, deadline)?
+        } else {
+            if status < 400 {
+                if let Some(cl) = content_length {
+                    if cl > cap {
+                        return Err(McpError::Protocol(
+                            "HTTP MCP response exceeds 4 MiB cap".into(),
+                        ));
+                    }
+                }
+            }
+            let mut b = raw[hdr_end..].to_vec();
+            if status >= 400 && b.len() > cap {
+                b.truncate(cap);
+            }
+            loop {
+                if let Some(cl) = content_length {
+                    if b.len() >= cl {
+                        b.truncate(cl);
+                        break;
+                    }
+                }
+                if status >= 400 && b.len() >= cap {
+                    b.truncate(cap);
+                    break;
+                }
+                let n = mcp_read_chunk_deadline(&mut stream, &mut tmp, deadline)?;
+                if n == 0 {
+                    if status < 400 {
+                        if let Some(cl) = content_length {
+                            if b.len() < cl {
+                                return Err(McpError::Protocol(format!(
+                                    "truncated HTTP MCP body: expected {cl} bytes, got {}",
+                                    b.len()
+                                )));
+                            }
+                        }
+                    }
+                    break;
+                }
+                if status < 400 && b.len().saturating_add(n) > cap {
+                    return Err(McpError::Protocol(
+                        "HTTP MCP response exceeds 4 MiB cap".into(),
+                    ));
+                }
+                b.extend_from_slice(&tmp[..n]);
+                if status >= 400 && b.len() >= cap {
+                    b.truncate(cap);
+                    break;
+                }
+            }
+            b
+        };
+        return finish_mcp_body(
+            status,
+            resp_body,
+            &content_type,
+            expected_id,
+            &resolved_secrets,
+        );
     }
-    Err(McpError::Protocol(format!(
-        "HTTP MCP stream did not contain response for id={want_id}"
-    )))
+
+    // HTTPS path: run ureq without `.timeout()` inside a worker thread bounded by caller `recv_timeout(remaining)`.
+    let url_owned = url.to_string();
+    let secrets_owned = resolved_secrets.clone();
+    let (tx, rx) = mpsc::sync_channel::<Result<(Option<String>, Option<Value>), McpError>>(1);
+    thread::spawn(move || {
+        let per_io = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(1));
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections(0)
+            .timeout_connect(per_io)
+            .timeout_read(per_io)
+            .timeout_write(per_io)
+            .build();
+        let mut req = agent.post(&url_owned);
+        for (k, v) in &headers {
+            req = req.set(k, v);
+        }
+        let resp = match req.send_bytes(&body_bytes) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(status, r)) => {
+                let mut buf = Vec::new();
+                let _ = r.into_reader().take(4096).read_to_end(&mut buf);
+                let res = finish_mcp_body(status, buf, "", expected_id, &secrets_owned)
+                    .map(|v| (None, v));
+                let _ = tx.send(res);
+                return;
+            }
+            Err(ureq::Error::Transport(tr)) => {
+                let mut msg = tr.to_string();
+                for s in &secrets_owned {
+                    msg = msg.replace(s, "[REDACTED]");
+                }
+                let clean = sanitize_mcp_string(&msg);
+                let lower = clean.to_ascii_lowercase();
+                let err = if Instant::now() >= deadline
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                {
+                    McpError::Timeout(clean)
+                } else {
+                    McpError::Http(clean)
+                };
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+        let sid_out = resp
+            .header("mcp-session-id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+            .map(str::to_string);
+        let content_type = resp
+            .header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if expected_id.is_none() {
+            let _ = tx.send(Ok((sid_out, None)));
+            return;
+        }
+        let want_id = expected_id.unwrap();
+        if content_type.contains("text/event-stream") {
+            let mut reader =
+                BufReader::new(resp.into_reader().take((MAX_MCP_FRAME_BYTES as u64) + 1));
+            let mut line = String::new();
+            let mut total = 0usize;
+            loop {
+                if Instant::now() >= deadline {
+                    let _ = tx.send(Err(McpError::Timeout(
+                        "HTTP MCP SSE stream deadline exceeded".into(),
+                    )));
+                    return;
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n);
+                        if total > MAX_MCP_FRAME_BYTES {
+                            let _ = tx.send(Err(McpError::Protocol(
+                                "HTTP MCP SSE response exceeds 4 MiB cap".into(),
+                            )));
+                            return;
+                        }
+                        if let Some(frame) = parse_mcp_sse_frame(&line, want_id) {
+                            let _ = tx.send(Ok((sid_out, Some(frame))));
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(Err(if Instant::now() >= deadline {
+                            McpError::Timeout(format!("HTTP MCP SSE read timed out: {e}"))
+                        } else {
+                            McpError::Io(e)
+                        }));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Err(McpError::Protocol(format!(
+                "HTTP MCP stream did not contain response for id={want_id}"
+            ))));
+            return;
+        }
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 16 * 1024];
+        let mut r = resp.into_reader();
+        loop {
+            if Instant::now() >= deadline {
+                let _ = tx.send(Err(McpError::Timeout("HTTP MCP deadline exceeded".into())));
+                return;
+            }
+            match r.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_MCP_FRAME_BYTES {
+                        let _ = tx.send(Err(McpError::Protocol(
+                            "HTTP MCP response exceeds 4 MiB cap".into(),
+                        )));
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(if Instant::now() >= deadline {
+                        McpError::Timeout(format!("HTTP MCP read timed out: {e}"))
+                    } else {
+                        McpError::Io(e)
+                    }));
+                    return;
+                }
+            }
+        }
+        let res = finish_mcp_body(200, buf, &content_type, Some(want_id), &secrets_owned)
+            .map(|v| (sid_out, v));
+        let _ = tx.send(res);
+    });
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem) {
+        Ok(Ok((sid_opt, val))) => {
+            if let Some(sid) = sid_opt {
+                *session_id = Some(sid);
+            }
+            Ok(val)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(McpError::Timeout("HTTP MCP deadline exceeded".into())),
+    }
 }
 
 fn exchange_http_initialize_and_list(
@@ -2323,6 +2840,56 @@ done"#;
         ));
 
         let _ = srv.join();
+    }
+
+    #[test]
+    fn p3_mcp_slow_drip_headers_and_body_abort_within_deadline() {
+        use std::net::TcpListener;
+        for slow_body in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    if slow_body {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"j",
+                        );
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Slow: ");
+                    }
+                    let _ = stream.flush();
+                    for _ in 0..40 {
+                        thread::sleep(Duration::from_millis(150));
+                        if stream.write_all(b"a").is_err() {
+                            break;
+                        }
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            let url = format!("http://{addr}/mcp");
+            let t0 = Instant::now();
+            let err = probe_http_server_with_timeout(
+                "slow",
+                &url,
+                &BTreeMap::new(),
+                None,
+                Duration::from_millis(1500),
+            )
+            .unwrap_err();
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(err, McpError::Timeout(_)),
+                "slow_body={slow_body}: expected Timeout, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(3000),
+                "slow_body={slow_body}: took {elapsed:?} (expected <3s)"
+            );
+            let _ = srv.join();
+        }
     }
 
     #[test]

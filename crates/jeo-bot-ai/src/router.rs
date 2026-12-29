@@ -2713,12 +2713,20 @@ mod tests {
     use std::thread;
 
     fn read_http_request(stream: &mut std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut header_end = None;
         let mut content_len = 0usize;
-        loop {
-            match stream.read(&mut tmp) {
+        while Instant::now() < deadline {
+            let rres = {
+                let _io_read = crate::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                stream.read(&mut tmp)
+            };
+            match rres {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&tmp[..n]);
@@ -2740,6 +2748,26 @@ mod tests {
                             break;
                         }
                     }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && stream.peer_addr().is_ok() =>
+                {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    thread::sleep(rem.min(Duration::from_millis(5)));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
                 }
                 Err(_) => break,
             }
@@ -2774,7 +2802,6 @@ mod tests {
                         Err(_) => return,
                     }
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 read_http_request(&mut stream);
                 *count_c.lock().unwrap() += 1;
                 let resp = format!(

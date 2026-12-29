@@ -437,6 +437,13 @@ pub fn build_cli_agent_env_with_profile(
                 filtered.insert("XDG_DATA_HOME".to_string(), data_home);
                 filtered.insert("XDG_STATE_HOME".to_string(), state_home);
             }
+            CliAgentKind::Kimi => {
+                filtered.insert("HOME".to_string(), clean.clone());
+                filtered.insert("KIMI_CODE_HOME".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
             CliAgentKind::Claude => {}
             _ => {
                 filtered.insert("HOME".to_string(), clean);
@@ -473,6 +480,14 @@ pub fn build_cli_agent_env_from_base(
             if ch.contains('\0') {
                 return Err("CODEX_HOME contains NUL byte".to_string());
             }
+        }
+    }
+    if agent == CliAgentKind::Kimi {
+        if let Some(kh) = base.get("KIMI_CODE_HOME").filter(|v| !v.trim().is_empty()) {
+            if kh.contains('\0') {
+                return Err("KIMI_CODE_HOME contains NUL byte".to_string());
+            }
+            filtered.insert("KIMI_CODE_HOME".to_string(), kh.clone());
         }
     }
     Ok(filtered)

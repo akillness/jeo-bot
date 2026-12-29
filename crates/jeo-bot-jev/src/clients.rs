@@ -398,14 +398,17 @@ impl JevClient for HttpJevClient {
                 detail: Some(reason),
             };
         }
-        let agent = build_agent(timeout);
-        match agent.get(&health_url).call() {
-            Ok(resp) => {
-                let mut buf = Vec::new();
-                let _ = resp
-                    .into_reader()
-                    .take(MAX_ERROR_BODY_BYTES)
-                    .read_to_end(&mut buf);
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+        match execute_jev_http_with_deadline(
+            "GET",
+            &health_url,
+            &[],
+            None,
+            MAX_ERROR_BODY_BYTES,
+            deadline,
+            None,
+        ) {
+            Ok((status, buf)) if (200..300).contains(&status) => {
                 let served_model = serde_json::from_slice::<Value>(&buf)
                     .ok()
                     .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
@@ -415,6 +418,20 @@ impl JevClient for HttpJevClient {
                     served_model,
                     latency_ms: start.elapsed().as_millis() as u64,
                     detail: None,
+                }
+            }
+            Ok((status, buf)) => {
+                let detail = redact_secrets(&String::from_utf8_lossy(&buf))
+                    .text
+                    .chars()
+                    .take(240)
+                    .collect::<String>();
+                JevHealthStatus {
+                    ok: false,
+                    backend: self.config.kind,
+                    served_model: None,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    detail: Some(format!("HTTP {status}: {detail}")),
                 }
             }
             Err(err) => {
@@ -494,47 +511,56 @@ impl JevClient for HttpJevClient {
 
         let api_key = self.resolve_api_key()?;
         let body = self.build_request_body(state, questions)?;
-        let agent = build_agent(remaining);
+        let body_bytes = serde_json::to_vec(&body)
+            .map_err(|e| JevError::InvalidConfig(format!("serialize request body: {e}")))?;
 
         let op_header = sanitize_header_value(ctx.op.as_str(), 64);
         let session_header = sanitize_header_value(ctx.session_id, MAX_SESSION_ID_CHARS);
         let deadline_ms = remaining.as_millis() as u64;
 
-        let mut req = agent
-            .post(&self.config.endpoint)
-            .set("Content-Type", "application/json")
-            .set("X-Jev-Op", &op_header)
-            .set("X-Jev-Session-Id", &session_header)
-            .set("X-Jev-Deadline-Ms", &deadline_ms.to_string());
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Jev-Op".to_string(), op_header),
+            ("X-Jev-Session-Id".to_string(), session_header),
+            ("X-Jev-Deadline-Ms".to_string(), deadline_ms.to_string()),
+        ];
         if ctx.no_cache {
-            req = req.set("X-Jev-No-Cache", "1");
+            headers.push(("X-Jev-No-Cache".to_string(), "1".to_string()));
         }
         if let Some(ref key) = api_key {
             match self.config.kind {
                 JevBackendKind::Api => {
-                    req = req.set("Authorization", &format!("Bearer {key}"));
+                    headers.push(("Authorization".to_string(), format!("Bearer {key}")));
                 }
                 JevBackendKind::GeminiDecision => {
-                    req = req.set("x-goog-api-key", key);
+                    headers.push(("x-goog-api-key".to_string(), key.clone()));
                 }
                 _ => {}
             }
         }
 
-        let resp = match req.send_json(body) {
-            Ok(resp) => resp,
-            Err(err) => {
-                return Err(map_jev_ureq_error(
-                    err,
-                    api_key.as_deref(),
-                    deadline_ms,
+        let (status, bytes) = execute_jev_http_with_deadline(
+            "POST",
+            &self.config.endpoint,
+            &headers,
+            Some(&body_bytes),
+            MAX_JEV_RESPONSE_BYTES,
+            ctx.deadline,
+            api_key.as_deref(),
+        )?;
+        if status >= 400 {
+            let excerpt = scrub_error_bytes(&bytes, api_key.as_deref());
+            if status == 400 && is_state_too_large_body(&excerpt.to_ascii_lowercase()) {
+                return Err(JevError::StateTooLarge {
                     actual_chars,
                     max_chars,
-                ));
+                });
             }
-        };
-
-        let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, ctx.deadline)?;
+            return Err(JevError::HttpStatus {
+                status,
+                body_excerpt: excerpt,
+            });
+        }
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|e| JevError::MalformedResponse(format!("invalid JSON response: {e}")))?;
         let (served_model, answers, usage, raw_extra_answer_keys, raw_extra_answers) =
@@ -1080,7 +1106,7 @@ impl RerankClient for LocalBgeRerankerClient {
         let mut d_budget = self.doc_token_budget;
 
         for attempt in 0..2 {
-            let remaining = deadline
+            let _remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or(JevError::DeadlineExceeded { timeout_ms: 0 })?;
@@ -1095,45 +1121,36 @@ impl RerankClient for LocalBgeRerankerClient {
                 "query": q_compact,
                 "documents": d_compacts,
             });
-            let agent = build_agent(remaining);
-            match agent
-                .post(&self.endpoint)
-                .set("Content-Type", "application/json")
-                .send_json(body)
-            {
-                Ok(resp) => {
-                    let bytes =
-                        read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, deadline)?;
-                    let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                        JevError::MalformedResponse(format!("invalid rerank JSON: {e}"))
-                    })?;
-                    return parse_rerank_response(&payload, &redacted_query, &stripped);
+            let body_bytes = serde_json::to_vec(&body)
+                .map_err(|e| JevError::InvalidConfig(format!("serialize rerank body: {e}")))?;
+            let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            let (status, bytes) = execute_jev_http_with_deadline(
+                "POST",
+                &self.endpoint,
+                &headers,
+                Some(&body_bytes),
+                MAX_JEV_RESPONSE_BYTES,
+                deadline,
+                None,
+            )?;
+            if status >= 400 {
+                let body_text = scrub_error_bytes(&bytes, None);
+                if status == 400
+                    && attempt == 0
+                    && is_state_too_large_body(&body_text.to_ascii_lowercase())
+                {
+                    q_budget = (q_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
+                    d_budget = (d_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
+                    continue;
                 }
-                Err(ureq::Error::Status(status, resp)) => {
-                    let body_text = read_error_excerpt(resp, None);
-                    if status == 400
-                        && attempt == 0
-                        && is_state_too_large_body(&body_text.to_ascii_lowercase())
-                    {
-                        q_budget = (q_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
-                        d_budget = (d_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
-                        continue;
-                    }
-                    return Err(JevError::HttpStatus {
-                        status,
-                        body_excerpt: body_text,
-                    });
-                }
-                Err(err) => {
-                    return Err(map_jev_ureq_error(
-                        err,
-                        None,
-                        remaining.as_millis() as u64,
-                        query.chars().count(),
-                        q_budget * 4,
-                    ));
-                }
+                return Err(JevError::HttpStatus {
+                    status,
+                    body_excerpt: body_text,
+                });
             }
+            let payload: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| JevError::MalformedResponse(format!("invalid rerank JSON: {e}")))?;
+            return parse_rerank_response(&payload, &redacted_query, &stripped);
         }
 
         Err(JevError::Unavailable(
@@ -1266,14 +1283,29 @@ impl LocalBgeM3Http {
                 detail: Some(reason),
             };
         }
-        let agent = build_agent(timeout);
-        match agent.get(&health_url).call() {
-            Ok(_) => JevHealthStatus {
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+        match execute_jev_http_with_deadline(
+            "GET",
+            &health_url,
+            &[],
+            None,
+            MAX_ERROR_BODY_BYTES,
+            deadline,
+            None,
+        ) {
+            Ok((status, _)) if (200..300).contains(&status) => JevHealthStatus {
                 ok: true,
                 backend: JevBackendKind::LocalBgeEmbed,
                 served_model: Some(self.model.clone()),
                 latency_ms: start.elapsed().as_millis() as u64,
                 detail: None,
+            },
+            Ok((status, buf)) => JevHealthStatus {
+                ok: false,
+                backend: JevBackendKind::LocalBgeEmbed,
+                served_model: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                detail: Some(format!("HTTP {status}: {}", scrub_error_bytes(&buf, None))),
             },
             Err(err) => JevHealthStatus {
                 ok: false,
@@ -1310,7 +1342,7 @@ impl EmbeddingProvider for LocalBgeM3Http {
         let mut token_budget = self.max_tokens;
 
         for attempt in 0..2 {
-            let remaining = deadline
+            let _remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or(JevError::DeadlineExceeded { timeout_ms: 0 })?;
@@ -1319,44 +1351,35 @@ impl EmbeddingProvider for LocalBgeM3Http {
                 "model": self.model,
                 "input": compacted,
             });
-            let agent = build_agent(remaining);
-            match agent
-                .post(&self.endpoint)
-                .set("Content-Type", "application/json")
-                .send_json(body)
-            {
-                Ok(resp) => {
-                    let bytes =
-                        read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, deadline)?;
-                    let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                        JevError::MalformedResponse(format!("invalid embedding JSON: {e}"))
-                    })?;
-                    return parse_embedding_response(&payload);
+            let body_bytes = serde_json::to_vec(&body)
+                .map_err(|e| JevError::InvalidConfig(format!("serialize embedding body: {e}")))?;
+            let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            let (status, bytes) = execute_jev_http_with_deadline(
+                "POST",
+                &self.endpoint,
+                &headers,
+                Some(&body_bytes),
+                MAX_JEV_RESPONSE_BYTES,
+                deadline,
+                None,
+            )?;
+            if status >= 400 {
+                let body_text = scrub_error_bytes(&bytes, None);
+                if status == 400
+                    && attempt == 0
+                    && is_state_too_large_body(&body_text.to_ascii_lowercase())
+                {
+                    token_budget = (token_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
+                    continue;
                 }
-                Err(ureq::Error::Status(status, resp)) => {
-                    let body_text = read_error_excerpt(resp, None);
-                    if status == 400
-                        && attempt == 0
-                        && is_state_too_large_body(&body_text.to_ascii_lowercase())
-                    {
-                        token_budget = (token_budget / 2).max(MIN_RETRY_TOKEN_BUDGET);
-                        continue;
-                    }
-                    return Err(JevError::HttpStatus {
-                        status,
-                        body_excerpt: body_text,
-                    });
-                }
-                Err(err) => {
-                    return Err(map_jev_ureq_error(
-                        err,
-                        None,
-                        remaining.as_millis() as u64,
-                        redacted.chars().count(),
-                        token_budget * 4,
-                    ));
-                }
+                return Err(JevError::HttpStatus {
+                    status,
+                    body_excerpt: body_text,
+                });
             }
+            let payload: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| JevError::MalformedResponse(format!("invalid embedding JSON: {e}")))?;
+            return parse_embedding_response(&payload);
         }
 
         Err(JevError::Unavailable(
@@ -1726,15 +1749,509 @@ fn pick_heuristic_choice(state_lower: &str, criteria: &BTreeMap<String, Option<S
     best.map(|(_, k)| k.clone()).unwrap_or_default()
 }
 
-fn build_agent(timeout: Duration) -> ureq::Agent {
-    let effective = timeout.max(Duration::from_millis(1));
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .max_idle_connections(0)
-        .timeout_connect(effective)
-        .timeout_read(effective)
-        .timeout_write(effective)
-        .build()
+#[cfg(target_os = "macos")]
+fn is_spurious_darwin_socket_ebadf(stream: &std::net::TcpStream, err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(9) && stream.peer_addr().is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_spurious_darwin_socket_ebadf(_stream: &std::net::TcpStream, _err: &std::io::Error) -> bool {
+    false
+}
+
+fn parse_plain_http_url(url: &str) -> Result<(String, u16, String, String), JevError> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| JevError::InvalidConfig("expected http:// URL".into()))?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let path_clean = path_and_query.split('#').next().unwrap_or("/").to_string();
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| JevError::InvalidConfig("malformed IPv6 authority".into()))?;
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| JevError::InvalidConfig("invalid URL port".into()))?
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| JevError::InvalidConfig("invalid URL port".into()))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() || authority.contains(['\r', '\n']) || path_clean.contains(['\r', '\n']) {
+        return Err(JevError::InvalidConfig("invalid HTTP URL".into()));
+    }
+    Ok((host, port, path_clean, authority.to_string()))
+}
+
+fn deadline_ms_left(deadline: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64
+}
+
+fn write_all_jev_deadline(
+    stream: &mut std::net::TcpStream,
+    data: &[u8],
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<(), JevError> {
+    use std::io::Write;
+    let mut written = 0usize;
+    while written < data.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(JevError::DeadlineExceeded { timeout_ms });
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let slice = rem
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(slice));
+        let end = (written + 64 * 1024).min(data.len());
+        match stream.write(&data[written..end]) {
+            Ok(0) => {
+                return Err(JevError::Transport("failed to write HTTP request".into()));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+            }
+            Err(e) => return Err(JevError::Transport(format!("HTTP write failed: {e}"))),
+        }
+    }
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(JevError::DeadlineExceeded { timeout_ms });
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(slice));
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+            }
+            Err(e) => return Err(JevError::Transport(format!("HTTP flush failed: {e}"))),
+        }
+    }
+}
+
+fn read_jev_chunk_deadline(
+    stream: &mut std::net::TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<usize, JevError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(JevError::DeadlineExceeded { timeout_ms });
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(buf) {
+            Ok(n) => {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+                return Ok(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5)),
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms });
+                }
+            }
+            Err(e) => return Err(JevError::Transport(format!("HTTP read failed: {e}"))),
+        }
+    }
+}
+
+fn decode_jev_chunked_body(
+    stream: &mut std::net::TcpStream,
+    initial: &[u8],
+    max_bytes: usize,
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, JevError> {
+    let mut raw = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 16 * 1024];
+    let max_raw = max_bytes.saturating_add(64 * 1024);
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if raw.len() >= max_raw {
+                return Err(JevError::MalformedResponse(
+                    "chunked response exceeded maximum allowed size".into(),
+                ));
+            }
+            let n = read_jev_chunk_deadline(stream, &mut tmp, deadline, timeout_ms)?;
+            if n == 0 {
+                return Err(JevError::MalformedResponse(
+                    "truncated chunked HTTP response".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..line_end]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| JevError::MalformedResponse("invalid chunk size".into()))?;
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(JevError::MalformedResponse(
+                "response body exceeded maximum allowed size".into(),
+            ));
+        }
+        let needed = pos.saturating_add(chunk_len).saturating_add(2);
+        while raw.len() < needed {
+            let n = read_jev_chunk_deadline(stream, &mut tmp, deadline, timeout_ms)?;
+            if n == 0 {
+                return Err(JevError::MalformedResponse(
+                    "truncated chunked HTTP body".into(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(JevError::MalformedResponse(
+                "malformed chunk terminator".into(),
+            ));
+        }
+        pos += 2;
+        if pos > 65_536 {
+            raw.drain(..pos);
+            pos = 0;
+        }
+    }
+    Ok(out)
+}
+
+/// Whole-request wall-clock deadline HTTP executor for JEV/BGE without `ureq::AgentBuilder::timeout()`
+/// (avoids Darwin `DeadlineStream` EINVAL while bounding connect, write, headers, and body strictly).
+fn execute_jev_http_with_deadline(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    max_bytes: u64,
+    deadline: Instant,
+    api_key: Option<&str>,
+) -> Result<(u16, Vec<u8>), JevError> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let timeout_ms = deadline_ms_left(deadline);
+    if timeout_ms == 0 {
+        return Err(JevError::DeadlineExceeded { timeout_ms: 0 });
+    }
+    if url.starts_with("http://") {
+        let (host, port, path, host_hdr) = parse_plain_http_url(url)?;
+        let addrs: Vec<_> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| JevError::Transport(format!("DNS resolve failed: {e}")))?
+            .collect();
+        let addr = *addrs
+            .first()
+            .ok_or_else(|| JevError::Transport("DNS returned no addresses".into()))?;
+        let conn_timeout = deadline.saturating_duration_since(Instant::now());
+        if conn_timeout.is_zero() {
+            return Err(JevError::DeadlineExceeded { timeout_ms });
+        }
+        let mut stream = TcpStream::connect_timeout(&addr, conn_timeout).map_err(|e| {
+            if Instant::now() >= deadline
+                || matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            {
+                JevError::DeadlineExceeded { timeout_ms }
+            } else {
+                JevError::Transport(format!("connect failed: {e}"))
+            }
+        })?;
+        let _ = stream.set_nodelay(true);
+        let mut head =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return Err(JevError::InvalidConfig("invalid HTTP header".into()));
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        head.push_str("\r\n");
+        write_all_jev_deadline(&mut stream, head.as_bytes(), deadline, timeout_ms)?;
+        if let Some(b) = body {
+            write_all_jev_deadline(&mut stream, b, deadline, timeout_ms)?;
+        }
+
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 16 * 1024];
+        let mut interim = 0usize;
+        let (status, hdr_end, content_length, is_chunked) = loop {
+            let hdr_end = loop {
+                if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                if raw.len() > 64 * 1024 {
+                    return Err(JevError::MalformedResponse(
+                        "HTTP response headers exceeded safety limit".into(),
+                    ));
+                }
+                let n = read_jev_chunk_deadline(&mut stream, &mut tmp, deadline, timeout_ms)?;
+                if n == 0 {
+                    return Err(JevError::MalformedResponse(
+                        "EOF before HTTP response headers".into(),
+                    ));
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            };
+            let hdr_txt = String::from_utf8_lossy(&raw[..hdr_end]);
+            let mut lines = hdr_txt.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| JevError::MalformedResponse("malformed HTTP status line".into()))?;
+            if (100..200).contains(&status) {
+                interim += 1;
+                if interim > 4 {
+                    return Err(JevError::MalformedResponse(
+                        "too many interim 1xx HTTP responses".into(),
+                    ));
+                }
+                raw.drain(..hdr_end);
+                continue;
+            }
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Err(JevError::Transport(format!(
+                    "HTTP redirect {status} refused (redirects disabled)"
+                )));
+            }
+            let mut content_length = None;
+            let mut is_chunked = false;
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse::<usize>().ok();
+                    } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                }
+            }
+            break (status, hdr_end, content_length, is_chunked);
+        };
+
+        let cap = if status >= 400 {
+            (max_bytes as usize).min(MAX_ERROR_BODY_BYTES as usize)
+        } else {
+            max_bytes as usize
+        };
+        let out = if status == 204 || method.eq_ignore_ascii_case("HEAD") {
+            Vec::new()
+        } else if is_chunked {
+            decode_jev_chunked_body(&mut stream, &raw[hdr_end..], cap, deadline, timeout_ms)?
+        } else {
+            if status < 400 {
+                if let Some(cl) = content_length {
+                    if cl > cap {
+                        return Err(JevError::MalformedResponse(
+                            "response body exceeded maximum allowed size".into(),
+                        ));
+                    }
+                }
+            }
+            let mut b = raw[hdr_end..].to_vec();
+            if status >= 400 && b.len() > cap {
+                b.truncate(cap);
+            }
+            loop {
+                if let Some(cl) = content_length {
+                    if b.len() >= cl {
+                        b.truncate(cl);
+                        break;
+                    }
+                }
+                if status >= 400 && b.len() >= cap {
+                    b.truncate(cap);
+                    break;
+                }
+                let n = read_jev_chunk_deadline(&mut stream, &mut tmp, deadline, timeout_ms)?;
+                if n == 0 {
+                    if status < 400 {
+                        if let Some(cl) = content_length {
+                            if b.len() < cl {
+                                return Err(JevError::MalformedResponse(format!(
+                                    "truncated HTTP body: expected {cl} bytes, got {}",
+                                    b.len()
+                                )));
+                            }
+                        }
+                    }
+                    break;
+                }
+                if status < 400 && b.len().saturating_add(n) > cap {
+                    return Err(JevError::MalformedResponse(
+                        "response body exceeded maximum allowed size".into(),
+                    ));
+                }
+                b.extend_from_slice(&tmp[..n]);
+                if status >= 400 && b.len() >= cap {
+                    b.truncate(cap);
+                    break;
+                }
+            }
+            b
+        };
+        return Ok((status, out));
+    }
+
+    // HTTPS path: run ureq without `.timeout()` inside a worker thread guarded by caller `recv_timeout(remaining)`.
+    let method_owned = method.to_string();
+    let url_owned = url.to_string();
+    let headers_owned = headers.to_vec();
+    let body_owned = body.map(|b| b.to_vec());
+    let key_owned = api_key.map(str::to_string);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u16, Vec<u8>), JevError>>(1);
+    std::thread::spawn(move || {
+        let per_io = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(1));
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections(0)
+            .timeout_connect(per_io)
+            .timeout_read(per_io)
+            .timeout_write(per_io)
+            .build();
+        let mut req = agent.request(&method_owned, &url_owned);
+        for (k, v) in &headers_owned {
+            req = req.set(k, v);
+        }
+        let call_res = match body_owned {
+            Some(ref b) => req.send_bytes(b),
+            None => req.call(),
+        };
+        let (status, resp) = match call_res {
+            Ok(r) => (r.status(), r),
+            Err(ureq::Error::Status(code, r)) => (code, r),
+            Err(ureq::Error::Transport(tr)) => {
+                let raw = tr.to_string();
+                let scrubbed = match key_owned.as_deref() {
+                    Some(k) if !k.is_empty() => raw.replace(k, "[REDACTED_KEY]"),
+                    _ => raw,
+                };
+                let lower = scrubbed.to_ascii_lowercase();
+                let err = if Instant::now() >= deadline
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("deadline")
+                {
+                    JevError::DeadlineExceeded { timeout_ms }
+                } else {
+                    JevError::Transport(redact_secrets(&scrubbed).text)
+                };
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+        let cap = if status >= 400 {
+            MAX_ERROR_BODY_BYTES
+        } else {
+            max_bytes
+        };
+        let res = read_bounded_body(resp.into_reader(), cap, deadline).map(|b| (status, b));
+        let _ = tx.send(res);
+    });
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem) {
+        Ok(res) => res,
+        Err(_) => Err(JevError::DeadlineExceeded { timeout_ms }),
+    }
 }
 
 fn sanitize_header_value(raw: &str, max_chars: usize) -> String {
@@ -1792,13 +2309,9 @@ fn read_bounded_body(
     Ok(buf)
 }
 
-fn read_error_excerpt(resp: ureq::Response, api_key: Option<&str>) -> String {
-    let mut buf = Vec::new();
-    let _ = resp
-        .into_reader()
-        .take(MAX_ERROR_BODY_BYTES)
-        .read_to_end(&mut buf);
-    let raw = String::from_utf8_lossy(&buf);
+fn scrub_error_bytes(bytes: &[u8], api_key: Option<&str>) -> String {
+    let slice = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES as usize)];
+    let raw = String::from_utf8_lossy(slice);
     let scrubbed = match api_key {
         Some(key) if !key.is_empty() => raw.replace(key, "[REDACTED_KEY]"),
         _ => raw.into_owned(),
@@ -1825,47 +2338,6 @@ fn is_state_too_large_body(lower: &str) -> bool {
         "maximum context",
     ];
     MARKERS.iter().any(|m| lower.contains(m))
-}
-
-fn map_jev_ureq_error(
-    err: ureq::Error,
-    api_key: Option<&str>,
-    timeout_ms: u64,
-    actual_chars: usize,
-    max_chars: usize,
-) -> JevError {
-    match err {
-        ureq::Error::Status(status, resp) => {
-            let excerpt = read_error_excerpt(resp, api_key);
-            if status == 400 && is_state_too_large_body(&excerpt.to_ascii_lowercase()) {
-                JevError::StateTooLarge {
-                    actual_chars,
-                    max_chars,
-                }
-            } else {
-                JevError::HttpStatus {
-                    status,
-                    body_excerpt: excerpt,
-                }
-            }
-        }
-        ureq::Error::Transport(tr) => {
-            let raw = tr.to_string();
-            let scrubbed = match api_key {
-                Some(key) if !key.is_empty() => raw.replace(key, "[REDACTED_KEY]"),
-                _ => raw,
-            };
-            let lower = scrubbed.to_ascii_lowercase();
-            if lower.contains("timed out")
-                || lower.contains("timeout")
-                || lower.contains("deadline")
-            {
-                JevError::DeadlineExceeded { timeout_ms }
-            } else {
-                JevError::Transport(redact_secrets(&scrubbed).text)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2164,6 +2636,54 @@ mod tests {
             api.resolve_tier(Some("other-model")),
             JevAttestationTier::Unvalidated
         );
+    }
+
+    #[test]
+    fn p3_jev_slow_drip_headers_abort_within_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let drip = b"HTTP/1.1 200 OK\r\nX-Slow: ";
+                let _ = stream.write_all(drip);
+                let _ = stream.flush();
+                for _ in 0..30 {
+                    thread::sleep(Duration::from_millis(150));
+                    if stream.write_all(b"a").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let mut cfg = HttpJevConfig::local_qev_gateway();
+        cfg.endpoint = format!("http://{addr}/v1/systemone");
+        let client = HttpJevClient::new(cfg).unwrap();
+        let questions = sample_choice_questions();
+        let t0 = Instant::now();
+        let err = client
+            .decide(
+                &json!({"q": "slow"}),
+                &questions,
+                &JevCallContext {
+                    op: JevOperation::Review,
+                    lane: jeo_bot_types::JevPriorityLane::P0,
+                    deadline: Instant::now() + Duration::from_millis(350),
+                    session_id: "p3-jev",
+                    no_cache: true,
+                    enforce_mode: false,
+                },
+            )
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, JevError::DeadlineExceeded { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "P3 JEV slow headers took {elapsed:?} (expected <1.5s)"
+        );
+        let _ = srv.join();
     }
 
     #[test]
