@@ -741,6 +741,7 @@ name = "jeo-bot-mcp"
 version = "0.4.0"
 dependencies = [
  "jeo-bot-kg",
+ "jeo-bot-plugins",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",

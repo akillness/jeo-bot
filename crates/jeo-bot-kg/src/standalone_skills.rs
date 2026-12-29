@@ -611,6 +611,30 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), KgError> {
     Ok(())
 }
 
+/// Copies a user skill directory for backup/restore while preserving internal symlink entries
+/// verbatim (never following symlinks out of bounds) (R2-L5).
+fn copy_user_dir_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), KgError> {
+    ensure_dir_preserve_perms(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let meta = fs::symlink_metadata(&sp)?;
+        let dp = dst.join(entry.file_name());
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&sp)?;
+                std::os::unix::fs::symlink(target, &dp)?;
+            }
+        } else if meta.is_dir() {
+            copy_user_dir_preserving_symlinks(&sp, &dp)?;
+        } else if meta.is_file() {
+            fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
 fn hash_skill_tree(root: &Path) -> Result<BTreeMap<String, String>, KgError> {
     let mut out = BTreeMap::new();
     collect_skill_tree_hashes(root, root, &mut out)?;
@@ -773,7 +797,41 @@ pub fn sync_standalone_skills(
                             .is_some_and(|p| !is_managed_placement_intact(p)))
                 {
                     let meta = fs::symlink_metadata(&dest)?;
-                    if meta.file_type().is_symlink() {
+                    let has_original_backup =
+                        backup_path_opt.is_some() || backup_symlink_target.is_some();
+                    if has_original_backup {
+                        // R2-H4: NEVER overwrite or clear the first original user backup or symlink target.
+                        // Archive subsequent overwritten edits under a separate timestamped/numbered directory.
+                        let edit_slug = format!(
+                            "{}-{}",
+                            now_iso().replace([':', '.'], "-"),
+                            &sha256_hex(format!("{dest_str}:{}", synced.len()).as_bytes())[..8]
+                        );
+                        let edits_dir = backup_root
+                            .join(format!("{target}-{}", skill.name))
+                            .join("edits")
+                            .join(edit_slug);
+                        if meta.file_type().is_symlink() {
+                            ensure_private_dir(&edits_dir)?;
+                            let link_target = fs::read_link(&dest)?;
+                            let target_s = link_target.to_string_lossy().to_string();
+                            write_private_file(
+                                &edits_dir.join("symlink_target.txt"),
+                                target_s.as_bytes(),
+                            )?;
+                            backed_up.push(format!("edit-symlink:{target_s}"));
+                        } else if meta.is_dir() {
+                            if let Some(parent) = edits_dir.parent() {
+                                ensure_private_dir(parent)?;
+                            }
+                            copy_user_dir_preserving_symlinks(&dest, &edits_dir)?;
+                            backed_up.push(edits_dir.to_string_lossy().to_string());
+                        } else if meta.is_file() {
+                            ensure_private_dir(&edits_dir)?;
+                            fs::copy(&dest, edits_dir.join("file"))?;
+                            backed_up.push(edits_dir.to_string_lossy().to_string());
+                        }
+                    } else if meta.file_type().is_symlink() {
                         // H12: Record actual symlink target so unsync restores the user symlink cleanly.
                         let link_target = fs::read_link(&dest)?;
                         let target_s = link_target.to_string_lossy().to_string();
@@ -789,7 +847,7 @@ pub fn sync_standalone_skills(
                             ensure_private_dir(parent)?;
                         }
                         if meta.is_dir() {
-                            copy_dir_recursive(&dest, &bdir)?;
+                            copy_user_dir_preserving_symlinks(&dest, &bdir)?;
                         } else if meta.is_file() {
                             fs::copy(&dest, &bdir)?;
                         }
@@ -901,7 +959,7 @@ pub fn unsync_standalone_skills(
                     ensure_dir_preserve_perms(parent)?;
                 }
                 if bpath.is_dir() {
-                    copy_dir_recursive(bpath, dest)?;
+                    copy_user_dir_preserving_symlinks(bpath, dest)?;
                 } else {
                     fs::copy(bpath, dest)?;
                 }
@@ -1148,9 +1206,64 @@ mod tests {
             )
             .unwrap();
             assert!(!forced.backed_up.is_empty());
+            // R2-H4: Second --force after editing managed copy MUST preserve original symlink target!
+            fs::write(link_dest.join("EDITED_AFTER_FORCE.txt"), "SECOND_EDIT").unwrap();
+            let _ = sync_standalone_skills(
+                &home,
+                &FanoutSyncOptions {
+                    targets: vec!["claude".into()],
+                    mode: FanoutMode::Copy,
+                    dry_run: false,
+                    force: true,
+                    target_root: Some(fake_user_home.clone()),
+                    project_dir: None,
+                },
+            )
+            .unwrap();
             let _ = unsync_standalone_skills(&home, None).unwrap();
             let restored_target = fs::read_link(&link_dest).unwrap();
             assert_eq!(restored_target, custom_target);
+
+            // R2-H4: Double --force on a user directory skill preserves exact original contents.
+            let dir_skill = skills_target.join("sessions");
+            fs::create_dir_all(&dir_skill).unwrap();
+            fs::write(dir_skill.join("ORIG.txt"), "ORIGINAL_USER_DIR").unwrap();
+            // R2-L5: Include an internal symlink inside the user skill directory.
+            std::os::unix::fs::symlink("ORIG.txt", dir_skill.join("ORIG_LINK.txt")).unwrap();
+            let _ = sync_standalone_skills(
+                &home,
+                &FanoutSyncOptions {
+                    targets: vec!["claude".into()],
+                    mode: FanoutMode::Copy,
+                    dry_run: false,
+                    force: true,
+                    target_root: Some(fake_user_home.clone()),
+                    project_dir: None,
+                },
+            )
+            .unwrap();
+            fs::write(dir_skill.join("MANAGED_EDIT.txt"), "OVERWRITTEN").unwrap();
+            let _ = sync_standalone_skills(
+                &home,
+                &FanoutSyncOptions {
+                    targets: vec!["claude".into()],
+                    mode: FanoutMode::Copy,
+                    dry_run: false,
+                    force: true,
+                    target_root: Some(fake_user_home.clone()),
+                    project_dir: None,
+                },
+            )
+            .unwrap();
+            let _ = unsync_standalone_skills(&home, None).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir_skill.join("ORIG.txt")).unwrap(),
+                "ORIGINAL_USER_DIR"
+            );
+            assert_eq!(
+                fs::read_link(dir_skill.join("ORIG_LINK.txt")).unwrap(),
+                PathBuf::from("ORIG.txt")
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

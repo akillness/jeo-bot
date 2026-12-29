@@ -7114,10 +7114,11 @@
         actions.appendChild(rvBtn);
       }
       if (p.state !== "revoked") {
-        const toggleBtn = el("button", "btn btn-ghost btn-xs", p.state === "enabled" ? t("w3Disable") : t("w3Enable"));
+        const isOn = p.state === "enabled" || p.state === "active";
+        const toggleBtn = el("button", "btn btn-ghost btn-xs", isOn ? t("w3Disable") : t("w3Enable"));
         toggleBtn.type = "button";
         toggleBtn.addEventListener("click", async function () {
-          const ep = p.state === "enabled" ? "/api/ui/plugins/disable" : "/api/ui/plugins/enable";
+          const ep = isOn ? "/api/ui/plugins/disable" : "/api/ui/plugins/enable";
           const r = await apiFetch(ep, { method: "POST", body: { plugin_key: p.plugin_key } });
           showToast(r.ok ? t("w3Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
           await loadPluginsView();

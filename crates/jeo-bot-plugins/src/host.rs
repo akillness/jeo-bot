@@ -104,15 +104,80 @@ impl PluginHost {
         &self.pool
     }
 
+    fn active_pid_path(&self, plugin_key: &str) -> std::path::PathBuf {
+        self.home
+            .plugins_dir()
+            .join(".active")
+            .join(format!("{plugin_key}.pid"))
+    }
+
+    fn pid_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    /// Recovers plugin rows stuck in `active` after a mid-hook crash when no live hook PID
+    /// owns `<plugins_dir>/.active/<plugin_key>.pid` (R2-L4).
+    fn recover_stale_active_plugins(&self, records: &mut [PluginRegistryRecord]) {
+        for rec in records.iter_mut() {
+            if rec.state != PluginLifecycleState::Active {
+                continue;
+            }
+            let pid_path = self.active_pid_path(&rec.plugin_key);
+            let alive = fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .is_some_and(Self::pid_is_alive);
+            if !alive {
+                let _ = fs::remove_file(&pid_path);
+                if let Ok(db) = self.home.open_db() {
+                    if db
+                        .transition_plugin_state_if(
+                            &rec.plugin_key,
+                            PluginLifecycleState::Active,
+                            PluginLifecycleState::Enabled,
+                        )
+                        .unwrap_or(false)
+                    {
+                        rec.state = PluginLifecycleState::Enabled;
+                        rec.updated_at = now_iso();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn list(&self) -> Result<Vec<PluginRegistryRecord>, PluginError> {
         let db = self.home.open_db()?;
-        Ok(db.list_plugin_registry_records()?)
+        let mut records = db.list_plugin_registry_records()?;
+        drop(db);
+        self.recover_stale_active_plugins(&mut records);
+        Ok(records)
     }
 
     fn ensure_killlist_fresh_if_present(&self) -> Result<PluginKillListCache, PluginError> {
         let has_file = killlist_exists(&self.home);
         let cache = load_killlist(&self.home)?;
-        if has_file && !cache.is_fresh() {
+        // R2-L3: Local-only revocations do NOT impose a 6-hour outage on unrelated plugins
+        // when no remote kill-list feed has been cached. Explicit cached/remote feeds
+        // (`local_only == false`) still fail closed when stale (>6h) (R1 H10).
+        if has_file && !cache.local_only && !cache.is_fresh() {
             return Err(PluginError::IntegrityMismatch(
                 "plugin-killlist.json cache is stale (>6h); run `jeo-bot plugin killlist refresh`"
                     .into(),
@@ -289,7 +354,7 @@ impl PluginHost {
             ));
         }
 
-        if killlist_present && !killlist.is_fresh() {
+        if killlist_present && !killlist.local_only && !killlist.is_fresh() {
             return Ok((
                 false,
                 false,
@@ -347,6 +412,7 @@ impl PluginHost {
             .get_plugin_registry_record(plugin_key)?
             .ok_or_else(|| PluginError::NotFound(plugin_key.to_string()))?;
         drop(db);
+        self.recover_stale_active_plugins(std::slice::from_mut(&mut rec));
         let (lock_verified, on_killlist, manifest, detail) =
             self.verify_record_integrity(&mut rec)?;
         Ok(PluginInspectView {
@@ -494,7 +560,13 @@ impl PluginHost {
         lock.updated_at = ts.clone();
         save_lockfile(&self.home, &lock)?;
 
+        let had_killlist = killlist_exists(&self.home);
         let mut killlist = load_killlist(&self.home)?;
+        // R2-L3: Mark newly created local-only kill-lists so unrelated plugins do not
+        // suffer a 6-hour outage without an external feed.
+        if !had_killlist {
+            killlist.local_only = true;
+        }
         killlist.revoked.insert(
             plugin_key.to_string(),
             KillListEntry {
@@ -733,20 +805,48 @@ impl PluginHost {
         Ok(catalog)
     }
 
-    fn set_active_state(&self, rec: &mut PluginRegistryRecord, next: PluginLifecycleState) {
-        if check_plugin_transition(rec.state, next) == PluginTransitionDecision::Allow {
-            rec.state = next;
-            rec.updated_at = now_iso();
-            if let Ok(db) = self.home.open_db() {
-                let _ = db.upsert_plugin_registry_record(rec);
+    fn enter_active_guard(&self, rec: &mut PluginRegistryRecord) -> Option<ActivePluginGuard> {
+        if rec.state != PluginLifecycleState::Enabled {
+            return None;
+        }
+        if check_plugin_transition(rec.state, PluginLifecycleState::Active)
+            != PluginTransitionDecision::Allow
+        {
+            return None;
+        }
+        let pid_path = self.active_pid_path(&rec.plugin_key);
+        if let Some(parent) = pid_path.parent() {
+            let _ = ensure_private_dir(parent);
+        }
+        let _ = fs::write(&pid_path, std::process::id().to_string());
+        if let Ok(db) = self.home.open_db() {
+            if db
+                .transition_plugin_state_if(
+                    &rec.plugin_key,
+                    PluginLifecycleState::Enabled,
+                    PluginLifecycleState::Active,
+                )
+                .unwrap_or(false)
+            {
+                rec.state = PluginLifecycleState::Active;
+                rec.updated_at = now_iso();
+                return Some(ActivePluginGuard {
+                    home: self.home.clone(),
+                    plugin_key: rec.plugin_key.clone(),
+                    pid_path,
+                });
             }
         }
+        let _ = fs::remove_file(&pid_path);
+        None
     }
 
     /// Dispatches a lifecycle hook across plugins subscribing to `event`.
     /// - Fails closed when any `onError: deny` subscriber is quarantined, revoked, tampered, or
-    ///   when the kill-list cache is stale (>6h) (H10, M4).
-    /// - Transitions `Enabled -> Active -> Enabled` around live hook execution (L7).
+    ///   when a remote kill-list cache is stale (>6h) (H10, M4, R2-L3).
+    /// - Transitions `Enabled -> Active -> Enabled` conditionally (`WHERE state = 'active'`)
+    ///   via an RAII `Drop` guard so concurrent `disable`/`revoke` is NEVER overwritten (R2-M5),
+    ///   and recovers crashed `active` rows cleanly (R2-L4).
     /// - Enforces 2s timeout, PGID kill, and strict JSON-RPC envelope validation (M1–M3).
     pub fn dispatch_hook(
         &self,
@@ -841,10 +941,7 @@ impl PluginHost {
                 continue;
             };
             let install_path = PathBuf::from(&rec.install_path);
-            let was_enabled = rec.state == PluginLifecycleState::Enabled;
-            if was_enabled {
-                self.set_active_state(&mut rec, PluginLifecycleState::Active);
-            }
+            let _active_guard = self.enter_active_guard(&mut rec);
             for hook in matching_hooks {
                 let timeout = Duration::from_millis(
                     hook.timeout_ms
@@ -878,9 +975,6 @@ impl PluginHost {
                                 status: "denied".to_string(),
                                 reason: Some(reason),
                             });
-                            if was_enabled {
-                                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
-                            }
                             return Ok(HookDispatchReport {
                                 allowed: false,
                                 payload: current_payload,
@@ -903,9 +997,6 @@ impl PluginHost {
                                 status: "error_deny".to_string(),
                                 reason: Some(msg),
                             });
-                            if was_enabled {
-                                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
-                            }
                             return Ok(HookDispatchReport {
                                 allowed: false,
                                 payload: current_payload,
@@ -922,9 +1013,7 @@ impl PluginHost {
                     }
                 }
             }
-            if was_enabled {
-                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
-            }
+            drop(_active_guard);
         }
 
         Ok(HookDispatchReport {
@@ -932,6 +1021,26 @@ impl PluginHost {
             payload: current_payload,
             outcomes,
         })
+    }
+}
+
+struct ActivePluginGuard {
+    home: BotHome,
+    plugin_key: String,
+    pid_path: PathBuf,
+}
+
+impl Drop for ActivePluginGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.pid_path);
+        // R2-M5: Conditional transition so concurrent disable/revoke is NEVER reverted.
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.transition_plugin_state_if(
+                &self.plugin_key,
+                PluginLifecycleState::Active,
+                PluginLifecycleState::Enabled,
+            );
+        }
     }
 }
 
@@ -1117,10 +1226,11 @@ mod tests {
         assert_eq!(rev_ok.state, PluginLifecycleState::Verified);
         host.enable("acme.guard").unwrap();
 
-        // H10: Stale kill-list fails closed until refreshed
+        // H10: Stale remote kill-list fails closed until refreshed
         let stale = PluginKillListCache {
             version: 1,
             fetched_at: "2020-01-01T00:00:00Z".into(),
+            local_only: false,
             revoked: std::collections::BTreeMap::new(),
         };
         save_killlist(&home, &stale).unwrap();
@@ -1129,6 +1239,37 @@ mod tests {
             .unwrap();
         assert!(!stale_rep.allowed);
         assert!(host.refresh_killlist().unwrap().is_fresh());
+
+        // R2-L4: Crashed plugin row stuck in Active without live PID recovers cleanly to Enabled.
+        {
+            let db = home.open_db().unwrap();
+            assert!(db
+                .transition_plugin_state_if(
+                    "acme.guard",
+                    PluginLifecycleState::Enabled,
+                    PluginLifecycleState::Active,
+                )
+                .unwrap());
+        }
+        let recovered = host.list().unwrap();
+        assert_eq!(recovered[0].state, PluginLifecycleState::Enabled);
+
+        // R2-M5: Conditional Active -> Enabled transition must NOT revert Disabled.
+        host.disable("acme.guard").unwrap();
+        {
+            let db = home.open_db().unwrap();
+            assert!(!db
+                .transition_plugin_state_if(
+                    "acme.guard",
+                    PluginLifecycleState::Active,
+                    PluginLifecycleState::Enabled,
+                )
+                .unwrap());
+        }
+        assert_eq!(
+            host.list().unwrap()[0].state,
+            PluginLifecycleState::Disabled
+        );
 
         // H10: Revoke persists even if plugin-killlist.json is deleted
         host.revoke("acme.guard", "cve-test").unwrap();

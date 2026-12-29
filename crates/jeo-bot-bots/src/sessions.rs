@@ -36,6 +36,7 @@ pub struct SessionStartRequest {
     pub native_session_id: Option<String>,
     pub initial_prompt: Option<String>,
     pub pinned_rule: Option<String>,
+    pub confirm_owner: bool,
     pub dry_run: bool,
 }
 
@@ -45,6 +46,7 @@ pub struct SessionSendRequest {
     pub prompt: String,
     pub pinned: bool,
     pub dispatch_id: Option<String>,
+    pub confirm_owner: bool,
     pub dry_run: bool,
 }
 
@@ -105,11 +107,12 @@ fn build_session_capabilities_json(provider: &str) -> String {
             || jeo_bot_ai::acp_adapter::acp_spec_for(agent).is_some_and(|s| {
                 s.transport == jeo_bot_ai::acp_adapter::AcpTransport::JsonRpcStdio
             });
-        // H2: report resume honestly (true only where native resume/loadSession is wired).
+        // H2 + R2-H2: report resume and fork honestly (fork copies turns; never fake native fork).
         caps.resume = genuine_resume;
         let mut v = serde_json::to_value(&caps).unwrap_or_else(|_| json!({}));
         if let Some(obj) = v.as_object_mut() {
             obj.insert("resume".to_string(), json!(genuine_resume));
+            obj.insert("fork".to_string(), json!("copy"));
             obj.insert("history_replay".to_string(), json!(true));
         }
         return v.to_string();
@@ -143,6 +146,48 @@ fn deterministic_compaction_summary(turns: &[&ProviderSessionTurn]) -> String {
         lines.push(format!("- ... ({} more omitted)", turns.len() - 12));
     }
     redact_secrets_and_pii(&lines.join("\n")).text
+}
+
+fn is_stale_native_session_error(err: &BotsError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    // Never fall back on auth, quota, rate-limit, user confirmation, cancel, or timeout errors.
+    for never in [
+        "not authenticated",
+        "unauthorized",
+        "401",
+        "403",
+        "quota",
+        "rate limit",
+        "429",
+        "credit balance",
+        "confirm",
+        "cancelled",
+        "canceled",
+        "timeout",
+        "timed out",
+        "blocked by plugin",
+        "paused",
+    ] {
+        if msg.contains(never) {
+            return false;
+        }
+    }
+    [
+        "no conversation found",
+        "conversation not found",
+        "session not found",
+        "no session found",
+        "unknown session",
+        "thread not found",
+        "no thread found",
+        "unknown thread",
+        "invalid session",
+        "missing session",
+        "failed to resume",
+        "could not resume",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
 }
 
 impl BotOrchestrator {
@@ -287,6 +332,7 @@ impl BotOrchestrator {
                     prompt: prompt.clone(),
                     pinned: false,
                     dispatch_id: None,
+                    confirm_owner: req.confirm_owner,
                     dry_run: req.dry_run,
                 }) {
                     if let Ok(db) = self.home.open_db() {
@@ -318,6 +364,7 @@ impl BotOrchestrator {
         drop(db);
 
         // Plugin v2 before_turn hook (fail-closed if plugin denies or onError: deny)
+        let redacted_for_hook = redact_secrets_and_pii(prompt_clean).text;
         let phost = PluginHost::new(self.home.clone());
         let hook_rep = phost
             .dispatch_hook(
@@ -326,7 +373,7 @@ impl BotOrchestrator {
                     "session_id": session.id,
                     "bot": session.bot_slug,
                     "provider": session.provider,
-                    "prompt": redact_secrets_and_pii(prompt_clean).text,
+                    "prompt": redacted_for_hook,
                 }),
             )
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
@@ -340,12 +387,21 @@ impl BotOrchestrator {
                 "session turn blocked by plugin before_turn hook: {reason}"
             )));
         }
+        // R2-H3 + R2-M8: Only replace prompt sent to provider if a hook explicitly rewrote it.
+        let prompt_for_provider: String = hook_rep
+            .payload
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .filter(|rewritten| !hook_rep.outcomes.is_empty() && *rewritten != redacted_for_hook)
+            .map(str::to_string)
+            .unwrap_or_else(|| prompt_clean.to_string());
 
-        // Build continuous multi-turn history from active turns + compacted summary
-        let mut history = Vec::new();
+        // Build full seeded history from compacted summary + active turns (used on fresh start,
+        // fallback from stale native session, or non-native-resume providers).
+        let mut full_history = Vec::new();
         if let Some(ref summary) = session.compacted_summary {
             if !summary.trim().is_empty() {
-                history.push(ChatMessage {
+                full_history.push(ChatMessage {
                     role: "system".to_string(),
                     content: summary.clone(),
                     parts: Vec::new(),
@@ -360,7 +416,7 @@ impl BotOrchestrator {
                 "system" => "system",
                 _ => "user",
             };
-            history.push(ChatMessage {
+            full_history.push(ChatMessage {
                 role: role.to_string(),
                 content: t.content.clone(),
                 parts: Vec::new(),
@@ -369,6 +425,16 @@ impl BotOrchestrator {
             });
         }
 
+        let agent_opt = CliAgentKind::from_str(&session.provider).ok();
+        let is_cli_native_resume =
+            matches!(agent_opt, Some(CliAgentKind::Claude | CliAgentKind::Codex))
+                && session
+                    .native_session_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+
+        // R2-M9: Do NOT replay full prior history when resuming a live native CLI session.
+        // ACP adapters receive both `fresh_prompt` and `resume_prompt` and pick automatically.
         let mut ask_opts = AskOptions {
             dry_run: req.dry_run,
             model: session.model.clone(),
@@ -376,20 +442,26 @@ impl BotOrchestrator {
             workspace_override: PathBuf::from(&session.worktree_path)
                 .is_dir()
                 .then(|| PathBuf::from(&session.worktree_path)),
-            history,
+            confirm_owner: req.confirm_owner,
+            history: if is_cli_native_resume {
+                Vec::new()
+            } else {
+                full_history.clone()
+            },
             persistent_session: true,
             resume_session_id: session.native_session_id.clone(),
             skip_plugin_turn_hooks: true,
             ..Default::default()
         };
-        if let Ok(agent) = CliAgentKind::from_str(&session.provider) {
+        if let Some(agent) = agent_opt {
             ask_opts.agent = Some(agent);
             ask_opts.provider = ProviderKind::from_str(agent.provider_name()).ok();
         } else if let Ok(pk) = ProviderKind::from_str(&session.provider) {
             ask_opts.provider = Some(pk);
         }
 
-        let scrubbed_prompt = redact_secrets_and_pii(prompt_clean).text;
+        let scrubbed_prompt = redact_secrets_and_pii(&prompt_for_provider).text;
+        let mut replaced_native_id = false;
         let (reply_text, captured_native_id) = if req.dry_run {
             (
                 format!(
@@ -403,7 +475,19 @@ impl BotOrchestrator {
                 None,
             )
         } else {
-            let resp = self.ask(&session.bot_slug, &scrubbed_prompt, &ask_opts)?;
+            let resp = match self.ask(&session.bot_slug, &prompt_for_provider, &ask_opts) {
+                Ok(r) => r,
+                Err(err) if is_cli_native_resume && is_stale_native_session_error(&err) => {
+                    // R2-M3: Expired/missing Claude or Codex native session -> fall back ONCE
+                    // to a fresh session seeded with pinned rules, summary, and full history.
+                    let mut fallback_opts = ask_opts.clone();
+                    fallback_opts.resume_session_id = None;
+                    fallback_opts.history = full_history;
+                    replaced_native_id = true;
+                    self.ask(&session.bot_slug, &prompt_for_provider, &fallback_opts)?
+                }
+                Err(err) => return Err(err),
+            };
             // H14: Never record a confirmation-required gate prompt as a completed assistant turn.
             if resp.needs_confirm {
                 return Err(BotsError::InvalidArg(format!(
@@ -425,6 +509,7 @@ impl BotOrchestrator {
             &reply_text,
             req.dispatch_id.as_deref(),
             captured_native_id.as_deref(),
+            replaced_native_id,
         )?;
         let updated = db.get_provider_session(&session.id)?.unwrap_or(session);
         drop(db);
@@ -453,18 +538,32 @@ impl BotOrchestrator {
         let rec = db
             .get_provider_session(session_id)?
             .ok_or_else(|| BotsError::InvalidArg(format!("session '{session_id}' not found")))?;
+        drop(db);
+        // R2-H3: Enforce on_session_event hook BEFORE mutating state.
+        let phost = PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                PluginHookEvent::OnSessionEvent,
+                json!({ "action": "resume", "session_id": rec.id }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_session_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "session resume blocked: {reason}"
+            )));
+        }
+        let db = self.home.open_db()?;
         db.update_provider_session_state(
             session_id,
             ProviderSessionState::Active,
             rec.native_session_id.as_deref(),
         )?;
         let updated = db.get_provider_session(session_id)?.unwrap_or(rec);
-        drop(db);
-        let phost = PluginHost::new(self.home.clone());
-        let _ = phost.dispatch_hook(
-            PluginHookEvent::OnSessionEvent,
-            json!({ "action": "resume", "session_id": updated.id }),
-        );
         Ok(updated)
     }
 
@@ -473,18 +572,32 @@ impl BotOrchestrator {
         let rec = db
             .get_provider_session(session_id)?
             .ok_or_else(|| BotsError::InvalidArg(format!("session '{session_id}' not found")))?;
+        drop(db);
+        // R2-H3: Enforce on_session_event hook BEFORE mutating state.
+        let phost = PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                PluginHookEvent::OnSessionEvent,
+                json!({ "action": "stop", "session_id": rec.id }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_session_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "session stop blocked: {reason}"
+            )));
+        }
+        let db = self.home.open_db()?;
         db.update_provider_session_state(
             session_id,
             ProviderSessionState::Stopped,
             rec.native_session_id.as_deref(),
         )?;
         let updated = db.get_provider_session(session_id)?.unwrap_or(rec);
-        drop(db);
-        let phost = PluginHost::new(self.home.clone());
-        let _ = phost.dispatch_hook(
-            PluginHookEvent::OnSessionEvent,
-            json!({ "action": "stop", "session_id": updated.id }),
-        );
         Ok(updated)
     }
 
@@ -499,8 +612,28 @@ impl BotOrchestrator {
             BotsError::InvalidArg(format!("session '{parent_session_id}' not found"))
         })?;
         let parent_turns = db.list_provider_session_turns(parent_session_id, false)?;
+        drop(db);
 
         let child_id = format!("sess_{}", random_hex(6)?);
+        // R2-H3: Enforce on_session_event hook BEFORE inserting child session.
+        let phost = PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                PluginHookEvent::OnSessionEvent,
+                json!({ "action": "fork", "parent_session_id": parent_session_id, "child_session_id": child_id }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_session_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "session fork blocked: {reason}"
+            )));
+        }
+
         let ts = now_iso();
         let child = ProviderSessionRecord {
             id: child_id.clone(),
@@ -509,6 +642,8 @@ impl BotOrchestrator {
             model: parent.model.clone(),
             account_id: parent.account_id.clone(),
             worktree_path: parent.worktree_path.clone(),
+            // R2-H2: Never copy parent's native session ID or derive from turn refs;
+            // the child acquires its own real provider session on its next live turn.
             native_session_id: None,
             state: ProviderSessionState::Active,
             turn_count: 0,
@@ -519,6 +654,7 @@ impl BotOrchestrator {
             updated_at: ts,
             stopped_at: None,
         };
+        let db = self.home.open_db()?;
         db.insert_provider_session(&child)?;
         for t in &parent_turns {
             let _ = db.append_provider_session_turn(
@@ -527,16 +663,10 @@ impl BotOrchestrator {
                 &t.content,
                 t.pinned,
                 t.dispatch_id.as_deref(),
-                t.native_turn_ref.as_deref(),
+                None,
             )?;
         }
         drop(db);
-
-        let phost = PluginHost::new(self.home.clone());
-        let _ = phost.dispatch_hook(
-            PluginHookEvent::OnSessionEvent,
-            json!({ "action": "fork", "parent_session_id": parent_session_id, "child_session_id": child_id }),
-        );
 
         if let Some(p) = initial_prompt.filter(|s| !s.trim().is_empty()) {
             let _ = self.session_send(&SessionSendRequest {
@@ -544,6 +674,7 @@ impl BotOrchestrator {
                 prompt: p.to_string(),
                 pinned: false,
                 dispatch_id: None,
+                confirm_owner: false,
                 dry_run,
             })?;
         }
@@ -563,6 +694,25 @@ impl BotOrchestrator {
             .ok_or_else(|| BotsError::InvalidArg(format!("session '{session_id}' not found")))?;
         let active_turns = db.list_provider_session_turns(session_id, false)?;
         drop(db);
+
+        // R2-H3: Enforce on_session_event hook BEFORE compacting session.
+        let phost = PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                PluginHookEvent::OnSessionEvent,
+                json!({ "action": "compact", "session_id": session.id, "keep_recent": keep_recent }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_session_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "session compact blocked: {reason}"
+            )));
+        }
 
         let pinned_count = active_turns
             .iter()
@@ -725,6 +875,7 @@ mod tests {
                 native_session_id: None,
                 initial_prompt: Some("first message".into()),
                 pinned_rule: Some("INVARIANT: never delete prod".into()),
+                confirm_owner: false,
                 dry_run: true,
             })
             .unwrap();
@@ -744,6 +895,7 @@ mod tests {
                 native_session_id: Some("real-thread-42".into()),
                 initial_prompt: Some("hello".into()),
                 pinned_rule: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .unwrap();
@@ -757,6 +909,7 @@ mod tests {
                 prompt: "follow up".into(),
                 pinned: false,
                 dispatch_id: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .unwrap();
@@ -768,6 +921,61 @@ mod tests {
             rnat_t2.user_turn.native_turn_ref,
             rnat_t2.assistant_turn.native_turn_ref
         );
+
+        // R2-H2: Fork and fork-of-fork of a session with a real native_session_id MUST NOT inherit
+        // `real-thread-42` or derive `real-thread-42:t0`.
+        let rnat_fork = orch
+            .session_fork(&real_nat_sess.session.id, Some("child turn"), true)
+            .unwrap();
+        assert_eq!(rnat_fork.session.native_session_id, None);
+        assert!(rnat_fork
+            .session
+            .capabilities_json
+            .contains("\"fork\":\"copy\""));
+        let rnat_fork2 = orch
+            .session_fork(&rnat_fork.session.id, None, true)
+            .unwrap();
+        assert_eq!(rnat_fork2.session.native_session_id, None);
+
+        // R2-M9: Compaction clears native_session_id so the next turn starts a fresh provider thread.
+        let rnat_comp = orch.session_compact(&real_nat_sess.session.id, 1).unwrap();
+        assert_eq!(rnat_comp.session.native_session_id, None);
+
+        // R2-M4: Concurrent stop is preserved when an in-flight turn commits.
+        let race_sess = orch
+            .session_start(&SessionStartRequest {
+                bot_slug: "alpha".into(),
+                provider: Some("codex".into()),
+                model: None,
+                account_id: None,
+                worktree_path: Some(ws.to_string_lossy().to_string()),
+                native_session_id: None,
+                initial_prompt: None,
+                pinned_rule: None,
+                confirm_owner: false,
+                dry_run: true,
+            })
+            .unwrap();
+        let stopped_race = orch.session_stop(&race_sess.session.id).unwrap();
+        let db_race = orch.home.open_db().unwrap();
+        let _ = db_race
+            .append_provider_session_turn_pair(
+                &race_sess.session.id,
+                "in-flight u",
+                false,
+                "in-flight a",
+                None,
+                Some("new-tid"),
+                false,
+            )
+            .unwrap();
+        let after_race = db_race
+            .get_provider_session(&race_sess.session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_race.state, ProviderSessionState::Stopped);
+        assert_eq!(after_race.stopped_at, stopped_race.stopped_at);
+        drop(db_race);
 
         // L8: invalid worktree fails cleanly without leaving an orphan session
         let count_before_fail = orch.session_list(Some("alpha"), None, 50).unwrap().len();
@@ -781,6 +989,7 @@ mod tests {
                 native_session_id: None,
                 initial_prompt: None,
                 pinned_rule: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .is_err());
@@ -796,6 +1005,7 @@ mod tests {
                 prompt: "second message".into(),
                 pinned: false,
                 dispatch_id: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .unwrap();
@@ -809,6 +1019,7 @@ mod tests {
                 prompt: "third message".into(),
                 pinned: false,
                 dispatch_id: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .unwrap();
@@ -844,6 +1055,7 @@ mod tests {
                 prompt: "after stop".into(),
                 pinned: false,
                 dispatch_id: None,
+                confirm_owner: false,
                 dry_run: true,
             })
             .is_err());

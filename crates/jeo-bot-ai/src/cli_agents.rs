@@ -2068,7 +2068,15 @@ impl CliAgentAdapter for CodexAdapter {
         model: Option<&str>,
         out_file: Option<&Path>,
     ) -> Option<Vec<String>> {
-        let mut args = vec!["exec".to_string()];
+        // R2-H1 + R2-M1: codex-cli requires exec-level options (--sandbox, --color)
+        // BEFORE the `resume` subcommand; keep --sandbox read-only on resumed chat turns too.
+        let mut args = vec![
+            "exec".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+            "--color".to_string(),
+            "never".to_string(),
+        ];
         let resume_id = if req.persistent_session {
             req.resume_session_id
                 .as_deref()
@@ -2080,19 +2088,10 @@ impl CliAgentAdapter for CodexAdapter {
         if let Some(tid) = resume_id {
             args.push("resume".to_string());
             args.push(tid.to_string());
-        } else {
-            args.push("--sandbox".to_string());
-            args.push("read-only".to_string());
-            if !req.persistent_session {
-                args.push("--ephemeral".to_string());
-            }
+        } else if !req.persistent_session {
+            args.push("--ephemeral".to_string());
         }
-        args.extend([
-            "--skip-git-repo-check".to_string(),
-            "--color".to_string(),
-            "never".to_string(),
-            "--json".to_string(),
-        ]);
+        args.extend(["--skip-git-repo-check".to_string(), "--json".to_string()]);
         if let Some(path) = out_file {
             args.push("-o".to_string());
             args.push(path.to_string_lossy().to_string());
@@ -2262,16 +2261,19 @@ impl CliAgentAdapter for CodexAdapter {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                // R2-H1 + R2-M1: exec-level flags (--sandbox, --color, -C) MUST precede `resume`.
                 let mut a = vec![
                     "exec".to_string(),
+                    "--sandbox".to_string(),
+                    "workspace-write".to_string(),
+                    "--color".to_string(),
+                    "never".to_string(),
+                    "-C".to_string(),
+                    req.workspace.to_string_lossy().to_string(),
                     "resume".to_string(),
                     tid.to_string(),
                     "--skip-git-repo-check".to_string(),
-                    "--color".to_string(),
-                    "never".to_string(),
                     "--json".to_string(),
-                    "-C".to_string(),
-                    req.workspace.to_string_lossy().to_string(),
                 ];
                 if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
                     a.push("-m".to_string());
@@ -5444,5 +5446,29 @@ esac"#,
         let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["grok-4", "claude-opus-5-6"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_resume_places_exec_flags_before_resume_and_preserves_sandbox() {
+        let req = ChatRequest {
+            user_prompt: "turn 2".to_string(),
+            model: Some("gpt-5-codex".to_string()),
+            thinking: Some(ThinkingLevel::Medium),
+            persistent_session: true,
+            resume_session_id: Some("tid-123".to_string()),
+            ..Default::default()
+        };
+        let chat_args = CodexAdapter
+            .build_chat_argv(&req, Some("gpt-5-codex"), None)
+            .unwrap();
+        let res_pos = chat_args.iter().position(|a| a == "resume").unwrap();
+        let sb_pos = chat_args.iter().position(|a| a == "--sandbox").unwrap();
+        let col_pos = chat_args.iter().position(|a| a == "--color").unwrap();
+        assert!(sb_pos < res_pos && col_pos < res_pos, "{chat_args:?}");
+        assert_eq!(chat_args[sb_pos + 1], "read-only");
+        assert!(!chat_args[res_pos..]
+            .iter()
+            .any(|a| a == "--color" || a == "-C" || a == "--sandbox"));
+        assert!(!chat_args.iter().any(|a| a == "--ephemeral"));
     }
 }

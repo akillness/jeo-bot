@@ -315,6 +315,8 @@ impl StateDb {
     /// Atomically appends a `(user, assistant)` turn pair inside a single transaction/savepoint,
     /// computing `turn_index` and unique `native_turn_ref` without races and updating
     /// `native_session_id` only from real provider IDs (never overwriting with `native_turn_ref`).
+    /// Preserves concurrent `state = 'stopped'` and `stopped_at` (R2-M4).
+    #[allow(clippy::too_many_arguments)]
     pub fn append_provider_session_turn_pair(
         &self,
         session_id: &str,
@@ -323,6 +325,7 @@ impl StateDb {
         assistant_content: &str,
         dispatch_id: Option<&str>,
         new_native_session_id: Option<&str>,
+        replace_native_session_id: bool,
     ) -> Result<(ProviderSessionTurn, ProviderSessionTurn), StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_append_sess_turn_pair", |conn| {
@@ -381,16 +384,29 @@ impl StateDb {
                 ],
             )?;
             let asst_id = conn.last_insert_rowid();
-            conn.execute(
-                "UPDATE provider_sessions
-                 SET turn_count = turn_count + 2,
-                     native_session_id = COALESCE(?1, native_session_id),
-                     state = 'active',
-                     stopped_at = NULL,
-                     updated_at = ?2
-                 WHERE id = ?3",
-                params![new_native_session_id, ts, session_id],
-            )?;
+            if replace_native_session_id {
+                conn.execute(
+                    "UPDATE provider_sessions
+                     SET turn_count = turn_count + 2,
+                         native_session_id = ?1,
+                         state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'active' END,
+                         stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![new_native_session_id, ts, session_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE provider_sessions
+                     SET turn_count = turn_count + 2,
+                         native_session_id = COALESCE(?1, native_session_id),
+                         state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'active' END,
+                         stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![new_native_session_id, ts, session_id],
+                )?;
+            }
             let u = ProviderSessionTurn {
                 id: user_id.max(0) as u64,
                 session_id: session_id.to_string(),
@@ -452,13 +468,13 @@ impl StateDb {
                 ],
             )?;
             let row_id = conn.last_insert_rowid();
+            // R2-H2: Never derive `native_session_id` from `native_turn_ref` (`*:t0`).
             conn.execute(
                 "UPDATE provider_sessions
                  SET turn_count = turn_count + 1,
-                     native_session_id = COALESCE(native_session_id, ?1),
-                     updated_at = ?2
-                 WHERE id = ?3",
-                params![native_turn_ref, ts, session_id],
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![ts, session_id],
             )?;
             Ok(ProviderSessionTurn {
                 id: row_id.max(0) as u64,
@@ -518,9 +534,12 @@ impl StateDb {
                     params![*tid as i64, session_id],
                 )?;
             }
+            // R2-M9: Clear native_session_id on compaction so the next turn starts a fresh
+            // provider-side thread seeded strictly with pinned rules + summary + kept turns.
             conn.execute(
                 "UPDATE provider_sessions
                  SET compacted_summary = ?1,
+                     native_session_id = NULL,
                      state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'compacted' END,
                      updated_at = ?2
                  WHERE id = ?3",
@@ -625,6 +644,27 @@ impl StateDb {
             let n = conn.execute(
                 "DELETE FROM plugin_registry_state WHERE plugin_key = ?1",
                 params![plugin_key],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Conditionally transitions a plugin row only if its current persisted state matches `expected`
+    /// so returning hooks never clobber concurrent `disable` or `revoke` transitions (R2-M5).
+    pub fn transition_plugin_state_if(
+        &self,
+        plugin_key: &str,
+        expected: PluginLifecycleState,
+        next: PluginLifecycleState,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_cond_plugin_state", |conn| {
+            let n = conn.execute(
+                "UPDATE plugin_registry_state
+                 SET state = ?1,
+                     updated_at = ?2
+                 WHERE plugin_key = ?3 AND state = ?4",
+                params![next.as_str(), ts, plugin_key, expected.as_str()],
             )?;
             Ok(n > 0)
         })

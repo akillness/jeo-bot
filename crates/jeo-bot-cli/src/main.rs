@@ -2082,11 +2082,12 @@ fn run_tui_session(
             let slug = app.active_bot.clone();
             match orch.bot_set_provider(&slug, &provider, model.as_deref(), None) {
                 Ok(updated) => app.set_notice(format!(
-                    "Bot @{slug} provider -> {:?}",
+                    "Bot @{slug} provider -> {}",
                     updated
                         .agent
                         .map(|a| a.as_str())
                         .or(updated.provider.as_deref())
+                        .unwrap_or("(none)")
                 )),
                 Err(e) => app.set_notice(format!("set-provider failed: {e}")),
             }

@@ -135,6 +135,7 @@ pub struct CodingTaskOptions {
     pub history: Vec<ChatMessage>,
     pub persistent_session: bool,
     pub resume_session_id: Option<String>,
+    pub skip_plugin_turn_hooks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1634,6 +1635,45 @@ impl BotOrchestrator {
                 "coding prompt cannot be empty".to_string(),
             ));
         }
+        // R2-H3 + R2-M8: Enforce plugin before_turn hook on `jeo-bot code` (fail-closed before
+        // spawning coding CLI), passing a redacted copy and keeping the original prompt unless
+        // a plugin explicitly rewrites it.
+        let phost_code = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let rewritten_prompt_owned: String;
+        let trimmed_prompt = if !opts.skip_plugin_turn_hooks {
+            let redacted_for_hook = redact_secrets(trimmed_prompt).text;
+            let hk = phost_code
+                .dispatch_hook(
+                    jeo_bot_types::PluginHookEvent::BeforeTurn,
+                    json!({
+                        "bot": opts.bot_slug,
+                        "role": "coding",
+                        "prompt": redacted_for_hook,
+                        "dry_run": opts.dry_run,
+                    }),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if !hk.allowed {
+                let reason = hk
+                    .outcomes
+                    .iter()
+                    .find_map(|o| o.reason.clone())
+                    .unwrap_or_else(|| "denied by plugin before_turn hook".to_string());
+                return Err(BotsError::InvalidArg(format!(
+                    "coding turn blocked by plugin before_turn hook: {reason}"
+                )));
+            }
+            rewritten_prompt_owned = hk
+                .payload
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .filter(|rw| !hk.outcomes.is_empty() && *rw != redacted_for_hook)
+                .map(str::to_string)
+                .unwrap_or_else(|| trimmed_prompt.to_string());
+            rewritten_prompt_owned.as_str()
+        } else {
+            trimmed_prompt
+        };
         let forbidden = self.home.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let canonical_ws = validate_coding_workspace_path(&opts.workspace, &forbidden_refs)
@@ -2027,6 +2067,17 @@ impl BotOrchestrator {
                             false,
                             None,
                         );
+                        if !opts.skip_plugin_turn_hooks {
+                            let _ = phost_code.dispatch_hook(
+                                jeo_bot_types::PluginHookEvent::AfterTurn,
+                                json!({
+                                    "bot": bot.as_ref().map(|b| b.slug.as_str()),
+                                    "role": "coding",
+                                    "agent": cand_agent.as_str(),
+                                    "model": out.model,
+                                }),
+                            );
+                        }
                         return Ok(CodingRunResult {
                             ok: true,
                             dry_run: false,
@@ -2518,6 +2569,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap_err();
@@ -2548,6 +2600,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -2581,6 +2634,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .is_err());
@@ -2630,6 +2684,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -2658,6 +2713,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -2713,6 +2769,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap_err();
@@ -2792,6 +2849,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap_err();
@@ -2835,6 +2893,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap_err();
@@ -2984,6 +3043,7 @@ fi"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap_err();
@@ -3387,6 +3447,7 @@ mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt";
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -3416,6 +3477,7 @@ mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt";
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -3821,6 +3883,7 @@ esac"#,
                         history: Vec::new(),
                         persistent_session: false,
                         resume_session_id: None,
+                        skip_plugin_turn_hooks: false,
                     },
                 )
                 .unwrap();
@@ -3894,6 +3957,7 @@ exit 0"#,
                         history: Vec::new(),
                         persistent_session: false,
                         resume_session_id: None,
+                        skip_plugin_turn_hooks: false,
                     },
                 )
                 .unwrap();
@@ -3978,6 +4042,7 @@ exit 0"#,
                         history: Vec::new(),
                         persistent_session: false,
                         resume_session_id: None,
+                        skip_plugin_turn_hooks: false,
                     },
                 );
                 assert!(res.is_err(), "expected failure for '{stderr_msg}'");
@@ -4123,6 +4188,7 @@ exit 0"#,
                         history: Vec::new(),
                         persistent_session: false,
                         resume_session_id: None,
+                        skip_plugin_turn_hooks: false,
                     },
                 )
                 .is_err());
@@ -4386,6 +4452,7 @@ esac"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -4521,6 +4588,7 @@ esac"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -4577,6 +4645,7 @@ esac"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .unwrap();
@@ -4738,6 +4807,7 @@ exit 0"#,
                     history: Vec::new(),
                     persistent_session: false,
                     resume_session_id: None,
+                    skip_plugin_turn_hooks: false,
                 },
             )
             .expect("code without --bot with review_on_error=Pass must succeed");

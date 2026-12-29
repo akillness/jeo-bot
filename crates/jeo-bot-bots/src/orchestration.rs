@@ -49,6 +49,7 @@ pub struct WorkerStartRequest {
     pub item_id: Option<u64>,
     pub prompt: Option<String>,
     pub session_id: Option<String>,
+    pub confirm_owner: bool,
     pub dry_run: bool,
     pub wait: bool,
     pub force_supersede: bool,
@@ -983,6 +984,24 @@ impl BotOrchestrator {
                 tid
             };
             let dispatch_id = format!("wrk_{}", &random_hex(6)?);
+            // R2-H3: Enforce on_worker_event hook BEFORE inserting worker dispatch or running session turn.
+            let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+            let hk = phost
+                .dispatch_hook(
+                    jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                    serde_json::json!({ "action": "start", "dispatch_id": dispatch_id, "session_id": sid, "bot": sess.bot_slug }),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if !hk.allowed {
+                let reason = hk
+                    .outcomes
+                    .iter()
+                    .find_map(|o| o.reason.clone())
+                    .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
+                return Err(BotsError::InvalidArg(format!(
+                    "worker start blocked: {reason}"
+                )));
+            }
             let ts = now_iso();
             let mut dispatch = WorkerDispatch {
                 id: dispatch_id.clone(),
@@ -1012,18 +1031,12 @@ impl BotOrchestrator {
             db.insert_worker_dispatch(&dispatch)?;
             drop(db);
 
-            // H1: Fire on_worker_event hook on session worker start.
-            let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
-            let _ = phost.dispatch_hook(
-                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
-                serde_json::json!({ "action": "start", "dispatch_id": dispatch_id, "session_id": sid, "bot": dispatch.bot_slug }),
-            );
-
             match self.session_send(&crate::sessions::SessionSendRequest {
                 session_id: sid.clone(),
                 prompt: prompt_text.to_string(),
                 pinned: false,
                 dispatch_id: Some(dispatch_id.clone()),
+                confirm_owner: req.confirm_owner,
                 dry_run: req.dry_run,
             }) {
                 Ok(res) => {
@@ -1258,6 +1271,24 @@ impl BotOrchestrator {
             updated_at: reserve_ts,
             finished_at: None,
         };
+        // R2-H3: Enforce on_worker_event hook BEFORE reserving dispatch or spawning /bin/sh -c.
+        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk_w = phost_w
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                serde_json::json!({ "action": "start", "dispatch_id": dispatch.id, "task_id": task.id, "bot": dispatch.bot_slug }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk_w.allowed {
+            let reason = hk_w
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "worker start blocked: {reason}"
+            )));
+        }
         if let Err(active_ids) =
             db.insert_worker_dispatch_exclusive(&dispatch, req.force_supersede)?
         {
@@ -1267,11 +1298,6 @@ impl BotOrchestrator {
                 active_ids.join(", ")
             )));
         }
-        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
-        let _ = phost_w.dispatch_hook(
-            jeo_bot_types::PluginHookEvent::OnWorkerEvent,
-            serde_json::json!({ "action": "start", "dispatch_id": dispatch.id, "task_id": task.id, "bot": dispatch.bot_slug }),
-        );
 
         // Prepare scrubbed child env propagating BOTH JEO_BOT_RUN_ID and JEO_BOT_DISPATCH_ID (M2).
         let base_env: BTreeMap<String, String> = std::env::vars().collect();
@@ -2049,6 +2075,7 @@ impl BotOrchestrator {
                 prompt: prompt_body.to_string(),
                 pinned: false,
                 dispatch_id: req.dispatch_id.clone(),
+                confirm_owner: false,
                 dry_run,
             })?;
             let mut meta = serde_json::Map::new();
@@ -2211,6 +2238,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    confirm_owner: false,
                     dry_run: false,
                 })
                 .unwrap();
@@ -2234,6 +2262,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap_err();
@@ -2259,6 +2288,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: true,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             });
             assert!(res.is_err());
@@ -2283,6 +2313,7 @@ mod tests {
             force_supersede: false,
             force_spawn_fail_for_test: false,
             session_id: None,
+            confirm_owner: false,
             dry_run: false,
         });
         assert!(blocked.unwrap_err().to_string().contains("circuit breaker"));
@@ -2307,6 +2338,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             });
         }
@@ -2388,6 +2420,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap();
@@ -2412,6 +2445,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap_err();
@@ -2439,6 +2473,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap();
@@ -2535,6 +2570,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    confirm_owner: false,
                     dry_run: false,
                 },
                 true,
@@ -2592,6 +2628,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap();
@@ -2632,6 +2669,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap();
@@ -2699,6 +2737,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    confirm_owner: false,
                     dry_run: false,
                 })
             }));
@@ -2757,6 +2796,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                confirm_owner: false,
                 dry_run: false,
             })
             .unwrap();
@@ -2777,6 +2817,7 @@ mod tests {
             force_supersede: false,
             force_spawn_fail_for_test: false,
             session_id: None,
+            confirm_owner: false,
             dry_run: false,
         });
         assert!(matches!(conflict, Err(BotsError::Conflict(_))));

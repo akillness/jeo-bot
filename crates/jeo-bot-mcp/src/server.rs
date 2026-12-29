@@ -23,9 +23,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_MCP_HTTP_CONCURRENT: usize = 16;
+const MAX_MCP_HTTP_CONCURRENT: usize = 64;
+const MCP_HTTP_UNAUTH_HEADER_DEADLINE: Duration = Duration::from_secs(2);
 const MCP_HTTP_REQ_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_DRAIN_BYTES: usize = 6 * 1024 * 1024;
+const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
+const DRAIN_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerOptions {
@@ -224,6 +227,27 @@ fn call_server_tool(
             // L5: Always record non-owner actor for MCP client writes.
             let actor = "mcp:client";
             let clean_text = redact_secrets_and_pii(text).text;
+            // R2-H3: Enforce plugin on_item_change hook before mutating the DB via MCP.
+            let phost = jeo_bot_plugins::PluginHost::new(home.clone());
+            let hk = phost
+                .dispatch_hook(
+                    jeo_bot_types::PluginHookEvent::OnItemChange,
+                    json!({
+                        "action": "comment",
+                        "source": "mcp",
+                        "item_id": id,
+                        "actor": actor,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            if !hk.allowed {
+                let reason = hk
+                    .outcomes
+                    .iter()
+                    .find_map(|o| o.reason.clone())
+                    .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+                return Err(format!("item comment blocked: {reason}"));
+            }
             let db = home.open_db().map_err(|e| e.to_string())?;
             let ev = db
                 .append_item_event(id, "commented", actor, &clean_text, None)
@@ -630,19 +654,23 @@ fn write_http_json_and_close(
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&data);
     let _ = stream.flush();
-    // H7: Half-close write side and drain bounded unread request bytes so macOS/Linux TCP
-    // delivers the 401/413/431 response body cleanly without sending RST.
+    // H7 + R2-M6: Half-close write side and drain unread request bytes with generous idle gap
+    // timeout (1500ms) and bounded total budget (4s) so split-write POST bodies arriving after
+    // headers (>= 150ms..700ms) do NOT trigger TCP RST on 401/413/431 responses.
     let _ = stream.shutdown(Shutdown::Write);
-    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    if drain_bytes == 0 {
+        return;
+    }
+    let drain_deadline = Instant::now() + DRAIN_TOTAL_BUDGET;
     let mut drained = 0usize;
-    let cap = drain_bytes.clamp(64 * 1024, MAX_DRAIN_BYTES);
-    let mut scratch = [0u8; 16384];
+    let cap = drain_bytes.min(MAX_DRAIN_BYTES);
+    let mut scratch = [0u8; 32768];
     while drained < cap {
         let rem = drain_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
-        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(150))));
+        let _ = stream.set_read_timeout(Some(rem.min(DRAIN_IDLE_TIMEOUT)));
         match stream.read(&mut scratch) {
             Ok(0) => break,
             Ok(n) => drained = drained.saturating_add(n),
@@ -697,13 +725,16 @@ fn handle_http_conn(
     expected_token: &str,
     opts: &McpServerOptions,
 ) {
-    // H6: Enforce one strict whole-request wall-clock deadline across headers + body.
+    // H6 + R2-M7: Enforce a short 2s header+auth deadline before authentication succeeds
+    // (preventing slow unauthenticated clients from pinning worker slots for 10s),
+    // and keep the 10s whole-request deadline after auth.
+    let auth_deadline = Instant::now() + MCP_HTTP_UNAUTH_HEADER_DEADLINE;
     let deadline = Instant::now() + MCP_HTTP_REQ_DEADLINE;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let hdr_end = loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = auth_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             write_http_json_and_close(
                 &mut stream,
@@ -753,6 +784,7 @@ fn handle_http_conn(
     let path = parts.next().unwrap_or("");
 
     let mut content_length: usize = 0;
+    let mut has_transfer_encoding = false;
     let mut auth_header: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -760,13 +792,19 @@ fn handle_http_conn(
             let vt = v.trim();
             if kl == "content-length" {
                 content_length = vt.parse::<usize>().unwrap_or(0);
+            } else if kl == "transfer-encoding" {
+                has_transfer_encoding = true;
             } else if kl == "authorization" {
                 auth_header = Some(vt.to_string());
             }
         }
     }
     let already_read_body = raw.len().saturating_sub(hdr_end);
-    let unread_hint = content_length.saturating_sub(already_read_body);
+    let unread_hint = if has_transfer_encoding {
+        MAX_DRAIN_BYTES
+    } else {
+        content_length.saturating_sub(already_read_body)
+    };
     if content_length > MAX_MCP_FRAME_BYTES {
         write_http_json_and_close(
             &mut stream,
@@ -1165,9 +1203,13 @@ mod tests {
             );
         }
 
-        // H6: idle slowloris connection must NOT block a concurrent authorized request
-        let mut idle = TcpStream::connect(addr).unwrap();
-        idle.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+        // H6 + R2-M7: 16 idle unauthenticated connections must NOT starve authenticated requests into 503.
+        let mut idles = Vec::new();
+        for _ in 0..16 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+            idles.push(s);
+        }
         let mut ok_conn = TcpStream::connect(addr).unwrap();
         ok_conn
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1179,7 +1221,29 @@ mod tests {
         let mut ok_resp = String::new();
         ok_conn.read_to_string(&mut ok_resp).unwrap();
         assert!(ok_resp.starts_with("HTTP/1.1 200 "), "{ok_resp}");
-        drop(idle);
+        drop(idles);
+
+        // R2-M6: delayed split-write 401 (200ms and 500ms header-to-body gap) returns clean 401 without RST.
+        for gap_ms in [200u64, 500u64] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let body = vec![b'z'; 16384];
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.flush().unwrap();
+            thread::sleep(Duration::from_millis(gap_ms));
+            let _ = s.write_all(&body);
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 401 "),
+                "delayed {gap_ms}ms split-write 401 got: {}",
+                resp.lines().next().unwrap_or("<empty>")
+            );
+        }
 
         srv.shutdown();
         let _ = std::fs::remove_dir_all(&base);

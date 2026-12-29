@@ -253,6 +253,29 @@ impl BotOrchestrator {
                 "invalid link kind '{kind}' (expected: dispatch, pr, url, file, automation)"
             )));
         }
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({
+                    "action": "link",
+                    "item_id": item_id,
+                    "kind": k,
+                    "target": target.trim(),
+                    "actor": actor,
+                }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "item link blocked: {reason}"
+            )));
+        }
         let db = self.home.open_db()?;
         if db.get_item(item_id)?.is_none() {
             return Err(BotsError::InvalidArg(format!("item #{item_id} not found")));

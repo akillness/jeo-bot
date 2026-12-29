@@ -1417,7 +1417,8 @@ fn run_acp_jsonrpc_session(
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
     model: Option<&str>,
-    prompt: &str,
+    fresh_prompt: &str,
+    resume_prompt: &str,
     fallback_model: &str,
     timeout_secs: u64,
     is_coding: bool,
@@ -1544,6 +1545,11 @@ fn run_acp_jsonrpc_session(
         }
     }
 
+    let effective_prompt = if loaded_sid.is_some() {
+        resume_prompt
+    } else {
+        fresh_prompt
+    };
     let session_id = if let Some(existing) = loaded_sid {
         existing
     } else {
@@ -1616,7 +1622,7 @@ fn run_acp_jsonrpc_session(
         "params": {
             "sessionId": session_id,
             "agent": kind.as_str(),
-            "prompt": [{ "type": "text", "text": prompt }]
+            "prompt": [{ "type": "text", "text": effective_prompt }]
         }
     });
     writer.write_jsonrpc_bounded(&session_prompt, deadline, provider, timeout_secs)?;
@@ -2071,6 +2077,8 @@ impl CliAgentAdapter for GenericAcpAdapter {
         let fallback_model = model.as_deref().unwrap_or(self.spec.default_model);
         let (text, served_model, native_session_id) = match self.spec.transport {
             AcpTransport::JsonRpcStdio => {
+                // R2-M9: send only the latest user turn when session/load succeeded;
+                // replay full history/rules/summary only on session/new.
                 let (t, m, _, nsid) = run_acp_jsonrpc_session(
                     provider,
                     self.spec.kind,
@@ -2080,6 +2088,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                     cwd,
                     model.as_deref(),
                     &prompt,
+                    &req.user_prompt,
                     fallback_model,
                     timeout_secs,
                     false,
@@ -2208,6 +2217,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 Some(&req.workspace),
                 model.as_deref(),
                 &prompt,
+                &req.user_prompt,
                 fallback_model,
                 timeout_secs,
                 true,

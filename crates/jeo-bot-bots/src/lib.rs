@@ -543,7 +543,8 @@ impl BotOrchestrator {
                 "JEV gate-tool requires explicit owner confirmation".to_string(),
             )));
         }
-        // H8 + M13: Load persisted SHA-256 tool schema pins strictly (fail closed on corrupt JSON).
+        // H8 + M13 + R2-L2: Load persisted SHA-256 tool schema pins strictly.
+        // Fail closed on corrupt JSON AND on registered-but-unconnected / empty pin maps (`{}`).
         let pinned_map: Option<BTreeMap<String, String>> = {
             let db = self.home.open_db()?;
             match db.get_bot_mcp_tool(slug, server_name)? {
@@ -555,10 +556,11 @@ impl BotOrchestrator {
                             )))
                         })?;
                     if parsed.is_empty() {
-                        None
-                    } else {
-                        Some(parsed)
+                        return Err(BotsError::Mcp(McpError::Policy(format!(
+                            "MCP server '{slug}/{server_name}' has no pinned tool digests; run `jeo-bot bot tools connect {server_name} --bot {slug}` first"
+                        ))));
                     }
+                    Some(parsed)
                 }
                 None => None,
             }
@@ -810,6 +812,8 @@ impl BotOrchestrator {
                 .as_deref()
                 .and_then(CliAgentKind::from_provider_name)
         });
+        let provider_param_present = params.provider.is_some();
+        let model_param_present = params.model.is_some();
         let new_provider = params
             .provider
             .map(|v| {
@@ -835,6 +839,10 @@ impl BotOrchestrator {
         } else if new_provider.as_deref() == Some("router") {
             bot.model = None;
         }
+        let prev_canonical = bot
+            .agent
+            .map(|a| a.as_str().to_string())
+            .or_else(|| bot.provider.clone());
         if let Some(ref p) = new_provider {
             bot.provider = Some(p.clone());
             if params.agent.is_none() {
@@ -848,12 +856,25 @@ impl BotOrchestrator {
         if let Some(a) = params.agent {
             bot.agent = Some(a);
         }
+        let next_canonical = bot
+            .agent
+            .map(|a| a.as_str().to_string())
+            .or_else(|| bot.provider.clone());
         let next_agent = bot.agent.or_else(|| {
             bot.provider
                 .as_deref()
                 .and_then(CliAgentKind::from_provider_name)
         });
-        if params.managed_account.is_none() && prev_agent != next_agent {
+        // R2-L1: Clear stale model when switching provider/agent via `bot edit` without --model.
+        if (provider_param_present || params.agent.is_some())
+            && !model_param_present
+            && prev_canonical != next_canonical
+        {
+            bot.model = None;
+        }
+        if params.managed_account.is_none()
+            && (prev_agent != next_agent || prev_canonical != next_canonical)
+        {
             bot.managed_account = None;
         }
         if let Some(r) = params.role {
@@ -1038,16 +1059,18 @@ impl BotOrchestrator {
         }
         let mut runtime_guard = TurnRuntimeGuard::new(1, DEFAULT_MAX_REPEATS);
         runtime_guard.record_step(&format!("ask:{}", bot.slug))?;
-        // H1: Plugin v2 before_turn hook covers ordinary `ask` turns (skip only when called from session_send).
+        // H1 + R2-M8: Pass a redacted copy to plugin hooks; only replace the prompt sent
+        // to the provider when a plugin hook explicitly rewrote it.
         let phost_ask = jeo_bot_plugins::PluginHost::new(self.home.clone());
         let effective_prompt_owned: String;
         let prompt = if !opts.skip_plugin_turn_hooks {
+            let redacted_for_hook = redact_secrets(prompt).text;
             let hk = phost_ask
                 .dispatch_hook(
                     jeo_bot_types::PluginHookEvent::BeforeTurn,
                     json!({
                         "bot": bot.slug,
-                        "prompt": redact_secrets(prompt).text,
+                        "prompt": redacted_for_hook,
                         "dry_run": opts.dry_run,
                     }),
                 )
@@ -1066,6 +1089,7 @@ impl BotOrchestrator {
                 .payload
                 .get("prompt")
                 .and_then(serde_json::Value::as_str)
+                .filter(|rewritten| !hk.outcomes.is_empty() && *rewritten != redacted_for_hook)
                 .map(str::to_string)
                 .unwrap_or_else(|| prompt.to_string());
             effective_prompt_owned.as_str()
@@ -1206,14 +1230,26 @@ impl BotOrchestrator {
             kg_packed.as_ref(),
             Some(&blocked_skills),
         )?;
-        // H1: Fire on_skill_route hook for skill routing decisions.
-        let _ = phost_ask.dispatch_hook(
-            jeo_bot_types::PluginHookEvent::OnSkillRoute,
-            json!({
-                "bot": bot.slug,
-                "selected_skills": assembled.selected_skill_names,
-            }),
-        );
+        // H1 + R2-H3: Enforce on_skill_route hook before invoking the provider.
+        let sk_hk = phost_ask
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnSkillRoute,
+                json!({
+                    "bot": bot.slug,
+                    "selected_skills": assembled.selected_skill_names,
+                }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !sk_hk.allowed {
+            let reason = sk_hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_skill_route hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "ask turn blocked by plugin on_skill_route hook: {reason}"
+            )));
+        }
         for tr in &assembled.jev_traces {
             let _ = db.append_audit_event(
                 "jev_receipt",
@@ -1279,6 +1315,7 @@ impl BotOrchestrator {
                     history: opts.history.clone(),
                     persistent_session: opts.persistent_session,
                     resume_session_id: opts.resume_session_id.clone(),
+                    skip_plugin_turn_hooks: true,
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);

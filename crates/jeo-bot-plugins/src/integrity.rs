@@ -62,6 +62,8 @@ pub struct PluginKillListCache {
     pub version: u32,
     pub fetched_at: String,
     #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
     pub revoked: BTreeMap<String, KillListEntry>,
 }
 
@@ -70,6 +72,7 @@ impl Default for PluginKillListCache {
         Self {
             version: 1,
             fetched_at: now_iso(),
+            local_only: false,
             revoked: BTreeMap::new(),
         }
     }

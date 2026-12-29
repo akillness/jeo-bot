@@ -217,7 +217,13 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
         "worker-start" => {
             validate_flags(
                 rest,
-                &["--wait", "--force", "--dry-run", "--json"],
+                &[
+                    "--wait",
+                    "--force",
+                    "--confirm-owner",
+                    "--dry-run",
+                    "--json",
+                ],
                 &[
                     "--run",
                     "--task",
@@ -287,6 +293,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     wait: has_flag(rest, "--wait"),
                     force_supersede: has_flag(rest, "--force"),
                     session_id: session_arg,
+                    confirm_owner: has_flag(rest, "--confirm-owner"),
                     dry_run: has_flag(rest, "--dry-run"),
                     force_spawn_fail_for_test: false,
                 })

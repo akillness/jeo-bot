@@ -266,6 +266,7 @@ fn handle_sessions_route(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                confirm_owner: false,
                 dry_run: effective_dry,
             };
             match orch.session_start(&req) {
@@ -290,6 +291,7 @@ fn handle_sessions_route(
                     .get("dispatch_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                confirm_owner: false,
                 dry_run: effective_dry,
             }) {
                 Ok(r) => (200, "OK", serde_json::to_value(r).unwrap_or(json!({}))),

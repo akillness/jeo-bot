@@ -703,6 +703,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 history: Vec::new(),
                 persistent_session: false,
                 resume_session_id: None,
+                skip_plugin_turn_hooks: false,
             },
         )
         .map_err(|e| e.to_string())?;

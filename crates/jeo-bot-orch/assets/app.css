@@ -3780,17 +3780,3 @@ textarea:focus-visible,
   border-color: rgba(239, 68, 68, 0.55);
   background: rgba(239, 68, 68, 0.12);
 }
-
-.w3-plugin-frame {
-  width: 100%;
-  min-height: 120px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-surface, transparent);
-}
-
-.btn.is-danger {
-  color: #ef4444;
-  border-color: rgba(239, 68, 68, 0.55);
-  background: rgba(239, 68, 68, 0.12);
-}

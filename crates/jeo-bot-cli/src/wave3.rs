@@ -281,13 +281,14 @@ fn handle_plugin_killlist(
         "show" | "status" => {
             let exists = killlist_exists(home);
             let cache = load_killlist(home).map_err(|e| e.to_string())?;
-            let fresh = !exists || cache.is_fresh();
+            let fresh = !exists || cache.local_only || cache.is_fresh();
             if has_flag(rest, "--json") {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "exists": exists,
                         "fresh": fresh,
+                        "local_only": cache.local_only,
                         "fetched_at": cache.fetched_at,
                         "revoked": cache.revoked,
                     }))
@@ -295,9 +296,10 @@ fn handle_plugin_killlist(
                 );
             } else {
                 println!(
-                    "Kill-list: exists={} fresh={} fetched_at={} revoked={}",
+                    "Kill-list: exists={} fresh={} local_only={} fetched_at={} revoked={}",
                     exists,
                     fresh,
+                    cache.local_only,
                     if cache.fetched_at.is_empty() {
                         "-"
                     } else {
@@ -745,7 +747,7 @@ fn handle_session_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), St
 fn handle_session_start(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(
         rest,
-        &["--dry-run", "--json"],
+        &["--confirm-owner", "--dry-run", "--json"],
         &[
             "--bot",
             "--provider",
@@ -771,6 +773,7 @@ fn handle_session_start(orch: &BotOrchestrator, rest: &[String]) -> Result<(), S
             native_session_id: flag_value(rest, "--native-session-id"),
             initial_prompt,
             pinned_rule: flag_value(rest, "--pinned-rule"),
+            confirm_owner: has_flag(rest, "--confirm-owner"),
             dry_run: has_flag(rest, "--dry-run"),
         })
         .map_err(|e| e.to_string())?;
@@ -792,7 +795,7 @@ fn handle_session_start(orch: &BotOrchestrator, rest: &[String]) -> Result<(), S
 fn handle_session_send(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(
         rest,
-        &["--pinned", "--dry-run", "--json"],
+        &["--pinned", "--confirm-owner", "--dry-run", "--json"],
         &["--prompt", "--prompt-file"],
     )?;
     let pos = positionals(rest);
@@ -808,6 +811,7 @@ fn handle_session_send(orch: &BotOrchestrator, rest: &[String]) -> Result<(), St
             prompt,
             pinned: has_flag(rest, "--pinned"),
             dispatch_id: None,
+            confirm_owner: has_flag(rest, "--confirm-owner"),
             dry_run: has_flag(rest, "--dry-run"),
         })
         .map_err(|e| e.to_string())?;
