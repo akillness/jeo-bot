@@ -60,6 +60,8 @@ pub struct TidyUpOutcome {
     pub kept_lines: Vec<String>,
     pub archived_lines: Vec<String>,
     pub retired_lines: Vec<String>,
+    #[serde(default)]
+    pub merged_originals: Vec<String>,
     pub ops_applied: usize,
     pub loss_count: usize,
     pub initial_fact_count: usize,
@@ -135,6 +137,7 @@ pub fn apply_tidy_up_ops(
     let mut replacements: Vec<(usize, String)> = Vec::new();
     let mut archived_lines = Vec::new();
     let mut retired_lines = Vec::new();
+    let mut merged_originals = Vec::new();
     let mut ops_applied = 0usize;
     let mut filed_count = 0usize;
 
@@ -147,6 +150,15 @@ pub fn apply_tidy_up_ops(
                 if merge_refs.len() < 2 {
                     return Err(MemoryTidyError::InvalidOp(
                         "merge requires at least 2 line refs".into(),
+                    ));
+                }
+                if into
+                    .chars()
+                    .any(|c| c == '\n' || c == '\r' || c.is_control())
+                {
+                    return Err(MemoryTidyError::InvalidOp(
+                        "merge target must be a single line without newlines or control characters"
+                            .into(),
                     ));
                 }
                 let merged_clean = redact_secrets(into.trim()).text;
@@ -167,6 +179,9 @@ pub fn apply_tidy_up_ops(
                         )));
                     }
                     indices.push(i);
+                }
+                for &i in &indices {
+                    merged_originals.push(lines[i].clone());
                 }
                 let keep_idx = indices[0];
                 for &i in &indices[1..] {
@@ -238,6 +253,7 @@ pub fn apply_tidy_up_ops(
         kept_lines,
         archived_lines,
         retired_lines,
+        merged_originals,
         ops_applied,
         loss_count,
         initial_fact_count,

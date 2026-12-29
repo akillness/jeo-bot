@@ -1069,6 +1069,13 @@ impl BotOrchestrator {
     ) -> Result<ChatResponse, BotsError> {
         let _turn_guard = self.enter_interactive_turn_guard();
         let bot = self.home.load_bot(slug)?;
+        let memory_snapshot_before = if !opts.dry_run {
+            self.home
+                .read_memory_md_lines(&bot.slug)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
@@ -1868,6 +1875,10 @@ impl BotOrchestrator {
             });
         }
         let _ = db.append_audit_event("bot", "ask", Some(&bot.slug), None, audit_detail);
+        if !opts.dry_run {
+            let _ =
+                self.reconcile_memory_md_on_turn_end(&bot.slug, &memory_snapshot_before, prompt);
+        }
         if !opts.skip_plugin_turn_hooks {
             let _ = phost_ask.dispatch_hook(
                 jeo_bot_types::PluginHookEvent::AfterTurn,

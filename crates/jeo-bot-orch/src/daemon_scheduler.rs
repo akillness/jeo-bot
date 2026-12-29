@@ -22,6 +22,16 @@ impl DaemonScheduler {
         dry_run: bool,
         external_shutdown: Arc<AtomicBool>,
     ) -> Self {
+        Self::start_with_executor(home, tick_interval, dry_run, external_shutdown, None)
+    }
+
+    pub fn start_with_executor(
+        home: BotHome,
+        tick_interval: Duration,
+        dry_run: bool,
+        external_shutdown: Arc<AtomicBool>,
+        executor: Option<Arc<jeo_bot_bots::TaskExecutor>>,
+    ) -> Self {
         let local_shutdown = Arc::new(AtomicBool::new(false));
         let stop_local = Arc::clone(&local_shutdown);
         let stop_ext = Arc::clone(&external_shutdown);
@@ -46,6 +56,12 @@ impl DaemonScheduler {
                         let _ = orch.schedule_tick(&ask_opts, None);
                         let _ = orch.sweep_waiting_checkbacks(None);
                         let _ = orch.sweep_worker_liveness();
+                        // Wave 4 Pass 2: real webhook sync/drain (H1), outbox drain (H8),
+                        // scheduled Look-Around & nightly Memory Tidy-Up (H11).
+                        let _ = orch.webhook_sync_and_drain_calls(executor.as_deref(), dry_run);
+                        let _ = orch.drain_connector_outbox(20, dry_run);
+                        let _ = orch.look_around_tick_now(dry_run);
+                        let _ = orch.memory_tidy_up_tick_now(dry_run);
                         next_tick = Instant::now() + effective_interval;
                     }
                     thread::sleep(Duration::from_millis(50));

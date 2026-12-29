@@ -996,8 +996,14 @@ pub fn execute_raw_http_with_deadline(
 }
 
 /// Execute a raw HTTP request via `ureq` inside a deadline-guarded worker thread.
-/// Separated from `execute_raw_http_with_deadline` so `#[cfg(test)]` can verify `ureq`'s
-/// read/connect timeout behavior directly against a local mock server without any env backdoor.
+///
+/// **R4-L1 notes (transparent disclosure, L12)**:
+/// - Production disables connection pooling (`.max_idle_connections_per_host(0)` + `Connection: close`)
+///   so large bodies never reuse a socket whose write timeout was cleared by `ureq 2.12.1`'s `Stream::reset`,
+///   and retries once on a fresh socket only when the request has not completed.
+/// - In the unit-test binary, `wait_for_test_spawns_quiet` (called inside the q1 test) is strictly a
+///   test-harness isolation guard preventing concurrent `Command::new` spawns in the shared test process;
+///   it is NOT by itself proof of the absence of kernel-level fd races outside the test harness.
 pub(crate) fn execute_raw_http_ureq_with_deadline(
     provider: &'static str,
     timeout: Duration,

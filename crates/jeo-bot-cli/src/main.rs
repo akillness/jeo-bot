@@ -2929,6 +2929,7 @@ fn run_repl(
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut history = ReplHistory::default();
+    let mut repl_lang = "en".to_string();
     let mut last_task_id: Option<u64> = None;
     loop {
         if let Some(ref slug) = active_bot {
@@ -3056,13 +3057,133 @@ fn run_repl(
                     }
                 }
                 "/view" => {
-                    println!("  plain REPL mode: views are available as slash commands (/tasks /skills /ontology /agents /cua /items /worktree /auto /session /plugin /tools /connectors /webhooks /suggestions /tidy-up /chats)");
+                    let target = arg.to_ascii_lowercase();
+                    match target.as_str() {
+                        "" | "help" => {
+                            println!("  views: tasks items worktree workers mail auto session plugin tools skills connectors webhooks suggestions look-around tidy-up chats visual agents cua");
+                        }
+                        "items" | "item" => {
+                            let (items, _) = orch.item_list(None, None, 20).unwrap_or_default();
+                            if items.is_empty() {
+                                println!("  No items.");
+                            } else {
+                                for it in items {
+                                    println!("  #{} [{:?}] {}", it.id, it.status, it.title);
+                                }
+                            }
+                        }
+                        "connectors" => {
+                            let list = orch
+                                .connector_list(active_bot.as_deref(), None)
+                                .unwrap_or_default();
+                            if list.is_empty() {
+                                println!("  No connectors.");
+                            } else {
+                                for b in list {
+                                    println!(
+                                        "  @{} {} [{}] on={}",
+                                        b.bot_slug, b.kind, b.workspace_id, b.enabled
+                                    );
+                                }
+                            }
+                        }
+                        "webhooks" => {
+                            let list = orch.webhook_list(active_bot.as_deref()).unwrap_or_default();
+                            if list.is_empty() {
+                                println!("  No webhooks.");
+                            } else {
+                                for h in list {
+                                    println!(
+                                        "  {} @{} {} [{}] rev={} ep={}",
+                                        h.hook_id,
+                                        h.bot_slug,
+                                        h.adapter,
+                                        h.state.as_str(),
+                                        h.rev,
+                                        h.epoch
+                                    );
+                                }
+                            }
+                        }
+                        "suggestions" | "look-around" => {
+                            let (shown, total) = orch
+                                .suggestions_list(active_bot.as_deref(), None, false)
+                                .unwrap_or_default();
+                            if shown.is_empty() {
+                                println!("  No suggestions.");
+                            } else {
+                                for s in shown {
+                                    println!(
+                                        "  {} @{} [{:?}] {}",
+                                        s.id, s.bot_slug, s.status, s.title
+                                    );
+                                }
+                                if total > 3 {
+                                    println!("  ({total} total suggestions)");
+                                }
+                            }
+                        }
+                        "chats" => {
+                            let list = orch
+                                .home_chat_list_for_caller(
+                                    active_bot.as_deref(),
+                                    "owner",
+                                    None,
+                                    false,
+                                )
+                                .unwrap_or_default();
+                            if list.is_empty() {
+                                println!("  No home chats.");
+                            } else {
+                                for c in list {
+                                    println!(
+                                        "  {} @{} person={} {}",
+                                        c.id, c.bot_slug, c.person_id, c.title
+                                    );
+                                }
+                            }
+                        }
+                        "skills" | "skill" => {
+                            let list = jeo_bot_kg::list_standalone_skills(
+                                &orch.home,
+                                None,
+                                active_bot.as_deref(),
+                            )
+                            .unwrap_or_default();
+                            if list.is_empty() {
+                                println!("  No skills.");
+                            } else {
+                                for s in list {
+                                    println!("  {} [{}] toon={}B", s.name, s.source, s.toon_bytes);
+                                }
+                            }
+                        }
+                        "memory" | "tidy-up" => {
+                            if let Some(ref slug) = active_bot {
+                                match orch.memory_tidy_up(slug, true, None) {
+                                    Ok(rep) => println!(
+                                        "  tidy-up dry-run @{slug}: {} -> {} lines",
+                                        rep.initial_lines, rep.final_lines
+                                    ),
+                                    Err(e) => println!("error: {e}"),
+                                }
+                            } else {
+                                println!("  No active bot (use /bot <slug>).");
+                            }
+                        }
+                        other => println!("  unknown view '{other}' (try /view help)"),
+                    }
                 }
                 "/lang" => {
-                    println!(
-                        "  plain REPL language hint: {}",
-                        if arg.is_empty() { "en" } else { arg }
-                    );
+                    let norm = arg.trim().to_ascii_lowercase();
+                    match norm.as_str() {
+                        "" => println!("  language: {repl_lang}"),
+                        "en" | "ko" => {
+                            repl_lang = norm;
+                            println!("  language set to {repl_lang}");
+                        }
+                        other => println!("  unsupported language '{other}' (expected: en, ko)"),
+                    }
                 }
                 "/workspace" => {
                     if arg.is_empty() {
@@ -3097,16 +3218,66 @@ fn run_repl(
                         default_opts.managed_account = Some(parts[2].to_string());
                         println!("  managed account selected: {}", parts[2]);
                     } else if let Ok(res) = orch.account_list(None, false) {
-                        for a in res.managed_accounts {
-                            println!("  {} ({}) {}", a.id, a.agent.as_str(), a.label);
+                        if res.managed_accounts.is_empty() {
+                            println!("  No accounts.");
+                        } else {
+                            for a in res.managed_accounts {
+                                println!("  {} ({}) {}", a.id, a.agent.as_str(), a.label);
+                            }
                         }
                     }
                 }
                 "/skill" => {
-                    println!("  usage: run `jeo-bot evolve skill {arg}` or `jeo-bot skills list`");
+                    if arg.is_empty() {
+                        let list = jeo_bot_kg::list_standalone_skills(
+                            &orch.home,
+                            None,
+                            active_bot.as_deref(),
+                        )
+                        .unwrap_or_default();
+                        if list.is_empty() {
+                            println!("  No skills.");
+                        } else {
+                            for s in list {
+                                println!("  {} [{}] toon={}B", s.name, s.source, s.toon_bytes);
+                            }
+                        }
+                    } else {
+                        match jeo_bot_kg::get_standalone_skill(&orch.home, None, arg, None) {
+                            Ok(sk) => {
+                                println!(
+                                    "  {} [{}] sha256={}",
+                                    sk.name,
+                                    sk.source,
+                                    &sk.sha256[..sk.sha256.len().min(12)]
+                                );
+                                for line in sk.content.lines().take(8) {
+                                    println!("    {line}");
+                                }
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
                 }
                 "/ontology" => {
-                    println!("  ontology: run `jeo-bot evolve kg status` for full ontology controls (args: {arg})");
+                    let bot_slug = active_bot.as_deref().unwrap_or("secretary");
+                    match orch.open_kg() {
+                        Ok(kg) => match kg.list_ontology_versions(bot_slug) {
+                            Ok(vers) if vers.is_empty() => {
+                                println!("  No ontology snapshots for @{bot_slug}.");
+                            }
+                            Ok(vers) => {
+                                for v in vers.into_iter().take(10) {
+                                    println!(
+                                        "  v{} {} [{}] ({})",
+                                        v.version, v.label, v.conservative_verdict, v.created_at
+                                    );
+                                }
+                            }
+                            Err(e) => println!("error: {e}"),
+                        },
+                        Err(e) => println!("error: {e}"),
+                    }
                 }
                 "/sync" => match orch.auth_sync_router(default_opts.claude_config_dir.as_deref()) {
                     Ok(r) => println!("  synced router routes: {}", r.added_routes.len()),
@@ -3121,66 +3292,102 @@ fn run_repl(
                 },
                 "/items" | "/item" => {
                     if let Ok((items, _)) = orch.item_list(None, None, 20) {
-                        for it in items {
-                            println!("  #{} [{:?}] {}", it.id, it.status, it.title);
+                        if items.is_empty() {
+                            println!("  No items.");
+                        } else {
+                            for it in items {
+                                println!("  #{} [{:?}] {}", it.id, it.status, it.title);
+                            }
                         }
                     }
                 }
                 "/worktree" | "/workers" => {
-                    for w in orch
-                        .orch_worker_list(None)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .take(20)
-                    {
-                        println!("  {} [{:?}] {}", w.id, w.state, w.task_id);
+                    let workers = orch.orch_worker_list(None).unwrap_or_default();
+                    if workers.is_empty() {
+                        println!("  No workers.");
+                    } else {
+                        for w in workers.into_iter().take(20) {
+                            println!("  {} [{:?}] {}", w.id, w.state, w.task_id);
+                        }
                     }
                 }
                 "/mail" => {
-                    for m in orch
+                    let mail = orch
                         .orch_mail_list(None, None, false, 20)
-                        .unwrap_or_default()
-                    {
-                        println!("  {} {} -> {}: {}", m.id, m.from_addr, m.to_addr, m.subject);
+                        .unwrap_or_default();
+                    if mail.is_empty() {
+                        println!("  No mail.");
+                    } else {
+                        for m in mail {
+                            println!("  {} {} -> {}: {}", m.id, m.from_addr, m.to_addr, m.subject);
+                        }
                     }
                 }
                 "/auto" => {
-                    for a in orch.automation_list(None, None).unwrap_or_default() {
-                        println!("  {} [{:?}] {}", a.id, a.status, a.name);
+                    let autos = orch.automation_list(None, None).unwrap_or_default();
+                    if autos.is_empty() {
+                        println!("  No automations.");
+                    } else {
+                        for a in autos {
+                            println!("  {} [{:?}] {}", a.id, a.status, a.name);
+                        }
                     }
                 }
                 "/watch-pr" => {
                     if arg.is_empty() {
                         println!("  usage: /watch-pr <owner/repo#n>");
+                    } else if let Some(ref slug) = active_bot {
+                        match orch.automation_watch_pr(slug, arg, None, None, None, None) {
+                            Ok(rule) => {
+                                println!("  watching PR via automation {} ({})", rule.id, rule.name)
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
                     } else {
-                        println!(
-                            "  run `jeo-bot automation watch-pr {arg}` to register a durable wait"
-                        );
+                        println!("  No active bot (use /bot <slug>).");
                     }
                 }
                 "/session" => {
-                    for s in orch.session_list(None, None, 20).unwrap_or_default() {
-                        println!("  {} @{} [{}] {}", s.id, s.bot_slug, s.state, s.provider);
+                    let sessions = orch.session_list(None, None, 20).unwrap_or_default();
+                    if sessions.is_empty() {
+                        println!("  No sessions.");
+                    } else {
+                        for s in sessions {
+                            println!("  {} @{} [{}] {}", s.id, s.bot_slug, s.state, s.provider);
+                        }
                     }
                 }
                 "/plugin" => {
                     let host = jeo_bot_plugins::PluginHost::new(orch.home.clone());
-                    for p in host.list().unwrap_or_default() {
-                        println!("  {} v{} [{}]", p.plugin_key, p.version, p.state);
+                    let plugins = host.list().unwrap_or_default();
+                    if plugins.is_empty() {
+                        println!("  No plugins.");
+                    } else {
+                        for p in plugins {
+                            println!("  {} v{} [{}]", p.plugin_key, p.version, p.state);
+                        }
                     }
                 }
                 "/tools" => {
-                    for t in jeo_bot_mcp::bot_tools_list(&orch.home, active_bot.as_deref())
-                        .unwrap_or_default()
-                    {
-                        println!("  {} / {} [{}]", t.bot_slug, t.server_name, t.transport);
+                    let tools = jeo_bot_mcp::bot_tools_list(&orch.home, active_bot.as_deref())
+                        .unwrap_or_default();
+                    if tools.is_empty() {
+                        println!("  No MCP tools.");
+                    } else {
+                        for t in tools {
+                            println!("  {} / {} [{}]", t.bot_slug, t.server_name, t.transport);
+                        }
                     }
                 }
                 "/skills" => {
-                    for s in jeo_bot_kg::list_standalone_skills(&orch.home, None, None)
-                        .unwrap_or_default()
-                    {
-                        println!("  {} [{}] toon={}B", s.name, s.source, s.toon_bytes);
+                    let skills = jeo_bot_kg::list_standalone_skills(&orch.home, None, None)
+                        .unwrap_or_default();
+                    if skills.is_empty() {
+                        println!("  No skills.");
+                    } else {
+                        for s in skills {
+                            println!("  {} [{}] toon={}B", s.name, s.source, s.toon_bytes);
+                        }
                     }
                 }
                 "/set-provider" => {
@@ -3197,42 +3404,55 @@ fn run_repl(
                     }
                 }
                 "/connectors" => {
-                    for b in orch
+                    let list = orch
                         .connector_list(active_bot.as_deref(), None)
-                        .unwrap_or_default()
-                    {
-                        println!(
-                            "  @{} {} [{}] on={} members={}",
-                            b.bot_slug,
-                            b.kind,
-                            b.workspace_id,
-                            b.enabled,
-                            b.members.len()
-                        );
+                        .unwrap_or_default();
+                    if list.is_empty() {
+                        println!("  No connectors.");
+                    } else {
+                        for b in list {
+                            println!(
+                                "  @{} {} [{}] on={} members={}",
+                                b.bot_slug,
+                                b.kind,
+                                b.workspace_id,
+                                b.enabled,
+                                b.members.len()
+                            );
+                        }
                     }
                 }
                 "/webhooks" => {
-                    for h in orch.webhook_list(active_bot.as_deref()).unwrap_or_default() {
-                        println!(
-                            "  {} @{} {} [{}] rev={} ep={}",
-                            h.hook_id,
-                            h.bot_slug,
-                            h.adapter,
-                            h.state.as_str(),
-                            h.rev,
-                            h.epoch
-                        );
+                    let hooks = orch.webhook_list(active_bot.as_deref()).unwrap_or_default();
+                    if hooks.is_empty() {
+                        println!("  No webhooks.");
+                    } else {
+                        for h in hooks {
+                            println!(
+                                "  {} @{} {} [{}] rev={} ep={}",
+                                h.hook_id,
+                                h.bot_slug,
+                                h.adapter,
+                                h.state.as_str(),
+                                h.rev,
+                                h.epoch
+                            );
+                        }
                     }
                 }
                 "/suggestions" | "/look-around" => {
                     if let Ok((shown, total)) =
                         orch.suggestions_list(active_bot.as_deref(), None, false)
                     {
-                        for s in shown {
-                            println!("  {} @{} [{:?}] {}", s.id, s.bot_slug, s.status, s.title);
-                        }
-                        if total > 3 {
-                            println!("  ({total} total suggestions)");
+                        if shown.is_empty() {
+                            println!("  No suggestions.");
+                        } else {
+                            for s in shown {
+                                println!("  {} @{} [{:?}] {}", s.id, s.bot_slug, s.status, s.title);
+                            }
+                            if total > 3 {
+                                println!("  ({total} total suggestions)");
+                            }
                         }
                     }
                 }
@@ -3250,14 +3470,18 @@ fn run_repl(
                     }
                 }
                 "/chats" => {
-                    for c in orch
-                        .home_chat_list(active_bot.as_deref(), None, true)
-                        .unwrap_or_default()
-                    {
-                        println!(
-                            "  {} @{} person={} {}",
-                            c.id, c.bot_slug, c.person_id, c.title
-                        );
+                    let chats = orch
+                        .home_chat_list_for_caller(active_bot.as_deref(), "owner", None, false)
+                        .unwrap_or_default();
+                    if chats.is_empty() {
+                        println!("  No home chats.");
+                    } else {
+                        for c in chats {
+                            println!(
+                                "  {} @{} person={} {}",
+                                c.id, c.bot_slug, c.person_id, c.title
+                            );
+                        }
                     }
                 }
                 "/new-chat" => {
@@ -5860,5 +6084,89 @@ exit 0"#,
             );
         }
         assert!(PLAIN_REPL_COMMANDS.len() >= 14);
+    }
+
+    #[test]
+    fn bundled_connector_skill_cli_examples_use_valid_flags_and_subcommands() {
+        use jeo_bot_kg::BUNDLED_CONNECTOR_SKILLS;
+        for sk in &BUNDLED_CONNECTOR_SKILLS {
+            assert!(sk.toon.len() <= 1536, "{} SKILL.toon too large", sk.name);
+            assert!(
+                !sk.skill_md.to_ascii_lowercase().contains("orca"),
+                "{} SKILL.md contains forbidden orca ref",
+                sk.name
+            );
+            assert!(
+                !sk.reference_cli_md.to_ascii_lowercase().contains("orca"),
+                "{} cli.md contains forbidden orca ref",
+                sk.name
+            );
+            for src in [sk.skill_md, sk.reference_cli_md] {
+                for line in src.lines() {
+                    let mut rest = line;
+                    while let Some(s) = rest.find("`jeo-bot ") {
+                        let after = &rest[s + 1..];
+                        let Some(e) = after.find('`') else { break };
+                        let cmd = &after[..e];
+                        rest = &after[e + 1..];
+                        // Ensure invalid legacy flags from R1 M13 never reappear.
+                        for banned in [
+                            "--role ",
+                            "slack post --channel <name> --message",
+                            "--turn-journal-json",
+                            "--mentions-known",
+                            "--read-all true",
+                            "--payload ",
+                            "--header ",
+                            "--label ",
+                            "linear issue ENG-1",
+                            "linear search \"bug\"",
+                            "linear comment ENG-1",
+                            "connector add github",
+                            "connector add slack",
+                            "connector add discord",
+                            "connector add telegram",
+                            "connector add google",
+                            "connector test github",
+                            "webhooks pause|resume|delete",
+                        ] {
+                            assert!(
+                                !cmd.contains(banned),
+                                "{} contains invalid CLI example '{}': {cmd}",
+                                sk.name,
+                                banned
+                            );
+                        }
+                        // Verify known top-level flags in examples exist.
+                        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+                        assert!(tokens.len() >= 3, "short example in {}: {cmd}", sk.name);
+                        match (tokens[1], tokens[2]) {
+                            (
+                                "connector",
+                                "add" | "list" | "test" | "remove" | "status" | "sync-skills"
+                                | "drain-outbox" | "check-access",
+                            )
+                            | ("bot", "reply" | "leave-thread")
+                            | ("slack", "post")
+                            | ("telegram", "updates" | "send" | "privacy")
+                            | (
+                                "linear",
+                                "issue" | "search" | "list-issues" | "comment" | "status"
+                                | "create",
+                            )
+                            | ("google", "draft" | "event" | "drive-desc" | "trigger-check")
+                            | (
+                                "webhooks",
+                                "list" | "create" | "update" | "rotate" | "reveal" | "drain"
+                                | "pause" | "resume" | "delete" | "calls" | "check",
+                            ) => {}
+                            (a, b) => {
+                                panic!("unexpected CLI command `{a} {b}` in {}: {cmd}", sk.name)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

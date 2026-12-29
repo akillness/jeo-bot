@@ -32,6 +32,34 @@ const SPOOF_TRIGGER_FIELDS: [&str; 6] = [
     "url",
     "text",
 ];
+const RAW_PAYLOAD_SPOOF_FIELDS: [&str; 5] = [
+    "fromOwner",
+    "onOwnerMessage",
+    "jeoTrigger",
+    "_jeo_trigger",
+    "triggerMeta",
+];
+const SENSITIVE_ENVELOPE_KEYS: [&str; 19] = [
+    "secret",
+    "token",
+    "private_key",
+    "privatekey",
+    "password",
+    "passwd",
+    "pwd",
+    "authorization",
+    "api_key",
+    "apikey",
+    "access_key",
+    "credential",
+    "bearer",
+    "cookie",
+    "jwt",
+    "oauth",
+    "signature",
+    "signing_key",
+    "session_id",
+];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WebhookPolicyError {
@@ -491,7 +519,7 @@ pub fn evaluate_webhook_rule(
     })
 }
 
-/// Rejects caller-supplied identity/spoof fields on webhook trigger envelopes.
+/// Rejects caller-supplied identity/spoof fields on internal webhook trigger envelopes.
 pub fn reject_spoofed_webhook_trigger_fields(obj: &Value) -> Result<(), WebhookPolicyError> {
     if let Some(map) = obj.as_object() {
         for field in SPOOF_TRIGGER_FIELDS {
@@ -503,7 +531,26 @@ pub fn reject_spoofed_webhook_trigger_fields(obj: &Value) -> Result<(), WebhookP
     Ok(())
 }
 
-/// Strips sensitive headers and secret-like values from an envelope before writing `0600` to disk.
+/// Rejects internal authorization/trigger spoof fields on raw vendor webhook JSON bodies
+/// while allowing legitimate vendor top-level fields (such as Linear `actor`/`url` and Sentry `actor`).
+pub fn reject_spoofed_raw_webhook_payload(obj: &Value) -> Result<(), WebhookPolicyError> {
+    if let Some(map) = obj.as_object() {
+        for field in RAW_PAYLOAD_SPOOF_FIELDS {
+            if map.contains_key(field) {
+                return Err(WebhookPolicyError::SpoofFieldRejected(field.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_sensitive_envelope_key(key: &str) -> bool {
+    let kl = key.trim().to_ascii_lowercase();
+    SENSITIVE_ENVELOPE_KEYS.iter().any(|pat| kl.contains(pat))
+}
+
+/// Strips sensitive headers and recursively redacts secret-like values from an envelope
+/// before writing `0600` to disk.
 pub fn scrub_webhook_envelope(
     headers: &BTreeMap<String, String>,
     body: &Value,
@@ -511,12 +558,7 @@ pub fn scrub_webhook_envelope(
     let mut clean_headers = BTreeMap::new();
     for (k, v) in headers {
         let kl = k.trim().to_ascii_lowercase();
-        if kl.contains("secret")
-            || kl.contains("authorization")
-            || kl.contains("signature")
-            || kl.contains("cookie")
-            || kl == "x-api-key"
-        {
+        if is_sensitive_envelope_key(&kl) {
             continue;
         }
         clean_headers.insert(kl, redact_secrets(v).text);
@@ -532,12 +574,7 @@ fn scrub_json_value(v: &Value) -> Value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, val) in map {
-                let kl = k.to_ascii_lowercase();
-                if kl.contains("secret")
-                    || kl.contains("api_key")
-                    || kl.contains("password")
-                    || kl == "authorization"
-                {
+                if is_sensitive_envelope_key(k) {
                     out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
                 } else {
                     out.insert(k.clone(), scrub_json_value(val));
@@ -546,6 +583,174 @@ fn scrub_json_value(v: &Value) -> Value {
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+/// Extracts a replay deduplication key and enforces adapter timestamp freshness checks
+/// across ALL 6 webhook adapters (`standard`, `github`, `sentry`, `linear`, `pagerduty`, `stripe`).
+pub fn extract_webhook_replay_key_and_check_freshness(
+    adapter: WebhookAdapter,
+    headers: &BTreeMap<String, String>,
+    body: &Value,
+    raw_body: &[u8],
+    now_unix_secs: i64,
+) -> Result<String, WebhookPolicyError> {
+    let h: BTreeMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let digest = || crate::sha256::sha256_hex(raw_body);
+
+    match adapter {
+        WebhookAdapter::Standard => {
+            let id = h
+                .get("webhook-id")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| WebhookPolicyError::SignatureInvalid("missing webhook-id".into()))?;
+            let ts = h.get("webhook-timestamp").ok_or_else(|| {
+                WebhookPolicyError::SignatureInvalid("missing webhook-timestamp".into())
+            })?;
+            check_ts_window(ts, now_unix_secs)?;
+            Ok(format!("std:{id}"))
+        }
+        WebhookAdapter::Stripe => {
+            let ts = h
+                .get("stripe-signature")
+                .and_then(|hdr| {
+                    hdr.split(',')
+                        .filter_map(|p| p.trim().split_once('='))
+                        .find(|(k, _)| *k == "t")
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .ok_or_else(|| {
+                    WebhookPolicyError::SignatureInvalid("missing t= in stripe-signature".into())
+                })?;
+            check_ts_window(&ts, now_unix_secs)?;
+            if let Some(ev_id) = body
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                Ok(format!("stripe:{}", ev_id.trim()))
+            } else {
+                Ok(format!("stripe:{ts}:{}", digest()))
+            }
+        }
+        WebhookAdapter::Linear => {
+            // Require a fresh `webhookTimestamp` in the Linear payload (millis or secs)
+            // or `linear-timestamp` header fallback; fail closed if missing or stale.
+            let ts_secs_opt = body
+                .get("webhookTimestamp")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .or_else(|| {
+                    h.get("linear-timestamp")
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                });
+            let raw_ts = ts_secs_opt.ok_or_else(|| {
+                WebhookPolicyError::SignatureInvalid(
+                    "missing or invalid linear webhookTimestamp".into(),
+                )
+            })?;
+            if raw_ts <= 0 {
+                return Err(WebhookPolicyError::SignatureInvalid(
+                    "linear webhookTimestamp outside replay window".into(),
+                ));
+            }
+            let ts_secs = if raw_ts > 10_000_000_000 {
+                raw_ts / 1000
+            } else {
+                raw_ts
+            };
+            if now_unix_secs.abs_diff(ts_secs) > WEBHOOK_REPLAY_WINDOW_SECS {
+                return Err(WebhookPolicyError::SignatureInvalid(
+                    "linear webhookTimestamp outside replay window".into(),
+                ));
+            }
+            let key = h
+                .get("linear-delivery")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    body.get("webhookId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            Ok(match key {
+                Some(k) => format!("linear:{}", k.trim()),
+                None => format!("linear:{}", digest()),
+            })
+        }
+        WebhookAdapter::Github => {
+            if let Some(ts) = h.get("x-github-timestamp").filter(|s| !s.is_empty()) {
+                check_ts_window(ts, now_unix_secs)?;
+            }
+            let key = h
+                .get("x-github-delivery")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            Ok(match key {
+                Some(k) => format!("gh:{k}"),
+                None => format!("gh:{}", digest()),
+            })
+        }
+        WebhookAdapter::Sentry => {
+            if let Some(ts) = h.get("sentry-hook-timestamp").filter(|s| !s.is_empty()) {
+                check_ts_window(ts, now_unix_secs)?;
+            }
+            let key = h
+                .get("request-id")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    body.get("data")
+                        .and_then(|d| d.get("event"))
+                        .and_then(|e| e.get("event_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            Ok(match key {
+                Some(k) => format!("sentry:{}", k.trim()),
+                None => format!("sentry:{}", digest()),
+            })
+        }
+        WebhookAdapter::Pagerduty => {
+            if let Some(occ) = body
+                .get("event")
+                .and_then(|e| e.get("occurred_at"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let dt = chrono::DateTime::parse_from_rfc3339(occ.trim()).map_err(|_| {
+                    WebhookPolicyError::SignatureInvalid(
+                        "invalid pagerduty event.occurred_at".into(),
+                    )
+                })?;
+                if now_unix_secs.abs_diff(dt.timestamp()) > WEBHOOK_REPLAY_WINDOW_SECS {
+                    return Err(WebhookPolicyError::SignatureInvalid(
+                        "pagerduty timestamp outside replay window".into(),
+                    ));
+                }
+            }
+            let key = h
+                .get("x-webhook-id")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    body.get("event")
+                        .and_then(|e| e.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            Ok(match key {
+                Some(k) => format!("pd:{}", k.trim()),
+                None => format!("pd:{}", digest()),
+            })
+        }
     }
 }
 

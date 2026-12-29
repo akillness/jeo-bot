@@ -113,12 +113,18 @@ is_epoch_fresh_spec delivery_epoch seen_epoch = leb seen_epoch delivery_epoch
 abbrev pub is_webhook_body_allowed_spec : ℕ → Bool
 is_webhook_body_allowed_spec body_bytes = leb body_bytes webhook_max_body_bytes
 
-abbrev pub can_grant_start_spec : WebhookCallState → ℕ → ℕ → ℕ → ℕ → ℕ → WebhookStartGrantDecision
-can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs account_hour_runs daily_runs =
+abbrev pub effective_hook_hourly_cap_spec : ℕ → ℕ
+effective_hook_hourly_cap_spec configured_hook_cap =
+  cond (leb configured_hook_cap 0 || ltb webhook_hook_hourly_cap configured_hook_cap)
+    webhook_hook_hourly_cap
+    configured_hook_cap
+
+abbrev pub can_grant_start_spec : WebhookCallState → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → WebhookStartGrantDecision
+can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs hook_hourly_cap account_hour_runs daily_runs =
   cond (not (is_epoch_fresh_spec delivery_epoch seen_epoch))
     RejectStaleEpoch
     (cond (not (can_transition_spec state Started))
       RejectInvalidState
-      (cond (ltb hook_hour_runs webhook_hook_hourly_cap && ltb account_hour_runs webhook_account_hourly_cap && ltb daily_runs webhook_daily_cap)
+      (cond (ltb hook_hour_runs (effective_hook_hourly_cap_spec hook_hourly_cap) && ltb account_hour_runs webhook_account_hourly_cap && ltb daily_runs webhook_daily_cap)
         Allow
         RejectCapReached))

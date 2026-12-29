@@ -315,6 +315,8 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn is_epoch_fresh(", "is_epoch_fresh"],
   ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn is_webhook_body_allowed(", "is_webhook_body_allowed"],
   ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn is_webhook_body_allowed(", "is_webhook_body_allowed"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn effective_hook_hourly_cap(", "effective_hook_hourly_cap"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn effective_hook_hourly_cap(", "effective_hook_hourly_cap"],
   ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn can_grant_start(", "can_grant_start"],
   ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn can_grant_start(", "can_grant_start"],
 ];
@@ -572,6 +574,7 @@ const webhookBodyParityChecks = [
   ["check_webhook_transition", "pub fn check_webhook_transition("],
   ["is_epoch_fresh", "pub fn is_epoch_fresh("],
   ["is_webhook_body_allowed", "pub fn is_webhook_body_allowed("],
+  ["effective_hook_hourly_cap", "pub fn effective_hook_hourly_cap("],
   ["can_grant_start", "pub fn can_grant_start("],
 ];
 for (const [label, sig] of webhookBodyParityChecks) {

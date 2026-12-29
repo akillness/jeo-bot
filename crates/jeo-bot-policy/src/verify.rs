@@ -550,13 +550,15 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
             == WebhookTransitionDecision::RejectTerminal
         && is_epoch_fresh(3, 3)
         && !is_epoch_fresh(2, 3)
-        && can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 0, 0)
+        && can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 200, 0, 0)
             == WebhookStartGrantDecision::Allow
-        && can_grant_start(WebhookCallState::Delivered, 1, 2, 0, 0, 0)
+        && can_grant_start(WebhookCallState::Delivered, 2, 2, 2, 2, 0, 0)
+            == WebhookStartGrantDecision::RejectCapReached
+        && can_grant_start(WebhookCallState::Delivered, 1, 2, 0, 200, 0, 0)
             == WebhookStartGrantDecision::RejectStaleEpoch
-        && can_grant_start(WebhookCallState::Started, 2, 2, 0, 0, 0)
+        && can_grant_start(WebhookCallState::Started, 2, 2, 0, 200, 0, 0)
             == WebhookStartGrantDecision::RejectInvalidState
-        && can_grant_start(WebhookCallState::Delivered, 2, 2, 200, 0, 0)
+        && can_grant_start(WebhookCallState::Delivered, 2, 2, 200, 200, 0, 0)
             == WebhookStartGrantDecision::RejectCapReached
         && is_webhook_body_allowed(102_400)
         && !is_webhook_body_allowed(102_401);

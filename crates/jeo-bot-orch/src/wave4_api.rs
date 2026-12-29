@@ -15,7 +15,39 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+pub(crate) fn is_webhook_reveal_route(path: &str) -> bool {
+    let norm = path
+        .strip_prefix("/v1")
+        .or_else(|| path.strip_prefix("/api/ui"));
+    let Some(rest) = norm else {
+        return false;
+    };
+    if rest == "/webhooks/reveal" {
+        return true;
+    }
+    if let Some(mid) = rest
+        .strip_prefix("/webhooks/")
+        .and_then(|s| s.strip_suffix("/reveal"))
+    {
+        return !mid.is_empty() && !mid.contains('/');
+    }
+    false
+}
+
+fn extract_webhook_reveal_id<'a>(rest: &'a str, v: &'a Value) -> Option<&'a str> {
+    if rest == "/webhooks/reveal" {
+        return s_opt(v, "hook_id");
+    }
+    rest.strip_prefix("/webhooks/")
+        .and_then(|s| s.strip_suffix("/reveal"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+}
+
 pub(crate) fn is_wave4_route(path: &str) -> bool {
+    if is_webhook_reveal_route(path) {
+        return true;
+    }
     let norm = path
         .strip_prefix("/v1")
         .or_else(|| path.strip_prefix("/api/ui"));
@@ -29,6 +61,8 @@ pub(crate) fn is_wave4_route(path: &str) -> bool {
             | "/connectors/remove"
             | "/connectors/test"
             | "/connectors/sync-skills"
+            | "/connectors/drain-outbox"
+            | "/connectors/ingest"
             | "/webhooks"
             | "/webhooks/calls"
             | "/webhooks/create"
@@ -37,6 +71,7 @@ pub(crate) fn is_wave4_route(path: &str) -> bool {
             | "/webhooks/rotate"
             | "/webhooks/delete"
             | "/webhooks/check"
+            | "/webhooks/drain"
             | "/suggestions"
             | "/suggestions/accept"
             | "/suggestions/dismiss"
@@ -57,6 +92,9 @@ pub(crate) fn is_wave4_route(path: &str) -> bool {
 }
 
 pub(crate) fn is_wave4_post_route(path: &str) -> bool {
+    if is_webhook_reveal_route(path) {
+        return true;
+    }
     let norm = path
         .strip_prefix("/v1")
         .or_else(|| path.strip_prefix("/api/ui"));
@@ -69,12 +107,15 @@ pub(crate) fn is_wave4_post_route(path: &str) -> bool {
             | "/connectors/remove"
             | "/connectors/test"
             | "/connectors/sync-skills"
+            | "/connectors/drain-outbox"
+            | "/connectors/ingest"
             | "/webhooks/create"
             | "/webhooks/pause"
             | "/webhooks/resume"
             | "/webhooks/rotate"
             | "/webhooks/delete"
             | "/webhooks/check"
+            | "/webhooks/drain"
             | "/suggestions/accept"
             | "/suggestions/dismiss"
             | "/look-around/set"
@@ -280,6 +321,41 @@ pub(crate) fn handle_wave4_request(
             Ok(rep) => (200, "OK", serde_json::to_value(rep).unwrap_or(json!({}))),
             Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
         },
+        ("POST", "/connectors/drain-outbox") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let dry = v
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            match orch.drain_connector_outbox(limit, dry) {
+                Ok(rep) => (200, "OK", serde_json::to_value(rep).unwrap_or(json!({}))),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/connectors/ingest") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let req: jeo_bot_bots::InboundConnectorEvent = match serde_json::from_value(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("invalid inbound connector event: {e}") }),
+                    );
+                }
+            };
+            match orch.connector_handle_inbound(&req) {
+                Ok(out) => (200, "OK", serde_json::to_value(out).unwrap_or(json!({}))),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
 
         // ---- Webhooks ----
         ("GET", "/webhooks") => {
@@ -327,9 +403,9 @@ pub(crate) fn handle_wave4_request(
                     .get("hourly_cap")
                     .and_then(Value::as_u64)
                     .map(|n| n as u32),
-                secret_override: None,
+                secret_override: s_opt(&v, "secret").map(str::to_string),
             }) {
-                // Never return secret or URL.
+                // Never return secret or URL in create response.
                 Ok(hook) => (200, "OK", json!({ "ok": true, "hook": hook })),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
@@ -362,8 +438,42 @@ pub(crate) fn handle_wave4_request(
             };
             let grace = v.get("grace_secs").and_then(Value::as_i64).unwrap_or(3600);
             let stop_now = v.get("stop_now").and_then(Value::as_bool).unwrap_or(false);
-            match orch.webhook_rotate(hook_id, grace, stop_now, None) {
+            let new_secret = s_opt(&v, "secret");
+            match orch.webhook_rotate(hook_id, grace, stop_now, new_secret) {
                 Ok(hook) => (200, "OK", json!({ "ok": true, "hook": hook })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", r)
+            if r == "/webhooks/reveal"
+                || (r.starts_with("/webhooks/") && r.ends_with("/reveal")) =>
+        {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(err_r) => return err_r,
+            };
+            let Some(hook_id) = extract_webhook_reveal_id(r, &v) else {
+                return (400, "Bad Request", json!({ "error": "missing_hook_id" }));
+            };
+            match orch.webhook_reveal_once(hook_id) {
+                Ok(rev) => (200, "OK", serde_json::to_value(rev).unwrap_or(json!({}))),
+                Err(jeo_bot_bots::BotsError::Conflict(msg)) => {
+                    (409, "Conflict", json!({ "error": msg }))
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/webhooks/drain") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let dry = v
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            match orch.webhook_sync_and_drain_calls(None, dry) {
+                Ok(rep) => (200, "OK", serde_json::to_value(rep).unwrap_or(json!({}))),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -570,7 +680,8 @@ pub(crate) fn handle_wave4_request(
             let Some(fact) = s_opt(&v, "fact") else {
                 return (400, "Bad Request", json!({ "error": "missing_fact" }));
             };
-            match orch.memory_forget_by_fact(bot, fact) {
+            let allow_all = v.get("all").and_then(Value::as_bool).unwrap_or(false);
+            match orch.memory_forget_by_fact(bot, fact, allow_all) {
                 Ok(removed) => (200, "OK", json!({ "ok": true, "removed": removed })),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
@@ -585,9 +696,10 @@ pub(crate) fn handle_wave4_request(
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
             let all = query.get("all").is_some_and(|v| v == "1" || v == "true");
-            match orch.home_chat_list(bot, person, all) {
+            // Authenticated Web UI session belongs to `owner`.
+            match orch.home_chat_list_for_caller(bot, "owner", person, all) {
                 Ok(chats) => (200, "OK", json!({ "chats": chats })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => (403, "Forbidden", json!({ "error": e.to_string() })),
             }
         }
         ("POST", "/chats/new") => {
@@ -598,12 +710,21 @@ pub(crate) fn handle_wave4_request(
             let Some(bot) = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "bot")) else {
                 return (400, "Bad Request", json!({ "error": "missing_bot_slug" }));
             };
+            // M22: Never trust caller-supplied self-declared `actor`; authenticated UI caller is `owner`.
+            if let Some(claimed_actor) = s_opt(&v, "actor") {
+                if !claimed_actor.eq_ignore_ascii_case("owner") {
+                    return (
+                        403,
+                        "Forbidden",
+                        json!({ "error": "actor_impersonation_refused" }),
+                    );
+                }
+            }
             let person = s_opt(&v, "person").unwrap_or("owner");
-            let actor = s_opt(&v, "actor").unwrap_or("owner");
             let title = s_opt(&v, "title");
-            match orch.home_chat_new(bot, person, actor, title) {
+            match orch.home_chat_new(bot, person, "owner", title) {
                 Ok(chat) => (200, "OK", json!({ "ok": true, "chat": chat })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => (403, "Forbidden", json!({ "error": e.to_string() })),
             }
         }
 

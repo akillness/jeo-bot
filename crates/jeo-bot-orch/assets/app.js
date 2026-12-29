@@ -501,7 +501,9 @@
       w4SkillBound: "skill",
       w4CreateWebhook: "Create Webhook",
       w4NoWebhooks: "No webhooks registered.",
-      w4WebhookNotice: "Webhook URLs and HMAC secret keys are withheld from CLI and Web UI.",
+      w4WebhookNotice: "Webhook URLs and HMAC secret keys are withheld from normal views (one-time reveal only).",
+      w4RevealOnce: "Reveal Once",
+      w4RevealDone: "One-time secret (save now — hidden on reload):",
       w4Pause: "Pause",
       w4Resume: "Resume",
       w4Rotate: "Rotate Key",
@@ -1010,7 +1012,9 @@
       w4SkillBound: "스킬",
       w4CreateWebhook: "웹훅 생성",
       w4NoWebhooks: "등록된 웹훅이 없습니다.",
-      w4WebhookNotice: "웹훅 URL과 HMAC 시크릿 키는 CLI·Web UI에서 비공개로 유지됩니다.",
+      w4WebhookNotice: "웹훅 URL과 HMAC 시크릿 키는 일반 화면에서 비공개입니다 (1회 조회 전용).",
+      w4RevealOnce: "1회 보기",
+      w4RevealDone: "1회용 시크릿 (지금 저장하세요 — 새로고침 시 사라짐):",
       w4Pause: "일시중지",
       w4Resume: "재개",
       w4Rotate: "키 순환",
@@ -1672,6 +1676,11 @@
     }
     dom.themeToggleLabel.textContent = state.theme === "dark" ? t("themeToLight") : t("themeToDark");
     updateThemeIcon();
+    document.querySelectorAll(".w4-visual-frame").forEach(function (frame) {
+      if (frame.dataset && frame.dataset.rawSrcdoc) {
+        frame.setAttribute("srcdoc", buildThemedVisualSrcdoc(frame.dataset.rawSrcdoc));
+      }
+    });
   }
 
   function initTheme() {
@@ -2975,8 +2984,19 @@
       botBubble.appendChild(botHead);
 
       if (task.result_text) {
-        botBubble.appendChild(el("div", "msg-body", safeStr(task.result_text)));
-        if (safeStr(task.result_text).indexOf("::jeo-visual{") >= 0) {
+        const rawText = safeStr(task.result_text);
+        const strippedText = rawText
+          .split("\n")
+          .filter(function (line) {
+            const tr = line.trim();
+            return !(tr.indexOf("::jeo-visual{") === 0 && tr.charAt(tr.length - 1) === "}");
+          })
+          .join("\n")
+          .trim();
+        if (strippedText) {
+          botBubble.appendChild(el("div", "msg-body", strippedText));
+        }
+        if (rawText.indexOf("::jeo-visual{") >= 0) {
           mountInlineVisualsForBubble(botBubble, task);
         }
       } else if (task.state === "queued") {
@@ -7540,12 +7560,19 @@
   // ---- Wave 4: Inline Visuals, Connectors, Webhooks, Suggestions & Memory/Chats ----
   function buildThemedVisualSrcdoc(sanitizedHtml) {
     const cs = getComputedStyle(document.documentElement);
-    const bg = cs.getPropertyValue("--bg").trim() || (state.theme === "light" ? "#f8fafc" : "#0b0f19");
-    const text = cs.getPropertyValue("--text").trim() || (state.theme === "light" ? "#0f172a" : "#e2e8f0");
-    const border = cs.getPropertyValue("--border").trim() || (state.theme === "light" ? "#cbd5e1" : "#334155");
-    const accent = cs.getPropertyValue("--accent").trim() || "#6366f1";
-    const themeCss = "<style>:root{--jeo-bg:" + bg + ";--jeo-text:" + text + ";--jeo-border:" + border + ";--jeo-accent:" + accent + ";}body{margin:0;padding:12px;background:var(--jeo-bg);color:var(--jeo-text);font-family:system-ui,sans-serif;}</style>";
-    return themeCss + safeStr(sanitizedHtml || "");
+    const isLight = state.theme === "light";
+    const bg = cs.getPropertyValue("--bg-surface-solid").trim() || cs.getPropertyValue("--bg").trim() || (isLight ? "#ffffff" : "#0b0f19");
+    const pageBg = cs.getPropertyValue("--bg").trim() || (isLight ? "#f6f8fc" : "#090d14");
+    const text = cs.getPropertyValue("--text").trim() || (isLight ? "#0f172a" : "#e2e8f0");
+    const border = cs.getPropertyValue("--border").trim() || (isLight ? "#d9e2ef" : "#334155");
+    const accent = cs.getPropertyValue("--accent").trim() || (isLight ? "#0369a1" : "#6366f1");
+    const themeCss = "<style data-jeo-theme-bridge>:root{--background:" + pageBg + ";--card:" + bg + ";--foreground:" + text + ";--border:" + border + ";--accent:" + accent + ";--primary:" + accent + ";--jeo-bg:" + bg + ";--jeo-text:" + text + ";--jeo-border:" + border + ";--jeo-accent:" + accent + ";}body{margin:0;padding:12px;background:var(--card);color:var(--foreground);font-family:system-ui,sans-serif;}</style>";
+    const html = safeStr(sanitizedHtml || "");
+    const headClose = html.toLowerCase().indexOf("</head>");
+    if (headClose >= 0) {
+      return html.slice(0, headClose) + themeCss + html.slice(headClose);
+    }
+    return html + themeCss;
   }
 
   function createSandboxedVisualCard(vis) {
@@ -7558,6 +7585,7 @@
     frame.className = "w4-visual-frame";
     frame.setAttribute("sandbox", "");
     frame.setAttribute("title", safeStr(vis.title || vis.file || "visual"));
+    frame.dataset.rawSrcdoc = safeStr(vis.srcdoc || "");
     frame.setAttribute("srcdoc", buildThemedVisualSrcdoc(vis.srcdoc));
     card.appendChild(frame);
     return card;
@@ -7673,7 +7701,7 @@
         const row = el("div", "w1-meta-row");
         row.appendChild(el("span", "w1-badge is-live", b.kind));
         row.appendChild(el("strong", "", "@" + b.bot_slug + " / " + b.workspace_id));
-        row.appendChild(el("span", "w1-mono", t("w4SkillBound") + ": " + b.kind + "-connector"));
+        row.appendChild(el("span", "w1-mono", t("w4SkillBound") + ": connector-" + b.kind));
         const testBtn = el("button", "btn btn-ghost btn-xs", t("w4Test"));
         testBtn.type = "button";
         testBtn.addEventListener("click", async function () {
@@ -7771,6 +7799,21 @@
           await apiFetch(ep, { method: "POST", body: { hook_id: h.hook_id } });
           await loadWebhooksView();
         });
+        const revealBtn = el("button", "btn btn-ghost btn-xs", t("w4RevealOnce"));
+        revealBtn.type = "button";
+        revealBtn.addEventListener("click", async function () {
+          const r = await apiFetch("/api/ui/webhooks/" + encodeURIComponent(h.hook_id) + "/reveal", { method: "POST", body: {} });
+          if (!r.ok || !r.data) {
+            showToast(extractErrMsg(r.data, r.status), "error");
+            return;
+          }
+          const existingRev = card.querySelector(".w4-reveal-box");
+          if (existingRev) existingRev.remove();
+          const revBox = el("div", "w1-meta-row w4-reveal-box");
+          revBox.appendChild(el("span", "w4-badge-enforced", t("w4RevealDone")));
+          revBox.appendChild(el("span", "w1-mono", safeStr(r.data.ingress_path || "") + " · " + safeStr(r.data.secret || "")));
+          card.appendChild(revBox);
+        });
         const rotBtn = el("button", "btn btn-ghost btn-xs", t("w4Rotate"));
         rotBtn.type = "button";
         rotBtn.addEventListener("click", async function () {
@@ -7784,6 +7827,7 @@
           await loadWebhooksView();
         });
         row.appendChild(toggleBtn);
+        row.appendChild(revealBtn);
         row.appendChild(rotBtn);
         row.appendChild(delBtn);
         card.appendChild(row);

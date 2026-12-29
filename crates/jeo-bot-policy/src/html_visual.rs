@@ -125,6 +125,7 @@ const ALLOWED_VISUAL_ATTRS: &[&str] = &[
     "offset",
     "stop-color",
     "stop-opacity",
+    "xmlns",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -191,9 +192,44 @@ fn extract_attr_value(inner: &str, key: &str) -> Option<String> {
     Some(inner[start..start + end_rel].trim().to_string())
 }
 
-fn escape_html(s: &str) -> String {
+fn unescape_basic_html_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(rem) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = rem;
+        } else if let Some(rem) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = rem;
+        } else if let Some(rem) = after
+            .strip_prefix("&#39;")
+            .or_else(|| after.strip_prefix("&#x27;"))
+            .or_else(|| after.strip_prefix("&#X27;"))
+        {
+            out.push('\'');
+            rest = rem;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn escape_html(s: &str) -> String {
+    let normalized = unescape_basic_html_entities(s);
+    let mut out = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -204,6 +240,53 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// Strips CSS comments and decodes backslash escapes so obfuscated constructs
+/// like `\75rl(//evil.test/x)` cannot evade security checks (L4).
+fn normalize_css_for_security_scan(css: &str) -> String {
+    let chars: Vec<char> = css.chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    let n = chars.len();
+    while i < n {
+        if i + 1 < n && chars[i] == '/' && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if chars[i] == '\\' && i + 1 < n {
+            i += 1;
+            let hex_start = i;
+            let mut hex_count = 0usize;
+            while i < n && hex_count < 6 && chars[i].is_ascii_hexdigit() {
+                i += 1;
+                hex_count += 1;
+            }
+            if hex_count > 0 {
+                let hex_str: String = chars[hex_start..i].iter().collect();
+                if i < n && chars[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.to_ascii_lowercase()
 }
 
 fn contains_forbidden_uri_or_css(lower: &str) -> Option<&'static str> {
@@ -254,7 +337,11 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
             )));
         }
     }
-    if let Some(pat) = contains_forbidden_uri_or_css(&lowered_full) {
+    // Strip exact standard SVG XML namespace before global URL scan (L5).
+    let scan_lower = lowered_full
+        .replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+        .replace("xmlns='http://www.w3.org/2000/svg'", "");
+    if let Some(pat) = contains_forbidden_uri_or_css(&scan_lower) {
         return Err(VisualPolicyError::Rejected(format!(
             "forbidden external URL/CSS pattern '{pat}'"
         )));
@@ -280,8 +367,19 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
             }
             let txt: String = chars[start..i].iter().collect();
             if in_style {
-                let lc = txt.to_ascii_lowercase();
-                if let Some(pat) = contains_forbidden_uri_or_css(&lc) {
+                // L4: Reject CSS backslash escapes, protocol-relative URLs, and decoded forbidden constructs.
+                if txt.contains('\\') {
+                    return Err(VisualPolicyError::Rejected(
+                        "CSS backslash escapes are forbidden".into(),
+                    ));
+                }
+                let decoded_css = normalize_css_for_security_scan(&txt);
+                if decoded_css.contains("//") {
+                    return Err(VisualPolicyError::Rejected(
+                        "protocol-relative URL in CSS is forbidden".into(),
+                    ));
+                }
+                if let Some(pat) = contains_forbidden_uri_or_css(&decoded_css) {
                     return Err(VisualPolicyError::Rejected(format!(
                         "forbidden CSS construct '{pat}'"
                     )));
@@ -450,6 +548,15 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
             } else {
                 String::new()
             };
+            if attr_name == "xmlns" {
+                if tag != "svg" || attr_val.trim() != "http://www.w3.org/2000/svg" {
+                    return Err(VisualPolicyError::Rejected(format!(
+                        "disallowed xmlns '{attr_val}' on '<{tag}>' (only http://www.w3.org/2000/svg on <svg> allowed)"
+                    )));
+                }
+                attrs.push((attr_name, attr_val));
+                continue;
+            }
             let lv = attr_val.to_ascii_lowercase();
             if let Some(pat) = contains_forbidden_uri_or_css(&lv) {
                 return Err(VisualPolicyError::Rejected(format!(
@@ -480,7 +587,7 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
 
     let theme_style = ":root{--background:#0f1419;--foreground:#e6edf3;--card:#161b22;--popover:#1c2128;--primary:#3b82f6;--secondary:#21262d;--muted:#8b949e;--accent:#2563eb;--destructive:#f85149;--border:#30363d;--input:#30363d;--ring:#3b82f6;--radius:8px;--font-sans:system-ui,sans-serif;--font-mono:ui-monospace,monospace;--chart-1:#3b82f6;--chart-2:#10b981;--chart-3:#f59e0b;--chart-4:#ef4444;--chart-5:#8b5cf6}body{margin:0;padding:12px;font-family:var(--font-sans);background:var(--card);color:var(--foreground);line-height:1.45}";
     Ok(format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>{theme_style}</style></head><body>{out}</body></html>"
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style data-jeo-defaults>{theme_style}</style></head><body>{out}</body></html>"
     ))
 }
 
@@ -499,10 +606,13 @@ mod tests {
         assert!(validate_visual_filename("../escape.html").is_err());
         assert!(validate_visual_filename("good-chart_1.html").is_ok());
 
-        let good = "<div class=\"card\"><h3>Stats</h3><svg viewBox=\"0 0 100 20\"><rect x=\"0\" y=\"0\" width=\"60\" height=\"16\" fill=\"#3b82f6\" /></svg></div>";
+        let good = "<div class=\"card\"><h3>Stats &amp; Health</h3><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 20\"><rect x=\"0\" y=\"0\" width=\"60\" height=\"16\" fill=\"#3b82f6\" /></svg></div>";
         let sanitized = sanitize_inline_visual_html(good).unwrap();
         assert!(sanitized.contains("--background:"));
-        assert!(sanitized.contains("<svg viewbox=\"0 0 100 20\">"));
+        assert!(sanitized.contains("Stats &amp; Health"));
+        assert!(!sanitized.contains("&amp;amp;"));
+        assert!(sanitized.contains("xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(sanitized.contains("viewbox=\"0 0 100 20\""));
 
         for bad in [
             "<script>alert(1)</script>",
@@ -511,6 +621,9 @@ mod tests {
             "<div onclick=\"alert(1)\">x</div>",
             "<style>.box{height:100vh}</style>",
             "<style>@import 'https://cdn.example/x.css';</style>",
+            "<style>.x{background:\\75rl(//evil.test/x)}</style>",
+            "<div xmlns=\"http://www.w3.org/2000/svg\">bad</div>",
+            "<svg xmlns=\"http://evil.test/svg\"></svg>",
             "<div>https://cdn.jsdelivr.net/npm/foo</div>",
             &"a".repeat(MAX_INLINE_VISUAL_BYTES),
         ] {

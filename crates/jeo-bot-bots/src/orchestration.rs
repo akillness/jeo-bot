@@ -700,6 +700,7 @@ fn finalize_worker_completion(
                 dispatch_id: Some(dispatch.id.clone()),
                 item_id: dispatch.item_id,
                 thread_id: Some(format!("task:{}", dispatch.task_id)),
+                chat_id: None,
                 reply_to_id: None,
                 from_addr: "system:orchestrator".to_string(),
                 to_addr: format!("bot:{}", dispatch.bot_slug),
@@ -751,6 +752,7 @@ fn finalize_worker_completion(
         dispatch_id: Some(dispatch.id.clone()),
         item_id: dispatch.item_id,
         thread_id: Some(format!("dispatch:{}", dispatch.id)),
+        chat_id: None,
         reply_to_id: None,
         from_addr: format!("worker:{}", dispatch.id),
         to_addr: format!("bot:{}", dispatch.bot_slug),
@@ -1436,6 +1438,7 @@ impl BotOrchestrator {
                         dispatch_id: Some(dispatch_id),
                         item_id: req.item_id,
                         thread_id: Some(format!("task:{}", task.id)),
+                        chat_id: None,
                         reply_to_id: None,
                         from_addr: "system:orchestrator".to_string(),
                         to_addr: format!("bot:{}", req.bot_slug),
@@ -1953,6 +1956,7 @@ impl BotOrchestrator {
             dispatch_id: Some(w.id.clone()),
             item_id: w.item_id,
             thread_id: Some(format!("dispatch:{}", w.id)),
+            chat_id: None,
             reply_to_id: None,
             from_addr: "system:orchestrator".to_string(),
             to_addr: format!("bot:{}", w.bot_slug),
@@ -2008,26 +2012,29 @@ impl BotOrchestrator {
         if let Some(ref chat_spec) = req.chat {
             let cs = chat_spec.trim();
             if cs.eq_ignore_ascii_case("new") {
-                let target_bot = req.to_addr.strip_prefix("bot:").unwrap_or("owner");
-                if self.show_bot(target_bot).is_ok() {
-                    let hc = self.home_chat_new(
-                        target_bot,
-                        "owner",
-                        "owner",
-                        (!req.subject.trim().is_empty()).then_some(req.subject.as_str()),
-                    )?;
-                    resolved_chat_id = Some(hc.id);
-                } else {
-                    resolved_chat_id = Some(format!(
-                        "hchat_{}",
-                        random_hex(6).unwrap_or_else(|_| "000000".into())
+                let target_bot = req.to_addr.strip_prefix("bot:").unwrap_or("").trim();
+                if target_bot.is_empty() {
+                    return Err(BotsError::InvalidArg(
+                        "--chat new requires a valid bot:<slug> target".into(),
                     ));
                 }
+                let _ = self.show_bot(target_bot)?;
+                let hc = self.home_chat_new(
+                    target_bot,
+                    "owner",
+                    "owner",
+                    (!req.subject.trim().is_empty()).then_some(req.subject.as_str()),
+                )?;
+                resolved_chat_id = Some(hc.id);
             } else if !cs.is_empty() {
                 if req.thread_id.as_deref() == Some(cs) {
                     return Err(BotsError::InvalidArg(
                         "refusing to send mail into the current chat".into(),
                     ));
+                }
+                let db_chat = self.home.open_db()?;
+                if db_chat.get_bot_home_chat(cs)?.is_none() {
+                    return Err(BotsError::InvalidArg(format!("home chat '{cs}' not found")));
                 }
                 resolved_chat_id = Some(cs.to_string());
             }
@@ -2096,7 +2103,6 @@ impl BotOrchestrator {
             }
         };
 
-        let _ = resolved_chat_id;
         let mut payload_json = req.payload_json.clone();
         if let Some(ref cid) = resolved_chat_id {
             let mut obj = payload_json
@@ -2167,7 +2173,9 @@ impl BotOrchestrator {
                 thread_id: req
                     .thread_id
                     .clone()
+                    .or_else(|| resolved_chat_id.as_ref().map(|c| format!("chat:{c}")))
                     .or_else(|| Some(format!("session:{sid}"))),
+                chat_id: resolved_chat_id.clone(),
                 reply_to_id: req.reply_to_id,
                 from_addr: req.from_addr.trim().to_string(),
                 to_addr: req.to_addr.trim().to_string(),
@@ -2186,7 +2194,11 @@ impl BotOrchestrator {
             task_id: req.task_id.clone(),
             dispatch_id: req.dispatch_id.clone(),
             item_id: req.item_id,
-            thread_id: req.thread_id.clone(),
+            thread_id: req
+                .thread_id
+                .clone()
+                .or_else(|| resolved_chat_id.as_ref().map(|c| format!("chat:{c}"))),
+            chat_id: resolved_chat_id,
             reply_to_id: req.reply_to_id,
             from_addr: req.from_addr.trim().to_string(),
             to_addr: req.to_addr.trim().to_string(),
@@ -2195,7 +2207,7 @@ impl BotOrchestrator {
             priority: req.priority,
             subject: redact_secrets(req.subject.trim()).text,
             body: redact_secrets(req.body.trim()).text,
-            payload_json: req.payload_json.clone(),
+            payload_json,
         })?;
         Ok(mail)
     }

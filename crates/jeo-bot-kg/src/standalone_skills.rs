@@ -74,49 +74,49 @@ pub const BUNDLED_CONNECTOR_SKILLS: [BundledStandaloneSkill; 7] = [
         description: "Operate standalone GitHub connector (21 events, own-event loop guard, bot-reply identity split)",
         toon: "N:connector-github\nD:Operate standalone GitHub connector via jeo-bot connector and bot reply with 21 canonical events and own-event loop guard.\nG:github connector pr ci review reply\nU[3]:github-events,bot-reply,attribution\nR[1]:references/cli.md\n",
         skill_md: "# connector-github\n\nOperate GitHub inside `jeo-bot` standalone.\n\n## Core Workflow\n- Inspect bindings: `jeo-bot connector list --kind github --json`\n- Reply in waking issue/PR thread as bot: `jeo-bot bot reply --bot <slug> --source github --external-id <id> --message \"<text>\"`\n- Outside the waking thread, include `asked by <name> via <Bot>` when asked by a non-owner.\n- Supports all 21 canonical events; `pr_opened` is the sole human `fromOwner` exception.\n",
-        reference_cli_md: "# connector-github CLI Reference\n\n- `jeo-bot connector add github --bot <slug> --workspace <owner/repo> [--token-env GITHUB_TOKEN] [--json]`\n- `jeo-bot connector list --kind github [--json]`\n- `jeo-bot connector test github --bot <slug> --workspace <owner/repo> [--dry-run] [--json]`\n- `jeo-bot bot reply --bot <slug> --source github --external-id <thread_id> --message <text> [--json]`\n",
+        reference_cli_md: "# connector-github CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind github --workspace <owner/repo> [--token-env GITHUB_TOKEN] [--json]`\n- `jeo-bot connector list --kind github [--json]`\n- `jeo-bot connector test --bot <slug> --kind github --workspace <owner/repo> [--dry-run] [--json]`\n- `jeo-bot bot reply --bot <slug> --source github --external-id <thread_id> --message <text> [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-slack",
         description: "Operate standalone Slack connector with structured cards, outbox delivery, and thread muting",
         toon: "N:connector-slack\nD:Operate standalone Slack connector via jeo-bot slack post, bot reply --card-file, and deterministic leave-thread muting.\nG:slack connector cards threads outbox\nU[3]:slack-post,slack-cards,leave-thread\nR[1]:references/cli.md\n",
-        skill_md: "# connector-slack\n\nSlack always speaks as the bot (`asked by ...` is never appended on Slack).\n\n## Core Workflow\n- Post message: `jeo-bot slack post --channel <name> --message \"<text>\" [--dry-run] [--json]`\n- Post structured card (immediate only; `--at` rejected): `jeo-bot slack post --channel <name> --card-file card.json --json`\n- Reply in thread: `jeo-bot bot reply --bot <slug> --source slack --external-id <ch:ts> --card-file card.json`\n- Leave thread (journal-verified): `jeo-bot bot leave-thread --bot <slug> --source slack --external-id <ch:ts>`\n",
-        reference_cli_md: "# connector-slack CLI Reference\n\n- `jeo-bot connector add slack --bot <slug> --workspace <team_id> [--token-env SLACK_BOT_TOKEN] [--json]`\n- `jeo-bot slack post --channel <name> (--message <text> | --card-file <path>) [--at <ts>] [--dry-run] [--json]`\n- `jeo-bot bot reply --bot <slug> --source slack --external-id <ch:ts> (--message <text> | --card-file <path>) [--json]`\n- `jeo-bot bot leave-thread --bot <slug> --source slack --external-id <ch:ts> [--json]`\n",
+        skill_md: "# connector-slack\n\nSlack always speaks as the bot (`asked by ...` is never appended on Slack).\n\n## Core Workflow\n- Post message: `jeo-bot slack post --channel <name> --bot <slug> --message \"<text>\" [--dry-run] [--json]`\n- Post structured card (immediate only; `--at` rejected): `jeo-bot slack post --channel <name> --bot <slug> --card-file card.json --json`\n- Reply in thread: `jeo-bot bot reply --bot <slug> --source slack --external-id <ch:ts> --card-file card.json`\n- Leave thread (authoritative server journal): `jeo-bot bot leave-thread --bot <slug> --source slack --external-id <ch:ts>`\n",
+        reference_cli_md: "# connector-slack CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind slack --workspace <team_id> [--token-env SLACK_BOT_TOKEN] [--json]`\n- `jeo-bot slack post --channel <name> --bot <slug> --message <text> [--at <ts>] [--dry-run] [--json]`\n- `jeo-bot slack post --channel <name> --bot <slug> --card-file <path> [--dry-run] [--json]`\n- `jeo-bot bot reply --bot <slug> --source slack --external-id <ch:ts> --message <text> [--json]`\n- `jeo-bot bot leave-thread --bot <slug> --source slack --external-id <ch:ts> [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-discord",
         description: "Operate standalone Discord connector with 7-server cap, role allowlist, and persistent thread links",
         toon: "N:connector-discord\nD:Operate standalone Discord connector via jeo-bot connector and bot reply with 7-server cap and role-based Who can ask gating.\nG:discord connector servers roles reply\nU[3]:discord-links,who-can-ask,leave-thread\nR[1]:references/cli.md\n",
-        skill_md: "# connector-discord\n\nDiscord enforces a max of 7 servers per bot (DM uses 1 slot) and role-ID allowlisting.\n\n## Core Workflow\n- Bind server: `jeo-bot connector add discord --bot <slug> --workspace <guild_id> --role <role_id> --json`\n- Reply in thread: `jeo-bot bot reply --bot <slug> --source discord --external-id <thread_id> --message \"<text>\"`\n- Leave thread when journal-verified: `jeo-bot bot leave-thread --bot <slug> --source discord --external-id <thread_id>`\n",
-        reference_cli_md: "# connector-discord CLI Reference\n\n- `jeo-bot connector add discord --bot <slug> --workspace <guild_id> [--role <id>] [--token-env DISCORD_BOT_TOKEN] [--json]`\n- `jeo-bot connector list --kind discord [--json]`\n- `jeo-bot bot reply --bot <slug> --source discord --external-id <thread_id> --message <text> [--json]`\n",
+        skill_md: "# connector-discord\n\nDiscord enforces a max of 7 servers per bot (DM uses 1 slot) and role-ID allowlisting.\n\n## Core Workflow\n- Bind server: `jeo-bot connector add --bot <slug> --kind discord --workspace <guild_id> --roles <role_id> --json`\n- Reply in thread: `jeo-bot bot reply --bot <slug> --source discord --external-id <thread_id> --message \"<text>\"`\n- Leave thread when server journal allows: `jeo-bot bot leave-thread --bot <slug> --source discord --external-id <thread_id>`\n",
+        reference_cli_md: "# connector-discord CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind discord --workspace <guild_id> [--roles <r1,r2>] [--token-env DISCORD_BOT_TOKEN] [--json]`\n- `jeo-bot connector list --kind discord [--json]`\n- `jeo-bot bot reply --bot <slug> --source discord --external-id <thread_id> --message <text> [--json]`\n- `jeo-bot bot leave-thread --bot <slug> --source discord --external-id <thread_id> [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-telegram",
         description: "Operate standalone Telegram Bot API connector with group privacy control and 6-turn bot loop cap",
         toon: "N:connector-telegram\nD:Operate standalone Telegram Bot API connector via jeo-bot telegram updates, send, and privacy with 6-turn bot-to-bot cap.\nG:telegram connector botapi privacy cap\nU[3]:telegram-updates,telegram-send,group-privacy\nR[1]:references/cli.md\n",
-        skill_md: "# connector-telegram\n\nTelegram runs host-locally via Bot API with consecutive bot-to-bot turn cap `<= 6`.\n\n## Core Workflow\n- Poll updates: `jeo-bot telegram updates --bot <slug> [--dry-run] [--json]`\n- Send message: `jeo-bot telegram send --bot <slug> --chat-id <id> --message \"<text>\" [--dry-run] [--json]`\n- Disable group privacy: `jeo-bot telegram privacy --bot <slug> --read-all true [--dry-run] [--json]`\n",
-        reference_cli_md: "# connector-telegram CLI Reference\n\n- `jeo-bot connector add telegram --bot <slug> --workspace <bot_id> [--token-env TELEGRAM_BOT_TOKEN] [--json]`\n- `jeo-bot telegram updates --bot <slug> [--dry-run] [--json]`\n- `jeo-bot telegram send --bot <slug> --chat-id <id> --message <text> [--dry-run] [--json]`\n- `jeo-bot telegram privacy --bot <slug> --read-all true|false [--dry-run] [--json]`\n",
+        skill_md: "# connector-telegram\n\nTelegram runs host-locally via Bot API with consecutive bot-to-bot turn cap `<= 6`.\n\n## Core Workflow\n- Poll updates: `jeo-bot telegram updates [--token-env TELEGRAM_BOT_TOKEN] [--dry-run] [--json]`\n- Send message: `jeo-bot telegram send --bot <slug> --chat-id <id> --text \"<msg>\" [--dry-run] [--json]`\n- Group privacy: `jeo-bot telegram privacy --read-all [--dry-run] [--json]`\n",
+        reference_cli_md: "# connector-telegram CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind telegram --workspace <bot_id> [--token-env TELEGRAM_BOT_TOKEN] [--json]`\n- `jeo-bot telegram updates [--token-env TELEGRAM_BOT_TOKEN] [--dry-run] [--json]`\n- `jeo-bot telegram send --bot <slug> --chat-id <id> --text <msg> [--from-bot] [--dry-run] [--json]`\n- `jeo-bot telegram privacy --read-all [--dry-run] [--json]`\n- `jeo-bot telegram privacy --no-read-all [--dry-run] [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-linear",
         description: "Operate standalone Linear GraphQL connector with writeId safety and cross-user attribution",
         toon: "N:connector-linear\nD:Operate standalone Linear GraphQL connector via jeo-bot linear with assigned/mentioned/issue_created/issue_moved events and writeId safety.\nG:linear graphql connector issues comments\nU[3]:linear-issue,linear-comment,linear-create\nR[1]:references/cli.md\n",
-        skill_md: "# connector-linear\n\nLinear commands auto-append `asked by <name> via <Bot>` for non-owner requests and surface `writeId` when writes are unconfirmed.\n\n## Core Workflow\n- Read issue: `jeo-bot linear issue ENG-1 --bot <slug> [--dry-run] [--json]`\n- Search/list issues: `jeo-bot linear search \"bug\" --bot <slug> --json`\n- Add comment: `jeo-bot linear comment ENG-1 --bot <slug> --body \"<text>\" [--requester <name>] --json`\n- Set status / create: `jeo-bot linear status` / `jeo-bot linear create`\n",
-        reference_cli_md: "# connector-linear CLI Reference\n\n- `jeo-bot linear issue <id> [--bot <slug>] [--dry-run] [--json]`\n- `jeo-bot linear search <query> [--bot <slug>] [--dry-run] [--json]`\n- `jeo-bot linear list-issues [--bot <slug>] [--project <p>] [--dry-run] [--json]`\n- `jeo-bot linear comment <id> --body <text> [--bot <slug>] [--requester <name>] [--write-id <wid>] [--dry-run] [--json]`\n- `jeo-bot linear status <id> --status <s> [--bot <slug>] [--dry-run] [--json]`\n- `jeo-bot linear create --title <t> [--team <team>] [--bot <slug>] [--dry-run] [--json]`\n",
+        skill_md: "# connector-linear\n\nLinear commands auto-append `asked by <name> via <Bot>` for non-owner requests and surface `writeId` when writes are unconfirmed.\n\n## Core Workflow\n- Read issue: `jeo-bot linear issue --id ENG-1 [--dry-run] [--json]`\n- Search issues: `jeo-bot linear search --query \"bug\" [--dry-run] [--json]`\n- Add comment: `jeo-bot linear comment --bot <slug> --id ENG-1 --body \"<text>\" [--requester <name>] --json`\n- Set status / create: `jeo-bot linear status --id ENG-1 --status <stateId>` / `jeo-bot linear create --title \"<t>\" --team <teamId>`\n",
+        reference_cli_md: "# connector-linear CLI Reference\n\n- `jeo-bot linear issue --id <id> [--dry-run] [--json]`\n- `jeo-bot linear search --query <query> [--dry-run] [--json]`\n- `jeo-bot linear list-issues [--dry-run] [--json]`\n- `jeo-bot linear comment --id <id> --body <text> [--bot <slug>] [--requester <name>] [--non-owner] [--write-id <wid>] [--dry-run] [--json]`\n- `jeo-bot linear status --id <id> --status <stateId> [--dry-run] [--json]`\n- `jeo-bot linear create --title <t> [--team <teamId>] [--dry-run] [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-google",
         description: "Operate standalone Google Workspace connector (owner OAuth, off per bot until enabled, draft-first)",
         toon: "N:connector-google\nD:Operate standalone Google Workspace connector via jeo-bot google draft, event, and trigger-check (off per bot until enabled).\nG:google gmail calendar drive docs oauth\nU[3]:gmail-draft,calendar-event,trigger-match\nR[1]:references/cli.md\n",
-        skill_md: "# connector-google\n\nGoogle Workspace uses host-local owner OAuth and stays disabled per bot until explicitly enabled. Always draft-first.\n\n## Core Workflow\n- Create Gmail draft: `jeo-bot google draft --bot <slug> --to <addr> --subject <s> --body <b> [--requester <name>] [--dry-run] [--json]`\n- Create Calendar event: `jeo-bot google event --bot <slug> --title <t> --description <d> [--requester <name>] [--dry-run] [--json]`\n- Test trigger matcher: `jeo-bot google trigger-check --bot <slug> --subject <s> [--dry-run] [--json]`\n",
-        reference_cli_md: "# connector-google CLI Reference\n\n- `jeo-bot connector add google --bot <slug> --workspace <account> --google-enabled [--json]`\n- `jeo-bot google draft --bot <slug> --to <addr> --subject <s> --body <b> [--requester <name>] [--dry-run] [--json]`\n- `jeo-bot google event --bot <slug> --title <t> [--description <d>] [--requester <name>] [--dry-run] [--json]`\n- `jeo-bot google trigger-check --bot <slug> --subject <s> [--account <a>] [--label <l>] [--minutes-until <n>] [--json]`\n",
+        skill_md: "# connector-google\n\nGoogle Workspace uses host-local owner OAuth and stays disabled per bot until explicitly enabled. Always draft-first.\n\n## Core Workflow\n- Create Gmail draft: `jeo-bot google draft --bot <slug> --to <addr> --subject <s> --body <b> [--requester <name>] [--dry-run] [--json]`\n- Create Calendar event: `jeo-bot google event --bot <slug> --title <t> --description <d> [--requester <name>] [--dry-run] [--json]`\n- Test trigger matcher: `jeo-bot google trigger-check --subject <s> [--account <a>] [--labels l1,l2] [--minutes-until <n>] [--dry-run] [--json]`\n",
+        reference_cli_md: "# connector-google CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind google --workspace <account> --google-enabled [--json]`\n- `jeo-bot google draft --bot <slug> --to <addr> --subject <s> --body <b> [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google event --bot <slug> --title <t> [--description <d>] [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google drive-desc --bot <slug> --name <n> [--description <d>] [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google trigger-check [--filter-json <json>] [--kind gmail.new_email] [--subject <s>] [--account <a>] [--labels <l>] [--minutes-until <n>] [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "connector-webhook",
         description: "Operate standalone signed webhooks (6 HMAC adapters, shared rule matcher, epoch fencing)",
-        toon: "N:connector-webhook\nD:Operate standalone signed webhooks via jeo-bot webhooks list, create, check, rotate, pause, resume, and calls (no secrets printed).\nG:webhook hmac signature matcher epoch\nU[3]:webhook-create,webhook-check,webhook-rotate\nR[1]:references/cli.md\n",
-        skill_md: "# connector-webhook\n\nCLI commands never print webhook URLs or secret keys.\n\n## Core Workflow\n- List hooks: `jeo-bot webhooks list [--bot <slug>] [--json]`\n- Test rule matcher: `jeo-bot webhooks check --rule '<spec>' --payload '<json>' --json`\n- Rotate secret with grace window or immediate stop: `jeo-bot webhooks rotate <hook_id> [--stop-now] --json`\n- Inspect ledger calls: `jeo-bot webhooks calls [--hook <hook_id>] --json`\n",
-        reference_cli_md: "# connector-webhook CLI Reference\n\n- `jeo-bot webhooks list [--bot <slug>] [--json]`\n- `jeo-bot webhooks create --bot <slug> --name <n> --adapter standard|github|sentry|linear|pagerduty|stripe [--rule <spec>] [--json]`\n- `jeo-bot webhooks check --rule <spec> --payload <json> [--header k=v] [--json]`\n- `jeo-bot webhooks rotate <hook_id> [--grace-secs <n>] [--stop-now] [--json]`\n- `jeo-bot webhooks pause|resume|delete <hook_id> [--json]`\n- `jeo-bot webhooks calls [--hook <hook_id>] [--limit <n>] [--json]`\n",
+        toon: "N:connector-webhook\nD:Operate standalone signed webhooks via jeo-bot webhooks list, create, check, rotate, pause, resume, reveal, and calls (no secrets printed by default).\nG:webhook hmac signature matcher epoch\nU[3]:webhook-create,webhook-check,webhook-rotate\nR[1]:references/cli.md\n",
+        skill_md: "# connector-webhook\n\nNormal CLI commands never print webhook URLs or secret keys (use one-time `reveal` or `$JEO_BOT_HOME/webhook-secrets.json`).\n\n## Core Workflow\n- List hooks: `jeo-bot webhooks list [--bot <slug>] [--json]`\n- Test rule matcher: `jeo-bot webhooks check --rule '<spec>' --payload-json '<json>' --json`\n- Rotate secret with grace window or immediate stop: `jeo-bot webhooks rotate <hook_id> [--stop-now] --json`\n- Reveal secret once: `jeo-bot webhooks reveal <hook_id> --json`\n- Inspect ledger calls: `jeo-bot webhooks calls [--hook <hook_id>] --json`\n",
+        reference_cli_md: "# connector-webhook CLI Reference\n\n- `jeo-bot webhooks list [--bot <slug>] [--json]`\n- `jeo-bot webhooks create --bot <slug> --name <n> --adapter standard [--rule <spec>] [--hourly-cap <n>] [--secret-env <VAR>] [--json]`\n- `jeo-bot webhooks check --rule <spec> --payload-json <json> [--headers-json <json>] [--json]`\n- `jeo-bot webhooks rotate <hook_id> [--grace-secs <n>] [--stop-now] [--secret-env <VAR>] [--json]`\n- `jeo-bot webhooks reveal <hook_id> [--json]`\n- `jeo-bot webhooks pause <hook_id> [--json]`\n- `jeo-bot webhooks resume <hook_id> [--json]`\n- `jeo-bot webhooks delete <hook_id> [--json]`\n- `jeo-bot webhooks calls [--hook <hook_id>] [--limit <n>] [--json]`\n",
     },
 ];
 
@@ -139,6 +139,7 @@ fn find_bundled_connector_skill(name: &str) -> Option<&'static BundledStandalone
 }
 
 /// Automatically surfaces and binds a standalone connector skill into `$JEO_BOT_HOME/skills/`.
+/// H12: Never overwrites an existing user-written skill directory lacking `.managed-connector`.
 pub fn bind_connector_skill(home: &BotHome, kind: &str) -> Result<String, KgError> {
     let skill_name = connector_skill_name(kind).ok_or_else(|| {
         KgError::InvalidArg(format!("unknown connector kind '{kind}' for skill binding"))
@@ -151,8 +152,12 @@ pub fn bind_connector_skill(home: &BotHome, kind: &str) -> Result<String, KgErro
         )));
     }
     let root = home.skills_dir();
-    ensure_private_dir(&root)?;
     let sdir = root.join(skill.name);
+    if sdir.exists() && !sdir.join(".managed-connector").exists() {
+        // Preserve user-written skill verbatim; do not overwrite or stamp `.managed-connector`.
+        return Ok(skill.name.to_string());
+    }
+    ensure_private_dir(&root)?;
     let refs = sdir.join("references");
     ensure_private_dir(&refs)?;
     write_private_file(&sdir.join("SKILL.toon"), skill.toon.as_bytes())?;
@@ -160,6 +165,27 @@ pub fn bind_connector_skill(home: &BotHome, kind: &str) -> Result<String, KgErro
     write_private_file(&refs.join("cli.md"), skill.reference_cli_md.as_bytes())?;
     write_private_file(&sdir.join(".managed-connector"), kind.trim().as_bytes())?;
     Ok(skill.name.to_string())
+}
+
+/// Read-only inspection of `$JEO_BOT_HOME/skills/connector-*` (zero disk writes — H12).
+pub fn inspect_connector_skills(
+    home: &BotHome,
+    active_kinds: &[String],
+) -> ConnectorSkillSyncReport {
+    let mut active_set = std::collections::BTreeSet::new();
+    for k in active_kinds {
+        if let Some(sn) = connector_skill_name(k) {
+            active_set.insert(sn.to_string());
+        }
+    }
+    let mut report = ConnectorSkillSyncReport::default();
+    for skill in &BUNDLED_CONNECTOR_SKILLS {
+        let sdir = home.skills_dir().join(skill.name);
+        if active_set.contains(skill.name) && sdir.exists() {
+            report.active.push(skill.name.to_string());
+        }
+    }
+    report
 }
 
 /// Unbinds a managed standalone connector skill from `$JEO_BOT_HOME/skills/`.
@@ -1448,5 +1474,53 @@ mod tests {
         let rep = sync_connector_skills(&home, &["slack".into(), "webhook".into()]).unwrap();
         assert_eq!(rep.active, vec!["connector-slack", "connector-webhook"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h12_user_written_connector_skill_is_preserved_and_inspect_is_read_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-h12-skill-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.clone());
+        let user_skill = home.skills_dir().join("connector-linear");
+        fs::create_dir_all(&user_skill).unwrap();
+        let custom_md = "# my custom linear skill\n";
+        fs::write(user_skill.join("SKILL.md"), custom_md).unwrap();
+
+        // Bind must preserve user-written directory lacking `.managed-connector`.
+        let bound = bind_connector_skill(&home, "linear").unwrap();
+        assert_eq!(bound, "connector-linear");
+        assert_eq!(
+            fs::read_to_string(user_skill.join("SKILL.md")).unwrap(),
+            custom_md
+        );
+        assert!(!user_skill.join(".managed-connector").exists());
+        assert!(!user_skill.join("SKILL.toon").exists());
+
+        // Sync and unbind must never delete user-owned skill.
+        let rep = sync_connector_skills(&home, &["linear".into()]).unwrap();
+        assert_eq!(rep.active, vec!["connector-linear"]);
+        assert!(rep.bound.is_empty());
+        assert!(!unbind_connector_skill(&home, "linear").unwrap());
+        assert_eq!(
+            fs::read_to_string(user_skill.join("SKILL.md")).unwrap(),
+            custom_md
+        );
+
+        // Read-only inspect on fresh home creates zero files or directories.
+        let clean_dir = std::env::temp_dir().join(format!(
+            "jeo-bot-h12-ro-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let clean_home = BotHome::new(clean_dir.clone());
+        let inspected = inspect_connector_skills(&clean_home, &["github".into(), "slack".into()]);
+        assert!(inspected.active.is_empty());
+        assert!(inspected.bound.is_empty());
+        assert!(inspected.unbound.is_empty());
+        assert!(!clean_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&clean_dir);
     }
 }

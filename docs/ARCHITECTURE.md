@@ -43,3 +43,9 @@ All networking uses blocking `ureq` (`rustls`) and `std::net::TcpListener`,
 SQLite uses `rusqlite` with `bundled` (including FTS5), and the TUI uses only
 `ratatui 0.29` + `crossterm 0.28.1` with `std::thread` + `std::sync::mpsc`
 (pinned to MSRV `1.87.0`).
+
+## Wave 4 Architecture (Schema v8, Standalone Connectors & Webhooks FSM)
+
+- **SQLite Schema v8**: Additive migration adding connector bindings/links/outbox, webhook hooks/calls/replay dedup, server-side `active_turn_journals`, look-around suggestions, per-person `bot_home_chats`, redacted `bot_memory_ops_log` (256-cap), 90-day `bot_memory_history`, and `agent_mail.chat_id`.
+- **Rattle `webhook_ledger_fsm` Mirror**: `rattle/crates/webhook_ledger_fsm` ↔ `crates/jeo-bot-policy/src/webhook_ledger_fsm.rs` (15 states, monotonic `epoch` fencing, per-hook `effective_hook_hourly_cap`, exactly-once start grant; static parity only — `rattleCompilerExecuted: false` on macOS `arm64`).
+- **Daemon Scheduler Integration**: `DaemonScheduler::start_with_executor` ticks `webhook_sync_and_drain_calls`, `drain_connector_outbox`, `look_around_tick`, and `memory_tidy_up_tick` alongside automations, legacy schedules, waiting check-backs, and worker liveness sweeps.

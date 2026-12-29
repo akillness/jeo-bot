@@ -551,3 +551,12 @@ flowchart TD
 - [`docs/NPM_RELEASE.md`](./docs/NPM_RELEASE.md)
 - [`CHANGELOG.md`](./CHANGELOG.md)
 - [`NOTICE`](./NOTICE) · [`LICENSE`](./LICENSE)
+
+## Wave 4 개요 (독립형 커넥터, 서명 웹훅, 둘러보기, 야간 기억 정리, 리치 Bot UX)
+
+- **추가형 SQLite 스키마 v8**: 기존 v5–v7 데이터를 보존하며 `connector_bindings`, `external_conversation_links`, `connector_reply_outbox`, `webhook_hooks`, `webhook_calls`, `webhook_replay_dedup`, `active_turn_journals`, `bot_suggestions`, `bot_home_chats`, `bot_memory_ops_log`, `bot_memory_history`, `agent_mail.chat_id`를 추가합니다.
+- **커넥터 & 자동 스킬 바인딩**: `github`, `slack`, `discord`, `telegram`, `linear`, `google`, `webhook` 지원 (`jeo-bot connector list|add|remove|status|test|sync-skills|drain-outbox|check-access`). 사용자 작성 스킬은 덮어쓰거나 삭제하지 않으며 `connector status`는 읽기 전용입니다. `Who can ask` 강제, 신원 분리, `"asked by <name> via <Bot>"` 표기(Slack 제외), 서버 저널 기반 `leave-thread`, 음소거/해제 및 영속 outbox 전송을 제공합니다.
+- **서명 웹훅 + `webhook_ledger_fsm`**: 6개 HMAC-SHA256 어댑터, 재전송 중복 차단/타임스탬프 검사, 훅별 `--hourly-cap`, 원자적 수락 및 실제 작업 디스패치(`run_id = "task:<id>"`), `--secret-env`/`--secret-stdin` 및 1회 `reveal`, 미서명 요청 균일 `401`, Rattle 정적 패리티 검증(`rattleCompilerExecuted: false`, macOS `arm64`).
+- **둘러보기 & 야간 기억 정리**: 스케줄 기반 읽기 전용 Look-Around(`git branch` 위치 인자/`--no-index`/`diff.external`/비-`github.com` 차단, 10초 타임아웃) 및 도구 없는 `reply-only` 야간 Memory Tidy-Up(파일 락, 턴 종료 복원, 단어 경계 `forget --fact`, 90일 만료 외부 undo 저장소).
+- **리치 Bot UX**: 호출자 범위 제한 Home Chat, 정규화 IPv4/IPv6 SSRF 필터 Slack 카드, 라이트/다크 테마 연동 `<iframe sandbox="" srcdoc>` 인라인 HTML 시각화, Plain REPL 패리티, 신규 Web UI 4개 뷰(`EN == KO`), 16탭 `80x24` TUI.
+- **강제 vs 프롬프트 지침 구분**: `Who can ask`, 이중 게시 거부, 서버 저널 `leave-thread`, HMAC/리플레이/에포크/캡, 읽기 전용 허용목록, `reply-only` 정리, SSRF 필터, `sandbox=""` 격리는 코드/SQLite로 강제되며, `SOUL.md ## Never` 및 데이터 펜스 해석은 프롬프트 지침입니다. 이벤트 자동화와 웹훅은 `Who can ask`와 별도의 영향 범위를 가집니다.

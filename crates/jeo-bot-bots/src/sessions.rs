@@ -426,6 +426,13 @@ impl BotOrchestrator {
             )));
         }
         let existing_turns = db.list_provider_session_turns(&session.id, false)?;
+        let memory_snapshot_before = if !req.dry_run {
+            self.home
+                .read_memory_md_lines(&session.bot_slug)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let pre_compaction_watermark = jeo_bot_store::SessionCompactionWatermark {
             compacted_turn_count: db.count_compacted_provider_session_turns(&session.id)?,
             compacted_summary: session.compacted_summary.clone(),
@@ -632,6 +639,13 @@ impl BotOrchestrator {
         let updated = db.get_provider_session(&session.id)?.unwrap_or(session);
         drop(db);
 
+        if !req.dry_run {
+            let _ = self.reconcile_memory_md_on_turn_end(
+                &updated.bot_slug,
+                &memory_snapshot_before,
+                prompt_clean,
+            );
+        }
         let _ = phost.dispatch_hook(
             PluginHookEvent::AfterTurn,
             json!({

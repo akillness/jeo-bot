@@ -237,16 +237,30 @@ pub fn is_webhook_body_allowed(body_bytes: u32) -> bool
 }
 
 #[total]
+pub fn effective_hook_hourly_cap(configured_hook_cap: u32) -> u32
+    ensures {
+        result ≡ specs.effective_hook_hourly_cap_spec configured_hook_cap
+    }
+{
+    if configured_hook_cap == 0 || configured_hook_cap > WEBHOOK_HOOK_HOURLY_CAP {
+        WEBHOOK_HOOK_HOURLY_CAP
+    } else {
+        configured_hook_cap
+    }
+}
+
+#[total]
 pub fn can_grant_start(
     state: WebhookCallState,
     delivery_epoch: u64,
     seen_epoch: u64,
     hook_hour_runs: u32,
+    hook_hourly_cap: u32,
     account_hour_runs: u32,
     daily_runs: u32,
 ) -> WebhookStartGrantDecision
     ensures {
-        result ≡ specs.can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs account_hour_runs daily_runs
+        result ≡ specs.can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs hook_hourly_cap account_hour_runs daily_runs
     }
 {
     if !is_epoch_fresh(delivery_epoch, seen_epoch) {
@@ -255,7 +269,7 @@ pub fn can_grant_start(
     if !can_transition(state, WebhookCallState::Started) {
         return WebhookStartGrantDecision::RejectInvalidState;
     }
-    if hook_hour_runs >= WEBHOOK_HOOK_HOURLY_CAP
+    if hook_hour_runs >= effective_hook_hourly_cap(hook_hourly_cap)
         || account_hour_runs >= WEBHOOK_ACCOUNT_HOURLY_CAP
         || daily_runs >= WEBHOOK_DAILY_CAP
     {

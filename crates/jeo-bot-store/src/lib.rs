@@ -5,6 +5,7 @@ pub use wave1::*;
 mod wave3;
 pub use wave3::SessionCompactionWatermark;
 mod wave4;
+pub use wave4::AtomicWebhookAdmitOutcome;
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -481,6 +482,34 @@ impl BotHome {
         F: FnOnce() -> Result<T, StoreError>,
     {
         self.with_private_nonce_lock(&self.credentials_lock_path(), "credentials vault", op)
+    }
+
+    pub fn with_private_file_lock<T, F>(
+        &self,
+        lock_path: &Path,
+        label: &str,
+        op: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
+        self.with_private_nonce_lock(lock_path, label, op)
+    }
+
+    pub fn memory_md_lock_path(&self, slug: &str) -> PathBuf {
+        self.bot_dir(slug).join("MEMORY.md.lock")
+    }
+
+    pub fn with_memory_md_lock<T, F>(&self, slug: &str, op: F) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if !dir.exists() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        self.with_private_nonce_lock(&self.memory_md_lock_path(slug), "MEMORY.md", op)
     }
 
     pub fn accounts_lock_path(&self) -> PathBuf {
@@ -1373,37 +1402,39 @@ impl BotHome {
                 "bot directory '{slug}' must not be a symlink"
             )));
         }
-        let mem_path = dir.join("MEMORY.md");
-        let existing = if mem_path.exists() {
-            let meta = fs::symlink_metadata(&mem_path)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(StoreError::InvalidArg(
-                    "MEMORY.md must be a regular file".to_string(),
-                ));
+        self.with_memory_md_lock(slug, || {
+            let mem_path = dir.join("MEMORY.md");
+            let existing = if mem_path.exists() {
+                let meta = fs::symlink_metadata(&mem_path)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(StoreError::InvalidArg(
+                        "MEMORY.md must be a regular file".to_string(),
+                    ));
+                }
+                fs::read_to_string(&mem_path)?
+            } else {
+                String::new()
+            };
+            let clean_source: String = source
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r' | ']' | '['))
+                .collect();
+            let clean = redact_and_collapse_single_line(content);
+            let date = Utc::now().format("%Y-%m-%d");
+            let line = format!("- [{date} src={clean_source}] {clean}");
+            let mut lines: Vec<String> = existing
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            lines.push(line);
+            if lines.len() > BOT_MEMORY_LINE_CAP {
+                let drain = lines.len() - BOT_MEMORY_LINE_CAP;
+                lines.drain(0..drain);
             }
-            fs::read_to_string(&mem_path)?
-        } else {
-            String::new()
-        };
-        let clean_source: String = source
-            .chars()
-            .filter(|c| !matches!(c, '\n' | '\r' | ']' | '['))
-            .collect();
-        let clean = redact_and_collapse_single_line(content);
-        let date = Utc::now().format("%Y-%m-%d");
-        let line = format!("- [{date} src={clean_source}] {clean}");
-        let mut lines: Vec<String> = existing
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(str::to_string)
-            .collect();
-        lines.push(line);
-        if lines.len() > BOT_MEMORY_LINE_CAP {
-            let drain = lines.len() - BOT_MEMORY_LINE_CAP;
-            lines.drain(0..drain);
-        }
-        let body = format!("{}\n", lines.join("\n"));
-        write_private_file(&mem_path, body.as_bytes())
+            let body = format!("{}\n", lines.join("\n"));
+            write_private_file(&mem_path, body.as_bytes())
+        })
     }
 
     pub fn record_forgotten_tombstone(&self, slug: &str, key: &str) -> Result<(), StoreError> {
@@ -2972,6 +3003,7 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        self.ensure_v8_enhancements()?;
         Ok(())
     }
 

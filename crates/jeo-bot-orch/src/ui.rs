@@ -411,11 +411,12 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
     let scheduler = if cfg.no_executor {
         None
     } else {
-        Some(crate::DaemonScheduler::start(
+        Some(crate::DaemonScheduler::start_with_executor(
             home.clone(),
             Duration::from_secs(cfg.scheduler_tick_secs.max(1)),
             cfg.dry_run,
             Arc::clone(&shutdown),
+            executor.clone(),
         ))
     };
     let serve_res = serve_ui_with_listener(
@@ -2334,6 +2335,17 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &body,
             ui_state.dry_run,
         );
+        // H4: Authenticated owner-only one-time webhook secret reveal returns unredacted
+        // secret with strict `Cache-Control: no-store` (never touches daemon bearer token).
+        if crate::wave4_api::is_webhook_reveal_route(path) {
+            return write_ui_json(
+                stream,
+                status,
+                reason,
+                &payload,
+                &[("Cache-Control", "no-store")],
+            );
+        }
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
     }
 

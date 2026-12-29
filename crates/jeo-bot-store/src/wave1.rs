@@ -268,6 +268,7 @@ pub struct NewAgentMailInput {
     pub dispatch_id: Option<String>,
     pub item_id: Option<u64>,
     pub thread_id: Option<String>,
+    pub chat_id: Option<String>,
     pub reply_to_id: Option<u64>,
     pub from_addr: String,
     pub to_addr: String,
@@ -399,6 +400,7 @@ fn map_agent_mail(row: &Row<'_>) -> rusqlite::Result<AgentMail> {
         payload_json: row.get(14)?,
         read_at: row.get(15)?,
         created_at: row.get(16)?,
+        chat_id: row.get(17)?,
     })
 }
 
@@ -1219,8 +1221,8 @@ impl StateDb {
                 "INSERT INTO agent_mail(
                     run_id, task_id, dispatch_id, item_id, thread_id, reply_to_id,
                     from_addr, to_addr, resolved_targets_json, kind, priority, priority_rank,
-                    subject, body, payload_json, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    subject, body, payload_json, created_at, chat_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     input.run_id,
                     input.task_id,
@@ -1238,6 +1240,7 @@ impl StateDb {
                     input.body,
                     input.payload_json,
                     ts,
+                    input.chat_id,
                 ],
             )?;
             let id = conn.last_insert_rowid() as u64;
@@ -1248,6 +1251,7 @@ impl StateDb {
                 dispatch_id: input.dispatch_id.clone(),
                 item_id: input.item_id,
                 thread_id: input.thread_id.clone(),
+                chat_id: input.chat_id.clone(),
                 reply_to_id: input.reply_to_id,
                 from_addr: input.from_addr.clone(),
                 to_addr: input.to_addr.clone(),
@@ -1269,7 +1273,7 @@ impl StateDb {
             .query_row(
                 "SELECT id, run_id, task_id, dispatch_id, item_id, thread_id, reply_to_id,
                         from_addr, to_addr, resolved_targets_json, kind, priority,
-                        subject, body, payload_json, read_at, created_at
+                        subject, body, payload_json, read_at, created_at, chat_id
                  FROM agent_mail WHERE id = ?1",
                 params![id as i64],
                 map_agent_mail,
@@ -1311,7 +1315,7 @@ impl StateDb {
         let sql = format!(
             "SELECT id, run_id, task_id, dispatch_id, item_id, thread_id, reply_to_id,
                     from_addr, to_addr, resolved_targets_json, kind, priority,
-                    subject, body, payload_json, read_at, created_at
+                    subject, body, payload_json, read_at, created_at, chat_id
              FROM agent_mail
              {where_sql}
              ORDER BY priority_rank DESC, id DESC

@@ -273,6 +273,9 @@ struct RateLimiters {
     unauth: Mutex<RateLimiter>,
     verified: Mutex<RateLimiter>,
     proxy: Mutex<RateLimiter>,
+    webhook_ip: Mutex<RateLimiter>,
+    webhook_hook: Mutex<RateLimiter>,
+    webhook_unauth: Mutex<RateLimiter>,
 }
 
 impl RateLimiters {
@@ -281,6 +284,9 @@ impl RateLimiters {
             unauth: Mutex::new(RateLimiter::new(limit_per_min)),
             verified: Mutex::new(RateLimiter::new(limit_per_min)),
             proxy: Mutex::new(RateLimiter::new(limit_per_min)),
+            webhook_ip: Mutex::new(RateLimiter::new(limit_per_min.max(30))),
+            webhook_hook: Mutex::new(RateLimiter::new(limit_per_min.max(60))),
+            webhook_unauth: Mutex::new(RateLimiter::new(limit_per_min.clamp(5, 30))),
         }
     }
 
@@ -303,6 +309,27 @@ impl RateLimiters {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .allow(ip)
+    }
+
+    fn allow_webhook_ingress(&self, ip: &str, hook_id: &str) -> bool {
+        let ip_ok = self
+            .webhook_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(ip);
+        let hook_ok = self
+            .webhook_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(&format!("wh:{hook_id}"));
+        ip_ok && hook_ok
+    }
+
+    fn allow_webhook_unauth(&self, ip: &str, hook_id: &str) -> bool {
+        self.webhook_unauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(&format!("{ip}:{hook_id}"))
     }
 }
 
@@ -453,6 +480,7 @@ struct RuntimeIngressConfig {
     sse_ping_interval: Duration,
     dry_run: bool,
     ui: Option<Arc<ui::UiServerState>>,
+    executor: Option<Arc<jeo_bot_bots::TaskExecutor>>,
     shutdown: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     discord_api_base: Option<String>,
@@ -486,6 +514,7 @@ impl Default for RuntimeIngressConfig {
             sse_ping_interval: Duration::from_secs(15),
             dry_run: false,
             ui: None,
+            executor: None,
             shutdown: None,
             #[cfg(test)]
             discord_api_base: None,
@@ -651,8 +680,13 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
         )
         .ok()
         .map(Arc::new);
-        let scheduler =
-            DaemonScheduler::start(home.clone(), tick_dur, cfg.dry_run, Arc::clone(&shutdown));
+        let scheduler = DaemonScheduler::start_with_executor(
+            home.clone(),
+            tick_dur,
+            cfg.dry_run,
+            Arc::clone(&shutdown),
+            executor.clone(),
+        );
         let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
             addr,
             None,
@@ -664,6 +698,7 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
         let runtime = RuntimeIngressConfig {
             dry_run: cfg.dry_run,
             ui: Some(ui_state),
+            executor: executor.clone(),
             shutdown: Some(Arc::clone(&shutdown)),
             ..Default::default()
         };
@@ -688,10 +723,16 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     )
     .ok()
     .map(Arc::new);
-    let scheduler =
-        DaemonScheduler::start(home.clone(), tick_dur, cfg.dry_run, Arc::clone(&shutdown));
+    let scheduler = DaemonScheduler::start_with_executor(
+        home.clone(),
+        tick_dur,
+        cfg.dry_run,
+        Arc::clone(&shutdown),
+        executor.clone(),
+    );
     let runtime = RuntimeIngressConfig {
         dry_run: cfg.dry_run,
+        executor: executor.clone(),
         shutdown: Some(Arc::clone(&shutdown)),
         ..Default::default()
     };
@@ -1286,6 +1327,17 @@ fn handle_connection(
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
     if method == "POST" && path.starts_with("/v1/webhooks/ingress/") {
         let hook_id = path.trim_start_matches("/v1/webhooks/ingress/").trim();
+        // M5: In-memory per-IP / per-hook token-bucket rate limiter before touching DB.
+        if !limiters.allow_webhook_ingress(&peer_ip, hook_id) {
+            return write_http_json_and_close(
+                &stream,
+                429,
+                "Too Many Requests",
+                &json!({ "error": "webhook_rate_limited" }),
+                Some(("Retry-After", "60")),
+                false,
+            );
+        }
         let content_len = match parse_content_length(&headers) {
             Ok(n) => n,
             Err(()) => {
@@ -1326,9 +1378,50 @@ fn handle_connection(
                 return Err(e);
             }
         }
+        // M3: Wire explicit delivery epoch header/query parameter for real monotonic epoch fencing.
+        let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let epoch_raw = headers
+            .get("x-jeo-webhook-epoch")
+            .or_else(|| qmap.get("epoch"))
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let delivery_epoch = match epoch_raw {
+            Some(s) => match s.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    return write_http_json_and_close(
+                        &stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "invalid_webhook_epoch" }),
+                        None,
+                        false,
+                    );
+                }
+            },
+            None => None,
+        };
         let orch = BotOrchestrator::new(home.clone());
-        return match orch.webhook_ingest(hook_id, &headers, &body, unix_now_secs(), None) {
+        return match orch.webhook_ingest(
+            hook_id,
+            &headers,
+            &body,
+            unix_now_secs(),
+            delivery_epoch,
+            runtime.executor.as_deref(),
+            runtime.dry_run,
+        ) {
             Ok(res) => {
+                if res.status_code == 401 && !limiters.allow_webhook_unauth(&peer_ip, hook_id) {
+                    return write_http_json_and_close(
+                        &stream,
+                        429,
+                        "Too Many Requests",
+                        &json!({ "error": "webhook_unauth_rate_limited" }),
+                        Some(("Retry-After", "60")),
+                        false,
+                    );
+                }
                 let reason_text = match res.status_code {
                     200 => "OK",
                     202 => "Accepted",
@@ -2435,6 +2528,58 @@ fn handle_slack_events(
         );
     }
 
+    // H5 + H7: Enforce Who can ask (when connector bindings exist) and thread mute/unmute.
+    let thread_key_slack = event["thread_ts"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| event["ts"].as_str().filter(|s| !s.is_empty()))
+        .map(|ts| format!("{event_channel}:{ts}"))
+        .unwrap_or_else(|| event_channel.to_string());
+    let has_slack_bindings = db
+        .list_connector_bindings(
+            Some(&channel.bot_slug),
+            Some(jeo_bot_types::ConnectorKind::Slack),
+        )
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if has_slack_bindings {
+        if let Ok(decision) = orch.enforce_who_can_ask(
+            &channel.bot_slug,
+            jeo_bot_types::ConnectorKind::Slack,
+            Some(event_channel),
+            user_id,
+            &[],
+            text,
+        ) {
+            if !decision.is_allowed() {
+                return write_http_json_and_close(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({ "ok": true, "declined": "who_can_ask_readonly_context" }),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+    let _ = orch.unmute_thread_on_mention("slack", &thread_key_slack, mentioned, false);
+    if let Ok(Some(link)) = db.get_external_conversation_link(
+        "slack",
+        &jeo_bot_policy::normalize_external_thread_id("slack", &thread_key_slack),
+    ) {
+        if link.muted {
+            return write_http_json_and_close(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "ignored": "thread_muted" }),
+                None,
+                false,
+            );
+        }
+    }
+
     let mut claimed_keys = vec![event_id.clone()];
     if !event_channel.is_empty() && !msg_ts.is_empty() {
         claimed_keys.push(format!("slack_msg:{event_channel}:{msg_ts}"));
@@ -2533,13 +2678,34 @@ fn handle_slack_events(
                     false,
                 )
             };
-            let raw_reply = match dispatch_channel_prompt(
+            let turn_id_slack = format!("slack_{event_id_bg}");
+            let slack_ext_key = thread_ts_bg
+                .as_deref()
+                .map(|ts| format!("{event_channel_bg}:{ts}"))
+                .unwrap_or_else(|| event_channel_bg.clone());
+            let _ = orch.begin_connector_turn_journal(
+                &ch_bg.bot_slug,
+                &jeo_bot_types::LeaveThreadTurnRecord {
+                    turn_id: turn_id_slack.clone(),
+                    running: true,
+                    source: "slack".into(),
+                    external_id: slack_ext_key,
+                    messages: vec![jeo_bot_types::LeaveThreadMessageRecord {
+                        origin: jeo_bot_types::LeaveThreadMessageOrigin::AskedInThread,
+                        leave_eligible: true,
+                        sender_id: user_id_bg.clone(),
+                    }],
+                },
+            );
+            let raw_reply_res = dispatch_channel_prompt(
                 &orch,
                 &ch_bg,
                 &format!("slack:{user_id_bg}"),
                 &text_bg,
                 &ask_opts,
-            ) {
+            );
+            let _ = orch.finish_connector_turn_journal(&turn_id_slack);
+            let raw_reply = match raw_reply_res {
                 Ok(r) => r,
                 Err(e) => {
                     let err_text = e.to_string();
@@ -2852,6 +3018,51 @@ fn handle_discord_interactions(
         );
     }
 
+    // H5 + H7: Enforce Who can ask (when connector bindings exist) and unmute/mute check.
+    let discord_roles: Vec<String> = parsed
+        .get("member")
+        .and_then(|m| m.get("roles"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_discord_bindings = db
+        .list_connector_bindings(
+            Some(&channel.bot_slug),
+            Some(jeo_bot_types::ConnectorKind::Discord),
+        )
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if has_discord_bindings {
+        if let Ok(decision) = orch.enforce_who_can_ask(
+            &channel.bot_slug,
+            jeo_bot_types::ConnectorKind::Discord,
+            Some(channel_id),
+            author_id,
+            &discord_roles,
+            parsed["data"]["name"].as_str().unwrap_or(""),
+        ) {
+            if !decision.is_allowed() {
+                return write_http_json_and_close(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "type": 4,
+                        "data": { "content": "Not authorized by Who can ask policy (logged as read-only context).", "flags": 64 }
+                    }),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+    let _ = orch.unmute_thread_on_mention("discord", channel_id, true, false);
+
     let claimed_keys = vec![interaction_id.clone()];
     match db.record_channel_events_if_all_new(
         &channel.name,
@@ -2887,6 +3098,7 @@ fn handle_discord_interactions(
     let home_bg = home.clone();
     let ch_bg = channel.clone();
     let room_key = channel.room_id.as_ref().map(|r| format!("room:{r}"));
+    let channel_id_bg = channel_id.to_string();
     let author_id_bg = author_id.to_string();
     let app_id_bg = application_id.to_string();
     let tok_bg = interaction_token.to_string();
@@ -2927,13 +3139,30 @@ fn handle_discord_interactions(
                 }
                 orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
             };
-            match dispatch_channel_prompt(
+            let turn_id_disc = format!("discord_{interaction_id_bg}");
+            let _ = orch.begin_connector_turn_journal(
+                &ch_bg.bot_slug,
+                &jeo_bot_types::LeaveThreadTurnRecord {
+                    turn_id: turn_id_disc.clone(),
+                    running: true,
+                    source: "discord".into(),
+                    external_id: channel_id_bg.clone(),
+                    messages: vec![jeo_bot_types::LeaveThreadMessageRecord {
+                        origin: jeo_bot_types::LeaveThreadMessageOrigin::AskedInThread,
+                        leave_eligible: true,
+                        sender_id: author_id_bg.clone(),
+                    }],
+                },
+            );
+            let disc_res = dispatch_channel_prompt(
                 &orch,
                 &ch_bg,
                 &format!("discord:{author_id_bg}"),
                 &prompt,
                 &ask_opts,
-            ) {
+            );
+            let _ = orch.finish_connector_turn_journal(&turn_id_disc);
+            match disc_res {
                 Ok(raw_reply) => {
                     if let Err(e) = deliver(&raw_reply) {
                         if let Ok(db) = home_bg.open_db() {

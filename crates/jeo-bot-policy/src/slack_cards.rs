@@ -47,6 +47,8 @@ fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_link_local() // 169.254/16
         || ip.is_broadcast()
         || ip.is_unspecified() // 0/8
+        || o[0] == 0 // 0.0.0.0/8 ("this network")
+        || o[0] >= 240 // 240.0.0.0/4 (reserved / future use / broadcast)
         || ip.is_multicast()
         || ip.is_documentation()
         || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
@@ -59,6 +61,40 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_non_public_ipv4(v4);
     }
     let segs = ip.segments();
+    // IPv4-compatible deprecated prefix ::/96 (e.g. ::127.0.0.1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_non_public_ipv4(v4);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // 6to4 2002::/16 -> inspect embedded IPv4
+    if segs[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return is_non_public_ipv4(v4);
+    }
+    // Teredo 2001:0000::/32 or Discard 100::/64
+    if (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    {
+        return true;
+    }
     ip.is_loopback() // ::1
         || ip.is_unspecified() // ::
         || ip.is_multicast() // ff00::/8
@@ -67,10 +103,58 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation
 }
 
+fn parse_inet_aton_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return u32::from_str_radix(part, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Parses POSIX `inet_aton` canonical IPv4 forms (`2130706433`, `0x7f.1`, `127.1`, `0177.0.0.1`, etc.).
+fn parse_canonical_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let vals: Option<Vec<u32>> = parts.iter().map(|p| parse_inet_aton_part(p)).collect();
+    let v = vals?;
+    let addr = match v.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(addr))
+}
+
 /// Returns true if `host` is a non-public IP or reserved internal hostname blocked by SSRF policy.
 pub fn is_non_public_host(raw_host: &str) -> bool {
-    let host = raw_host
-        .trim()
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('%')
+        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return true;
+    }
+    let host = trimmed
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_end_matches('.')
@@ -83,6 +167,15 @@ pub fn is_non_public_host(raw_host: &str) -> bool {
             IpAddr::V4(v4) => is_non_public_ipv4(v4),
             IpAddr::V6(v6) => is_non_public_ipv6(v6),
         };
+    }
+    if let Some(v4) = parse_canonical_ipv4(&host) {
+        return is_non_public_ipv4(v4);
+    }
+    // Reject trailing numeric-only final label that could hide alternative IPv4 encodings.
+    if let Some(last) = host.rsplit('.').next() {
+        if parse_inet_aton_part(last).is_some() {
+            return true;
+        }
     }
     if host.ends_with(".local")
         || host.ends_with(".internal")
@@ -267,31 +360,69 @@ pub fn validate_slack_card(raw: &Value) -> Result<SlackCard, Vec<SlackCardValida
                         );
                     }
                 }
-                let columns: Vec<String> = bobj
-                    .get("columns")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let rows: Vec<Vec<String>> = bobj
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_array)
-                            .map(|r| {
-                                r.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut columns = Vec::new();
+                match bobj.get("columns").and_then(Value::as_array) {
+                    Some(col_arr) => {
+                        for (ci, cv) in col_arr.iter().enumerate() {
+                            match cv.as_str() {
+                                Some(s) => columns.push(s.to_string()),
+                                None => push_issue(
+                                    &mut issues,
+                                    &format!("{bpath}.columns[{ci}]"),
+                                    "table column header must be a string",
+                                ),
+                            }
+                        }
+                    }
+                    None => push_issue(
+                        &mut issues,
+                        &format!("{bpath}.columns"),
+                        "table columns must be an array of strings",
+                    ),
+                }
+                let mut rows = Vec::new();
+                match bobj.get("rows").and_then(Value::as_array) {
+                    Some(row_arr) => {
+                        for (ri, rv) in row_arr.iter().enumerate() {
+                            let Some(cells) = rv.as_array() else {
+                                push_issue(
+                                    &mut issues,
+                                    &format!("{bpath}.rows[{ri}]"),
+                                    "table row must be an array of strings",
+                                );
+                                continue;
+                            };
+                            if !columns.is_empty() && cells.len() != columns.len() {
+                                push_issue(
+                                    &mut issues,
+                                    &format!("{bpath}.rows[{ri}]"),
+                                    format!(
+                                        "table row width {} does not match column count {}",
+                                        cells.len(),
+                                        columns.len()
+                                    ),
+                                );
+                            }
+                            let mut row_out = Vec::with_capacity(cells.len());
+                            for (ci, cv) in cells.iter().enumerate() {
+                                match cv.as_str() {
+                                    Some(s) => row_out.push(s.to_string()),
+                                    None => push_issue(
+                                        &mut issues,
+                                        &format!("{bpath}.rows[{ri}][{ci}]"),
+                                        "table cell must be a string (non-string values rejected)",
+                                    ),
+                                }
+                            }
+                            rows.push(row_out);
+                        }
+                    }
+                    None => push_issue(
+                        &mut issues,
+                        &format!("{bpath}.rows"),
+                        "table rows must be an array of string arrays",
+                    ),
+                }
                 if columns.is_empty() || columns.len() > SLACK_CARD_MAX_TABLE_COLS {
                     push_issue(
                         &mut issues,
@@ -577,10 +708,37 @@ mod tests {
             "example.com",
             "api.example.org",
             "localhost",
+            // All 9 canonical IPv4/IPv6 bypass forms from Wave 4 R1 review (M24)
+            "2130706433",
+            "0x7f.1",
+            "127.1",
+            "0177.0.0.1",
+            "[64:ff9b::7f00:1]",
+            "[::127.0.0.1]",
+            "0.1.2.3",
+            "240.0.0.1",
+            "127.0.0.1%2e",
+            "127.0.0.1.",
         ] {
             assert!(is_non_public_host(bad), "expected SSRF block for {bad}");
         }
         assert!(!is_non_public_host("cdn.slack-edge.com"));
+
+        // L3: Reject non-string cells and inconsistent row widths
+        let bad_tbl = json!({
+            "title": "Table check",
+            "blocks": [
+                {"type": "table", "columns": ["A", "B"], "rows": [[1, "x"]]},
+            ]
+        });
+        assert!(validate_slack_card(&bad_tbl).is_err());
+        let uneven_tbl = json!({
+            "title": "Table width",
+            "blocks": [
+                {"type": "table", "columns": ["A", "B"], "rows": [["only-one"]]},
+            ]
+        });
+        assert!(validate_slack_card(&uneven_tbl).is_err());
     }
 
     #[test]

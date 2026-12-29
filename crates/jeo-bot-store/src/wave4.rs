@@ -11,14 +11,17 @@
 //!
 //! Additive migration only: never alters or drops existing v5–v7 rows.
 
-use crate::{now_iso, now_ms, StateDb, StoreError};
+use crate::{now_iso, now_ms, table_exists, table_has_column, StateDb, StoreError};
 use chrono::Utc;
-use jeo_bot_policy::MEMORY_OPS_LOG_MAX_ROWS;
+use jeo_bot_policy::{
+    can_grant_start, is_epoch_fresh, WebhookStartGrantDecision, MEMORY_OPS_LOG_MAX_ROWS,
+};
 use jeo_bot_types::{
     BotHomeChat, BotSuggestion, BotSuggestionStatus, ConnectorBinding, ConnectorKind,
-    ConnectorReplyOutboxItem, ExternalConversationLink, LookAroundConfig, MemoryHistoryAuthor,
-    MemoryHistoryRecord, MemoryOpsLogRow, OutboxStatus, WebhookAdapter, WebhookCallRecord,
-    WebhookCallState, WebhookHookRecord, WebhookHookState,
+    ConnectorReplyOutboxItem, ExternalConversationLink, LeaveThreadMessageRecord,
+    LeaveThreadTurnRecord, LookAroundConfig, MemoryHistoryAuthor, MemoryHistoryRecord,
+    MemoryOpsLogRow, OutboxStatus, WebhookAdapter, WebhookCallRecord, WebhookCallState,
+    WebhookHookRecord, WebhookHookState,
 };
 use rusqlite::{params, OptionalExtension, Row};
 use std::str::FromStr;
@@ -112,6 +115,7 @@ CREATE TABLE IF NOT EXISTS webhook_calls (
     subject TEXT,
     envelope_path TEXT,
     reason TEXT,
+    delivery_key TEXT,
     received_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -119,6 +123,29 @@ CREATE INDEX IF NOT EXISTS idx_webhook_calls_hook_time
     ON webhook_calls(hook_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_webhook_calls_state_time
     ON webhook_calls(state, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS webhook_replay_dedup (
+    hook_id TEXT NOT NULL,
+    delivery_key TEXT NOT NULL,
+    received_at_unix INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (hook_id, delivery_key)
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_replay_dedup_ts
+    ON webhook_replay_dedup(received_at_unix);
+
+CREATE TABLE IF NOT EXISTS active_turn_journals (
+    turn_id TEXT PRIMARY KEY,
+    bot_slug TEXT NOT NULL,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    running INTEGER NOT NULL DEFAULT 1,
+    messages_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_active_turn_journals_thread
+    ON active_turn_journals(bot_slug, source, external_id, running);
 
 CREATE TABLE IF NOT EXISTS bot_suggestions (
     id TEXT PRIMARY KEY,
@@ -332,7 +359,97 @@ fn map_mem_history(row: &Row<'_>) -> rusqlite::Result<MemoryHistoryRecord> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicWebhookAdmitOutcome {
+    Started { hook_epoch: u64, hourly_cap: u32 },
+    WaitingCapacity { hook_epoch: u64, hourly_cap: u32 },
+    Duplicate,
+    HookNotFound,
+    HookDeleted,
+    HookPaused,
+    StaleEpoch { current_epoch: u64 },
+}
+
 impl StateDb {
+    /// Gated behind persistent `state_meta` marker `'wave4_v8_enhancements_v1' = '1'` so
+    /// subsequent DB opens do a single read-only PK lookup with zero write transactions (N11).
+    pub(crate) fn ensure_v8_enhancements(&self) -> Result<(), StoreError> {
+        let already_done = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'wave4_v8_enhancements_v1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if already_done {
+            return Ok(());
+        }
+        self.with_savepoint("sp_ensure_v8_enhancements", |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS state_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )?;
+            let inner_done = conn
+                .query_row(
+                    "SELECT value FROM state_meta WHERE key = 'wave4_v8_enhancements_v1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v == "1");
+            if inner_done {
+                return Ok(());
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS webhook_replay_dedup (
+                    hook_id TEXT NOT NULL,
+                    delivery_key TEXT NOT NULL,
+                    received_at_unix INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (hook_id, delivery_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhook_replay_dedup_ts
+                    ON webhook_replay_dedup(received_at_unix);
+                CREATE TABLE IF NOT EXISTS active_turn_journals (
+                    turn_id TEXT PRIMARY KEY,
+                    bot_slug TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    running INTEGER NOT NULL DEFAULT 1,
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_active_turn_journals_thread
+                    ON active_turn_journals(bot_slug, source, external_id, running);",
+            )?;
+            if table_exists(conn, "webhook_calls")?
+                && !table_has_column(conn, "webhook_calls", "delivery_key")?
+            {
+                conn.execute_batch("ALTER TABLE webhook_calls ADD COLUMN delivery_key TEXT;")?;
+            }
+            if table_exists(conn, "agent_mail")?
+                && !table_has_column(conn, "agent_mail", "chat_id")?
+            {
+                conn.execute_batch("ALTER TABLE agent_mail ADD COLUMN chat_id TEXT;")?;
+            }
+            conn.execute(
+                "INSERT INTO state_meta(key, value, updated_at)
+                 VALUES ('wave4_v8_enhancements_v1', '1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                params![now_iso()],
+            )?;
+            Ok(())
+        })
+    }
+
     // ------------------------------------------------------------------
     // Connectors, ExternalConversationLink & Outbox
     // ------------------------------------------------------------------
@@ -689,6 +806,476 @@ impl StateDb {
         })
     }
 
+    /// Targeted column update for bad-signature refusal burst: NEVER touches `state`,
+    /// `epoch`, `rule_json`, `rev`, or `key_generation` (H2).
+    pub fn record_webhook_refusal_burst(
+        &self,
+        hook_id: &str,
+        threshold: u32,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_wh_refusal_burst", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_hooks
+                 SET refusal_burst_count = refusal_burst_count + 1,
+                     last_notice = CASE WHEN refusal_burst_count + 1 >= ?2 THEN 'refusal_burst' ELSE last_notice END,
+                     updated_at = ?3
+                 WHERE hook_id = ?1 AND state = 'live'",
+                params![hook_id, i64::from(threshold), ts],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Targeted rule update incrementing `rev` without clobbering state/epoch/counters.
+    pub fn update_webhook_hook_rule(
+        &self,
+        hook_id: &str,
+        rule_json: &str,
+    ) -> Result<Option<WebhookHookRecord>, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_wh_upd_rule", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_hooks
+                 SET rev = rev + 1, rule_json = ?2, updated_at = ?3
+                 WHERE hook_id = ?1 AND state != 'deleted'",
+                params![hook_id, rule_json, ts],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.query_row(
+                "SELECT hook_id, bot_slug, name, adapter, state, rev, epoch, key_generation,
+                        previous_key_expires_at, rule_json, hourly_cap, refusal_burst_count,
+                        last_notice, created_at, updated_at
+                 FROM webhook_hooks WHERE hook_id = ?1",
+                params![hook_id],
+                map_webhook_hook,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Targeted key rotation update advancing `key_generation` (and `epoch` on `--stop-now`).
+    pub fn update_webhook_hook_rotation(
+        &self,
+        hook_id: &str,
+        bump_epoch: bool,
+        previous_key_expires_at: Option<&str>,
+    ) -> Result<Option<WebhookHookRecord>, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_wh_upd_rot", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_hooks
+                 SET key_generation = key_generation + 1,
+                     epoch = epoch + CASE WHEN ?2 = 1 THEN 1 ELSE 0 END,
+                     previous_key_expires_at = ?3,
+                     updated_at = ?4
+                 WHERE hook_id = ?1 AND state != 'deleted'",
+                params![hook_id, i64::from(bump_epoch), previous_key_expires_at, ts],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.query_row(
+                "SELECT hook_id, bot_slug, name, adapter, state, rev, epoch, key_generation,
+                        previous_key_expires_at, rule_json, hourly_cap, refusal_burst_count,
+                        last_notice, created_at, updated_at
+                 FROM webhook_hooks WHERE hook_id = ?1",
+                params![hook_id],
+                map_webhook_hook,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Targeted state transition update (bumps monotonic `epoch` on pause/delete).
+    pub fn update_webhook_hook_state(
+        &self,
+        hook_id: &str,
+        next: WebhookHookState,
+    ) -> Result<Option<WebhookHookRecord>, StoreError> {
+        let ts = now_iso();
+        let bump_epoch = matches!(next, WebhookHookState::Paused | WebhookHookState::Deleted);
+        self.with_savepoint("sp_wh_upd_state", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_hooks
+                 SET state = ?2,
+                     epoch = epoch + CASE WHEN ?3 = 1 THEN 1 ELSE 0 END,
+                     updated_at = ?4
+                 WHERE hook_id = ?1",
+                params![hook_id, next.as_str(), i64::from(bump_epoch), ts],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.query_row(
+                "SELECT hook_id, bot_slug, name, adapter, state, rev, epoch, key_generation,
+                        previous_key_expires_at, rule_json, hourly_cap, refusal_burst_count,
+                        last_notice, created_at, updated_at
+                 FROM webhook_hooks WHERE hook_id = ?1",
+                params![hook_id],
+                map_webhook_hook,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Atomically deduplicates replay key, checks live state & epoch, checks rolling-hour/daily
+    /// caps (excluding `waiting_capacity`), inserts `webhook_calls`, and updates counter columns only
+    /// inside a single `BEGIN IMMEDIATE` transaction (H2, M1, M2, M3, M4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn atomic_admit_webhook_call(
+        &self,
+        call_id: &str,
+        hook_id: &str,
+        bot_slug: &str,
+        delivery_epoch: u64,
+        delivery_key: &str,
+        subject: Option<&str>,
+        now_unix_secs: i64,
+        hour_ago_iso: &str,
+        day_ago_iso: &str,
+    ) -> Result<AtomicWebhookAdmitOutcome, StoreError> {
+        let ts = now_iso();
+        let prune_before = now_unix_secs.saturating_sub(7 * 24 * 3600);
+        self.with_savepoint("sp_wh_atomic_admit", |conn| {
+            let hook_row: Option<(String, i64, i64)> = conn
+                .query_row(
+                    "SELECT state, epoch, hourly_cap FROM webhook_hooks WHERE hook_id = ?1",
+                    params![hook_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((state_s, epoch_i, cap_i)) = hook_row else {
+                return Ok(AtomicWebhookAdmitOutcome::HookNotFound);
+            };
+            let hook_state = WebhookHookState::from_str(&state_s).unwrap_or(WebhookHookState::Live);
+            let hook_epoch = epoch_i.max(0) as u64;
+            let hourly_cap = cap_i.max(0) as u32;
+            if hook_state == WebhookHookState::Deleted {
+                return Ok(AtomicWebhookAdmitOutcome::HookDeleted);
+            }
+            if hook_state == WebhookHookState::Paused {
+                return Ok(AtomicWebhookAdmitOutcome::HookPaused);
+            }
+            if !is_epoch_fresh(delivery_epoch, hook_epoch) {
+                return Ok(AtomicWebhookAdmitOutcome::StaleEpoch {
+                    current_epoch: hook_epoch,
+                });
+            }
+
+            // Replay dedup check + insert
+            let _ = conn.execute(
+                "DELETE FROM webhook_replay_dedup WHERE received_at_unix < ?1",
+                params![prune_before],
+            );
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO webhook_replay_dedup(hook_id, delivery_key, received_at_unix, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![hook_id, delivery_key, now_unix_secs, ts],
+            )?;
+            if inserted == 0 {
+                return Ok(AtomicWebhookAdmitOutcome::Duplicate);
+            }
+
+            let hook_hour: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE hook_id = ?1 AND received_at >= ?2
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![hook_id, hour_ago_iso],
+                |r| r.get(0),
+            )?;
+            let acct_hour: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE received_at >= ?1
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![hour_ago_iso],
+                |r| r.get(0),
+            )?;
+            let daily: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE received_at >= ?1
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![day_ago_iso],
+                |r| r.get(0),
+            )?;
+
+            let grant = can_grant_start(
+                WebhookCallState::Delivered,
+                delivery_epoch,
+                hook_epoch,
+                hook_hour.max(0) as u32,
+                hourly_cap,
+                acct_hour.max(0) as u32,
+                daily.max(0) as u32,
+            );
+            match grant {
+                WebhookStartGrantDecision::Allow => {
+                    conn.execute(
+                        "UPDATE webhook_hooks SET refusal_burst_count = 0, updated_at = ?2
+                         WHERE hook_id = ?1 AND state = 'live'",
+                        params![hook_id, ts],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO webhook_calls(
+                            call_id, hook_id, bot_slug, state, epoch, run_id, subject,
+                            envelope_path, reason, delivery_key, received_at, updated_at
+                        ) VALUES (?1, ?2, ?3, 'started', ?4, NULL, ?5, NULL, 'started', ?6, ?7, ?7)",
+                        params![
+                            call_id,
+                            hook_id,
+                            bot_slug,
+                            delivery_epoch as i64,
+                            subject,
+                            delivery_key,
+                            ts
+                        ],
+                    )?;
+                    Ok(AtomicWebhookAdmitOutcome::Started {
+                        hook_epoch,
+                        hourly_cap,
+                    })
+                }
+                WebhookStartGrantDecision::RejectCapReached => {
+                    conn.execute(
+                        "UPDATE webhook_hooks SET last_notice = 'cap_reached', updated_at = ?2
+                         WHERE hook_id = ?1 AND state = 'live'",
+                        params![hook_id, ts],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO webhook_calls(
+                            call_id, hook_id, bot_slug, state, epoch, run_id, subject,
+                            envelope_path, reason, delivery_key, received_at, updated_at
+                        ) VALUES (?1, ?2, ?3, 'waiting_capacity', ?4, NULL, ?5, NULL, 'cap_reached', ?6, ?7, ?7)",
+                        params![
+                            call_id,
+                            hook_id,
+                            bot_slug,
+                            delivery_epoch as i64,
+                            subject,
+                            delivery_key,
+                            ts
+                        ],
+                    )?;
+                    Ok(AtomicWebhookAdmitOutcome::WaitingCapacity {
+                        hook_epoch,
+                        hourly_cap,
+                    })
+                }
+                WebhookStartGrantDecision::RejectStaleEpoch => {
+                    Ok(AtomicWebhookAdmitOutcome::StaleEpoch {
+                        current_epoch: hook_epoch,
+                    })
+                }
+                WebhookStartGrantDecision::RejectInvalidState => {
+                    Ok(AtomicWebhookAdmitOutcome::HookPaused)
+                }
+            }
+        })
+    }
+
+    pub fn update_webhook_call_envelope_and_run(
+        &self,
+        call_id: &str,
+        envelope_path: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_upd_wh_call_meta", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_calls
+                 SET envelope_path = COALESCE(?2, envelope_path),
+                     run_id = COALESCE(?3, run_id),
+                     updated_at = ?4
+                 WHERE call_id = ?1",
+                params![call_id, envelope_path, run_id, ts],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_webhook_calls_by_state(
+        &self,
+        state: WebhookCallState,
+        limit: usize,
+    ) -> Result<Vec<WebhookCallRecord>, StoreError> {
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT call_id, hook_id, bot_slug, state, epoch, run_id, subject,
+                    envelope_path, reason, received_at, updated_at
+             FROM webhook_calls
+             WHERE state = ?1
+             ORDER BY received_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![state.as_str(), cap], map_webhook_call)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically promotes a `waiting_capacity` call to `started` when capacity & epoch permit.
+    pub fn try_claim_waiting_webhook_call(
+        &self,
+        call_id: &str,
+        hour_ago_iso: &str,
+        day_ago_iso: &str,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_wh_claim_waiting", |conn| {
+            let row: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT hook_id, state, epoch FROM webhook_calls WHERE call_id = ?1",
+                    params![call_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((hook_id, cstate_s, cepoch_i)) = row else {
+                return Ok(false);
+            };
+            let cstate =
+                WebhookCallState::from_str(&cstate_s).unwrap_or(WebhookCallState::WaitingCapacity);
+            if cstate != WebhookCallState::WaitingCapacity {
+                return Ok(false);
+            }
+            let hook_row: Option<(String, i64, i64)> = conn
+                .query_row(
+                    "SELECT state, epoch, hourly_cap FROM webhook_hooks WHERE hook_id = ?1",
+                    params![hook_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((hstate_s, hepoch_i, hcap_i)) = hook_row else {
+                return Ok(false);
+            };
+            if hstate_s != "live" {
+                return Ok(false);
+            }
+            let hook_hour: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE hook_id = ?1 AND received_at >= ?2
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![hook_id, hour_ago_iso],
+                |r| r.get(0),
+            )?;
+            let acct_hour: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE received_at >= ?1
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![hour_ago_iso],
+                |r| r.get(0),
+            )?;
+            let daily: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM webhook_calls
+                 WHERE received_at >= ?1
+                   AND state IN ('started', 'completed', 'failed', 'unverifiable')",
+                params![day_ago_iso],
+                |r| r.get(0),
+            )?;
+            let grant = can_grant_start(
+                cstate,
+                cepoch_i.max(0) as u64,
+                hepoch_i.max(0) as u64,
+                hook_hour.max(0) as u32,
+                hcap_i.max(0) as u32,
+                acct_hour.max(0) as u32,
+                daily.max(0) as u32,
+            );
+            if grant != WebhookStartGrantDecision::Allow {
+                return Ok(false);
+            }
+            let changed = conn.execute(
+                "UPDATE webhook_calls SET state = 'started', reason = 'started_after_wait', updated_at = ?2
+                 WHERE call_id = ?1 AND state = 'waiting_capacity'",
+                params![call_id, ts],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Active Turn Journals (server-authoritative leave-thread)
+    // ------------------------------------------------------------------
+
+    pub fn upsert_active_turn_journal(
+        &self,
+        bot_slug: &str,
+        rec: &LeaveThreadTurnRecord,
+    ) -> Result<(), StoreError> {
+        let ts = now_iso();
+        let messages_j = serde_json::to_string(&rec.messages)?;
+        self.with_savepoint("sp_upsert_turn_journal", |conn| {
+            conn.execute(
+                "INSERT INTO active_turn_journals(
+                    turn_id, bot_slug, source, external_id, running, messages_json, started_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                ON CONFLICT(turn_id) DO UPDATE SET
+                    bot_slug = excluded.bot_slug,
+                    source = excluded.source,
+                    external_id = excluded.external_id,
+                    running = excluded.running,
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    rec.turn_id,
+                    bot_slug,
+                    rec.source,
+                    rec.external_id,
+                    i64::from(rec.running),
+                    messages_j,
+                    ts,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_active_turn_journal(
+        &self,
+        bot_slug: &str,
+        source: &str,
+        external_id: &str,
+    ) -> Result<Option<LeaveThreadTurnRecord>, StoreError> {
+        let row: Option<(String, String, String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT turn_id, source, external_id, running, messages_json
+                 FROM active_turn_journals
+                 WHERE bot_slug = ?1 AND source = ?2 AND external_id = ?3 AND running = 1
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![bot_slug, source, external_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(turn_id, src, ext, running_i, msg_j)| {
+            let messages: Vec<LeaveThreadMessageRecord> =
+                serde_json::from_str(&msg_j).unwrap_or_default();
+            LeaveThreadTurnRecord {
+                turn_id,
+                running: running_i != 0,
+                source: src,
+                external_id: ext,
+                messages,
+            }
+        }))
+    }
+
+    pub fn finish_active_turn_journal(&self, turn_id: &str) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_finish_turn_journal", |conn| {
+            let changed = conn.execute(
+                "UPDATE active_turn_journals SET running = 0, updated_at = ?2 WHERE turn_id = ?1",
+                params![turn_id, ts],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn insert_webhook_call(&self, call: &WebhookCallRecord) -> Result<(), StoreError> {
         self.with_savepoint("sp_ins_wh_call", |conn| {
             conn.execute(
@@ -776,11 +1363,39 @@ impl StateDb {
             "SELECT COUNT(*) FROM webhook_calls
              WHERE (?1 IS NULL OR hook_id = ?1)
                AND received_at >= ?2
-               AND state IN ('queued', 'delivered', 'waiting_capacity', 'started', 'completed', 'failed', 'unverifiable')",
+               AND state IN ('started', 'completed', 'failed', 'unverifiable')",
             params![hook_id, since_iso],
             |r| r.get(0),
         )?;
         Ok(count.max(0) as u32)
+    }
+
+    // ------------------------------------------------------------------
+    // Generic state_meta KV helpers
+    // ------------------------------------------------------------------
+
+    pub fn get_state_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw)
+    }
+
+    pub fn set_state_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_set_state_meta", |conn| {
+            conn.execute(
+                "INSERT INTO state_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, ts],
+            )?;
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1075,8 +1690,139 @@ mod tests {
     use crate::{random_hex, BotHome, SCHEMA_VERSION};
 
     #[test]
-    fn migrate_v5_v6_v7_to_v8_is_lossless_and_idempotent() {
-        let dir = std::env::temp_dir().join(format!("jeo-bot-w4-mig-{}", random_hex(6).unwrap()));
+    fn migrate_v5_to_v8_is_lossless_and_idempotent() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-w4-mig-v5-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.clone());
+        let db = home.open_db().unwrap();
+        // Simulate a v5 database: drop v6, v7, v8 tables and seed pre-existing v5 rows.
+        db.conn
+            .execute_batch(
+                "INSERT INTO tasks(bot_slug, title, prompt, mode, requested_thinking, state, created_at, updated_at)
+                 VALUES ('alpha', 'v5 task', 'hello', 'auto', 'low', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 DROP TABLE IF EXISTS active_turn_journals;
+                 DROP TABLE IF EXISTS webhook_replay_dedup;
+                 DROP TABLE IF EXISTS bot_memory_history;
+                 DROP TABLE IF EXISTS bot_memory_ops_log;
+                 DROP TABLE IF EXISTS bot_home_chats;
+                 DROP TABLE IF EXISTS bot_suggestions;
+                 DROP TABLE IF EXISTS webhook_calls;
+                 DROP TABLE IF EXISTS webhook_hooks;
+                 DROP TABLE IF EXISTS connector_reply_outbox;
+                 DROP TABLE IF EXISTS external_conversation_links;
+                 DROP TABLE IF EXISTS connector_bindings;
+                 DROP TABLE IF EXISTS secret_relay_grants;
+                 DROP TABLE IF EXISTS bot_mcp_tools;
+                 DROP TABLE IF EXISTS plugin_registry_state;
+                 DROP TABLE IF EXISTS provider_session_turns;
+                 DROP TABLE IF EXISTS provider_sessions;
+                 DROP TABLE IF EXISTS automation_runs;
+                 DROP TABLE IF EXISTS automations;
+                 DROP TABLE IF EXISTS item_question_answers;
+                 DROP TABLE IF EXISTS item_questions;
+                 DROP TABLE IF EXISTS item_links;
+                 DROP TABLE IF EXISTS item_events;
+                 DROP TABLE IF EXISTS items;
+                 DROP TABLE IF EXISTS agent_mail;
+                 DROP TABLE IF EXISTS worker_dispatches;
+                 DROP TABLE IF EXISTS orch_tasks;
+                 DROP TABLE IF EXISTS orch_runs;
+                 DROP TABLE IF EXISTS managed_worktrees;
+                 DELETE FROM state_meta WHERE key IN ('wave1_v6_enhancements_v1', 'wave4_v8_enhancements_v1');
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        drop(db);
+
+        let reopened = home.open_db().unwrap();
+        let ver: i64 = reopened
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 8);
+        let integrity: String = reopened
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let task_cnt: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE title = 'v5 task';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(task_cnt, 1);
+        assert!(crate::table_exists(&reopened.conn, "webhook_replay_dedup").unwrap());
+        assert!(crate::table_exists(&reopened.conn, "active_turn_journals").unwrap());
+        assert!(crate::table_has_column(&reopened.conn, "agent_mail", "chat_id").unwrap());
+        drop(reopened);
+
+        // Idempotent second open
+        let reopened2 = home.open_db().unwrap();
+        let ver2: i64 = reopened2
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver2, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v6_to_v8_is_lossless_and_idempotent() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-w4-mig-v6-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.clone());
+        let db = home.open_db().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO items(bot_slug, title, description, done_means, status, assignee, version, created_at, updated_at)
+                 VALUES ('alpha', 'v6 item', 'd', 'm', 'planned', 'owner', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 DROP TABLE IF EXISTS active_turn_journals;
+                 DROP TABLE IF EXISTS webhook_replay_dedup;
+                 DROP TABLE IF EXISTS bot_memory_history;
+                 DROP TABLE IF EXISTS bot_memory_ops_log;
+                 DROP TABLE IF EXISTS bot_home_chats;
+                 DROP TABLE IF EXISTS bot_suggestions;
+                 DROP TABLE IF EXISTS webhook_calls;
+                 DROP TABLE IF EXISTS webhook_hooks;
+                 DROP TABLE IF EXISTS connector_reply_outbox;
+                 DROP TABLE IF EXISTS external_conversation_links;
+                 DROP TABLE IF EXISTS connector_bindings;
+                 DROP TABLE IF EXISTS secret_relay_grants;
+                 DROP TABLE IF EXISTS bot_mcp_tools;
+                 DROP TABLE IF EXISTS plugin_registry_state;
+                 DROP TABLE IF EXISTS provider_session_turns;
+                 DROP TABLE IF EXISTS provider_sessions;
+                 DELETE FROM state_meta WHERE key = 'wave4_v8_enhancements_v1';
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        drop(db);
+
+        let reopened = home.open_db().unwrap();
+        let ver: i64 = reopened
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 8);
+        let item_cnt: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE title = 'v6 item';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_cnt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v7_to_v8_is_lossless_and_idempotent() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-w4-mig-v7-{}", random_hex(6).unwrap()));
         let home = BotHome::new(dir.clone());
         let db = home.open_db().unwrap();
         let ver: i64 = db
@@ -1086,10 +1832,14 @@ mod tests {
         assert_eq!(ver, SCHEMA_VERSION);
         assert_eq!(SCHEMA_VERSION, 8);
 
-        // Simulate v7 DB missing v8 columns and tables
+        // Simulate v7 DB missing v8 tables
         db.conn
             .execute_batch(
-                "DROP TABLE IF EXISTS bot_memory_history;
+                "INSERT INTO provider_sessions(id, bot_slug, provider, worktree_path, state, turn_count, created_at, updated_at)
+                 VALUES ('sess_v7', 'alpha', 'mock', '/tmp', 'active', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 DROP TABLE IF EXISTS active_turn_journals;
+                 DROP TABLE IF EXISTS webhook_replay_dedup;
+                 DROP TABLE IF EXISTS bot_memory_history;
                  DROP TABLE IF EXISTS bot_memory_ops_log;
                  DROP TABLE IF EXISTS bot_home_chats;
                  DROP TABLE IF EXISTS bot_suggestions;
@@ -1098,6 +1848,7 @@ mod tests {
                  DROP TABLE IF EXISTS connector_reply_outbox;
                  DROP TABLE IF EXISTS external_conversation_links;
                  DROP TABLE IF EXISTS connector_bindings;
+                 DELETE FROM state_meta WHERE key = 'wave4_v8_enhancements_v1';
                  PRAGMA user_version = 7;",
             )
             .unwrap();
@@ -1109,6 +1860,15 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver2, 8);
+        let sess_cnt: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_sessions WHERE id = 'sess_v7';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sess_cnt, 1);
 
         // Test 256-row cap on memory ops log
         for i in 0..270 {

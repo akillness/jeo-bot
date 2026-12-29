@@ -12,8 +12,7 @@ use crate::{flag_value, flag_values, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, BotReplyRequest, ConnectorAddRequest, WebhookCreateRequest};
 use jeo_bot_policy::GoogleTriggerFilter;
 use jeo_bot_types::{
-    BotSuggestionStatus, ConnectorKind, LeaveThreadTurnRecord, LookAroundCadence, WebhookAdapter,
-    WebhookHookState,
+    BotSuggestionStatus, ConnectorKind, LookAroundCadence, WebhookAdapter, WebhookHookState,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -40,6 +39,34 @@ fn read_card_json(args: &[String]) -> Result<Option<Value>, String> {
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid JSON in --card-file '{path}': {e}"))?;
     Ok(Some(val))
+}
+
+fn read_secret_input(args: &[String]) -> Result<Option<String>, String> {
+    let env_name = flag_value(args, "--secret-env");
+    let use_stdin = has_flag(args, "--secret-stdin");
+    if env_name.is_some() && use_stdin {
+        return Err("pass only one of --secret-env or --secret-stdin".into());
+    }
+    if let Some(var) = env_name {
+        let val = std::env::var(&var).map_err(|_| format!("env var '{var}' is not set"))?;
+        if val.trim().is_empty() {
+            return Err(format!("env var '{var}' is empty"));
+        }
+        return Ok(Some(val.trim().to_string()));
+    }
+    if use_stdin {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read --secret-stdin: {e}"))?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            return Err("stdin secret must not be empty".into());
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
 }
 
 fn parse_headers_json(raw: Option<String>) -> Result<BTreeMap<String, String>, String> {
@@ -248,8 +275,46 @@ pub(crate) fn handle_connector(orch: &BotOrchestrator, args: &[String]) -> Resul
             }
             Ok(())
         }
+        "drain-outbox" => {
+            validate_flags(rest, &["--dry-run", "--json"], &["--limit"])?;
+            let limit = flag_value(rest, "--limit")
+                .map(|s| s.parse::<usize>().map_err(|_| format!("invalid --limit '{s}'")))
+                .transpose()?
+                .unwrap_or(50);
+            let rep = orch
+                .drain_connector_outbox(limit, has_flag(rest, "--dry-run"))
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            Ok(())
+        }
+        "check-access" => {
+            validate_flags(
+                rest,
+                &["--json"],
+                &["--bot", "--kind", "--workspace", "--requester", "--roles", "--text"],
+            )?;
+            let bot = flag_value(rest, "--bot").ok_or_else(|| "missing --bot <slug>".to_string())?;
+            let kind_s = flag_value(rest, "--kind").ok_or_else(|| "missing --kind <kind>".to_string())?;
+            let kind = ConnectorKind::from_str(&kind_s)?;
+            let req_id = flag_value(rest, "--requester").unwrap_or_default();
+            let roles = split_csv(flag_value(rest, "--roles"));
+            let ws = flag_value(rest, "--workspace");
+            let txt = flag_value(rest, "--text").unwrap_or_default();
+            let decision = orch
+                .enforce_who_can_ask(&bot, kind, ws.as_deref(), &req_id, &roles, &txt)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "allowed": decision.is_allowed(),
+                    "decision": decision,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
         other => Err(format!(
-            "unknown connector subcommand '{other}' (expected: list, add, remove, status, test, sync-skills)"
+            "unknown connector subcommand '{other}' (expected: list, add, remove, status, test, sync-skills, drain-outbox, check-access)"
         )),
     }
 }
@@ -292,8 +357,8 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
         "create" => {
             validate_flags(
                 rest,
-                &["--json"],
-                &["--bot", "--name", "--adapter", "--rule", "--hourly-cap"],
+                &["--secret-stdin", "--reveal-once", "--json"],
+                &["--bot", "--name", "--adapter", "--rule", "--hourly-cap", "--secret-env"],
             )?;
             let bot = flag_value(rest, "--bot").ok_or_else(|| "missing --bot <slug>".to_string())?;
             let name =
@@ -306,6 +371,7 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
                         .map_err(|_| format!("invalid --hourly-cap '{s}'"))
                 })
                 .transpose()?;
+            let secret_override = read_secret_input(rest)?;
             let hook = orch
                 .webhook_create(&WebhookCreateRequest {
                     bot_slug: bot,
@@ -313,19 +379,31 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
                     adapter,
                     rule_spec: flag_value(rest, "--rule"),
                     hourly_cap,
-                    secret_override: None,
+                    secret_override,
                 })
                 .map_err(|e| e.to_string())?;
-            // NEVER print webhook URL or secret key.
+            let revealed = if has_flag(rest, "--reveal-once") {
+                Some(orch.webhook_reveal_once(&hook.hook_id).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            // NEVER print webhook URL or secret key unless explicit `--reveal-once` was passed.
             if has_flag(rest, "--json") {
+                let mut obj = json!({ "ok": true, "hook": hook });
+                if let Some(r) = revealed {
+                    obj["reveal_once"] = serde_json::to_value(r).unwrap();
+                }
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+            } else if let Some(r) = revealed {
                 println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "ok": true, "hook": hook })).unwrap()
+                    "Created webhook '{}' (adapter={}, state={}, rev={}, epoch={}, key_generation={}).\nOne-time ingress_path={} secret={} (stored at {})",
+                    hook.hook_id, hook.adapter, hook.state.as_str(), hook.rev, hook.epoch, hook.key_generation,
+                    r.ingress_path, r.secret, r.secret_store
                 );
             } else {
                 println!(
-                    "Created webhook '{}' (adapter={}, state={}, rev={}, epoch={}, key_generation={}). Secret and URL withheld.",
-                    hook.hook_id, hook.adapter, hook.state.as_str(), hook.rev, hook.epoch, hook.key_generation
+                    "Created webhook '{}' (adapter={}, state={}, rev={}, epoch={}, key_generation={}). Secret and URL withheld (use `jeo-bot webhooks reveal {}` once or inspect $JEO_BOT_HOME/webhook-secrets.json).",
+                    hook.hook_id, hook.adapter, hook.state.as_str(), hook.rev, hook.epoch, hook.key_generation, hook.hook_id
                 );
             }
             Ok(())
@@ -357,13 +435,13 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
         "rotate" => {
             validate_flags(
                 rest,
-                &["--stop-now", "--json"],
-                &["--hook", "--grace-secs"],
+                &["--stop-now", "--secret-stdin", "--reveal-once", "--json"],
+                &["--hook", "--grace-secs", "--secret-env"],
             )?;
             let pos = positionals(rest);
             let hook_id = flag_value(rest, "--hook")
                 .or_else(|| pos.first().cloned())
-                .ok_or_else(|| "usage: jeo-bot webhooks rotate <hook_id> [--grace-secs <n>] [--stop-now] [--json]".to_string())?;
+                .ok_or_else(|| "usage: jeo-bot webhooks rotate <hook_id> [--grace-secs <n>] [--stop-now] [--secret-env <VAR> | --secret-stdin] [--reveal-once] [--json]".to_string())?;
             let grace_secs = flag_value(rest, "--grace-secs")
                 .map(|s| {
                     s.parse::<i64>()
@@ -372,21 +450,59 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
                 .transpose()?
                 .unwrap_or(3600);
             let stop_now = has_flag(rest, "--stop-now");
+            let new_secret = read_secret_input(rest)?;
             let hook = orch
-                .webhook_rotate(&hook_id, grace_secs, stop_now, None)
+                .webhook_rotate(&hook_id, grace_secs, stop_now, new_secret.as_deref())
                 .map_err(|e| e.to_string())?;
-            // NEVER print rotated secret or URL.
+            let revealed = if has_flag(rest, "--reveal-once") {
+                Some(orch.webhook_reveal_once(&hook.hook_id).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            // NEVER print rotated secret or URL unless explicit `--reveal-once` was passed.
             if has_flag(rest, "--json") {
+                let mut obj = json!({ "ok": true, "hook": hook });
+                if let Some(r) = revealed {
+                    obj["reveal_once"] = serde_json::to_value(r).unwrap();
+                }
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+            } else if let Some(r) = revealed {
                 println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "ok": true, "hook": hook })).unwrap()
+                    "Rotated webhook '{}' key (key_generation={}, epoch={}, stop_now={}).\nOne-time ingress_path={} secret={} (stored at {})",
+                    hook.hook_id, hook.key_generation, hook.epoch, stop_now,
+                    r.ingress_path, r.secret, r.secret_store
                 );
             } else {
                 println!(
-                    "Rotated webhook '{}' key (key_generation={}, epoch={}, stop_now={}). Secret withheld.",
+                    "Rotated webhook '{}' key (key_generation={}, epoch={}, stop_now={}). Secret withheld (stored at $JEO_BOT_HOME/webhook-secrets.json).",
                     hook.hook_id, hook.key_generation, hook.epoch, stop_now
                 );
             }
+            Ok(())
+        }
+        "reveal" => {
+            validate_flags(rest, &["--json"], &["--hook"])?;
+            let pos = positionals(rest);
+            let hook_id = flag_value(rest, "--hook")
+                .or_else(|| pos.first().cloned())
+                .ok_or_else(|| "usage: jeo-bot webhooks reveal <hook_id> [--json]".to_string())?;
+            let rev = orch.webhook_reveal_once(&hook_id).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&rev).unwrap());
+            } else {
+                println!(
+                    "Webhook '{}' one-time reveal (key_generation={}):\ningress_path={}\nsecret={}\nsecret_store={}",
+                    rev.hook_id, rev.key_generation, rev.ingress_path, rev.secret, rev.secret_store
+                );
+            }
+            Ok(())
+        }
+        "drain" => {
+            validate_flags(rest, &["--dry-run", "--json"], &[])?;
+            let rep = orch
+                .webhook_sync_and_drain_calls(None, has_flag(rest, "--dry-run"))
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             Ok(())
         }
         "pause" | "resume" | "delete" => {
@@ -480,7 +596,7 @@ pub(crate) fn handle_webhooks(orch: &BotOrchestrator, args: &[String]) -> Result
             Ok(())
         }
         other => Err(format!(
-            "unknown webhooks subcommand '{other}' (expected: list, create, update, rotate, pause, resume, delete, calls, check)"
+            "unknown webhooks subcommand '{other}' (expected: list, create, update, rotate, reveal, drain, pause, resume, delete, calls, check)"
         )),
     }
 }
@@ -529,9 +645,15 @@ pub(crate) fn handle_bot_reply(orch: &BotOrchestrator, args: &[String]) -> Resul
     if has_flag(args, "--json") {
         println!("{}", serde_json::to_string_pretty(&res).unwrap());
     } else {
+        let verb = match res.status.as_str() {
+            "delivered" => "Replied",
+            "dry_run" => "Dry-run reply",
+            "queued" => "Queued reply",
+            other => other,
+        };
         println!(
-            "Replied as {} (outbox={}, dry_run={}): {}",
-            res.identity, res.outbox_id, res.dry_run, res.text
+            "{verb} as {} (status={}, outbox={}, dry_run={}): {}",
+            res.identity, res.status, res.outbox_id, res.dry_run, res.text
         );
     }
     Ok(())
@@ -541,36 +663,23 @@ pub(crate) fn handle_bot_leave_thread(
     orch: &BotOrchestrator,
     args: &[String],
 ) -> Result<(), String> {
+    // H6: Removed caller-forged `--turn-journal-json` and `--mentions-known` overrides.
+    // Authority is resolved strictly from the server-side SQLite active turn journal & connector metadata.
     validate_flags(
         args,
-        &["--mentions-known", "--json"],
-        &[
-            "--bot",
-            "--source",
-            "--external-id",
-            "--turn-journal-json",
-            "--leave-line",
-        ],
+        &["--json"],
+        &["--bot", "--source", "--external-id", "--leave-line"],
     )?;
     let bot = flag_value(args, "--bot").ok_or_else(|| "missing --bot <slug>".to_string())?;
     let source =
         flag_value(args, "--source").ok_or_else(|| "missing --source <kind>".to_string())?;
     let external_id = flag_value(args, "--external-id")
         .ok_or_else(|| "missing --external-id <thread_id>".to_string())?;
-    let turn_journal: Option<LeaveThreadTurnRecord> = match flag_value(args, "--turn-journal-json")
-    {
-        Some(raw) => Some(
-            serde_json::from_str(&raw).map_err(|e| format!("invalid --turn-journal-json: {e}"))?,
-        ),
-        None => None,
-    };
     let res = orch
         .leave_thread(
             &bot,
             &source,
             &external_id,
-            turn_journal.as_ref(),
-            has_flag(args, "--mentions-known"),
             flag_value(args, "--leave-line").as_deref(),
         )
         .map_err(|e| e.to_string())?;
@@ -842,13 +951,13 @@ pub(crate) fn handle_bot_memory(orch: &BotOrchestrator, args: &[String]) -> Resu
             Ok(())
         }
         "forget" => {
-            validate_flags(rest, &["--json"], &["--bot", "--fact"])?;
+            validate_flags(rest, &["--all", "--json"], &["--bot", "--fact"])?;
             let bot = flag_value(rest, "--bot")
                 .ok_or_else(|| "missing --bot <slug>".to_string())?;
             let fact = flag_value(rest, "--fact")
-                .ok_or_else(|| "usage: jeo-bot bot memory forget --bot <slug> --fact '<text>' [--json]".to_string())?;
+                .ok_or_else(|| "usage: jeo-bot bot memory forget --bot <slug> --fact '<text>' [--all] [--json]".to_string())?;
             let removed = orch
-                .memory_forget_by_fact(&bot, &fact)
+                .memory_forget_by_fact(&bot, &fact, has_flag(rest, "--all"))
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -895,12 +1004,20 @@ pub(crate) fn handle_bot_new_chat(orch: &BotOrchestrator, args: &[String]) -> Re
     )?;
     let bot = flag_value(args, "--bot")
         .or_else(|| positionals(args).into_iter().next())
-        .ok_or_else(|| "usage: jeo-bot bot new-chat --bot <slug> [--person <id>] [--actor <id>] [--title <t>] [--json]".to_string())?;
+        .ok_or_else(|| {
+            "usage: jeo-bot bot new-chat --bot <slug> [--person <id>] [--title <t>] [--json]"
+                .to_string()
+        })?;
     let person = flag_value(args, "--person").unwrap_or_else(|| "owner".into());
-    let actor = flag_value(args, "--actor").unwrap_or_else(|| "owner".into());
+    // M22: Refuse self-declared `--actor` impersonation on local CLI (authenticated caller is `owner`).
+    if let Some(claimed_actor) = flag_value(args, "--actor") {
+        if !claimed_actor.trim().eq_ignore_ascii_case("owner") {
+            return Err("actor_impersonation_refused: authenticated CLI caller is 'owner'".into());
+        }
+    }
     let title = flag_value(args, "--title");
     let chat = orch
-        .home_chat_new(&bot, &person, &actor, title.as_deref())
+        .home_chat_new(&bot, &person, "owner", title.as_deref())
         .map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
         println!(
@@ -921,7 +1038,12 @@ pub(crate) fn handle_bot_chats(orch: &BotOrchestrator, args: &[String]) -> Resul
     let bot = flag_value(args, "--bot");
     let person = flag_value(args, "--person");
     let chats = orch
-        .home_chat_list(bot.as_deref(), person.as_deref(), has_flag(args, "--all"))
+        .home_chat_list_for_caller(
+            bot.as_deref(),
+            "owner",
+            person.as_deref(),
+            has_flag(args, "--all"),
+        )
         .map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
         println!(
@@ -1122,6 +1244,7 @@ pub(crate) fn handle_google(orch: &BotOrchestrator, args: &[String]) -> Result<(
                     &flag_value(rest, "--body").unwrap_or_default(),
                     !has_flag(rest, "--non-owner"),
                     flag_value(rest, "--requester").as_deref(),
+                    has_flag(rest, "--dry-run"),
                 )
                 .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -1141,6 +1264,7 @@ pub(crate) fn handle_google(orch: &BotOrchestrator, args: &[String]) -> Result<(
                     &flag_value(rest, "--description").unwrap_or_default(),
                     !has_flag(rest, "--non-owner"),
                     flag_value(rest, "--requester").as_deref(),
+                    has_flag(rest, "--dry-run"),
                 )
                 .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -1160,6 +1284,7 @@ pub(crate) fn handle_google(orch: &BotOrchestrator, args: &[String]) -> Result<(
                     &flag_value(rest, "--description").unwrap_or_default(),
                     !has_flag(rest, "--non-owner"),
                     flag_value(rest, "--requester").as_deref(),
+                    has_flag(rest, "--dry-run"),
                 )
                 .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());

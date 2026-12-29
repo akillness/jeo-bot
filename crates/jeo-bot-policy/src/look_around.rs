@@ -110,7 +110,16 @@ fn flag_name(tok: &str) -> &str {
 /// (never executed through `/bin/sh -c`).
 pub fn validate_look_around_command(raw: &str) -> Result<Vec<String>, LookAroundPolicyError> {
     let argv = tokenize_strict_no_shell(raw)?;
-    let prog = argv[0].as_str();
+    let Some(prog) = argv.first().map(String::as_str) else {
+        return Err(LookAroundPolicyError::DisallowedCommand(
+            "empty command".into(),
+        ));
+    };
+    if prog.trim().is_empty() {
+        return Err(LookAroundPolicyError::DisallowedCommand(
+            "empty command".into(),
+        ));
+    }
     match prog {
         "jeo-bot" => validate_jeo_bot_readonly(&argv[1..])?,
         "gh" => validate_gh_readonly(&argv[1..])?,
@@ -163,6 +172,34 @@ fn validate_jeo_bot_readonly(args: &[String]) -> Result<(), LookAroundPolicyErro
     Ok(())
 }
 
+fn validate_gh_repo_arg(val: &str) -> Result<(), LookAroundPolicyError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(LookAroundPolicyError::DisallowedCommand(
+            "gh repo argument must not be empty".into(),
+        ));
+    }
+    if trimmed.contains("://") {
+        if !trimmed
+            .to_ascii_lowercase()
+            .starts_with("https://github.com/")
+        {
+            return Err(LookAroundPolicyError::DisallowedCommand(
+                "gh repo URL strictly restricted to https://github.com/".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() >= 3 && !parts[0].eq_ignore_ascii_case("github.com") {
+        return Err(LookAroundPolicyError::DisallowedCommand(format!(
+            "gh repo host '{}' rejected (strictly github.com)",
+            parts[0]
+        )));
+    }
+    Ok(())
+}
+
 fn validate_gh_readonly(args: &[String]) -> Result<(), LookAroundPolicyError> {
     if args.len() < 2 {
         return Err(LookAroundPolicyError::DisallowedCommand(
@@ -204,19 +241,62 @@ fn validate_gh_readonly(args: &[String]) -> Result<(), LookAroundPolicyError> {
                 "gh flag '{tok}' is blocked in look-around"
             )));
         }
+        // Validate -R <val>, -R<val>, --repo <val>, and --repo=<val> strictly against github.com.
+        if f == "-R" || f == "--repo" {
+            let val = if let Some((_, v)) = tok.split_once('=') {
+                v
+            } else {
+                i += 1;
+                args.get(i).map(String::as_str).unwrap_or("")
+            };
+            validate_gh_repo_arg(val)?;
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("-R") && tok.len() > 2 && !tok.starts_with("--") {
+            validate_gh_repo_arg(&tok[2..])?;
+            i += 1;
+            continue;
+        }
+        // Split grouped short flags (e.g. `-cw`) so bundled `-w`/`-X`/`-f`/`-F`/`-R` cannot bypass.
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 2 {
+            for (idx, ch) in tok[1..].char_indices() {
+                if matches!(ch, 'X' | 'f' | 'F' | 'w') {
+                    return Err(LookAroundPolicyError::DisallowedCommand(format!(
+                        "gh flag '-{ch}' inside '{tok}' is blocked in look-around"
+                    )));
+                }
+                if ch == 'R' {
+                    let rem = &tok[1 + idx + ch.len_utf8()..];
+                    let val = if !rem.is_empty() {
+                        rem
+                    } else {
+                        i += 1;
+                        args.get(i).map(String::as_str).unwrap_or("")
+                    };
+                    validate_gh_repo_arg(val)?;
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if f == "--hostname" {
-            let val = tok
-                .split_once('=')
-                .map(|(_, v)| v)
-                .or_else(|| args.get(i + 1).map(String::as_str))
-                .unwrap_or("");
+            let val = if let Some((_, v)) = tok.split_once('=') {
+                v
+            } else {
+                i += 1;
+                args.get(i).map(String::as_str).unwrap_or("")
+            };
             if !val.eq_ignore_ascii_case("github.com") {
                 return Err(LookAroundPolicyError::DisallowedCommand(
                     "gh --hostname strictly restricted to github.com".into(),
                 ));
             }
+            i += 1;
+            continue;
         }
-        if tok.contains("://") && !tok.starts_with("https://github.com/") {
+        if tok.contains("://") && !tok.to_ascii_lowercase().starts_with("https://github.com/") {
             return Err(LookAroundPolicyError::DisallowedCommand(
                 "gh URLs strictly restricted to https://github.com/".into(),
             ));
@@ -251,6 +331,7 @@ fn validate_git_readonly(args: &[String]) -> Result<(), LookAroundPolicyError> {
                 | "--exec"
                 | "--ext-diff"
                 | "--textconv"
+                | "--no-index"
                 | "--upload-pack"
                 | "--config-env"
                 | "--git-dir"
@@ -262,21 +343,28 @@ fn validate_git_readonly(args: &[String]) -> Result<(), LookAroundPolicyError> {
                 "git flag '{tok}' is blocked in look-around"
             )));
         }
-        if sub == "branch"
-            && tok.starts_with('-')
-            && !matches!(
+        if sub == "branch" {
+            // Strictly allowlist read-only flags and reject ALL positional arguments (prevents branch creation).
+            if !matches!(
                 tok.as_str(),
-                "-a" | "-r" | "--all" | "--remotes" | "--list" | "--show-current"
-            )
-        {
-            return Err(LookAroundPolicyError::DisallowedCommand(format!(
-                "git branch flag '{tok}' is blocked in look-around"
-            )));
+                "-a" | "-r" | "--all" | "--remotes" | "--show-current"
+            ) {
+                return Err(LookAroundPolicyError::DisallowedCommand(format!(
+                    "git branch argument '{tok}' is blocked in look-around (read-only flags only)"
+                )));
+            }
         }
         // Block git pathspec magic (e.g. `:(top)`, `:!`, `:/`, `:foo`).
         if tok.starts_with(':') {
             return Err(LookAroundPolicyError::DisallowedCommand(format!(
                 "git pathspec magic '{tok}' is blocked in look-around"
+            )));
+        }
+        // Block absolute paths and parent traversal segments outside the repository workspace.
+        if !tok.starts_with('-') && (tok.starts_with('/') || tok.split('/').any(|seg| seg == ".."))
+        {
+            return Err(LookAroundPolicyError::DisallowedCommand(format!(
+                "git path '{tok}' escapes repository workspace"
             )));
         }
     }
@@ -317,6 +405,19 @@ mod tests {
             "jeo-bot item list --out /tmp/a",
             "curl https://example.com",
             "rm -rf /tmp/x",
+            "git branch evil-branch",
+            "git branch --list",
+            "git diff --no-index /etc/hosts /dev/null",
+            "git diff /etc/hosts",
+            "git show ../secret",
+            "gh pr list -R evil.host/o/r",
+            "gh pr list -Revil.host/o/r",
+            "gh pr list --repo=evil.host/o/r",
+            "gh pr list --repo evil.host/o/r",
+            "gh pr view -cw 1",
+            "\"\"",
+            "''",
+            "   ",
         ] {
             assert!(
                 validate_look_around_command(bad).is_err(),

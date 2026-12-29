@@ -162,3 +162,11 @@ Each control-plane surface owns a dedicated full-width view in the left sidebar 
 - Note: per-bot router profile overrides selected in the UI and `/new` `reset_after_task_id` display watermarks are process-local UI state (not persisted in `state.db` v5).
 
 > Note: Task state/queue bounds mirrored with `rattle/crates/task_fsm` are verified via static parity checks and Rust tests; `rattleCompilerExecuted: false` on macOS `arm64`.
+
+## Wave 4 Dashboard Views & Inline Visuals (`state.db` v8)
+
+- **Connectors View**: Lists bindings with exact auto-bound skill badges (`connector-<kind>`), dry-run testing, removal (preserving user-owned skills), and an honest **Enforced** vs **Prompt-instructed** security model banner.
+- **Webhooks View**: Creates, pauses/resumes, rotates, deletes, and inspects call ledger rows without displaying secrets/URLs; provides an authenticated owner-only **Reveal Once** button (`POST /api/ui/webhooks/:id/reveal`, `Cache-Control: no-store`).
+- **Suggestions / Look-Around View**: Runs read-only scans and accepts/dismisses suggestions.
+- **Memory / Tidy-Up & Home Chats View**: Previews `reply-only` tidy-up, shows 90-day expiry-enforced undo history (disabling undo on secret-redacted lines), and manages caller-scoped Home Chats.
+- **Inline HTML Visuals**: Strips standalone `::jeo-visual{file="..." title="..."}` directives from message text and renders sanitized self-contained HTML inside `<iframe sandbox="" srcdoc="...">` with live dark/light theme bridge updates.

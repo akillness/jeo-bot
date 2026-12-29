@@ -192,11 +192,20 @@ pub fn is_webhook_body_allowed(body_bytes: u32) -> bool {
     body_bytes <= WEBHOOK_MAX_BODY_BYTES
 }
 
+pub fn effective_hook_hourly_cap(configured_hook_cap: u32) -> u32 {
+    if configured_hook_cap == 0 || configured_hook_cap > WEBHOOK_HOOK_HOURLY_CAP {
+        WEBHOOK_HOOK_HOURLY_CAP
+    } else {
+        configured_hook_cap
+    }
+}
+
 pub fn can_grant_start(
     state: WebhookCallState,
     delivery_epoch: u64,
     seen_epoch: u64,
     hook_hour_runs: u32,
+    hook_hourly_cap: u32,
     account_hour_runs: u32,
     daily_runs: u32,
 ) -> WebhookStartGrantDecision {
@@ -206,7 +215,7 @@ pub fn can_grant_start(
     if !can_transition(state, WebhookCallState::Started) {
         return WebhookStartGrantDecision::RejectInvalidState;
     }
-    if hook_hour_runs >= WEBHOOK_HOOK_HOURLY_CAP
+    if hook_hour_runs >= effective_hook_hourly_cap(hook_hourly_cap)
         || account_hour_runs >= WEBHOOK_ACCOUNT_HOURLY_CAP
         || daily_runs >= WEBHOOK_DAILY_CAP
     {
@@ -221,36 +230,47 @@ mod tests {
 
     #[test]
     fn webhook_ledger_fsm_enforces_epoch_caps_and_exactly_once() {
+        assert_eq!(effective_hook_hourly_cap(0), WEBHOOK_HOOK_HOURLY_CAP);
+        assert_eq!(effective_hook_hourly_cap(500), WEBHOOK_HOOK_HOURLY_CAP);
+        assert_eq!(effective_hook_hourly_cap(2), 2);
         assert_eq!(
-            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 0, 0),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 200, 0, 0),
             WebhookStartGrantDecision::Allow
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::WaitingCapacity, 3, 2, 199, 299, 9999),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 1, 2, 0, 0),
             WebhookStartGrantDecision::Allow
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Delivered, 1, 2, 0, 0, 0),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 2, 2, 0, 0),
+            WebhookStartGrantDecision::RejectCapReached
+        );
+        assert_eq!(
+            can_grant_start(WebhookCallState::WaitingCapacity, 3, 2, 199, 0, 299, 9999),
+            WebhookStartGrantDecision::Allow
+        );
+        assert_eq!(
+            can_grant_start(WebhookCallState::Delivered, 1, 2, 0, 200, 0, 0),
             WebhookStartGrantDecision::RejectStaleEpoch
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Started, 2, 2, 0, 0, 0),
+            can_grant_start(WebhookCallState::Started, 2, 2, 0, 200, 0, 0),
             WebhookStartGrantDecision::RejectInvalidState
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Completed, 2, 2, 0, 0, 0),
+            can_grant_start(WebhookCallState::Completed, 2, 2, 0, 200, 0, 0),
             WebhookStartGrantDecision::RejectInvalidState
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Delivered, 2, 2, 200, 0, 0),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 200, 500, 0, 0),
             WebhookStartGrantDecision::RejectCapReached
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 300, 0),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 200, 300, 0),
             WebhookStartGrantDecision::RejectCapReached
         );
         assert_eq!(
-            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 0, 10000),
+            can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 200, 0, 10000),
             WebhookStartGrantDecision::RejectCapReached
         );
         assert_eq!(

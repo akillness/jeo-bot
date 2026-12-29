@@ -190,6 +190,23 @@ pub enum OutboundIdentity {
     Owner,
 }
 
+/// Canonicalizes connector source names (`"Slack"` -> `"slack"`).
+pub fn normalize_connector_source(source: &str) -> String {
+    source.trim().to_ascii_lowercase()
+}
+
+/// Canonicalizes external thread IDs so mixed-case IDs (e.g. `Org/Repo#1` vs `org/repo#1`)
+/// cannot bypass mutes, links, or identity-split checks.
+pub fn normalize_external_thread_id(source: &str, external_id: &str) -> String {
+    let src = normalize_connector_source(source);
+    let trimmed = external_id.trim();
+    match src.as_str() {
+        "github" | "gh" | "linear" | "google" | "gmail" | "calendar" | "drive" | "docs"
+        | "slack" | "discord" | "telegram" | "tg" => trimmed.to_ascii_lowercase(),
+        _ => trimmed.to_ascii_lowercase(),
+    }
+}
+
 /// Enforces identity split:
 /// - Where woken (same source + thread_id): MUST reply as bot (`via_bot_reply == true`).
 ///   Calling external owner tools there is refused to prevent double-posting.
@@ -201,13 +218,13 @@ pub fn evaluate_identity_action(
     target_thread_id: Option<&str>,
     via_bot_reply: bool,
 ) -> Result<OutboundIdentity, ConnectorPolicyError> {
-    let tgt_src = target_source.trim().to_ascii_lowercase();
-    let tgt_tid = target_thread_id.unwrap_or("").trim();
+    let tgt_src = normalize_connector_source(target_source);
+    let tgt_tid = normalize_external_thread_id(&tgt_src, target_thread_id.unwrap_or(""));
     let is_waking_thread = match (waking_source, waking_thread_id) {
         (Some(ws), Some(wt)) => {
-            ws.trim().eq_ignore_ascii_case(&tgt_src)
-                && !wt.trim().is_empty()
-                && wt.trim() == tgt_tid
+            let wsn = normalize_connector_source(ws);
+            let wtn = normalize_external_thread_id(&wsn, wt);
+            wsn == tgt_src && !wtn.is_empty() && wtn == tgt_tid
         }
         _ => false,
     };
@@ -286,8 +303,11 @@ pub fn apply_cross_user_attribution(
 
 /// Deterministic `leave-thread` authority check based purely on the server's journal record
 /// of the currently running root turn (never trusts a model claim).
+/// Also verifies that the journal's normalized `(source, external_id)` matches the thread being left.
 pub fn evaluate_leave_thread_authority(
     turn: Option<&LeaveThreadTurnRecord>,
+    target_source: &str,
+    target_external_id: &str,
     mentions_known: bool,
 ) -> LeaveThreadVerdict {
     if !mentions_known {
@@ -297,6 +317,13 @@ pub fn evaluate_leave_thread_authority(
         return LeaveThreadVerdict::RefusedStale;
     };
     if !t.running || t.messages.is_empty() {
+        return LeaveThreadVerdict::RefusedStale;
+    }
+    let want_src = normalize_connector_source(target_source);
+    let want_ext = normalize_external_thread_id(&want_src, target_external_id);
+    let got_src = normalize_connector_source(&t.source);
+    let got_ext = normalize_external_thread_id(&got_src, &t.external_id);
+    if got_src != want_src || got_ext != want_ext {
         return LeaveThreadVerdict::RefusedStale;
     }
     for msg in &t.messages {
@@ -585,7 +612,7 @@ mod tests {
     #[test]
     fn leave_thread_authority_checks_journal_deterministically() {
         assert_eq!(
-            evaluate_leave_thread_authority(None, true),
+            evaluate_leave_thread_authority(None, "slack", "C1:123", true),
             LeaveThreadVerdict::RefusedStale
         );
         let clean = LeaveThreadTurnRecord {
@@ -600,11 +627,15 @@ mod tests {
             }],
         };
         assert_eq!(
-            evaluate_leave_thread_authority(Some(&clean), true),
+            evaluate_leave_thread_authority(Some(&clean), "slack", "C1:123", true),
             LeaveThreadVerdict::Allowed
         );
         assert_eq!(
-            evaluate_leave_thread_authority(Some(&clean), false),
+            evaluate_leave_thread_authority(Some(&clean), "discord", "OTHER", true),
+            LeaveThreadVerdict::RefusedStale
+        );
+        assert_eq!(
+            evaluate_leave_thread_authority(Some(&clean), "slack", "C1:123", false),
             LeaveThreadVerdict::RefusedMentionsUnknown
         );
         let mut mixed = clean.clone();
@@ -614,9 +645,19 @@ mod tests {
             sender_id: "agent".into(),
         });
         assert_eq!(
-            evaluate_leave_thread_authority(Some(&mixed), true),
+            evaluate_leave_thread_authority(Some(&mixed), "slack", "C1:123", true),
             LeaveThreadVerdict::RefusedMixed
         );
+        assert!(matches!(
+            evaluate_identity_action(
+                Some("github"),
+                Some("Org/Repo#1"),
+                "GitHub",
+                Some("org/repo#1"),
+                false
+            ),
+            Err(ConnectorPolicyError::IdentityDoublePostRefused { .. })
+        ));
     }
 
     #[test]

@@ -58,6 +58,38 @@ impl BotOrchestrator {
         Ok(db.list_bot_home_chats(bot_slug, person_id, include_all)?)
     }
 
+    /// M22: Caller-scoped home chat listing. Non-owners cannot view other people's chats or `--all`.
+    pub fn home_chat_list_for_caller(
+        &self,
+        bot_slug: Option<&str>,
+        authenticated_caller: &str,
+        requested_person: Option<&str>,
+        include_all: bool,
+    ) -> Result<Vec<BotHomeChat>, BotsError> {
+        let caller = authenticated_caller.trim();
+        let is_owner = caller.eq_ignore_ascii_case("owner");
+        if !is_owner {
+            if include_all {
+                return Err(BotsError::InvalidArg(
+                    "not_authorized: only owner may list --all home chats".into(),
+                ));
+            }
+            if let Some(rp) = requested_person.map(str::trim).filter(|s| !s.is_empty()) {
+                if !rp.eq_ignore_ascii_case(caller) {
+                    return Err(BotsError::InvalidArg(format!(
+                        "not_authorized: caller '{caller}' cannot view home chats for '{rp}'"
+                    )));
+                }
+            }
+            return self.home_chat_list(bot_slug, Some(caller), false);
+        }
+        if include_all {
+            self.home_chat_list(bot_slug, requested_person, true)
+        } else {
+            self.home_chat_list(bot_slug, requested_person.or(Some("owner")), false)
+        }
+    }
+
     pub fn home_chat_get(&self, id: &str) -> Result<Option<BotHomeChat>, BotsError> {
         let db = self.home.open_db()?;
         Ok(db.get_bot_home_chat(id)?)
