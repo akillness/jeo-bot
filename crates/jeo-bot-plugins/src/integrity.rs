@@ -29,6 +29,10 @@ pub struct PluginLockfile {
     pub version: u32,
     #[serde(default)]
     pub entries: BTreeMap<String, PluginLockEntry>,
+    /// Terminal revocations mirrored outside `plugin-killlist.json` so deleting the kill-list
+    /// cache can never allow reinstallation of a revoked plugin.
+    #[serde(default)]
+    pub revoked: BTreeMap<String, String>,
     pub updated_at: String,
 }
 
@@ -37,6 +41,7 @@ impl Default for PluginLockfile {
         Self {
             version: 1,
             entries: BTreeMap::new(),
+            revoked: BTreeMap::new(),
             updated_at: now_iso(),
         }
     }
@@ -90,6 +95,10 @@ pub fn lockfile_path(home: &BotHome) -> PathBuf {
 
 pub fn killlist_path(home: &BotHome) -> PathBuf {
     home.plugins_dir().join(PLUGIN_KILLLIST_FILENAME)
+}
+
+pub fn killlist_exists(home: &BotHome) -> bool {
+    fs::symlink_metadata(killlist_path(home)).is_ok()
 }
 
 pub fn load_lockfile(home: &BotHome) -> Result<PluginLockfile, PluginError> {

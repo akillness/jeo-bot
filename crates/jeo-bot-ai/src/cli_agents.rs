@@ -15,8 +15,8 @@ use crate::{
     is_retryable_cli_error_raw,
     orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
     parse_first_json_object, probe_claude_cli_with_bin, run_cli_bounded, AiError, AiRouter,
-    ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
-    MAX_CLI_OUTPUT_BYTES, MAX_CLI_TIMEOUT_SECS,
+    ChatMessage, ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind,
+    DEFAULT_CLI_TIMEOUT_SECS, MAX_CLI_OUTPUT_BYTES, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -283,6 +283,9 @@ pub struct CliCodingRequest {
     pub timeout_secs: u64,
     pub claude_config_dir: Option<String>,
     pub profile_dir: Option<PathBuf>,
+    pub messages: Option<Vec<ChatMessage>>,
+    pub persistent_session: bool,
+    pub resume_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +294,7 @@ pub struct CliCodingOutput {
     pub output: String,
     pub exit_code: i32,
     pub latency_ms: u64,
+    pub native_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -867,12 +871,45 @@ fn parse_ndjson_cli_output(
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         });
     }
     if is_coding {
         return Err(unparsed_exit_zero_err(provider_label));
     }
     parse_generic_cli_chat_output(provider_label, provider_kind, out, fallback_model, thinking)
+}
+
+fn extract_codex_session_id(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            for key in ["thread_id", "session_id", "sessionId", "threadId"] {
+                if let Some(s) = val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(s) = val
+                .get("thread")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extract_codex_output_text(stdout: &str, file_text: Option<&str>) -> Option<String> {
@@ -1428,7 +1465,10 @@ impl CliAgentAdapter for AgyAdapter {
             args.push("--effort".to_string());
             args.push(eff.to_string());
         }
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &build_claude_cli_stdin_prompt(req),
+        );
         args.push(format!("-p={prompt}"));
         Some(args)
     }
@@ -1517,7 +1557,10 @@ impl CliAgentAdapter for AgyAdapter {
                 message: msg,
                 retryable: false,
             })?;
-        let full_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let full_prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt),
+        );
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -1550,6 +1593,7 @@ impl CliAgentAdapter for AgyAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id: None,
         })
     }
 }
@@ -1671,6 +1715,8 @@ impl CliAgentAdapter for ClaudeAdapter {
             &req.system_prompt,
             model,
             effort,
+            req.persistent_session,
+            req.resume_session_id.as_deref(),
         ))
     }
 
@@ -1727,8 +1773,12 @@ impl CliAgentAdapter for ClaudeAdapter {
             message: msg,
             retryable: false,
         })?;
-        let prompt_guard = if !req.system_prompt.trim().is_empty() {
-            Some(PrivatePromptFile::create(&req.system_prompt)?)
+        let merged_system =
+            crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        let stdin_prompt =
+            crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        let prompt_guard = if !merged_system.trim().is_empty() {
+            Some(PrivatePromptFile::create(&merged_system)?)
         } else {
             None
         };
@@ -1742,12 +1792,20 @@ impl CliAgentAdapter for ClaudeAdapter {
         let mut use_prompt_file = pf.is_some();
 
         let build_args = |perm_prompts: bool, effort: bool, prompt_file: bool| {
-            let mut args = vec![
-                "-p".to_string(),
-                "--no-session-persistence".to_string(),
-                "--permission-mode".to_string(),
-                "acceptEdits".to_string(),
-            ];
+            let mut args = vec!["-p".to_string()];
+            if !req.persistent_session {
+                args.push("--no-session-persistence".to_string());
+            } else if let Some(sid) = req
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            args.push("--permission-mode".to_string());
+            args.push("acceptEdits".to_string());
             if perm_prompts {
                 args.push("--permission-prompts".to_string());
                 args.push("none".to_string());
@@ -1767,14 +1825,14 @@ impl CliAgentAdapter for ClaudeAdapter {
                     args.push(eff.to_string());
                 }
             }
-            if !req.system_prompt.trim().is_empty() {
+            if !merged_system.trim().is_empty() {
                 if prompt_file {
                     if let Some(path) = pf {
                         args.push("--system-prompt-file".to_string());
                         args.push(path.to_string_lossy().to_string());
                     }
                 } else {
-                    args.push(format!("--system-prompt={}", req.system_prompt));
+                    args.push(format!("--system-prompt={merged_system}"));
                 }
             }
             args
@@ -1786,7 +1844,7 @@ impl CliAgentAdapter for ClaudeAdapter {
             &build_args(use_perm_prompts, use_effort, use_prompt_file),
             &env,
             Some(&req.workspace),
-            Some(req.user_prompt.as_bytes()),
+            Some(stdin_prompt.as_bytes()),
             timeout_secs,
         )?;
 
@@ -1814,7 +1872,7 @@ impl CliAgentAdapter for ClaudeAdapter {
                 && stderr_lower.contains("--system-prompt-file")
                 && (stderr_lower.contains("unknown option")
                     || stderr_lower.contains("unrecognized"))
-                && req.system_prompt.len() <= 32 * 1024
+                && merged_system.len() <= 32 * 1024
             {
                 use_prompt_file = false;
                 changed = true;
@@ -1832,13 +1890,22 @@ impl CliAgentAdapter for ClaudeAdapter {
                 &build_args(use_perm_prompts, use_effort, use_prompt_file),
                 &env,
                 Some(&req.workspace),
-                Some(req.user_prompt.as_bytes()),
+                Some(stdin_prompt.as_bytes()),
                 remaining,
             )?;
         }
         drop(prompt_guard);
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
+        let raw_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let native_session_id = crate::parse_first_json_object(raw_stdout.trim()).and_then(|v| {
+            v.get("session_id")
+                .or_else(|| v.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         let resp = parse_generic_cli_coding_output(
             "claude-cli",
             ProviderKind::ClaudeCli,
@@ -1851,6 +1918,7 @@ impl CliAgentAdapter for ClaudeAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id,
         })
     }
 }
@@ -2000,16 +2068,31 @@ impl CliAgentAdapter for CodexAdapter {
         model: Option<&str>,
         out_file: Option<&Path>,
     ) -> Option<Vec<String>> {
-        let mut args = vec![
-            "exec".to_string(),
-            "--sandbox".to_string(),
-            "read-only".to_string(),
-            "--ephemeral".to_string(),
+        let mut args = vec!["exec".to_string()];
+        let resume_id = if req.persistent_session {
+            req.resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(tid) = resume_id {
+            args.push("resume".to_string());
+            args.push(tid.to_string());
+        } else {
+            args.push("--sandbox".to_string());
+            args.push("read-only".to_string());
+            if !req.persistent_session {
+                args.push("--ephemeral".to_string());
+            }
+        }
+        args.extend([
             "--skip-git-repo-check".to_string(),
             "--color".to_string(),
             "never".to_string(),
             "--json".to_string(),
-        ];
+        ]);
         if let Some(path) = out_file {
             args.push("-o".to_string());
             args.push(path.to_string_lossy().to_string());
@@ -2045,8 +2128,9 @@ impl CliAgentAdapter for CodexAdapter {
                 retryable: false,
             })?;
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
-        let stdin_prompt =
-            compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let merged_system =
+            crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        let stdin_prompt = compose_cli_prompt(&merged_system, &build_claude_cli_stdin_prompt(req));
         let cwd = req
             .workspace
             .as_deref()
@@ -2098,6 +2182,7 @@ impl CliAgentAdapter for CodexAdapter {
                 retryable,
             });
         }
+        let native_session_id = extract_codex_session_id(&stdout_s);
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
             .map(|t| sanitize_output(&t))
             .ok_or_else(|| AiError::BadResponse {
@@ -2118,6 +2203,8 @@ impl CliAgentAdapter for CodexAdapter {
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id,
+            needs_confirm: false,
         })
     }
 
@@ -2168,15 +2255,65 @@ impl CliAgentAdapter for CodexAdapter {
                     retryable: false,
                 })?;
         let out_file = PrivateOutputFile::create("codex-code-last")?;
-        let (args, _) = self.build_coding_argv(
-            model.as_deref(),
-            &req.workspace,
-            &req.user_prompt,
-            req.thinking,
-            None,
-            Some(out_file.path()),
-        );
-        let stdin_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let mut args = if req.persistent_session {
+            if let Some(tid) = req
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut a = vec![
+                    "exec".to_string(),
+                    "resume".to_string(),
+                    tid.to_string(),
+                    "--skip-git-repo-check".to_string(),
+                    "--color".to_string(),
+                    "never".to_string(),
+                    "--json".to_string(),
+                    "-C".to_string(),
+                    req.workspace.to_string_lossy().to_string(),
+                ];
+                if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    a.push("-m".to_string());
+                    a.push(m.to_string());
+                }
+                if let Some(eff) = map_codex_effort(req.thinking) {
+                    a.push("-c".to_string());
+                    a.push(format!("model_reasoning_effort=\"{eff}\""));
+                }
+                a.push("-o".to_string());
+                a.push(out_file.path().to_string_lossy().to_string());
+                a.push("-".to_string());
+                a
+            } else {
+                let (mut a, _) = self.build_coding_argv(
+                    model.as_deref(),
+                    &req.workspace,
+                    &req.user_prompt,
+                    req.thinking,
+                    None,
+                    Some(out_file.path()),
+                );
+                a.retain(|x| x != "--ephemeral");
+                a
+            }
+        } else {
+            self.build_coding_argv(
+                model.as_deref(),
+                &req.workspace,
+                &req.user_prompt,
+                req.thinking,
+                None,
+                Some(out_file.path()),
+            )
+            .0
+        };
+        let _ = &mut args;
+        let merged_system =
+            crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        let rendered_user =
+            crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        let stdin_prompt = compose_cli_prompt(&merged_system, &rendered_user);
         let start = Instant::now();
         let out = run_cli_bounded(
             "codex-cli",
@@ -2205,6 +2342,7 @@ impl CliAgentAdapter for CodexAdapter {
                 retryable: false,
             });
         }
+        let native_session_id = extract_codex_session_id(&stdout_s);
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
             .map(|t| sanitize_output(&t))
             .ok_or_else(|| unparsed_exit_zero_err("codex-cli"))?;
@@ -2213,6 +2351,7 @@ impl CliAgentAdapter for CodexAdapter {
             output: text,
             exit_code: code,
             latency_ms,
+            native_session_id,
         })
     }
 }
@@ -2484,7 +2623,10 @@ impl CliAgentAdapter for JeoAdapter {
                 message: "failed to construct jeo chat argv".to_string(),
                 retryable: false,
             })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &build_claude_cli_stdin_prompt(req),
+        );
         let cwd = req
             .workspace
             .as_deref()
@@ -2556,7 +2698,10 @@ impl CliAgentAdapter for JeoAdapter {
                 message: msg,
                 retryable: false,
             })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt),
+        );
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -2589,6 +2734,7 @@ impl CliAgentAdapter for JeoAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id: None,
         })
     }
 }
@@ -2691,7 +2837,10 @@ impl CliAgentAdapter for GeminiAdapter {
         model: Option<&str>,
         _out_file: Option<&Path>,
     ) -> Option<Vec<String>> {
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &build_claude_cli_stdin_prompt(req),
+        );
         let mut args = vec![
             "-p".to_string(),
             safe_prompt_arg(&prompt),
@@ -2785,7 +2934,10 @@ impl CliAgentAdapter for GeminiAdapter {
             message: msg,
             retryable: false,
         })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt),
+        );
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -2818,6 +2970,7 @@ impl CliAgentAdapter for GeminiAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id: None,
         })
     }
 }
@@ -3030,7 +3183,10 @@ impl CliAgentAdapter for OpenCodeAdapter {
             message: msg,
             retryable: false,
         })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt),
+        );
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -3065,6 +3221,7 @@ impl CliAgentAdapter for OpenCodeAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id: None,
         })
     }
 }
@@ -3195,7 +3352,10 @@ impl CliAgentAdapter for PiAdapter {
                 retryable: false,
             })?;
         // `pi -p --mode json --no-session --no-tools` empirically accepts piped stdin.
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &build_claude_cli_stdin_prompt(req),
+        );
         let out = run_cli_bounded(
             "pi-cli",
             bin,
@@ -3252,7 +3412,10 @@ impl CliAgentAdapter for PiAdapter {
                     message: msg,
                     retryable: false,
                 })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let prompt = compose_cli_prompt(
+            &crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref()),
+            &crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt),
+        );
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -3287,6 +3450,7 @@ impl CliAgentAdapter for PiAdapter {
             output: resp.text,
             exit_code: code,
             latency_ms,
+            native_session_id: None,
         })
     }
 }
@@ -3665,6 +3829,8 @@ fn parse_generic_cli_output_inner(
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         });
     }
 
@@ -3683,6 +3849,8 @@ fn parse_generic_cli_output_inner(
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         });
     }
 
@@ -4550,6 +4718,9 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4568,6 +4739,9 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4586,6 +4760,9 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4624,6 +4801,9 @@ exit 1"#,
                     timeout_secs: 1,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -4826,6 +5006,9 @@ esac"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();

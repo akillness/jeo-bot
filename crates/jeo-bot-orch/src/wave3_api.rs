@@ -1,6 +1,6 @@
 //! Authenticated Wave 3 REST endpoints for Web UI (`/api/ui/*`) and `/v1/*`:
 //! - Sessions: `GET /api/ui/sessions`, `POST /api/ui/sessions/start|send|fork|compact|resume|stop`
-//! - Plugins v2: `GET /api/ui/plugins`, `POST /api/ui/plugins/enable|disable|revoke|remove`
+//! - Plugins v2: `GET /api/ui/plugins`, `GET /api/ui/plugins/extensions`, `POST /api/ui/plugins/enable|disable|reverify|revoke|remove|killlist/refresh`
 //! - Bot Tools: `GET /api/ui/bot-tools`, `POST /api/ui/bot-tools/add|rm|revoke`
 //! - Standalone Skills: `GET /api/ui/skills/standalone`, `POST /api/ui/skills/sync|unsync`
 //! - Per-Bot Multi-Provider Target: `POST /api/ui/bots/set-provider`
@@ -13,9 +13,9 @@ use jeo_bot_kg::{
 use jeo_bot_mcp::{
     bot_tools_add, bot_tools_list, bot_tools_revoke, bot_tools_rm, BotToolAddRequest, MacOsKeychain,
 };
-use jeo_bot_plugins::PluginHost;
+use jeo_bot_plugins::{PluginError, PluginHost};
 use jeo_bot_store::BotHome;
-use jeo_bot_types::ProviderSessionState;
+use jeo_bot_types::{PluginHookEvent, ProviderSessionState};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -39,10 +39,13 @@ pub(crate) fn is_wave3_route(path: &str) -> bool {
             | "/sessions/stop"
             | "/plugins"
             | "/plugins/doctor"
+            | "/plugins/extensions"
+            | "/plugins/reverify"
             | "/plugins/enable"
             | "/plugins/disable"
             | "/plugins/revoke"
             | "/plugins/remove"
+            | "/plugins/killlist/refresh"
             | "/bot-tools"
             | "/bot-tools/add"
             | "/bot-tools/rm"
@@ -70,10 +73,12 @@ pub(crate) fn is_wave3_post_route(path: &str) -> bool {
             | "/sessions/compact"
             | "/sessions/resume"
             | "/sessions/stop"
+            | "/plugins/reverify"
             | "/plugins/enable"
             | "/plugins/disable"
             | "/plugins/revoke"
             | "/plugins/remove"
+            | "/plugins/killlist/refresh"
             | "/bot-tools/add"
             | "/bot-tools/rm"
             | "/bot-tools/revoke"
@@ -83,7 +88,9 @@ pub(crate) fn is_wave3_post_route(path: &str) -> bool {
     )
 }
 
-fn parse_json(body: &[u8]) -> Result<Value, (u16, &'static str, Value)> {
+type ApiResp = (u16, &'static str, Value);
+
+fn parse_json(body: &[u8]) -> Result<Value, ApiResp> {
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -93,6 +100,49 @@ fn parse_json(body: &[u8]) -> Result<Value, (u16, &'static str, Value)> {
         .ok_or_else(|| (400, "Bad Request", json!({ "error": "invalid_json_body" })))
 }
 
+fn map_plugin_err(err: PluginError) -> ApiResp {
+    match err {
+        PluginError::NotFound(k) => (
+            404,
+            "Not Found",
+            json!({ "error": format!("plugin not found: {k}") }),
+        ),
+        PluginError::PolicyRejected(m) | PluginError::ManifestInvalid(m) => {
+            (400, "Bad Request", json!({ "error": m }))
+        }
+        PluginError::Revoked(m) => (403, "Forbidden", json!({ "error": m })),
+        PluginError::IntegrityMismatch(m) => (409, "Conflict", json!({ "error": m })),
+        other => (400, "Bad Request", json!({ "error": other.to_string() })),
+    }
+}
+
+fn require_plugin_key(v: &Value) -> Result<&str, ApiResp> {
+    v.get("plugin_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, "Bad Request", json!({ "error": "missing_plugin_key" })))
+}
+
+fn dispatch_skill_route_hook(phost: &PluginHost, payload: Value) -> Result<(), ApiResp> {
+    let hk = phost
+        .dispatch_hook(PluginHookEvent::OnSkillRoute, payload)
+        .map_err(map_plugin_err)?;
+    if !hk.allowed {
+        let reason = hk
+            .outcomes
+            .iter()
+            .find_map(|o| o.reason.clone())
+            .unwrap_or_else(|| "denied by plugin on_skill_route hook".to_string());
+        return Err((
+            403,
+            "Forbidden",
+            json!({ "error": format!("skill route blocked: {reason}") }),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_wave3_request(
     home: &BotHome,
     method: &str,
@@ -100,7 +150,7 @@ pub(crate) fn handle_wave3_request(
     query: &BTreeMap<String, String>,
     body: &[u8],
     default_dry_run: bool,
-) -> (u16, &'static str, Value) {
+) -> ApiResp {
     let rest = path
         .strip_prefix("/v1")
         .or_else(|| path.strip_prefix("/api/ui"))
@@ -108,8 +158,34 @@ pub(crate) fn handle_wave3_request(
     let orch = BotOrchestrator::new(home.clone());
     let phost = PluginHost::new(home.clone());
 
+    if rest.starts_with("/sessions") {
+        handle_sessions_route(&orch, method, rest, query, body, default_dry_run)
+    } else if rest.starts_with("/plugins") {
+        handle_plugins_route(&phost, method, rest, body)
+    } else if rest.starts_with("/bot-tools") {
+        handle_bot_tools_route(home, method, rest, query, body)
+    } else if rest.starts_with("/skills/") {
+        handle_skills_route(home, &phost, method, rest, query, body)
+    } else if (method, rest) == ("POST", "/bots/set-provider") {
+        handle_bot_set_provider_route(&orch, body)
+    } else {
+        (
+            405,
+            "Method Not Allowed",
+            json!({ "error": "method_not_allowed" }),
+        )
+    }
+}
+
+fn handle_sessions_route(
+    orch: &BotOrchestrator,
+    method: &str,
+    rest: &str,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+    default_dry_run: bool,
+) -> ApiResp {
     match (method, rest) {
-        // ---- Sessions ----
         ("GET", "/sessions") => {
             let bot = query
                 .get("bot")
@@ -150,6 +226,9 @@ pub(crate) fn handle_wave3_request(
                 Err(r) => return r,
             };
             let bot_slug = v["bot"].as_str().unwrap_or("secretary").to_string();
+            // H13: Server --dry-run cannot be bypassed; live server honors client dry_run (default false).
+            let effective_dry =
+                default_dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
             let req = SessionStartRequest {
                 bot_slug,
                 provider: v
@@ -187,10 +266,7 @@ pub(crate) fn handle_wave3_request(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
-                dry_run: v
-                    .get("dry_run")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(default_dry_run),
+                dry_run: effective_dry,
             };
             match orch.session_start(&req) {
                 Ok(d) => (201, "Created", serde_json::to_value(d).unwrap_or(json!({}))),
@@ -204,6 +280,8 @@ pub(crate) fn handle_wave3_request(
             };
             let sid = v["session_id"].as_str().unwrap_or("").to_string();
             let prompt = v["prompt"].as_str().unwrap_or("").to_string();
+            let effective_dry =
+                default_dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
             match orch.session_send(&SessionSendRequest {
                 session_id: sid,
                 prompt,
@@ -212,10 +290,7 @@ pub(crate) fn handle_wave3_request(
                     .get("dispatch_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                dry_run: v
-                    .get("dry_run")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(default_dry_run),
+                dry_run: effective_dry,
             }) {
                 Ok(r) => (200, "OK", serde_json::to_value(r).unwrap_or(json!({}))),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
@@ -227,11 +302,9 @@ pub(crate) fn handle_wave3_request(
                 Err(r) => return r,
             };
             let sid = v["session_id"].as_str().unwrap_or("");
-            let dry_run = v
-                .get("dry_run")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            match orch.session_fork(sid, v.get("prompt").and_then(Value::as_str), dry_run) {
+            let effective_dry =
+                default_dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            match orch.session_fork(sid, v.get("prompt").and_then(Value::as_str), effective_dry) {
                 Ok(d) => (201, "Created", serde_json::to_value(d).unwrap_or(json!({}))),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
@@ -270,25 +343,67 @@ pub(crate) fn handle_wave3_request(
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
+        _ => (
+            405,
+            "Method Not Allowed",
+            json!({ "error": "method_not_allowed" }),
+        ),
+    }
+}
 
-        // ---- Plugins v2 ----
+fn handle_plugins_route(phost: &PluginHost, method: &str, rest: &str, body: &[u8]) -> ApiResp {
+    match (method, rest) {
         ("GET", "/plugins") => match phost.list() {
             Ok(plugins) => (200, "OK", json!({ "plugins": plugins })),
-            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            Err(e) => map_plugin_err(e),
         },
         ("GET", "/plugins/doctor") => match phost.doctor() {
             Ok(rep) => (200, "OK", serde_json::to_value(rep).unwrap_or(json!({}))),
-            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            Err(e) => map_plugin_err(e),
         },
+        ("GET", "/plugins/extensions") => match phost.collect_active_extensions() {
+            Ok(ext) => (200, "OK", serde_json::to_value(ext).unwrap_or(json!({}))),
+            Err(e) => map_plugin_err(e),
+        },
+        ("POST", "/plugins/killlist/refresh") => match phost.refresh_killlist() {
+            Ok(cache) => (
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "fresh": cache.is_fresh(),
+                    "fetched_at": cache.fetched_at,
+                    "revoked_count": cache.revoked.len()
+                }),
+            ),
+            Err(e) => map_plugin_err(e),
+        },
+        ("POST", "/plugins/reverify") => {
+            let v = match parse_json(body) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let key = match require_plugin_key(&v) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            match phost.reverify(key) {
+                Ok(p) => (200, "OK", json!({ "plugin": p })),
+                Err(e) => map_plugin_err(e),
+            }
+        }
         ("POST", "/plugins/enable") => {
             let v = match parse_json(body) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let key = v["plugin_key"].as_str().unwrap_or("");
+            let key = match require_plugin_key(&v) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
             match phost.enable(key) {
                 Ok(p) => (200, "OK", json!({ "plugin": p })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_plugin_err(e),
             }
         }
         ("POST", "/plugins/disable") => {
@@ -296,10 +411,13 @@ pub(crate) fn handle_wave3_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let key = v["plugin_key"].as_str().unwrap_or("");
+            let key = match require_plugin_key(&v) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
             match phost.disable(key) {
                 Ok(p) => (200, "OK", json!({ "plugin": p })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_plugin_err(e),
             }
         }
         ("POST", "/plugins/revoke") => {
@@ -307,14 +425,17 @@ pub(crate) fn handle_wave3_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let key = v["plugin_key"].as_str().unwrap_or("");
+            let key = match require_plugin_key(&v) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
             let reason = v
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("revoked from Web UI");
             match phost.revoke(key, reason) {
                 Ok(p) => (200, "OK", json!({ "plugin": p })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_plugin_err(e),
             }
         }
         ("POST", "/plugins/remove") => {
@@ -322,14 +443,31 @@ pub(crate) fn handle_wave3_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let key = v["plugin_key"].as_str().unwrap_or("");
+            let key = match require_plugin_key(&v) {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
             match phost.remove(key) {
                 Ok(removed) => (200, "OK", json!({ "ok": true, "removed": removed })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_plugin_err(e),
             }
         }
+        _ => (
+            405,
+            "Method Not Allowed",
+            json!({ "error": "method_not_allowed" }),
+        ),
+    }
+}
 
-        // ---- Bot MCP Tools ----
+fn handle_bot_tools_route(
+    home: &BotHome,
+    method: &str,
+    rest: &str,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+) -> ApiResp {
+    match (method, rest) {
         ("GET", "/bot-tools") => {
             let bot = query
                 .get("bot")
@@ -404,15 +542,43 @@ pub(crate) fn handle_wave3_request(
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
+        _ => (
+            405,
+            "Method Not Allowed",
+            json!({ "error": "method_not_allowed" }),
+        ),
+    }
+}
 
-        // ---- Standalone Skills ----
+fn handle_skills_route(
+    home: &BotHome,
+    phost: &PluginHost,
+    method: &str,
+    rest: &str,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+) -> ApiResp {
+    match (method, rest) {
         ("GET", "/skills/standalone") => {
             let bot = query
                 .get("bot")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
+            if let Err(r) =
+                dispatch_skill_route_hook(phost, json!({ "action": "list", "bot": bot }))
+            {
+                return r;
+            }
+            let plugin_skills = phost
+                .collect_active_extensions()
+                .map(|c| c.skills)
+                .unwrap_or_default();
             match list_standalone_skills(home, None, bot) {
-                Ok(skills) => (200, "OK", json!({ "skills": skills })),
+                Ok(skills) => (
+                    200,
+                    "OK",
+                    json!({ "skills": skills, "plugin_skills": plugin_skills }),
+                ),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -428,6 +594,12 @@ pub(crate) fn handle_wave3_request(
                 .get("reference")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
+            if let Err(r) = dispatch_skill_route_hook(
+                phost,
+                json!({ "action": "get", "name": name, "reference": reference }),
+            ) {
+                return r;
+            }
             match get_standalone_skill(home, None, name, reference) {
                 Ok(detail) => (200, "OK", serde_json::to_value(detail).unwrap_or(json!({}))),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
@@ -473,33 +645,31 @@ pub(crate) fn handle_wave3_request(
             Ok(rep) => (200, "OK", serde_json::to_value(rep).unwrap_or(json!({}))),
             Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
         },
-
-        // ---- Per-bot Multi-Provider Target ----
-        ("POST", "/bots/set-provider") => {
-            let v = match parse_json(body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            let slug = v["bot"].as_str().unwrap_or("");
-            let provider = v["provider"].as_str().unwrap_or("");
-            let model = v
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let account = v
-                .get("account_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            match orch.bot_set_provider(slug, provider, model, account) {
-                Ok(bot) => (200, "OK", json!({ "bot": bot })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
-            }
-        }
-
         _ => (
             405,
             "Method Not Allowed",
             json!({ "error": "method_not_allowed" }),
         ),
+    }
+}
+
+fn handle_bot_set_provider_route(orch: &BotOrchestrator, body: &[u8]) -> ApiResp {
+    let v = match parse_json(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let slug = v["bot"].as_str().unwrap_or("");
+    let provider = v["provider"].as_str().unwrap_or("");
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let account = v
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match orch.bot_set_provider(slug, provider, model, account) {
+        Ok(bot) => (200, "OK", json!({ "bot": bot })),
+        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
     }
 }

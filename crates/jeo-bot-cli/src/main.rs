@@ -3371,6 +3371,9 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         history: Vec::new(),
         progress_tx: None,
         http_origin: false,
+        persistent_session: false,
+        resume_session_id: None,
+        skip_plugin_turn_hooks: false,
     })
 }
 
@@ -3610,6 +3613,8 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                 clear_provider: false,
                 clear_agent: false,
                 clear_role: false,
+                clear_model: false,
+                clear_managed_account: false,
             },
         )
         .map_err(|e| e.to_string())?;

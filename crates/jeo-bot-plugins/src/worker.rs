@@ -1,8 +1,10 @@
 //! TrustedWorker JSON-RPC 2.0 stdio runner with:
-//! - strict allowlisted env scrubbing ALL host API keys/tokens/secrets
-//! - bounded concurrency slot pool (`PLUGIN_WORKER_MAX_ACTIVE = 5`)
+//! - strict allowlisted env scrubbing ALL host API keys/tokens/secrets (`vars_os`, zero panic)
+//! - shared global bounded concurrency slot pool (`PLUGIN_WORKER_MAX_ACTIVE = 5`)
 //! - POSIX PGID isolation (`process_group(0)`)
-//! - 2s timeout + clean PGID kill (`SIGTERM` -> grace -> `SIGKILL` via `/bin/kill`, zero `unsafe`)
+//! - deadline started before stdin write + non-blocking stdin thread
+//! - clean PGID kill polling `-pgid` liveness (`SIGTERM` -> poll `-pgid` -> `SIGKILL -pgid`)
+//! - strict JSON-RPC 2.0 response validation (`jsonrpc == "2.0"`, `id == 1`, bool `result.allow`)
 
 use crate::manifest::PluginWorkerSpec;
 use crate::PluginError;
@@ -16,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,7 @@ const WORKER_ENV_BASE_ALLOW: &[&str] =
     &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR"];
 const MAX_WORKER_LINE_BYTES: usize = 1024 * 1024;
 
-fn is_secret_like_env_key(key: &str) -> bool {
+pub fn is_secret_like_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
     is_forbidden_env_key(key)
         || u.starts_with("LD_")
@@ -33,6 +35,8 @@ fn is_secret_like_env_key(key: &str) -> bool {
         || u.starts_with("JEO_CONFIG")
         || u.starts_with("HARNESS_")
         || u.starts_with("AWS_")
+        || u.starts_with("GCP_")
+        || u.starts_with("AZURE_")
         || u.starts_with("OPENAI_")
         || u.starts_with("ANTHROPIC_")
         || u.starts_with("GEMINI_")
@@ -40,15 +44,63 @@ fn is_secret_like_env_key(key: &str) -> bool {
         || u.starts_with("OPENROUTER_")
         || u.starts_with("DEEPSEEK_")
         || u.starts_with("GITHUB_")
+        || u.starts_with("GH_")
+        || u.starts_with("GITLAB_")
+        || u.starts_with("STRIPE_")
         || u.starts_with("SLACK_")
         || u.starts_with("DISCORD_")
         || u.starts_with("LINEAR_")
         || u.starts_with("TELEGRAM_")
-        || u.ends_with("_TOKEN")
-        || u.ends_with("_API_KEY")
-        || u.ends_with("_SECRET")
-        || u.ends_with("_PASSWORD")
-        || u.ends_with("_KEY")
+        || u.starts_with("SSH_")
+        || u.starts_with("NPM_")
+        || u.starts_with("PYPI_")
+        || u.starts_with("PG")
+        || u.starts_with("MYSQL_")
+        || u.starts_with("DATABASE_")
+        || u.starts_with("REDIS_")
+        || u.starts_with("MONGO_")
+        || u.starts_with("POSTGRES_")
+        || matches!(
+            u.as_str(),
+            "DATABASE_URL"
+                | "REDIS_URL"
+                | "MONGO_URL"
+                | "PGPASSWORD"
+                | "MYSQL_PWD"
+                | "GH_PAT"
+                | "GH_TOKEN"
+                | "STRIPE_SK"
+                | "NPM_TOKEN"
+                | "PYPI_TOKEN"
+                | "SSH_AUTH_SOCK"
+                | "API_KEY"
+                | "SECRET"
+                | "TOKEN"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CREDENTIALS"
+        )
+        || [
+            "_TOKEN",
+            "_API_KEY",
+            "_SECRET",
+            "_PASSWORD",
+            "_PASSWD",
+            "_PWD",
+            "_KEY",
+            "_PAT",
+            "_SK",
+            "_CREDENTIAL",
+            "_CREDENTIALS",
+            "_AUTH",
+            "_DSN",
+            "_CONNECTION_STRING",
+            "PRIVATE_KEY",
+            "SECRET_",
+            "TOKEN_",
+        ]
+        .iter()
+        .any(|pat| u.contains(pat))
 }
 
 /// Strictly scrubs host secrets and allows only OS basics + explicit non-secret allowlist entries.
@@ -86,6 +138,12 @@ impl Drop for WorkerSlotGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Shared process-wide concurrency slot pool enforced across all `PluginHost` instances.
+pub fn global_worker_slot_pool() -> &'static WorkerSlotPool {
+    static GLOBAL_POOL: OnceLock<WorkerSlotPool> = OnceLock::new();
+    GLOBAL_POOL.get_or_init(WorkerSlotPool::new)
 }
 
 impl WorkerSlotPool {
@@ -129,19 +187,22 @@ pub struct WorkerRpcResponse {
     pub raw_result: Value,
 }
 
+fn kill_bin_path() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
 fn kill_pgid_safe(pgid: u32, signal: &str) {
     #[cfg(unix)]
     {
         if pgid <= 1 || pgid > i32::MAX as u32 {
             return;
         }
-        let kill_bin = if Path::new("/bin/kill").is_file() {
-            "/bin/kill"
-        } else {
-            "kill"
-        };
         let neg = format!("-{pgid}");
-        let _ = Command::new(kill_bin)
+        let _ = Command::new(kill_bin_path())
             .env("LC_ALL", "C")
             .args(["-s", signal, "--", &neg])
             .stdin(Stdio::null())
@@ -155,18 +216,103 @@ fn kill_pgid_safe(pgid: u32, signal: &str) {
     }
 }
 
+fn pgid_is_alive(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || pgid > i32::MAX as u32 {
+            return false;
+        }
+        let neg = format!("-{pgid}");
+        Command::new(kill_bin_path())
+            .env("LC_ALL", "C")
+            .args(["-0", "--", &neg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
 fn cleanup_child_pgid(child: &mut Child) {
     let pid = child.id();
     kill_pgid_safe(pid, "TERM");
+    let mut leader_exited = false;
     for _ in 0..5 {
-        if let Ok(Some(_)) = child.try_wait() {
+        if !leader_exited {
+            if let Ok(Some(_)) = child.try_wait() {
+                leader_exited = true;
+            }
+        }
+        if leader_exited && !pgid_is_alive(pid) {
             return;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    // Always SIGKILL the entire process group even if the leader already exited so
+    // TERM-ignoring grandchildren cannot survive past the timeout budget.
     kill_pgid_safe(pid, "KILL");
     let _ = child.kill();
     let _ = child.wait();
+    // Brief reap check so -pgid kill propagates cleanly.
+    for _ in 0..3 {
+        if !pgid_is_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn validate_worker_rpc_envelope(
+    val: &Value,
+    expected_id: u64,
+) -> Result<WorkerRpcResponse, PluginError> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| PluginError::Worker("worker JSON-RPC response must be an object".into()))?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(PluginError::Worker(
+            "worker JSON-RPC response missing jsonrpc '2.0'".into(),
+        ));
+    }
+    if obj.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return Err(PluginError::Worker(format!(
+            "worker JSON-RPC response id mismatch (expected {expected_id})"
+        )));
+    }
+    if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+        return Err(PluginError::Worker(format!("worker RPC error: {err}")));
+    }
+    let result = obj
+        .get("result")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| {
+            PluginError::Worker("worker JSON-RPC response missing object 'result'".into())
+        })?;
+    let allow = result
+        .get("allow")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            PluginError::Worker("worker JSON-RPC result missing strict boolean 'allow'".into())
+        })?;
+    let reason = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let modified_payload = result.get("payload").cloned();
+    Ok(WorkerRpcResponse {
+        allow,
+        reason,
+        modified_payload,
+        raw_result: result,
+    })
 }
 
 pub fn invoke_trusted_worker_rpc(
@@ -179,9 +325,13 @@ pub fn invoke_trusted_worker_rpc(
 ) -> Result<WorkerRpcResponse, PluginError> {
     let _slot = pool.try_acquire()?;
     let budget = timeout.min(Duration::from_millis(PLUGIN_HOOK_TIMEOUT_MS));
+    // M1: Start wall-clock deadline BEFORE spawning or writing stdin.
     let deadline = Instant::now() + budget;
 
-    let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    // L8: Use vars_os() so non-UTF-8 environment variables can never panic.
+    let base_env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
     let scrubbed = build_worker_scrubbed_env(&base_env, &spec.env_allow);
 
     let cmd_path = if spec.command.contains('/')
@@ -211,18 +361,23 @@ pub fn invoke_trusted_worker_rpc(
         PluginError::Worker(format!("failed to spawn worker '{}': {e}", spec.command))
     })?;
 
+    let req_id: u64 = 1;
     let req = json!({
         "jsonrpc": "2.0",
-        "id": 1,
+        "id": req_id,
         "method": method,
         "params": params,
     });
     let mut line = serde_json::to_vec(&req)?;
     line.push(b'\n');
 
+    // M1: Write request on a dedicated background thread so a full pipe / hung worker
+    // can never stall past the wall-clock deadline.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&line);
-        let _ = stdin.flush();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&line);
+            let _ = stdin.flush();
+        });
     }
 
     let Some(stdout) = child.stdout.take() else {
@@ -280,20 +435,5 @@ pub fn invoke_trusted_worker_rpc(
 
     let val: Value = serde_json::from_str(resp_line.trim())
         .map_err(|e| PluginError::Worker(format!("invalid worker JSON-RPC response: {e}")))?;
-    if let Some(err) = val.get("error") {
-        return Err(PluginError::Worker(format!("worker RPC error: {err}")));
-    }
-    let result = val.get("result").cloned().unwrap_or(Value::Null);
-    let allow = result.get("allow").and_then(Value::as_bool).unwrap_or(true);
-    let reason = result
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let modified_payload = result.get("payload").cloned();
-    Ok(WorkerRpcResponse {
-        allow,
-        reason,
-        modified_payload,
-        raw_result: result,
-    })
+    validate_worker_rpc_envelope(&val, req_id)
 }

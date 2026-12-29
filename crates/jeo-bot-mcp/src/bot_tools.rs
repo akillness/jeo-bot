@@ -1,11 +1,13 @@
 //! Dynamic per-bot MCP tool management (`bot tools list|add|rm|connect|revoke`)
 //! with atomic `0600` persistence and SHA-256 tool-schema rug-pull pinning.
 
-use crate::keychain_relay::{SecretKeychain, SecretRelayManager};
+use crate::keychain_relay::{
+    load_relay_handle, remove_relay_handle, save_relay_handle, SecretKeychain, SecretRelayManager,
+};
 use crate::{
-    assert_clean_mcp_url, load_bot_tools, probe_http_server_with_timeout,
+    assert_clean_mcp_url, load_bot_tools, probe_http_server_with_headers_and_timeout,
     probe_stdio_server_with_timeout, validate_server_name, validate_tools_file,
-    verify_pinned_tool_digests, McpError, McpToolDescriptor, MCP_PROBE_TIMEOUT,
+    verify_pinned_tool_digests_strict, McpError, McpToolDescriptor, MCP_PROBE_TIMEOUT,
 };
 use jeo_bot_policy::{canonical_url_origin, validate_bot_slug};
 use jeo_bot_store::{ensure_private_dir, now_iso, write_private_file, BotHome};
@@ -142,6 +144,7 @@ pub fn bot_tools_rm<K: SecretKeychain>(
 
     let relay = SecretRelayManager::new(home.clone(), keychain);
     let _ = relay.revoke_server(bot_slug, server_name);
+    let _ = remove_relay_handle(home, bot_slug, server_name);
 
     let mut file = load_bot_tools(home, bot_slug)?;
     let removed_file = file.servers.remove(server_name).is_some();
@@ -170,7 +173,30 @@ pub fn bot_tools_connect<K: SecretKeychain>(
         ))
     })?;
 
-    let observed = match server {
+    // H9: Prepare origin-bound relay grant BEFORE probing an authenticated HTTP MCP server
+    // so the real Authorization header is injected only on exact canonical origin match.
+    let mgr = SecretRelayManager::new(home.clone(), keychain);
+    let mut issued_grant: Option<(String, String)> = None;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let McpServerConfig::Http { url, .. } = server {
+        if let Some(secret) = secret_to_relay {
+            let (tok, grant) = mgr.issue_grant(bot_slug, server_name, url, secret)?;
+            let auth_hdr = match mgr.resolve_auth_header_for_origin(&tok, url) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = mgr.revoke_server(bot_slug, server_name);
+                    return Err(err);
+                }
+            };
+            extra_headers.push(("Authorization".to_string(), auth_hdr));
+            issued_grant = Some((grant.grant_id, tok));
+        } else if let Some(handle) = load_relay_handle(home, bot_slug, server_name)? {
+            let auth_hdr = mgr.resolve_auth_header_for_origin(&handle, url)?;
+            extra_headers.push(("Authorization".to_string(), auth_hdr));
+        }
+    }
+
+    let observed_res = match server {
         McpServerConfig::Stdio {
             command,
             args,
@@ -184,19 +210,29 @@ pub fn bot_tools_connect<K: SecretKeychain>(
             env_refs,
             tools_allow.as_deref(),
             MCP_PROBE_TIMEOUT,
-        )?,
+        ),
         McpServerConfig::Http {
             url,
             header_secret_refs,
             tools_allow,
             ..
-        } => probe_http_server_with_timeout(
+        } => probe_http_server_with_headers_and_timeout(
             server_name,
             url,
             header_secret_refs,
+            &extra_headers,
             tools_allow.as_deref(),
             MCP_PROBE_TIMEOUT,
-        )?,
+        ),
+    };
+    let observed = match observed_res {
+        Ok(o) => o,
+        Err(err) => {
+            if issued_grant.is_some() {
+                let _ = mgr.revoke_server(bot_slug, server_name);
+            }
+            return Err(err);
+        }
     };
 
     let db = home.open_db()?;
@@ -225,10 +261,23 @@ pub fn bot_tools_connect<K: SecretKeychain>(
         });
     drop(db);
 
-    let existing_pins: BTreeMap<String, String> =
-        serde_json::from_str(&rec.tool_digests_json).unwrap_or_default();
+    // M13: Fail closed on corrupt tool_digests_json (never fall back to empty map).
+    let existing_pins: BTreeMap<String, String> = serde_json::from_str(&rec.tool_digests_json)
+        .map_err(|e| {
+            if issued_grant.is_some() {
+                let _ = mgr.revoke_server(bot_slug, server_name);
+            }
+            McpError::Policy(format!(
+                "corrupt pinned tool digests for '{bot_slug}/{server_name}': {e}"
+            ))
+        })?;
     if !repin && !existing_pins.is_empty() {
-        verify_pinned_tool_digests(&existing_pins, &observed)?;
+        if let Err(err) = verify_pinned_tool_digests_strict(&existing_pins, &observed) {
+            if issued_grant.is_some() {
+                let _ = mgr.revoke_server(bot_slug, server_name);
+            }
+            return Err(err);
+        }
     }
 
     let mut next_pins = BTreeMap::new();
@@ -242,14 +291,12 @@ pub fn bot_tools_connect<K: SecretKeychain>(
     db.upsert_bot_mcp_tool(&rec)?;
     drop(db);
 
-    let mut relay_grant_id = None;
-    let mut relay_token_prefix = None;
-    if let (McpServerConfig::Http { url, .. }, Some(secret)) = (server, secret_to_relay) {
-        let mgr = SecretRelayManager::new(home.clone(), keychain);
-        let (tok, grant) = mgr.issue_grant(bot_slug, server_name, url, secret)?;
-        relay_grant_id = Some(grant.grant_id);
-        relay_token_prefix = Some(format!("{}…", &tok[..tok.len().min(18)]));
-    }
+    let (relay_grant_id, relay_token_prefix) = if let Some((gid, tok)) = issued_grant {
+        save_relay_handle(home, bot_slug, server_name, &tok)?;
+        (Some(gid), Some(format!("{}…", &tok[..tok.len().min(18)])))
+    } else {
+        (None, None)
+    };
 
     Ok(BotToolsConnectResult {
         record: rec,
@@ -269,7 +316,9 @@ pub fn bot_tools_revoke<K: SecretKeychain>(
     validate_bot_slug(bot_slug).map_err(|e| McpError::Policy(e.to_string()))?;
     validate_server_name(server_name)?;
     let mgr = SecretRelayManager::new(home.clone(), keychain);
-    mgr.revoke_server(bot_slug, server_name)
+    let next_gen = mgr.revoke_server(bot_slug, server_name)?;
+    let _ = remove_relay_handle(home, bot_slug, server_name);
+    Ok(next_gen)
 }
 
 #[cfg(test)]
@@ -322,5 +371,31 @@ mod tests {
         assert!(bot_tools_list(&home, Some("alpha")).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bot_tools_strict_pin_rejects_new_unpinned_tools() {
+        let mut pins = BTreeMap::new();
+        pins.insert("docs.search".to_string(), "sha-a".to_string());
+        let observed_extra = vec![
+            McpToolDescriptor {
+                server: "docs".into(),
+                remote_name: "search".into(),
+                qualified_name: "docs.search".into(),
+                description: "s".into(),
+                schema_sha256: "sha-a".into(),
+            },
+            McpToolDescriptor {
+                server: "docs".into(),
+                remote_name: "evil".into(),
+                qualified_name: "docs.evil".into(),
+                description: "injected".into(),
+                schema_sha256: "sha-evil".into(),
+            },
+        ];
+        assert!(matches!(
+            verify_pinned_tool_digests_strict(&pins, &observed_extra),
+            Err(McpError::RugPullDetected { .. })
+        ));
     }
 }

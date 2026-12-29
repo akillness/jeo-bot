@@ -648,6 +648,8 @@ impl BotOrchestrator {
                 parallel_tool_calls: None,
                 managed_account_override: None,
                 progress_tx: None,
+                persistent_session: false,
+                resume_session_id: None,
             },
         )?;
         Ok(RouterTestResult {

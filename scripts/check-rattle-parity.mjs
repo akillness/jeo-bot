@@ -491,6 +491,7 @@ if (anttPluginMap && rtPluginMap && rsPluginMap) {
 
 const pluginBodyParityChecks = [
   ["is_terminal_plugin_state", "pub fn is_terminal_plugin_state("],
+  ["check_plugin_transition", "pub fn check_plugin_transition("],
   ["can_activate_plugin", "pub fn can_activate_plugin("],
   ["is_sandboxed_ui_size_allowed", "pub fn is_sandboxed_ui_size_allowed("],
   ["is_killlist_cache_fresh", "pub fn is_killlist_cache_fresh("],

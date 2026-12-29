@@ -1768,9 +1768,87 @@ mod tests {
             app.lang = state::TuiLang::En;
         }
 
-        // Wave 3 views: /session, /plugin, /tools in EN & KO at 120x32 and 80x24
-        for cmd in ["/session", "/plugin", "/tools"] {
-            app.focus = state::FocusPane::Input;
+        // Wave 3 views: populate real data and chain /session -> /plugin -> /tools WITHOUT Esc/focus reset (L9)
+        app.sessions.push(jeo_bot_types::ProviderSessionRecord {
+            id: "sess_demo42".into(),
+            bot_slug: "alpha".into(),
+            provider: "codex".into(),
+            model: Some("gpt-5".into()),
+            account_id: None,
+            worktree_path: "/tmp/wt".into(),
+            native_session_id: Some("thread-99".into()),
+            state: jeo_bot_types::ProviderSessionState::Active,
+            turn_count: 3,
+            parent_session_id: None,
+            compacted_summary: None,
+            capabilities_json: "{}".into(),
+            created_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            stopped_at: None,
+        });
+        app.plugins.push(jeo_bot_types::PluginRegistryRecord {
+            plugin_key: "acme.guard".into(),
+            publisher: "acme".into(),
+            plugin_id: "guard".into(),
+            version: "1.2.3".into(),
+            manifest_version: 2,
+            plugin_api: "1.0".into(),
+            execution_tier: jeo_bot_types::PluginExecutionTier::Declarative,
+            content_sha256: "abc123def456".into(),
+            state: jeo_bot_types::PluginLifecycleState::Enabled,
+            capabilities: Vec::new(),
+            hooks_json: "[]".into(),
+            extensions_json: "{}".into(),
+            install_path: "/tmp/acme.guard".into(),
+            quarantine_reason: None,
+            revoked_reason: None,
+            installed_at: "2026-12-28T00:00:00Z".into(),
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        });
+        app.bot_tools.push(jeo_bot_types::BotMcpToolRecord {
+            bot_slug: "alpha".into(),
+            server_name: "docs-srv".into(),
+            transport: "http".into(),
+            target: "https://example.invalid/mcp".into(),
+            enabled: true,
+            pinned_origin: Some("https://example.invalid".into()),
+            tool_digests_json: "{}".into(),
+            revocation_generation: 1,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+        });
+        app.standalone_skills
+            .push(jeo_bot_kg::StandaloneSkillSummary {
+                name: "git-worktree".into(),
+                description: "Worktree workflow".into(),
+                source: "bundled".into(),
+                has_toon: true,
+                has_skill_md: true,
+                toon_bytes: 120,
+                lifecycle_state: None,
+                references: vec!["references/cli.md".into()],
+            });
+
+        app.focus = state::FocusPane::Input;
+        for (cmd, en_needle, ko_needle, data_needle) in [
+            (
+                "/session",
+                "Persistent Multi-Turn Provider Sessions",
+                "지속형 멀티턴 프로바이더 세션",
+                "sess_demo42",
+            ),
+            (
+                "/plugin",
+                "Plugins v2 Registry & Integrity",
+                "플러그인 v2 레지스트리",
+                "acme.guard",
+            ),
+            (
+                "/tools",
+                "Bot MCP Tools & Standalone Skills",
+                "봇 MCP 도구",
+                "docs-srv",
+            ),
+        ] {
             for ch in cmd.chars() {
                 app.handle_key(key(KeyCode::Char(ch)));
             }
@@ -1778,10 +1856,28 @@ mod tests {
             assert!(acts.contains(&TuiAction::RefreshWave3), "{cmd} -> {acts:?}");
             for (w, h) in [(120, 32), (80, 24)] {
                 let en_screen = render_to_string(&app, w, h);
-                assert!(!en_screen.trim().is_empty());
+                assert!(
+                    en_screen.contains(en_needle),
+                    "{cmd} {w}x{h} missing EN header '{en_needle}':\n{en_screen}"
+                );
+                assert!(
+                    en_screen.contains(data_needle),
+                    "{cmd} {w}x{h} missing data '{data_needle}':\n{en_screen}"
+                );
+                assert!(
+                    en_screen.contains(&format!("[{}]", app.active_view.index())),
+                    "{cmd} {w}x{h} active tab index hidden:\n{en_screen}"
+                );
                 app.lang = state::TuiLang::Ko;
                 let ko_screen = render_to_string(&app, w, h);
-                assert!(!ko_screen.trim().is_empty());
+                assert!(
+                    ko_screen.contains(ko_needle),
+                    "{cmd} {w}x{h} missing KO header '{ko_needle}':\n{ko_screen}"
+                );
+                assert!(
+                    ko_screen.contains(data_needle),
+                    "{cmd} {w}x{h} missing KO data '{data_needle}':\n{ko_screen}"
+                );
                 app.lang = state::TuiLang::En;
             }
         }

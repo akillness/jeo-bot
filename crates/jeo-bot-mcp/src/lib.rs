@@ -10,10 +10,10 @@ pub mod server;
 pub use server::*;
 
 use jeo_bot_policy::{
-    assert_no_raw_bot_secrets, canonical_json_string, ct_eq, escape_prompt_fence,
-    is_env_key_allowed, is_exact_loopback_host, is_forbidden_env_key, is_mcp_allowed,
-    parse_http_url_host, redact_secrets, redact_secrets_and_pii, sanitize_for_storage_and_display,
-    sha256_hex, validate_bot_slug,
+    assert_no_raw_bot_secrets, canonical_json_string, compute_per_addr_connect_timeout, ct_eq,
+    escape_prompt_fence, is_env_key_allowed, is_exact_loopback_host, is_forbidden_env_key,
+    is_mcp_allowed, parse_http_url_host, redact_secrets, redact_secrets_and_pii,
+    sanitize_for_storage_and_display, sha256_hex, validate_bot_slug,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{BotConfig, McpServerConfig, McpToolsFile};
@@ -705,6 +705,28 @@ pub fn verify_pinned_tool_digests(
         }
     }
     Ok(observed.to_vec())
+}
+
+/// Strict reconnect-time digest verification (M13): rejects both mutated schemas and newly
+/// appearing unpinned tools when a non-empty pin map is already stored.
+pub fn verify_pinned_tool_digests_strict(
+    pinned: &BTreeMap<String, String>,
+    observed: &[McpToolDescriptor],
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    let checked = verify_pinned_tool_digests(pinned, observed)?;
+    if !pinned.is_empty() {
+        for tool in &checked {
+            if !pinned.contains_key(&tool.qualified_name) && !pinned.contains_key(&tool.remote_name)
+            {
+                return Err(McpError::RugPullDetected {
+                    tool: tool.qualified_name.clone(),
+                    expected: "<unpinned-new-tool>".to_string(),
+                    actual: tool.schema_sha256.clone(),
+                });
+            }
+        }
+    }
+    Ok(checked)
 }
 
 pub fn partition_rugpull_tools(
@@ -1890,12 +1912,7 @@ fn post_mcp_ureq_with_deadline(
     }
 }
 
-fn compute_per_addr_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
-    let div = addrs_left.max(1) as u32;
-    let fair = (remaining / div).max(Duration::from_millis(500));
-    remaining.min(fair)
-}
-
+#[cfg(test)]
 fn post_mcp_http_rpc(
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
@@ -1904,7 +1921,30 @@ fn post_mcp_http_rpc(
     expected_id: Option<u64>,
     deadline: Instant,
 ) -> Result<Option<Value>, McpError> {
-    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    post_mcp_http_rpc_with_extra_headers(
+        url,
+        header_secret_refs,
+        &[],
+        session_id,
+        payload,
+        expected_id,
+        deadline,
+    )
+}
+
+fn post_mcp_http_rpc_with_extra_headers(
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    extra_headers: &[(String, String)],
+    session_id: &mut Option<String>,
+    payload: &Value,
+    expected_id: Option<u64>,
+    deadline: Instant,
+) -> Result<Option<Value>, McpError> {
+    assert_clean_mcp_url(
+        url,
+        !header_secret_refs.is_empty() || !extra_headers.is_empty(),
+    )?;
     let mut headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
         (
@@ -1925,6 +1965,26 @@ fn post_mcp_http_rpc(
             if !val.trim().is_empty() {
                 headers.push((hdr.clone(), val.clone()));
                 resolved_secrets.push(val);
+            }
+        }
+    }
+    for (hdr, val) in extra_headers {
+        if hdr.contains('\r') || hdr.contains('\n') || hdr.trim().is_empty() {
+            return Err(McpError::Policy("invalid HTTP MCP header name".into()));
+        }
+        if val.contains('\r') || val.contains('\n') {
+            return Err(McpError::Policy("invalid HTTP MCP header value".into()));
+        }
+        if !val.trim().is_empty() {
+            headers.push((hdr.clone(), val.clone()));
+            resolved_secrets.push(val.clone());
+            if let Some(bare) = val
+                .strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+            {
+                if !bare.trim().is_empty() {
+                    resolved_secrets.push(bare.trim().to_string());
+                }
             }
         }
     }
@@ -2204,6 +2264,7 @@ fn exchange_http_initialize_and_list(
     server_name: &str,
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
+    extra_headers: &[(String, String)],
     session_id: &mut Option<String>,
     deadline: Instant,
 ) -> Result<Vec<McpToolDescriptor>, McpError> {
@@ -2217,9 +2278,10 @@ fn exchange_http_initialize_and_list(
             "clientInfo": { "name": "jeo-bot", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let init_resp = post_mcp_http_rpc(
+    let init_resp = post_mcp_http_rpc_with_extra_headers(
         url,
         header_secret_refs,
+        extra_headers,
         session_id,
         &init,
         Some(1),
@@ -2236,9 +2298,10 @@ fn exchange_http_initialize_and_list(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = post_mcp_http_rpc(
+    let _ = post_mcp_http_rpc_with_extra_headers(
         url,
         header_secret_refs,
+        extra_headers,
         session_id,
         &initialized,
         None,
@@ -2251,9 +2314,10 @@ fn exchange_http_initialize_and_list(
         "method": "tools/list",
         "params": {}
     });
-    let list_resp = post_mcp_http_rpc(
+    let list_resp = post_mcp_http_rpc_with_extra_headers(
         url,
         header_secret_refs,
+        extra_headers,
         session_id,
         &list_req,
         Some(2),
@@ -2267,22 +2331,27 @@ fn exchange_http_initialize_and_list(
     Ok(parse_tools_list(server_name, &list_resp))
 }
 
-/// Probe a configured HTTP MCP server via JSON-RPC 2.0 `initialize` + `tools/list` with timeout.
-pub fn probe_http_server_with_timeout(
+/// Probe a configured HTTP MCP server with runtime origin-bound relay headers (`H9`).
+pub fn probe_http_server_with_headers_and_timeout(
     server_name: &str,
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
+    extra_headers: &[(String, String)],
     tools_allow: Option<&[String]>,
     timeout: Duration,
 ) -> Result<Vec<McpToolDescriptor>, McpError> {
     validate_server_name(server_name)?;
-    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    assert_clean_mcp_url(
+        url,
+        !header_secret_refs.is_empty() || !extra_headers.is_empty(),
+    )?;
     let deadline = Instant::now() + timeout;
     let mut session_id = None;
     let descriptors = exchange_http_initialize_and_list(
         server_name,
         url,
         header_secret_refs,
+        extra_headers,
         &mut session_id,
         deadline,
     )?;
@@ -2291,6 +2360,24 @@ pub fn probe_http_server_with_timeout(
         descriptors,
         tools_allow,
     ))
+}
+
+/// Probe a configured HTTP MCP server via JSON-RPC 2.0 `initialize` + `tools/list` with timeout.
+pub fn probe_http_server_with_timeout(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tools_allow: Option<&[String]>,
+    timeout: Duration,
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    probe_http_server_with_headers_and_timeout(
+        server_name,
+        url,
+        header_secret_refs,
+        &[],
+        tools_allow,
+        timeout,
+    )
 }
 
 /// Probe a configured HTTP MCP server using [`MCP_PROBE_TIMEOUT`].
@@ -2312,10 +2399,11 @@ pub fn probe_http_server(
 /// Call a tool on a configured HTTP MCP server with SSRF pinning, session header preservation,
 /// allowlist, fail-closed digest pinning, streaming SSE handling, result sanitization, and timeout.
 #[allow(clippy::too_many_arguments)]
-pub fn call_http_tool_with_timeout(
+pub fn call_http_tool_with_headers_and_timeout(
     server_name: &str,
     url: &str,
     header_secret_refs: &BTreeMap<String, String>,
+    extra_headers: &[(String, String)],
     tool_name: &str,
     arguments: &Value,
     tools_allow: Option<&[String]>,
@@ -2323,7 +2411,10 @@ pub fn call_http_tool_with_timeout(
     timeout: Duration,
 ) -> Result<Value, McpError> {
     validate_server_name(server_name)?;
-    assert_clean_mcp_url(url, !header_secret_refs.is_empty())?;
+    assert_clean_mcp_url(
+        url,
+        !header_secret_refs.is_empty() || !extra_headers.is_empty(),
+    )?;
     if !is_tool_name_allowed(server_name, tool_name, tools_allow) {
         return Err(McpError::Policy(format!(
             "tool '{tool_name}' is not allowed on MCP server '{server_name}'"
@@ -2335,6 +2426,7 @@ pub fn call_http_tool_with_timeout(
         server_name,
         url,
         header_secret_refs,
+        extra_headers,
         &mut session_id,
         deadline,
     )?;
@@ -2349,7 +2441,6 @@ pub fn call_http_tool_with_timeout(
                 "tool '{tool_name}' not advertised by MCP server '{server_name}'"
             ))
         })?;
-    // L6: Fail closed when pinned_digests is configured and this tool is missing from the pin map.
     if let Some(pinned) = pinned_digests {
         if !pinned.is_empty()
             && !pinned.contains_key(&target.qualified_name)
@@ -2378,9 +2469,10 @@ pub fn call_http_tool_with_timeout(
             "arguments": arguments,
         }
     });
-    let call_resp = post_mcp_http_rpc(
+    let call_resp = post_mcp_http_rpc_with_extra_headers(
         url,
         header_secret_refs,
+        extra_headers,
         &mut session_id,
         &call_req,
         Some(3),
@@ -2392,6 +2484,30 @@ pub fn call_http_tool_with_timeout(
         return Err(McpError::Protocol(format!("tools/call error: {clean_err}")));
     }
     Ok(sanitize_mcp_json_value(call_resp))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_http_tool_with_timeout(
+    server_name: &str,
+    url: &str,
+    header_secret_refs: &BTreeMap<String, String>,
+    tool_name: &str,
+    arguments: &Value,
+    tools_allow: Option<&[String]>,
+    pinned_digests: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+) -> Result<Value, McpError> {
+    call_http_tool_with_headers_and_timeout(
+        server_name,
+        url,
+        header_secret_refs,
+        &[],
+        tool_name,
+        arguments,
+        tools_allow,
+        pinned_digests,
+        timeout,
+    )
 }
 
 /// Call a tool on a configured HTTP MCP server using [`MCP_CALL_TIMEOUT`].
@@ -3410,10 +3526,45 @@ done"#;
             let a = l.local_addr().unwrap();
             let h = thread::spawn(move || {
                 if let Ok((mut s, _)) = l.accept() {
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    // Drain full HTTP headers + Content-Length body before responding so
+                    // macOS loopback never sends TCP RST under heavy load (q3 flake fix).
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let hdr_end = loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                if let Some(p) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p + 4;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    let head_txt = String::from_utf8_lossy(&req_buf[..hdr_end]);
+                    let cl: usize = head_txt
+                        .lines()
+                        .find_map(|ln| {
+                            let (k, v) = ln.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while req_buf.len().saturating_sub(hdr_end) < cl {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
                     let _ = s.write_all(&resp_bytes);
                     let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+                    let mut drain = [0u8; 1024];
+                    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
                 }
             });
             let mut sid_c = None;

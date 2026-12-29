@@ -1099,6 +1099,13 @@ impl TuiApp {
             return Vec::new();
         }
 
+        // L9: Allow typing slash commands immediately from non-Input views without pressing Esc.
+        if self.focus != FocusPane::Input && !ctrl && !alt && key.code == KeyCode::Char('/') {
+            self.focus = FocusPane::Input;
+            self.insert_char('/');
+            return Vec::new();
+        }
+
         match self.focus {
             FocusPane::Sidebar => self.handle_sidebar_key(key),
             FocusPane::Main => self.handle_main_key(key),

@@ -89,6 +89,21 @@ impl BotOrchestrator {
         if clean_title.is_empty() {
             return Err(BotsError::InvalidArg("item title must not be empty".into()));
         }
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({ "action": "add", "bot": bot_slug.trim(), "title": clean_title, "status": status.as_str() }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!("item add blocked: {reason}")));
+        }
         let db = self.home.open_db()?;
         Ok(db.create_item(
             bot_slug.trim(),
@@ -139,6 +154,21 @@ impl BotOrchestrator {
         } else {
             req.status
         };
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({ "action": "set", "item_id": req.item_id, "status": effective_status.map(|s| s.as_str()) }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!("item set blocked: {reason}")));
+        }
         let db = self.home.open_db()?;
         // H1 + M10: route terminal status targets through the same atomic close guard inside the DB txn.
         let updated = db
@@ -178,6 +208,23 @@ impl BotOrchestrator {
         let clean = redact_secrets(message.trim()).text;
         if clean.is_empty() {
             return Err(BotsError::InvalidArg("comment must not be empty".into()));
+        }
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({ "action": "comment", "item_id": item_id, "actor": actor }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "item comment blocked: {reason}"
+            )));
         }
         let db = self.home.open_db()?;
         if db.get_item(item_id)?.is_none() {
@@ -223,6 +270,28 @@ impl BotOrchestrator {
             return Err(BotsError::InvalidArg(
                 "at least one answer is required".into(),
             ));
+        }
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({
+                    "action": "answer",
+                    "item_id": item_id,
+                    "actor": actor,
+                    "answer_count": answers.len()
+                }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "item answer blocked: {reason}"
+            )));
         }
         let db = self.home.open_db()?;
         let batch: Vec<(u64, &[u32], Option<&str>)> = answers
@@ -280,6 +349,23 @@ impl BotOrchestrator {
             return Err(BotsError::InvalidArg(
                 "item_close target must be Done or Canceled".into(),
             ));
+        }
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnItemChange,
+                serde_json::json!({ "action": "close", "item_id": item_id, "target_state": target_state.as_str(), "actor": actor }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_item_change hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "item close blocked: {reason}"
+            )));
         }
         let db = self.home.open_db()?;
         // M10: blocker check executes inside the same BEGIN IMMEDIATE savepoint as the update.

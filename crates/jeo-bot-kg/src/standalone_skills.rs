@@ -4,14 +4,15 @@
 //! - Preserves `SKILL.toon` (`<= 1536 B` Tier-1 stub), `SKILL.md`, and 10-state `skill_lifecycle_fsm` status
 //! - Bundled native `jeo-bot` skills: `git-worktree`, `orchestration`, `items`, `mcp-tools`, `sessions`
 //! - Opt-in managed fan-out (`sync --targets ... --mode symlink|copy [--dry-run] [--force]` / `unsync`)
-//!   tracked in `fanout-manifest.json` with backup/restore so unmanaged user skills are never clobbered.
+//!   tracked in `fanout-manifest.json` with per-file SHA-256 digests, symlink targets,
+//!   incremental persistence, user-edit protection, symlink backup/restore, and preserved dir perms.
 
 use crate::skills::validate_skill_name;
 use crate::{KgDb, KgError};
 use jeo_bot_policy::{sha256_hex, SKILL_TOON_MAX_BYTES};
 use jeo_bot_store::{ensure_private_dir, now_iso, write_private_file, BotHome};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -46,8 +47,8 @@ pub const BUNDLED_STANDALONE_SKILLS: [BundledStandaloneSkill; 5] = [
         name: "items",
         description: "Track planned/working/waiting/needs-you work items and decision cards",
         toon: "N:items\nD:Track work items, optimistic version locks, waiting check-backs, and multi-question needs-you decision cards via jeo-bot item.\nG:items inbox decisions waiting close-guard\nU[3]:item-create,decision-card,close-guard\nR[1]:references/cli.md\n",
-        skill_md: "# items\n\nUse `jeo-bot item` to manage work items across `planned`, `working`, `waiting`, `needs_you`, `done`, and `canceled`.\n\n## Core Workflow\n1. Create an item: `jeo-bot item add --bot <slug> --title \"<title>\" --json`\n2. Ask owner decisions: `jeo-bot item set <id> --status needs-you --ask \"Deploy?\" --option \"Yes\" --option \"No\" --recommended 1 --expected-version <v>`\n3. Answer questions: `jeo-bot item answer <id> --question <qid> --choice 1`\n4. Close safely (blocked when active workers, pending waits, or open PRs remain unless `--force --reason`).\n\nLoad `references/cli.md` via `jeo-bot skills get items --reference references/cli.md`.\n",
-        reference_cli_md: "# items CLI Reference\n\n- `jeo-bot item add --bot <slug> --title <text> [--status planned|working] [--json]`\n- `jeo-bot item list [--bot <slug>] [--status <s>] [--json]`\n- `jeo-bot item show <id> [--json]`\n- `jeo-bot item set <id> [--status <s>] [--expected-version <n>] [--ask <q?> --option <o> --recommended <1-based>] [--json]`\n- `jeo-bot item comment <id> --text <msg> [--json]`\n- `jeo-bot item answer <id> --question <qid> [--choice <1-based>] [--text <reply>] [--json]`\n- `jeo-bot item done <id> [--force --reason <r>] [--json]`\n- `jeo-bot item cancel <id> [--force --reason <r>] [--json]`\n",
+        skill_md: "# items\n\nUse `jeo-bot item` to manage work items across `planned`, `working`, `waiting`, `needs_you`, `done`, and `canceled`.\n\n## Core Workflow\n1. Create an item: `jeo-bot item add \"<title>\" --bot <slug> --json`\n2. Add a comment: `jeo-bot item comment <id> \"<message>\" --json`\n3. Ask owner decisions: `jeo-bot item set <id> --status needs-you --ask \"Deploy?\" --option \"Yes\" --option \"No\" --recommended 1 --expected-version <v>`\n4. Answer questions: `jeo-bot item answer <id> --question <qid> --option 1`\n5. Close safely (blocked when active workers, pending waits, or open PRs remain unless `--force --reason`).\n\nLoad `references/cli.md` via `jeo-bot skills get items --reference references/cli.md`.\n",
+        reference_cli_md: "# items CLI Reference\n\n- `jeo-bot item add <title> [--bot <slug>] [--status planned|working] [--description <d>] [--done-means <m>] [--assignee <a>] [--json]`\n- `jeo-bot item list [--bot <slug>] [--status <s>] [--limit <n>] [--json]`\n- `jeo-bot item show <id> [--json]`\n- `jeo-bot item set <id> [--status <s>] [--expected-version <n>] [--ask <q?> --option <o> --recommended <1-based>] [--comment <c>] [--waiting-note <w>] [--json]`\n- `jeo-bot item comment <id> <message> [--actor <a>] [--json]`\n- `jeo-bot item answer <id> [--question <qid>] [--option <1-based>] [--text <reply>] [--actor <a>] [--json]`\n- `jeo-bot item done <id> [--expected-version <n>] [--force --reason <r>] [--json]`\n- `jeo-bot item cancel <id> [--expected-version <n>] [--force --reason <r>] [--json]`\n",
     },
     BundledStandaloneSkill {
         name: "mcp-tools",
@@ -144,6 +145,12 @@ pub struct FanoutPlacement {
     pub dest_path: String,
     pub source_path: String,
     pub backup_path: Option<String>,
+    #[serde(default)]
+    pub backup_symlink_target: Option<String>,
+    #[serde(default)]
+    pub file_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub symlink_target: Option<String>,
     pub placed_at: String,
 }
 
@@ -191,6 +198,26 @@ pub struct FanoutUnsyncReport {
     pub removed: Vec<String>,
     pub restored: Vec<String>,
     pub skipped_missing: Vec<String>,
+    #[serde(default)]
+    pub skipped_modified: Vec<String>,
+}
+
+fn is_lifecycle_state_allowed(state: Option<&str>) -> bool {
+    match state {
+        None => true,
+        Some(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "active" | "approved" | "verified"
+        ),
+    }
+}
+
+/// Ensures target directory exists WITHOUT modifying permissions of pre-existing user dirs (L8).
+fn ensure_dir_preserve_perms(dir: &Path) -> Result<(), KgError> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 /// Materializes the 5 bundled standalone `jeo-bot` skills into `$JEO_BOT_HOME/skills/`
@@ -281,6 +308,10 @@ fn validate_safe_relative_ref(skill_root: &Path, rel: &str) -> Result<PathBuf, K
     Ok(canon_target)
 }
 
+fn validate_skill_file_strict(skill_root: &Path, rel: &str) -> Result<PathBuf, KgError> {
+    validate_safe_relative_ref(skill_root, rel)
+}
+
 fn collect_references(skill_dir: &Path) -> Vec<String> {
     let refs_dir = skill_dir.join("references");
     if !refs_dir.is_dir() {
@@ -299,7 +330,10 @@ fn collect_references(skill_dir: &Path) -> Vec<String> {
             if let Ok(m) = fs::symlink_metadata(&p) {
                 if m.is_file() && !m.file_type().is_symlink() {
                     if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        out.push(format!("references/{fname}"));
+                        let rel = format!("references/{fname}");
+                        if validate_skill_file_strict(skill_dir, &rel).is_ok() {
+                            out.push(rel);
+                        }
                     }
                 }
             }
@@ -321,17 +355,26 @@ fn parse_toon_desc(toon: &str) -> Option<String> {
     None
 }
 
-fn extract_skill_desc(skill_dir: &Path) -> String {
-    if let Ok(toon) = fs::read_to_string(skill_dir.join("SKILL.toon")) {
-        if let Some(d) = parse_toon_desc(&toon) {
-            return d;
+fn extract_skill_desc(
+    skill_dir: &Path,
+    safe_toon: Option<&Path>,
+    safe_md: Option<&Path>,
+) -> String {
+    let _ = skill_dir;
+    if let Some(tp) = safe_toon {
+        if let Ok(toon) = fs::read_to_string(tp) {
+            if let Some(d) = parse_toon_desc(&toon) {
+                return d;
+            }
         }
     }
-    if let Ok(md) = fs::read_to_string(skill_dir.join("SKILL.md")) {
-        for line in md.lines() {
-            let t = line.trim();
-            if !t.is_empty() && !t.starts_with('#') && t != "---" {
-                return t.chars().take(160).collect();
+    if let Some(mp) = safe_md {
+        if let Ok(md) = fs::read_to_string(mp) {
+            for line in md.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') && t != "---" {
+                    return t.chars().take(160).collect();
+                }
             }
         }
     }
@@ -392,6 +435,11 @@ pub fn list_standalone_skills(
             if name.starts_with('.') || validate_skill_name(&name).is_err() {
                 continue;
             }
+            let lifecycle_state = states.get(&name).cloned();
+            // M15: Exclude unapproved/quarantined/stale/draft skills from discovery.
+            if !is_lifecycle_state_allowed(lifecycle_state.as_deref()) {
+                continue;
+            }
             let sdir = entry.path();
             let Ok(meta) = fs::symlink_metadata(&sdir) else {
                 continue;
@@ -399,35 +447,34 @@ pub fn list_standalone_skills(
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
-            let toon_path = sdir.join("SKILL.toon");
-            let md_path = sdir.join("SKILL.md");
-            let has_toon = toon_path.is_file()
-                && fs::symlink_metadata(&toon_path)
-                    .map(|m| !m.file_type().is_symlink())
-                    .unwrap_or(false);
-            let has_skill_md = md_path.is_file()
-                && fs::symlink_metadata(&md_path)
-                    .map(|m| !m.file_type().is_symlink())
-                    .unwrap_or(false);
-            if !has_toon && !has_skill_md {
+            // M8: strictly validate SKILL.toon and SKILL.md inside canonical skill root.
+            let safe_toon = validate_skill_file_strict(&sdir, "SKILL.toon").ok();
+            let safe_md = validate_skill_file_strict(&sdir, "SKILL.md").ok();
+            if safe_toon.is_none() && safe_md.is_none() {
                 continue;
             }
-            let toon_bytes = if has_toon {
-                fs::metadata(&toon_path)
-                    .map(|m| m.len() as usize)
-                    .unwrap_or(0)
+            // M15: Enforce SKILL.toon <= 1536 bytes stub cap.
+            let toon_bytes = if let Some(ref tp) = safe_toon {
+                match fs::metadata(tp) {
+                    Ok(m) if m.len() <= SKILL_TOON_MAX_BYTES as u64 => m.len() as usize,
+                    _ => continue,
+                }
             } else {
                 0
             };
             seen.insert(
                 name.clone(),
                 StandaloneSkillSummary {
-                    description: extract_skill_desc(&sdir),
+                    description: extract_skill_desc(
+                        &sdir,
+                        safe_toon.as_deref(),
+                        safe_md.as_deref(),
+                    ),
                     source: source.to_string(),
-                    has_toon,
-                    has_skill_md,
+                    has_toon: safe_toon.is_some(),
+                    has_skill_md: safe_md.is_some(),
                     toon_bytes,
-                    lifecycle_state: states.get(&name).cloned(),
+                    lifecycle_state,
                     references: collect_references(&sdir),
                     name,
                 },
@@ -447,6 +494,14 @@ pub fn get_standalone_skill(
     validate_skill_name(name)?;
     let _ = ensure_bundled_standalone_skills(home)?;
     let states = load_lifecycle_states(home, None);
+    let lifecycle_state = states.get(name).cloned();
+    // M15: Reject skills whose kg.db lifecycle state is not approved/active/verified.
+    if !is_lifecycle_state_allowed(lifecycle_state.as_deref()) {
+        return Err(KgError::PolicyRejected(format!(
+            "skill '{name}' is in lifecycle state '{}' (must be active/approved/verified)",
+            lifecycle_state.as_deref().unwrap_or("unknown")
+        )));
+    }
 
     // Project overrides canonical if present
     let mut roots = candidate_skill_roots(home, project_dir);
@@ -463,7 +518,7 @@ pub fn get_standalone_skill(
             continue;
         }
         let sdir = root.join(name);
-        if !sdir.exists() {
+        if fs::symlink_metadata(&sdir).is_err() {
             continue;
         }
         let sm = fs::symlink_metadata(&sdir)?;
@@ -473,9 +528,24 @@ pub fn get_standalone_skill(
             )));
         }
         let target_rel = reference.unwrap_or("SKILL.md");
-        let file_path = validate_safe_relative_ref(&sdir, target_rel)?;
+        let file_path = validate_skill_file_strict(&sdir, target_rel)?;
         let content = fs::read_to_string(&file_path)?;
-        let toon = fs::read_to_string(sdir.join("SKILL.toon")).ok();
+
+        // M8 + M15: Strictly validate SKILL.toon containment and 1536 B cap if present.
+        let toon = match fs::symlink_metadata(sdir.join("SKILL.toon")) {
+            Ok(_) => {
+                let tp = validate_skill_file_strict(&sdir, "SKILL.toon")?;
+                let tmeta = fs::metadata(&tp)?;
+                if tmeta.len() > SKILL_TOON_MAX_BYTES as u64 {
+                    return Err(KgError::PolicyRejected(format!(
+                        "skill '{name}' SKILL.toon ({} bytes) exceeds {SKILL_TOON_MAX_BYTES}-byte limit",
+                        tmeta.len()
+                    )));
+                }
+                Some(fs::read_to_string(tp)?)
+            }
+            Err(_) => None,
+        };
         let digest = sha256_hex(content.as_bytes());
         return Ok(StandaloneSkillDetail {
             name: name.to_string(),
@@ -484,7 +554,7 @@ pub fn get_standalone_skill(
             content,
             toon,
             sha256: digest,
-            lifecycle_state: states.get(name).cloned(),
+            lifecycle_state,
         });
     }
 
@@ -520,7 +590,7 @@ fn save_fanout_manifest(home: &BotHome, manifest: &FanoutManifest) -> Result<(),
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), KgError> {
-    ensure_private_dir(dst)?;
+    ensure_dir_preserve_perms(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let sp = entry.path();
@@ -539,6 +609,78 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), KgError> {
         }
     }
     Ok(())
+}
+
+fn hash_skill_tree(root: &Path) -> Result<BTreeMap<String, String>, KgError> {
+    let mut out = BTreeMap::new();
+    collect_skill_tree_hashes(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_skill_tree_hashes(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), KgError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            let link_t = fs::read_link(&p)?;
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|_| KgError::PolicyRejected("path escaped skill root".into()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, format!("symlink:{}", link_t.to_string_lossy()));
+        } else if meta.is_dir() {
+            collect_skill_tree_hashes(root, &p, out)?;
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|_| KgError::PolicyRejected("path escaped skill root".into()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&p)?;
+            out.insert(rel, sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+fn is_managed_placement_intact(placement: &FanoutPlacement) -> bool {
+    let dest = Path::new(&placement.dest_path);
+    let Ok(meta) = fs::symlink_metadata(dest) else {
+        return false;
+    };
+    match placement.mode {
+        FanoutMode::Symlink => {
+            if !meta.file_type().is_symlink() {
+                return false;
+            }
+            let Ok(actual) = fs::read_link(dest) else {
+                return false;
+            };
+            placement
+                .symlink_target
+                .as_deref()
+                .is_some_and(|exp| actual.to_string_lossy() == exp)
+        }
+        FanoutMode::Copy => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            if placement.file_digests.is_empty() {
+                return false;
+            }
+            match hash_skill_tree(dest) {
+                Ok(observed) => observed == placement.file_digests,
+                Err(_) => false,
+            }
+        }
+    }
 }
 
 fn remove_path_any(path: &Path) -> Result<(), KgError> {
@@ -569,11 +711,6 @@ pub fn sync_standalone_skills(
     };
 
     let mut manifest = load_fanout_manifest(home)?;
-    let existing_managed: BTreeSet<String> = manifest
-        .placements
-        .iter()
-        .map(|p| p.dest_path.clone())
-        .collect();
     let backup_root = home.skills_dir().join(FANOUT_BACKUP_DIRNAME);
 
     let mut synced = Vec::new();
@@ -584,7 +721,8 @@ pub fn sync_standalone_skills(
         let rel_dir = resolve_fanout_target_rel_dir(target)?;
         let target_dir = base_root.join(rel_dir);
         if !opts.dry_run {
-            ensure_private_dir(&target_dir)?;
+            // L8: NEVER chmod 0700 an existing user skills directory.
+            ensure_dir_preserve_perms(&target_dir)?;
         }
         for skill in &skills {
             let src_dir = if skill.source == "project" {
@@ -598,53 +736,88 @@ pub fn sync_standalone_skills(
             let dest = target_dir.join(&skill.name);
             let dest_str = dest.to_string_lossy().to_string();
             let exists = fs::symlink_metadata(&dest).is_ok();
-            let is_managed = existing_managed.contains(&dest_str);
+            let existing_placement = manifest
+                .placements
+                .iter()
+                .find(|p| p.dest_path == dest_str)
+                .cloned();
 
-            if exists && !is_managed && !opts.force {
-                skipped_unmanaged.push(dest_str);
-                continue;
+            if exists && !opts.force {
+                match existing_placement {
+                    None => {
+                        skipped_unmanaged.push(dest_str);
+                        continue;
+                    }
+                    Some(ref p) if !is_managed_placement_intact(p) => {
+                        // H12: user modified/added files or replaced managed copy — refuse overwrite.
+                        skipped_unmanaged.push(dest_str);
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
 
-            let mut backup_path_opt: Option<String> = None;
+            let mut backup_path_opt: Option<String> = existing_placement
+                .as_ref()
+                .and_then(|p| p.backup_path.clone());
+            let mut backup_symlink_target: Option<String> = existing_placement
+                .as_ref()
+                .and_then(|p| p.backup_symlink_target.clone());
+
             if !opts.dry_run {
-                if exists && !is_managed && opts.force {
-                    let bdir = backup_root
-                        .join(format!("{target}-{}", skill.name))
-                        .join(&sha256_hex(dest_str.as_bytes())[..12]);
-                    remove_path_any(&bdir)?;
-                    if let Some(parent) = bdir.parent() {
-                        ensure_private_dir(parent)?;
-                    }
+                if exists
+                    && opts.force
+                    && (existing_placement.is_none()
+                        || existing_placement
+                            .as_ref()
+                            .is_some_and(|p| !is_managed_placement_intact(p)))
+                {
                     let meta = fs::symlink_metadata(&dest)?;
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
-                        copy_dir_recursive(&dest, &bdir)?;
-                    } else if meta.is_file() {
-                        fs::copy(&dest, &bdir)?;
+                    if meta.file_type().is_symlink() {
+                        // H12: Record actual symlink target so unsync restores the user symlink cleanly.
+                        let link_target = fs::read_link(&dest)?;
+                        let target_s = link_target.to_string_lossy().to_string();
+                        backup_symlink_target = Some(target_s.clone());
+                        backup_path_opt = None;
+                        backed_up.push(format!("symlink:{target_s}"));
+                    } else {
+                        let bdir = backup_root
+                            .join(format!("{target}-{}", skill.name))
+                            .join(&sha256_hex(dest_str.as_bytes())[..12]);
+                        remove_path_any(&bdir)?;
+                        if let Some(parent) = bdir.parent() {
+                            ensure_private_dir(parent)?;
+                        }
+                        if meta.is_dir() {
+                            copy_dir_recursive(&dest, &bdir)?;
+                        } else if meta.is_file() {
+                            fs::copy(&dest, &bdir)?;
+                        }
+                        backup_symlink_target = None;
+                        backup_path_opt = Some(bdir.to_string_lossy().to_string());
+                        backed_up.push(bdir.to_string_lossy().to_string());
                     }
-                    backup_path_opt = Some(bdir.to_string_lossy().to_string());
-                    backed_up.push(bdir.to_string_lossy().to_string());
-                } else if is_managed {
-                    backup_path_opt = manifest
-                        .placements
-                        .iter()
-                        .find(|p| p.dest_path == dest_str)
-                        .and_then(|p| p.backup_path.clone());
                 }
 
                 remove_path_any(&dest)?;
+                let mut file_digests = BTreeMap::new();
+                let mut symlink_target = None;
                 match opts.mode {
                     FanoutMode::Symlink => {
                         #[cfg(unix)]
                         {
                             std::os::unix::fs::symlink(&src_dir, &dest)?;
+                            symlink_target = Some(src_dir.to_string_lossy().to_string());
                         }
                         #[cfg(not(unix))]
                         {
                             copy_dir_recursive(&src_dir, &dest)?;
+                            file_digests = hash_skill_tree(&dest)?;
                         }
                     }
                     FanoutMode::Copy => {
                         copy_dir_recursive(&src_dir, &dest)?;
+                        file_digests = hash_skill_tree(&dest)?;
                     }
                 }
                 manifest.placements.retain(|p| p.dest_path != dest_str);
@@ -655,16 +828,17 @@ pub fn sync_standalone_skills(
                     dest_path: dest_str.clone(),
                     source_path: src_dir.to_string_lossy().to_string(),
                     backup_path: backup_path_opt,
+                    backup_symlink_target,
+                    file_digests,
+                    symlink_target,
                     placed_at: now_iso(),
                 });
+                // H12: Persist manifest incrementally after EACH placement.
+                manifest.updated_at = now_iso();
+                save_fanout_manifest(home, &manifest)?;
             }
             synced.push(dest_str);
         }
-    }
-
-    if !opts.dry_run {
-        manifest.updated_at = now_iso();
-        save_fanout_manifest(home, &manifest)?;
     }
 
     Ok(FanoutSyncReport {
@@ -687,26 +861,44 @@ pub fn unsync_standalone_skills(
     let mut removed = Vec::new();
     let mut restored = Vec::new();
     let mut skipped_missing = Vec::new();
+    let mut skipped_modified = Vec::new();
 
-    for p in manifest.placements.drain(..) {
+    let original = std::mem::take(&mut manifest.placements);
+    for (idx, p) in original.iter().enumerate() {
         if let Some(filter) = targets_filter {
             if !filter.iter().any(|t| t == &p.target) {
-                kept.push(p);
+                kept.push(p.clone());
                 continue;
             }
         }
         let dest = Path::new(&p.dest_path);
         if fs::symlink_metadata(dest).is_ok() {
+            // H12: Refuse to delete placements modified or replaced by the user.
+            if !is_managed_placement_intact(p) {
+                skipped_modified.push(p.dest_path.clone());
+                kept.push(p.clone());
+                continue;
+            }
             remove_path_any(dest)?;
             removed.push(p.dest_path.clone());
         } else {
             skipped_missing.push(p.dest_path.clone());
         }
-        if let Some(ref bpath_s) = p.backup_path {
+
+        if let Some(ref sym_target) = p.backup_symlink_target {
+            if let Some(parent) = dest.parent() {
+                ensure_dir_preserve_perms(parent)?;
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(sym_target, dest)?;
+                restored.push(p.dest_path.clone());
+            }
+        } else if let Some(ref bpath_s) = p.backup_path {
             let bpath = Path::new(bpath_s);
             if bpath.exists() {
                 if let Some(parent) = dest.parent() {
-                    ensure_private_dir(parent)?;
+                    ensure_dir_preserve_perms(parent)?;
                 }
                 if bpath.is_dir() {
                     copy_dir_recursive(bpath, dest)?;
@@ -714,9 +906,16 @@ pub fn unsync_standalone_skills(
                     fs::copy(bpath, dest)?;
                 }
                 let _ = remove_path_any(bpath);
-                restored.push(p.dest_path);
+                restored.push(p.dest_path.clone());
             }
         }
+
+        // Persist updated manifest incrementally (preserving unprocessed placements).
+        let mut snap = manifest.clone();
+        snap.placements.extend(kept.iter().cloned());
+        snap.placements.extend(original[idx + 1..].iter().cloned());
+        snap.updated_at = now_iso();
+        let _ = save_fanout_manifest(home, &snap);
     }
 
     manifest.placements = kept;
@@ -727,6 +926,7 @@ pub fn unsync_standalone_skills(
         removed,
         restored,
         skipped_missing,
+        skipped_modified,
     })
 }
 
@@ -742,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_skills_have_zero_orca_refs_and_compact_toon() {
+    fn bundled_skills_have_zero_orca_refs_compact_toon_and_valid_cli_examples() {
         for s in &BUNDLED_STANDALONE_SKILLS {
             assert!(
                 s.toon.len() <= SKILL_TOON_MAX_BYTES as usize,
@@ -762,10 +962,67 @@ mod tests {
                 );
             }
         }
+        // M14: Ensure stale invalid item CLI examples are gone.
+        let items_skill = BUNDLED_STANDALONE_SKILLS
+            .iter()
+            .find(|s| s.name == "items")
+            .unwrap();
+        assert!(!items_skill.skill_md.contains("item add --bot"));
+        assert!(!items_skill.skill_md.contains("--choice"));
+        assert!(!items_skill.reference_cli_md.contains("item add --bot"));
+        assert!(!items_skill
+            .reference_cli_md
+            .contains("item comment <id> --text"));
+        assert!(items_skill.reference_cli_md.contains("item add <title>"));
+        assert!(items_skill
+            .reference_cli_md
+            .contains("item comment <id> <message>"));
+        // M14: Parse every documented `jeo-bot ` command across all bundled skills and assert known subcommand/flag contracts.
+        for s in &BUNDLED_STANDALONE_SKILLS {
+            for doc in [s.skill_md, s.reference_cli_md] {
+                for line in doc.lines() {
+                    let trimmed = line.trim().trim_matches('`');
+                    if let Some(rest) = trimmed.strip_prefix("jeo-bot ") {
+                        let toks: Vec<&str> = rest.split_whitespace().collect();
+                        if toks.is_empty() {
+                            continue;
+                        }
+                        match toks[0] {
+                            "item" | "items" => {
+                                if toks.get(1) == Some(&"add") {
+                                    assert!(
+                                        toks.get(2).is_some_and(|x| !x.starts_with("--")),
+                                        "item add must take positional title: {line}"
+                                    );
+                                }
+                                if toks.get(1) == Some(&"comment") {
+                                    assert!(
+                                        !toks.contains(&"--text"),
+                                        "item comment uses positional message: {line}"
+                                    );
+                                }
+                                if toks.get(1) == Some(&"answer") {
+                                    assert!(
+                                        !toks.contains(&"--choice"),
+                                        "item answer uses --option: {line}"
+                                    );
+                                }
+                            }
+                            "worktree" | "orch" | "session" | "sessions" | "mcp" | "bot"
+                            | "plugin" | "plugins" | "skills" | "skill" => {}
+                            other => panic!(
+                                "unexpected CLI command '{other}' in bundled skill '{}': {line}",
+                                s.name
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn get_rejects_traversal_and_symlink_escape() {
+    fn get_and_list_reject_traversal_symlink_escape_and_oversized_toon() {
         let base = tmp_dir("escape");
         let home = BotHome::new(base.join("bot-home"));
         home.init().unwrap();
@@ -774,63 +1031,56 @@ mod tests {
         let ok =
             get_standalone_skill(&home, None, "git-worktree", Some("references/cli.md")).unwrap();
         assert!(ok.content.contains("jeo-bot worktree create"));
-
         assert!(
             get_standalone_skill(&home, None, "git-worktree", Some("../items/SKILL.md")).is_err()
         );
         assert!(get_standalone_skill(&home, None, "git-worktree", Some("/etc/passwd")).is_err());
         assert!(get_standalone_skill(&home, None, "../etc", None).is_err());
 
+        // M15: oversized SKILL.toon excluded from list and rejected by get
+        let big = home.skills_dir().join("too-big");
+        fs::create_dir_all(&big).unwrap();
+        fs::write(big.join("SKILL.md"), "# big\n").unwrap();
+        fs::write(big.join("SKILL.toon"), "x".repeat(2000)).unwrap();
+        assert!(list_standalone_skills(&home, None, None)
+            .unwrap()
+            .iter()
+            .all(|s| s.name != "too-big"));
+        assert!(get_standalone_skill(&home, None, "too-big", None).is_err());
+
+        // M8: symlinked SKILL.toon rejected in list and get
         #[cfg(unix)]
         {
             let secret = base.join("outside.txt");
-            fs::write(&secret, "SECRET").unwrap();
-            let link = home
-                .skills_dir()
-                .join("git-worktree")
-                .join("references")
-                .join("evil.md");
-            std::os::unix::fs::symlink(&secret, &link).unwrap();
-            assert!(
-                get_standalone_skill(&home, None, "git-worktree", Some("references/evil.md"))
-                    .is_err()
-            );
+            fs::write(&secret, "D:SECRET_LEAK\n").unwrap();
+            let sym_sk = home.skills_dir().join("sym-toon");
+            fs::create_dir_all(&sym_sk).unwrap();
+            std::os::unix::fs::symlink(&secret, sym_sk.join("SKILL.toon")).unwrap();
+            assert!(list_standalone_skills(&home, None, None)
+                .unwrap()
+                .iter()
+                .all(|s| s.name != "sym-toon"));
+            assert!(get_standalone_skill(&home, None, "sym-toon", None).is_err());
         }
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn sync_copy_symlink_preserves_unmanaged_and_force_backup_restores_on_unsync() {
+    fn sync_protects_user_edits_preserves_symlink_backups_and_dir_perms() {
         let base = tmp_dir("fanout");
         let home = BotHome::new(base.join("bot-home"));
         let fake_user_home = base.join("user-home");
         home.init().unwrap();
-        fs::create_dir_all(&fake_user_home).unwrap();
+        let skills_target = fake_user_home.join(".claude").join("skills");
+        fs::create_dir_all(&skills_target).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&skills_target, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
-        // Pre-seed unmanaged user skill at .claude/skills/items
-        let unmanaged = fake_user_home.join(".claude").join("skills").join("items");
-        fs::create_dir_all(&unmanaged).unwrap();
-        fs::write(unmanaged.join("SKILL.md"), "USER_CUSTOM_ITEMS").unwrap();
-
-        // Dry-run does not write
-        let dry = sync_standalone_skills(
-            &home,
-            &FanoutSyncOptions {
-                targets: vec!["claude".into()],
-                mode: FanoutMode::Copy,
-                dry_run: true,
-                force: false,
-                target_root: Some(fake_user_home.clone()),
-                project_dir: None,
-            },
-        )
-        .unwrap();
-        assert!(dry.dry_run);
-        assert_eq!(dry.skipped_unmanaged.len(), 1);
-        assert!(!fake_user_home.join(".claude/skills/git-worktree").exists());
-
-        // Real copy skips unmanaged
+        // First copy sync
         let rep = sync_standalone_skills(
             &home,
             &FanoutSyncOptions {
@@ -843,40 +1093,65 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(rep.synced.len(), 4);
-        assert_eq!(rep.skipped_unmanaged.len(), 1);
-        assert_eq!(
-            fs::read_to_string(unmanaged.join("SKILL.md")).unwrap(),
-            "USER_CUSTOM_ITEMS"
-        );
+        assert_eq!(rep.synced.len(), 5);
 
-        // Force backs up unmanaged and replaces it
-        let forced = sync_standalone_skills(
+        // L8: directory mode must remain 0755 (not chmod 0700)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&skills_target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // H12: user edits managed copy -> re-sync skips AND unsync refuses to delete
+        let edited_skill = skills_target.join("git-worktree").join("USER_NOTE.txt");
+        fs::write(&edited_skill, "KEEP_ME").unwrap();
+        let resync = sync_standalone_skills(
             &home,
             &FanoutSyncOptions {
                 targets: vec!["claude".into()],
-                mode: FanoutMode::Symlink,
+                mode: FanoutMode::Copy,
                 dry_run: false,
-                force: true,
+                force: false,
                 target_root: Some(fake_user_home.clone()),
                 project_dir: None,
             },
         )
         .unwrap();
-        assert_eq!(forced.backed_up.len(), 1);
-        assert!(fs::read_to_string(unmanaged.join("SKILL.md"))
-            .unwrap()
-            .contains("jeo-bot item"));
+        assert_eq!(resync.skipped_unmanaged.len(), 1);
+        assert!(edited_skill.is_file());
 
-        // Unsync removes managed placements and restores original unmanaged skill
         let unsync = unsync_standalone_skills(&home, None).unwrap();
-        assert_eq!(unsync.removed.len(), 5);
-        assert_eq!(unsync.restored.len(), 1);
-        assert_eq!(
-            fs::read_to_string(unmanaged.join("SKILL.md")).unwrap(),
-            "USER_CUSTOM_ITEMS"
-        );
-        assert!(!fake_user_home.join(".claude/skills/git-worktree").exists());
+        assert_eq!(unsync.removed.len(), 4);
+        assert_eq!(unsync.skipped_modified.len(), 1);
+        assert!(edited_skill.is_file());
+
+        // H12: --force over a user symlink backs up and restores the actual symlink target
+        #[cfg(unix)]
+        {
+            let custom_target = base.join("custom-skill");
+            fs::create_dir_all(&custom_target).unwrap();
+            fs::write(custom_target.join("SKILL.md"), "CUSTOM_LINK").unwrap();
+            let link_dest = skills_target.join("items");
+            std::os::unix::fs::symlink(&custom_target, &link_dest).unwrap();
+
+            let forced = sync_standalone_skills(
+                &home,
+                &FanoutSyncOptions {
+                    targets: vec!["claude".into()],
+                    mode: FanoutMode::Copy,
+                    dry_run: false,
+                    force: true,
+                    target_root: Some(fake_user_home.clone()),
+                    project_dir: None,
+                },
+            )
+            .unwrap();
+            assert!(!forced.backed_up.is_empty());
+            let _ = unsync_standalone_skills(&home, None).unwrap();
+            let restored_target = fs::read_link(&link_dest).unwrap();
+            assert_eq!(restored_target, custom_target);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

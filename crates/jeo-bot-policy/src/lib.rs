@@ -41,7 +41,7 @@ pub use output_compress::*;
 pub use plugin_lifecycle_fsm::{
     can_acquire_worker_slot, can_activate_plugin, can_transition as can_transition_plugin,
     check_plugin_transition, is_killlist_cache_fresh, is_sandboxed_ui_size_allowed,
-    is_terminal_plugin_state, PluginPolicyError, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES,
+    is_terminal_plugin_state, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES,
     MAX_SANDBOXED_UI_BYTES, PLUGIN_HOOK_TIMEOUT_MS, PLUGIN_KILLLIST_TTL_SECS,
     PLUGIN_MANIFEST_VERSION, PLUGIN_WORKER_MAX_ACTIVE,
 };
@@ -56,3 +56,14 @@ pub use verify::*;
 pub use worktree::*;
 
 pub const RATTLE_UPSTREAM_COMMIT: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
+
+/// Computes a fair per-address TCP connect timeout within a remaining wall-clock budget,
+/// floored at 500ms so a blackhole first address cannot starve subsequent addresses.
+pub fn compute_per_addr_connect_timeout(
+    remaining: std::time::Duration,
+    addrs_left: usize,
+) -> std::time::Duration {
+    let div = addrs_left.max(1) as u32;
+    let fair = (remaining / div).max(std::time::Duration::from_millis(500));
+    remaining.min(fair)
+}

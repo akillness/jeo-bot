@@ -1272,6 +1272,8 @@ pub struct CodingRunResult {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_rotation: Option<AccountRotationTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
 }
 
 #[cfg(test)]

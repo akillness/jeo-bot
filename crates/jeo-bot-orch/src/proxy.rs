@@ -1180,6 +1180,8 @@ fn execute_proxy_target(
                 parallel_tool_calls,
                 managed_account_override: None,
                 progress_tx: None,
+                persistent_session: false,
+                resume_session_id: None,
             };
             let res = router.complete(&req);
             if let Some(ref jev) = attached_jev {
@@ -1321,6 +1323,8 @@ fn execute_proxy_target(
                 parallel_tool_calls,
                 managed_account_override: bot.managed_account.clone(),
                 progress_tx: None,
+                persistent_session: false,
+                resume_session_id: None,
             };
             let mut resp = if use_router {
                 let res = router.complete(&req);
@@ -1433,6 +1437,8 @@ fn execute_proxy_target(
                 parallel_tool_calls,
                 managed_account_override: None,
                 progress_tx: None,
+                persistent_session: false,
+                resume_session_id: None,
             };
             router
                 .complete_explicit_route(&route, &req)

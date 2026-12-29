@@ -1254,12 +1254,21 @@ impl BotOrchestrator {
             (None, Some(canonical.clone()))
         };
 
+        let existing_bot = self.home.load_bot(slug)?;
+        let prev_canonical = existing_bot
+            .agent
+            .map(|a| a.as_str().to_string())
+            .or_else(|| existing_bot.provider.clone());
+        let switching_provider = prev_canonical.as_deref() != Some(canonical.as_str());
+
         let mut params = EditBotParams {
-            model: clean_model,
+            model: clean_model.clone(),
             provider: provider_opt,
             agent: agent_opt,
-            managed_account: clean_acct,
+            managed_account: clean_acct.clone(),
             clear_agent: agent_opt.is_none(),
+            clear_model: (switching_provider && clean_model.is_none()) || canonical == "router",
+            clear_managed_account: switching_provider && clean_acct.is_none(),
             ..Default::default()
         };
         if canonical == "router" {

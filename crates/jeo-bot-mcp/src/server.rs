@@ -16,12 +16,16 @@ use jeo_bot_types::ItemState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_MCP_HTTP_CONCURRENT: usize = 16;
+const MCP_HTTP_REQ_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_DRAIN_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerOptions {
@@ -217,10 +221,8 @@ fn call_server_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "missing non-empty 'text'".to_string())?;
-            let actor = args
-                .get("actor")
-                .and_then(Value::as_str)
-                .unwrap_or("mcp:client");
+            // L5: Always record non-owner actor for MCP client writes.
+            let actor = "mcp:client";
             let clean_text = redact_secrets_and_pii(text).text;
             let db = home.open_db().map_err(|e| e.to_string())?;
             let ev = db
@@ -261,9 +263,10 @@ fn call_server_tool(
                 .unwrap_or(20)
                 .min(50);
             let kg = KgDb::open(&home.kg_db_path()).map_err(|e| e.to_string())?;
+            // M9: Real chronological recent episodic turns query propagating DB errors.
             let turns = kg
-                .search_episodic_turns(bot, "a", limit)
-                .unwrap_or_default();
+                .list_recent_episodic_turns(bot, limit)
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "bot": bot, "timeline": turns }))
         }
         "jeo_memory_search" => {
@@ -340,6 +343,31 @@ pub fn handle_mcp_jsonrpc_message(
     msg: &Value,
     opts: &McpServerOptions,
 ) -> Option<Value> {
+    // L6: Support JSON-RPC 2.0 batch arrays cleanly.
+    if let Some(arr) = msg.as_array() {
+        if arr.is_empty() {
+            return Some(err_rpc(Value::Null, -32600, "invalid empty batch request"));
+        }
+        let mut responses = Vec::new();
+        for item in arr {
+            if let Some(r) = handle_mcp_jsonrpc_single(home, item, opts) {
+                responses.push(r);
+            }
+        }
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        };
+    }
+    handle_mcp_jsonrpc_single(home, msg, opts)
+}
+
+fn handle_mcp_jsonrpc_single(
+    home: &BotHome,
+    msg: &Value,
+    opts: &McpServerOptions,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
     // Notifications have no `id`
@@ -401,8 +429,8 @@ pub fn handle_mcp_jsonrpc_message(
                 for s in skills {
                     resources.push(json!({
                         "uri": format!("jeo-bot://skills/{}", s.name),
-                        "name": s.name,
-                        "description": s.description,
+                        "name": redact_secrets_and_pii(&s.name).text,
+                        "description": redact_secrets_and_pii(&s.description).text,
                         "mimeType": "text/markdown"
                     }));
                 }
@@ -443,13 +471,14 @@ pub fn handle_mcp_jsonrpc_message(
                 )
             } else if uri == "jeo-bot://skills" {
                 let data = list_standalone_skills(home, None, None).unwrap_or_default();
+                // M7: Redact ALL resources/read outputs including skills listing.
                 ok_rpc(
                     id_val,
                     json!({
                         "contents": [{
                             "uri": uri,
                             "mimeType": "application/json",
-                            "text": serde_json::to_string_pretty(&data).unwrap_or_default()
+                            "text": redact_secrets_and_pii(&serde_json::to_string_pretty(&data).unwrap_or_default()).text
                         }]
                     }),
                 )
@@ -586,7 +615,13 @@ pub fn validate_loopback_bind_addr(addr_str: &str) -> Result<SocketAddr, McpErro
     Ok(addr)
 }
 
-fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+fn write_http_json_and_close(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+    drain_bytes: usize,
+) {
     let data = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
@@ -595,6 +630,65 @@ fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Val
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&data);
     let _ = stream.flush();
+    // H7: Half-close write side and drain bounded unread request bytes so macOS/Linux TCP
+    // delivers the 401/413/431 response body cleanly without sending RST.
+    let _ = stream.shutdown(Shutdown::Write);
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let mut drained = 0usize;
+    let cap = drain_bytes.clamp(64 * 1024, MAX_DRAIN_BYTES);
+    let mut scratch = [0u8; 16384];
+    while drained < cap {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(150))));
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+            Err(_) => break,
+        }
+    }
+}
+
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn spawn_http_conn(
+    mut stream: TcpStream,
+    home: BotHome,
+    expected_token: String,
+    opts: McpServerOptions,
+    active_conns: Arc<AtomicUsize>,
+) {
+    loop {
+        let cur = active_conns.load(Ordering::SeqCst);
+        if cur >= MAX_MCP_HTTP_CONCURRENT {
+            write_http_json_and_close(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &json!({"error":"server_busy"}),
+                0,
+            );
+            return;
+        }
+        if active_conns
+            .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    let guard = ConnSlotGuard(active_conns);
+    thread::spawn(move || {
+        let _guard = guard;
+        handle_http_conn(stream, &home, &expected_token, &opts);
+    });
 }
 
 fn handle_http_conn(
@@ -603,11 +697,24 @@ fn handle_http_conn(
     expected_token: &str,
     opts: &McpServerOptions,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    // H6: Enforce one strict whole-request wall-clock deadline across headers + body.
+    let deadline = Instant::now() + MCP_HTTP_REQ_DEADLINE;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let hdr_end = loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            write_http_json_and_close(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({"error":"request_timeout"}),
+                0,
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
@@ -616,16 +723,26 @@ fn handle_http_conn(
                     break p + 4;
                 }
                 if raw.len() > MAX_MCP_HEADER_BYTES {
-                    write_http_json(
+                    write_http_json_and_close(
                         &mut stream,
                         431,
                         "Headers Too Large",
                         &json!({"error":"headers_too_large"}),
+                        MAX_DRAIN_BYTES,
                     );
                     return;
                 }
             }
-            Err(_) => return,
+            Err(_) => {
+                write_http_json_and_close(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    &json!({"error":"request_timeout"}),
+                    0,
+                );
+                return;
+            }
         }
     };
     let head_txt = String::from_utf8_lossy(&raw[..hdr_end]);
@@ -648,12 +765,15 @@ fn handle_http_conn(
             }
         }
     }
+    let already_read_body = raw.len().saturating_sub(hdr_end);
+    let unread_hint = content_length.saturating_sub(already_read_body);
     if content_length > MAX_MCP_FRAME_BYTES {
-        write_http_json(
+        write_http_json_and_close(
             &mut stream,
             413,
             "Payload Too Large",
             &json!({"error":"body_too_large"}),
+            unread_hint,
         );
         return;
     }
@@ -666,53 +786,83 @@ fn handle_http_conn(
         })
         .unwrap_or("");
     if !ct_eq(provided_tok.as_bytes(), expected_token.as_bytes()) {
-        write_http_json(
+        write_http_json_and_close(
             &mut stream,
             401,
             "Unauthorized",
             &json!({"error":"unauthorized"}),
+            unread_hint,
         );
         return;
     }
 
     if method == "GET" && path == "/health" {
-        write_http_json(
+        write_http_json_and_close(
             &mut stream,
             200,
             "OK",
             &json!({"ok": true, "allow_writes": opts.allow_writes}),
+            0,
         );
         return;
     }
     if method != "POST" || (path != "/mcp" && path != "/") {
-        write_http_json(&mut stream, 404, "Not Found", &json!({"error":"not_found"}));
+        write_http_json_and_close(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({"error":"not_found"}),
+            unread_hint,
+        );
         return;
     }
 
     let mut body = raw[hdr_end..].to_vec();
     while body.len() < content_length {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            write_http_json_and_close(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({"error":"request_timeout"}),
+                0,
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&buf[..n]),
-            Err(_) => return,
+            Err(_) => {
+                write_http_json_and_close(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    &json!({"error":"request_timeout"}),
+                    0,
+                );
+                return;
+            }
         }
     }
     body.truncate(content_length);
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            write_http_json(
+            write_http_json_and_close(
                 &mut stream,
                 400,
                 "Bad Request",
                 &err_rpc(Value::Null, -32700, &e.to_string()),
+                0,
             );
             return;
         }
     };
     match handle_mcp_jsonrpc_message(home, &parsed, opts) {
-        Some(resp) => write_http_json(&mut stream, 200, "OK", &resp),
-        None => write_http_json(&mut stream, 202, "Accepted", &json!({"ok": true})),
+        Some(resp) => write_http_json_and_close(&mut stream, 200, "OK", &resp, 0),
+        None => write_http_json_and_close(&mut stream, 202, "Accepted", &json!({"ok": true}), 0),
     }
 }
 
@@ -749,13 +899,20 @@ pub fn start_mcp_http_server(
     listener.set_nonblocking(true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shut_c = Arc::clone(&shutdown);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let join = thread::spawn(move || {
         while !shut_c.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    handle_http_conn(stream, &home, &bearer_token, &opts);
+                    spawn_http_conn(
+                        stream,
+                        home.clone(),
+                        bearer_token.clone(),
+                        opts.clone(),
+                        Arc::clone(&active_conns),
+                    );
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -790,9 +947,18 @@ pub fn serve_mcp_http(
         "jeo-bot MCP HTTP server listening on http://{bound}/mcp (allow_writes={})",
         opts.allow_writes
     );
+    let active_conns = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => handle_http_conn(stream, &home, &bearer_token, &opts),
+            Ok(stream) => {
+                spawn_http_conn(
+                    stream,
+                    home.clone(),
+                    bearer_token.clone(),
+                    opts.clone(),
+                    Arc::clone(&active_conns),
+                );
+            }
             Err(e) => eprintln!("mcp accept error: {e}"),
         }
     }
@@ -902,14 +1068,186 @@ mod tests {
 
         srv.shutdown();
 
-        // Allow-writes server permits jeo_item_comment
+        // Allow-writes server permits jeo_item_comment AND forces non-owner actor (L5)
         let wr_v = handle_mcp_jsonrpc_message(
             &home,
-            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"jeo_item_comment","arguments":{"id":item.id,"text":"allowed comment"}}}),
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"jeo_item_comment","arguments":{"id":item.id,"text":"allowed comment","actor":"owner"}}}),
             &McpServerOptions { allow_writes: true },
         )
         .unwrap();
         assert_eq!(wr_v["result"]["isError"], json!(false));
+        let detail = home
+            .open_db()
+            .unwrap()
+            .get_item_detail(item.id)
+            .unwrap()
+            .unwrap();
+        assert!(detail
+            .events
+            .iter()
+            .any(|e| e.kind == "commented" && e.actor == "mcp:client"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_http_rejects_large_401_413_split_writes_without_rst_and_survives_slowloris() {
+        let base = std::env::temp_dir().join(format!("jeo-mcpsrv-h67-{}", random_hex(5).unwrap()));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let tok = "test-mcp-bearer-h67-token".to_string();
+        let srv = start_mcp_http_server(
+            home.clone(),
+            "127.0.0.1:0",
+            tok.clone(),
+            McpServerOptions {
+                allow_writes: false,
+            },
+        )
+        .unwrap();
+        let addr = srv.local_addr;
+
+        // H7: 20x 1 MiB POST 401 -> 0 connection resets, all return 401 JSON
+        let big_1m = vec![b'x'; 1024 * 1024];
+        for i in 0..20 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                big_1m.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&big_1m);
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 401 "),
+                "1MB 401 attempt {i} got: {}",
+                resp.lines().next().unwrap_or("<empty>")
+            );
+        }
+
+        // H7: 20x 5 MiB Content-Length 413 -> 0 resets, all return 413 JSON
+        let chunk_5m = vec![b'y'; 5 * 1024 * 1024];
+        for i in 0..20 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                chunk_5m.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&chunk_5m[..65536]);
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 413 "),
+                "5MB 413 attempt {i} got: {}",
+                resp.lines().next().unwrap_or("<empty>")
+            );
+        }
+
+        // H7: 20x split-write 401
+        for i in 0..20 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .unwrap();
+            s.write_all(b"Content-Length: 2\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            s.write_all(b"{}").unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 401 "),
+                "split-write 401 attempt {i} got: {}",
+                resp.lines().next().unwrap_or("<empty>")
+            );
+        }
+
+        // H6: idle slowloris connection must NOT block a concurrent authorized request
+        let mut idle = TcpStream::connect(addr).unwrap();
+        idle.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+        let mut ok_conn = TcpStream::connect(addr).unwrap();
+        ok_conn
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        );
+        ok_conn.write_all(req.as_bytes()).unwrap();
+        let mut ok_resp = String::new();
+        ok_conn.read_to_string(&mut ok_resp).unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200 "), "{ok_resp}");
+        drop(idle);
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_resources_redaction_timeline_and_batch_jsonrpc() {
+        let base = std::env::temp_dir().join(format!("jeo-mcpsrv-m79-{}", random_hex(5).unwrap()));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let db = home.open_db().unwrap();
+        db.create_item(
+            "alpha",
+            "Item token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+            ItemState::Planned,
+            "desc",
+            "done",
+            "bot",
+        )
+        .unwrap();
+        drop(db);
+
+        // M9: populate a real episodic turn in kg.db and verify jeo_kg_timeline returns it
+        let kg = KgDb::open(&home.kg_db_path()).unwrap();
+        kg.record_episodic_turn("alpha", "sess_1", "user", "real timeline marker")
+            .unwrap();
+        drop(kg);
+
+        let ro = McpServerOptions {
+            allow_writes: false,
+        };
+        // M7: resources/read redacts secrets
+        let read_v = handle_mcp_jsonrpc_message(
+            &home,
+            &json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"jeo-bot://items"}}),
+            &ro,
+        )
+        .unwrap();
+        assert!(!read_v
+            .to_string()
+            .contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"));
+
+        // M9: jeo_kg_timeline returns actual turn
+        let tl_v = handle_mcp_jsonrpc_message(
+            &home,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"jeo_kg_timeline","arguments":{"bot":"alpha","limit":5}}}),
+            &ro,
+        )
+        .unwrap();
+        assert!(tl_v.to_string().contains("real timeline marker"));
+
+        // L6: empty batch returns -32600; non-empty batch returns array response
+        let empty_batch = handle_mcp_jsonrpc_message(&home, &json!([]), &ro).unwrap();
+        assert_eq!(empty_batch["error"]["code"], json!(-32600));
+        let batch = handle_mcp_jsonrpc_message(
+            &home,
+            &json!([
+                {"jsonrpc":"2.0","id":10,"method":"ping"},
+                {"jsonrpc":"2.0","method":"notifications/initialized"},
+                {"jsonrpc":"2.0","id":11,"method":"tools/list"}
+            ]),
+            &ro,
+        )
+        .unwrap();
+        let arr = batch.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], json!(10));
+        assert_eq!(arr[1]["id"], json!(11));
 
         let _ = std::fs::remove_dir_all(&base);
     }

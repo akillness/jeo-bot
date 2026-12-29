@@ -435,7 +435,12 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3-tier Core / FTS5 Recall / Archival memory with 14-day tombstones |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |
 | `jeo-bot schedule add\|list\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery) |
-| `jeo-bot mcp list\|check\|call` | Per-bot MCP `tools.json` validation, allowlist check, and policy-gated stdio invocation |
+| `jeo-bot mcp list\|check\|call\|serve` | Per-bot MCP `tools.json` validation, allowlist/pin check, stdio/HTTP server mode (`--allow-writes`) |
+| `jeo-bot bot tools list\|add\|rm\|connect\|revoke` | Dynamic per-bot MCP servers with SHA-256 rug-pull pinning and Keychain secret relay |
+| `jeo-bot bot set-provider <bot> --provider <p>` | Independent per-bot CLI/ACP/API/local provider targeting |
+| `jeo-bot plugin list\|install\|inspect\|reverify\|enable\|disable\|revoke\|remove\|doctor\|extensions\|killlist` | Plugins v2 engine with SHA-256 lockfile, 6h kill-list, sandboxed UI cards, and 8 lifecycle hooks |
+| `jeo-bot skills list\|get\|sync\|unsync` | Standalone skills registry (`SKILL.toon <= 1536 B`) and digest-verified fan-out |
+| `jeo-bot session list\|start\|send\|show\|resume\|fork\|compact\|stop` | Persistent multi-turn provider sessions with native resume, fork, and pinned-rule compaction |
 | `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev [status\|set-backend\|trace]\|code` | Self-evolving overview, CUA gate status/eval, KG/ontology snapshots, skill HITL ledger, JEV multi-backend config/traces (`RouteSkills`/`PruneContext`/`Review`), and code index |
 | `jeo-bot orch status\|backends [--json]` | Standalone native orchestration backends (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | Portable secret-redacted bot directory import (`SOUL.md`, `MEMORY.md`, `bot.json`) |

@@ -2,8 +2,8 @@
 
 use crate::{BotOrchestrator, BotsError, SubmitTaskOptions};
 use jeo_bot_ai::{
-    default_route_for_provider, AgentBinaryOverrides, AgentLoginManager, AiError, CliCodingRequest,
-    SmartRouterProvider,
+    default_route_for_provider, AgentBinaryOverrides, AgentLoginManager, AiError, ChatMessage,
+    CliCodingRequest, SmartRouterProvider,
 };
 use jeo_bot_policy::{
     clamp_fallback_hops, compute_jev_receipt_v2, evaluate_coding_agent_policy, redact_secrets,
@@ -132,6 +132,9 @@ pub struct CodingTaskOptions {
     pub confirm_owner: bool,
     pub http_origin: bool,
     pub claude_config_dir: Option<String>,
+    pub history: Vec<ChatMessage>,
+    pub persistent_session: bool,
+    pub resume_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1771,6 +1774,7 @@ impl BotOrchestrator {
                 error: None,
                 warnings,
                 account_rotation: None,
+                native_session_id: None,
             });
         }
 
@@ -1830,6 +1834,7 @@ impl BotOrchestrator {
                 error: Some(reason),
                 warnings,
                 account_rotation: None,
+                native_session_id: None,
             });
         }
 
@@ -1913,6 +1918,19 @@ impl BotOrchestrator {
 
             let mut agent_failed_with: Option<AiError> = None;
             for (acct_idx, (acct_id_opt, profile_dir)) in acct_attempts.iter().enumerate() {
+                let coding_messages = if opts.history.is_empty() {
+                    None
+                } else {
+                    let mut m = opts.history.clone();
+                    m.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: trimmed_prompt.to_string(),
+                        parts: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
+                    Some(m)
+                };
                 let req = CliCodingRequest {
                     model: cand_model.clone(),
                     workspace: canonical_ws.clone(),
@@ -1922,6 +1940,9 @@ impl BotOrchestrator {
                     timeout_secs,
                     claude_config_dir: opts.claude_config_dir.clone(),
                     profile_dir: profile_dir.clone(),
+                    messages: coding_messages,
+                    persistent_session: opts.persistent_session,
+                    resume_session_id: opts.resume_session_id.clone(),
                 };
                 match mgr.execute_coding(*cand_agent, &req) {
                     Ok(out) => {
@@ -2020,6 +2041,7 @@ impl BotOrchestrator {
                             error: None,
                             warnings,
                             account_rotation: final_rotation,
+                            native_session_id: out.native_session_id,
                         });
                     }
                     Err(err) => {
@@ -2493,6 +2515,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -2520,6 +2545,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -2550,6 +2578,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .is_err());
@@ -2596,6 +2627,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -2621,6 +2655,9 @@ fi"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -2673,6 +2710,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -2749,6 +2789,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -2789,6 +2832,9 @@ fi"#,
                     confirm_owner: false,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -2935,6 +2981,9 @@ fi"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();
@@ -3335,6 +3384,9 @@ mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt";
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -3361,6 +3413,9 @@ mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt";
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -3763,6 +3818,9 @@ esac"#,
                         confirm_owner: true,
                         http_origin: false,
                         claude_config_dir: None,
+                        history: Vec::new(),
+                        persistent_session: false,
+                        resume_session_id: None,
                     },
                 )
                 .unwrap();
@@ -3833,6 +3891,9 @@ exit 0"#,
                         confirm_owner: true,
                         http_origin: false,
                         claude_config_dir: None,
+                        history: Vec::new(),
+                        persistent_session: false,
+                        resume_session_id: None,
                     },
                 )
                 .unwrap();
@@ -3914,6 +3975,9 @@ exit 0"#,
                         confirm_owner: true,
                         http_origin: false,
                         claude_config_dir: None,
+                        history: Vec::new(),
+                        persistent_session: false,
+                        resume_session_id: None,
                     },
                 );
                 assert!(res.is_err(), "expected failure for '{stderr_msg}'");
@@ -4056,6 +4120,9 @@ exit 0"#,
                         confirm_owner: true,
                         http_origin: false,
                         claude_config_dir: None,
+                        history: Vec::new(),
+                        persistent_session: false,
+                        resume_session_id: None,
                     },
                 )
                 .is_err());
@@ -4167,6 +4234,8 @@ exit 0"#,
                         clear_provider: false,
                         clear_agent: false,
                         clear_role: false,
+                        clear_model: false,
+                        clear_managed_account: false,
                     },
                 )
                 .unwrap();
@@ -4314,6 +4383,9 @@ esac"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4446,6 +4518,9 @@ esac"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4499,6 +4574,9 @@ esac"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap();
@@ -4657,6 +4735,9 @@ exit 0"#,
                     confirm_owner: true,
                     http_origin: false,
                     claude_config_dir: None,
+                    history: Vec::new(),
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .expect("code without --bot with review_on_error=Pass must succeed");

@@ -1791,6 +1791,8 @@ impl SmartRouterProvider {
                     account_rotation: None,
                     usage: None,
                     review_status: None,
+                    native_session_id: None,
+                    needs_confirm: false,
                 },
                 decision,
             ));

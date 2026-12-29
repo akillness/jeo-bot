@@ -474,6 +474,36 @@ impl KgDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Lists the most recent episodic turns for `bot_slug` in reverse chronological order (`M9`).
+    pub fn list_recent_episodic_turns(
+        &self,
+        bot_slug: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicTurn>, KgError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, bot_slug, session_id, role, content_hash, content_redacted, created_at
+             FROM episodic_turns
+             WHERE bot_slug = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![bot_slug, limit as i64], |r| {
+            Ok(EpisodicTurn {
+                id: r.get(0)?,
+                bot_slug: r.get(1)?,
+                session_id: r.get(2)?,
+                role: r.get(3)?,
+                content_hash: r.get(4)?,
+                content_redacted: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Acquire a fenced lease in `kg_leases` with monotonic `lease_epoch` and immediate
     /// dead-PID reaping. Scoped in-process by `(canonical_db_path, lease_key)`.
     pub fn try_acquire_kg_lease(

@@ -98,40 +98,96 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
 }
 
 fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let max_w = usize::from(area.width);
+    if max_w == 0 {
+        return;
+    }
+    let compact = max_w < 104;
+    let items: Vec<(TuiView, String, Style)> = TuiView::ALL
+        .iter()
+        .copied()
+        .map(|view| {
+            let active = view == app.active_view;
+            let needs_badge = if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
+                format!("({})", app.counts.needs_confirm)
+            } else {
+                String::new()
+            };
+            let label = if compact {
+                format!(
+                    "[{}]{}{needs_badge}",
+                    view.index(),
+                    view.short_title(app.lang)
+                )
+            } else {
+                format!("[{}] {}{needs_badge}", view.index(), view.title(app.lang))
+            };
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            (view, format!(" {label} "), style)
+        })
+        .collect();
+
+    let widths: Vec<usize> = items
+        .iter()
+        .map(|(_, s, _)| Span::raw(s.as_str()).width())
+        .collect();
+    let total_w: usize = widths.iter().sum::<usize>() + widths.len().saturating_sub(1);
+
+    let (start, end, has_left, has_right) = if total_w <= max_w {
+        (0usize, items.len(), false, false)
+    } else {
+        // L9: window tabs horizontally around the active view so all 12 tabs stay reachable at 80x24.
+        let active_idx = items
+            .iter()
+            .position(|(v, _, _)| *v == app.active_view)
+            .unwrap_or(0);
+        let arrow_w = 2usize; // "◀ " or " ▶"
+        let budget = max_w.saturating_sub(arrow_w * 2);
+        let mut s = active_idx;
+        let mut e = active_idx + 1;
+        let mut used = widths[active_idx];
+        loop {
+            let mut grew = false;
+            if e < items.len() && used + 1 + widths[e] <= budget {
+                used += 1 + widths[e];
+                e += 1;
+                grew = true;
+            }
+            if s > 0 && used + 1 + widths[s - 1] <= budget {
+                used += 1 + widths[s - 1];
+                s -= 1;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        (s, e, s > 0, e < items.len())
+    };
+
     let mut spans = Vec::new();
-    let compact = area.width < 104;
-    for (i, view) in TuiView::ALL.iter().copied().enumerate() {
+    if has_left {
+        spans.push(Span::styled("◀ ", Style::default().fg(Color::DarkGray)));
+    }
+    for (i, (_, label, style)) in items[start..end].iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" ", Style::default()));
         }
-        let active = view == app.active_view;
-        let needs_badge = if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
-            format!("({})", app.counts.needs_confirm)
-        } else {
-            String::new()
-        };
-        let label = if compact {
-            format!(
-                "[{}]{}{needs_badge}",
-                view.index(),
-                view.short_title(app.lang)
-            )
-        } else {
-            format!("[{}] {}{needs_badge}", view.index(), view.title(app.lang))
-        };
-        let style = if active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if view == TuiView::Tasks && app.counts.needs_confirm > 0 {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        spans.push(Span::styled(format!(" {label} "), style));
+        spans.push(Span::styled(label.clone(), *style));
+    }
+    if has_right {
+        spans.push(Span::styled(" ▶", Style::default().fg(Color::DarkGray)));
     }
     let bar = Paragraph::new(Line::from(spans));
     frame.render_widget(bar, area);

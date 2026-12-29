@@ -700,6 +700,9 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 confirm_owner: has_flag(args, "--confirm-owner"),
                 http_origin: false,
                 claude_config_dir: flag_value(args, "--claude-config-dir"),
+                history: Vec::new(),
+                persistent_session: false,
+                resume_session_id: None,
             },
         )
         .map_err(|e| e.to_string())?;

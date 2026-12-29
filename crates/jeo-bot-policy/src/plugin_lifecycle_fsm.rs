@@ -1,7 +1,6 @@
 //! 1:1 Rust mirror of `rattle/crates/plugin_lifecycle_fsm`.
 
 pub use jeo_bot_types::PluginLifecycleState;
-use thiserror::Error;
 
 pub const PLUGIN_MANIFEST_VERSION: u32 = 2;
 pub const MAX_PLUGIN_CAPABILITIES: u32 = 15;
@@ -15,23 +14,6 @@ pub enum PluginTransitionDecision {
     Allow,
     RejectTerminal,
     RejectInvalidTransition,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum PluginPolicyError {
-    #[error("plugin is in terminal state '{0}'")]
-    TerminalState(String),
-    #[error("invalid plugin transition from '{from}' to '{to}'")]
-    InvalidTransition { from: String, to: String },
-    #[error("plugin activation denied: hash_verified={hash_verified}, on_killlist={on_killlist}")]
-    ActivationDenied {
-        hash_verified: bool,
-        on_killlist: bool,
-    },
-    #[error("sandboxed UI size {bytes} exceeds limit (< {MAX_SANDBOXED_UI_BYTES})")]
-    SandboxedUiTooLarge { bytes: usize },
-    #[error("trusted worker concurrency limit reached (max {PLUGIN_WORKER_MAX_ACTIVE})")]
-    WorkerPoolExhausted,
 }
 
 pub fn is_terminal_plugin_state(state: PluginLifecycleState) -> bool {

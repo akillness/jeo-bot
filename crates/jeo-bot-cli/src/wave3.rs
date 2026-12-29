@@ -1,5 +1,5 @@
 //! Wave 3 CLI handlers:
-//! - `jeo-bot plugin list|install|inspect|enable|disable|revoke|remove|doctor|hook [--json]`
+//! - `jeo-bot plugin list|install|inspect|reverify|enable|disable|revoke|remove|doctor|hook|extensions|killlist [--json]`
 //! - `jeo-bot mcp serve (--stdio | --http <addr> (--token <tok> | --token-env <VAR>)) [--allow-writes]`
 //! - `jeo-bot bot tools list|add|rm|connect|revoke [--bot <slug>] [--json]`
 //! - `jeo-bot bot set-provider <bot> --provider <p> [--model <m>] [--account <a>] [--json]`
@@ -16,7 +16,7 @@ use jeo_bot_mcp::{
     bot_tools_add, bot_tools_connect, bot_tools_list, bot_tools_revoke, bot_tools_rm,
     serve_mcp_http, serve_mcp_stdio, BotToolAddRequest, MacOsKeychain, McpServerOptions,
 };
-use jeo_bot_plugins::PluginHost;
+use jeo_bot_plugins::{killlist_exists, load_killlist, PluginHost};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{PluginHookEvent, ProviderSessionState};
 use serde_json::{json, Value};
@@ -38,6 +38,22 @@ fn read_prompt_or_file(args: &[String]) -> Result<Option<String>, String> {
         }
         (None, None) => Ok(None),
     }
+}
+
+fn dispatch_skill_route_hook(home: &BotHome, payload: Value) -> Result<(), String> {
+    let phost = PluginHost::new(home.clone());
+    let hk = phost
+        .dispatch_hook(PluginHookEvent::OnSkillRoute, payload)
+        .map_err(|e| e.to_string())?;
+    if !hk.allowed {
+        let reason = hk
+            .outcomes
+            .iter()
+            .find_map(|o| o.reason.clone())
+            .unwrap_or_else(|| "denied by plugin on_skill_route hook".to_string());
+        return Err(format!("skill route blocked: {reason}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn handle_plugin(home: &BotHome, args: &[String]) -> Result<(), String> {
@@ -109,6 +125,20 @@ pub(crate) fn handle_plugin(home: &BotHome, args: &[String]) -> Result<(), Strin
                 if let Some(d) = view.detail {
                     println!("Detail: {d}");
                 }
+            }
+            Ok(())
+        }
+        "reverify" => {
+            let pos = positionals(rest);
+            let key = pos.first().ok_or_else(|| {
+                "usage: jeo-bot plugin reverify <publisher.id> [--json]".to_string()
+            })?;
+            validate_flags(rest, &["--json"], &[])?;
+            let rec = host.reverify(key).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&rec).unwrap());
+            } else {
+                println!("Re-verified plugin {} (state={})", rec.plugin_key, rec.state);
             }
             Ok(())
         }
@@ -194,6 +224,25 @@ pub(crate) fn handle_plugin(home: &BotHome, args: &[String]) -> Result<(), Strin
             }
             Ok(())
         }
+        "extensions" => {
+            validate_flags(rest, &["--json"], &[])?;
+            let catalog = host.collect_active_extensions().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&catalog).unwrap());
+            } else {
+                println!(
+                    "Active extensions: harnesses={} skills={} task_sources={} connections={} sidebar_cards={} jev_policies={}",
+                    catalog.agent_harnesses.len(),
+                    catalog.skills.len(),
+                    catalog.task_sources.len(),
+                    catalog.connections.len(),
+                    catalog.sidebar_cards.len(),
+                    catalog.jev_policies.len(),
+                );
+            }
+            Ok(())
+        }
+        "killlist" => handle_plugin_killlist(home, &host, rest),
         "hook" => {
             validate_flags(rest, &["--json"], &["--event", "--payload-json"])?;
             let ev_s = flag_value(rest, "--event")
@@ -215,7 +264,75 @@ pub(crate) fn handle_plugin(home: &BotHome, args: &[String]) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown plugin subcommand '{other}' (expected: list, install, inspect, enable, disable, revoke, remove, doctor, hook)"
+            "unknown plugin subcommand '{other}' (expected: list, install, inspect, reverify, enable, disable, revoke, remove, doctor, extensions, killlist, hook)"
+        )),
+    }
+}
+
+fn handle_plugin_killlist(
+    home: &BotHome,
+    host: &PluginHost,
+    args: &[String],
+) -> Result<(), String> {
+    let action = args.first().map(String::as_str).unwrap_or("show");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    validate_flags(rest, &["--json"], &[])?;
+    match action {
+        "show" | "status" => {
+            let exists = killlist_exists(home);
+            let cache = load_killlist(home).map_err(|e| e.to_string())?;
+            let fresh = !exists || cache.is_fresh();
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "exists": exists,
+                        "fresh": fresh,
+                        "fetched_at": cache.fetched_at,
+                        "revoked": cache.revoked,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "Kill-list: exists={} fresh={} fetched_at={} revoked={}",
+                    exists,
+                    fresh,
+                    if cache.fetched_at.is_empty() {
+                        "-"
+                    } else {
+                        &cache.fetched_at
+                    },
+                    cache.revoked.len()
+                );
+            }
+            Ok(())
+        }
+        "refresh" => {
+            let cache = host.refresh_killlist().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "fresh": cache.is_fresh(),
+                        "fetched_at": cache.fetched_at,
+                        "revoked_count": cache.revoked.len(),
+                        "revoked": cache.revoked,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "Refreshed kill-list cache (fetched_at={}, revoked={}).",
+                    cache.fetched_at,
+                    cache.revoked.len()
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown plugin killlist subcommand '{other}' (expected: show, refresh)"
         )),
     }
 }
@@ -450,14 +567,23 @@ pub(crate) fn handle_skills(home: &BotHome, args: &[String]) -> Result<(), Strin
     match sub {
         "list" | "ls" => {
             validate_flags(rest, &["--json"], &["--bot", "--project"])?;
+            let bot = flag_value(rest, "--bot");
+            dispatch_skill_route_hook(home, json!({ "action": "list", "bot": bot }))?;
             let proj = flag_value(rest, "--project").map(PathBuf::from);
-            let skills =
-                list_standalone_skills(home, proj.as_deref(), flag_value(rest, "--bot").as_deref())
-                    .map_err(|e| e.to_string())?;
+            let skills = list_standalone_skills(home, proj.as_deref(), bot.as_deref())
+                .map_err(|e| e.to_string())?;
+            let plugin_skills = PluginHost::new(home.clone())
+                .collect_active_extensions()
+                .map(|c| c.skills)
+                .unwrap_or_default();
             if has_flag(rest, "--json") {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "skills": skills })).unwrap()
+                    serde_json::to_string_pretty(&json!({
+                        "skills": skills,
+                        "plugin_skills": plugin_skills
+                    }))
+                    .unwrap()
                 );
             } else {
                 for s in skills {
@@ -465,6 +591,15 @@ pub(crate) fn handle_skills(home: &BotHome, args: &[String]) -> Result<(), Strin
                         "{:<18} [{:<9}] toon={}B {}",
                         s.name, s.source, s.toon_bytes, s.description
                     );
+                }
+                for ps in plugin_skills {
+                    let pname = ps
+                        .spec
+                        .get("name")
+                        .or_else(|| ps.spec.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("plugin-skill");
+                    println!("{:<18} [plugin:{}] contributed", pname, ps.plugin_key);
                 }
             }
             Ok(())
@@ -475,14 +610,14 @@ pub(crate) fn handle_skills(home: &BotHome, args: &[String]) -> Result<(), Strin
             let name = pos.first().ok_or_else(|| {
                 "usage: jeo-bot skills get <name> [--reference <relpath>] [--json]".to_string()
             })?;
-            let proj = flag_value(rest, "--project").map(PathBuf::from);
-            let detail = get_standalone_skill(
+            let reference = flag_value(rest, "--reference");
+            dispatch_skill_route_hook(
                 home,
-                proj.as_deref(),
-                name,
-                flag_value(rest, "--reference").as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
+                json!({ "action": "get", "name": name, "reference": reference }),
+            )?;
+            let proj = flag_value(rest, "--project").map(PathBuf::from);
+            let detail = get_standalone_skill(home, proj.as_deref(), name, reference.as_deref())
+                .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&detail).unwrap());
             } else {
@@ -548,10 +683,11 @@ pub(crate) fn handle_skills(home: &BotHome, args: &[String]) -> Result<(), Strin
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             } else {
                 println!(
-                    "Skills unsync: removed={} restored={} skipped_missing={}",
+                    "Skills unsync: removed={} restored={} skipped_missing={} skipped_modified={}",
                     rep.removed.len(),
                     rep.restored.len(),
-                    rep.skipped_missing.len()
+                    rep.skipped_missing.len(),
+                    rep.skipped_modified.len()
                 );
             }
             Ok(())
@@ -566,214 +702,237 @@ pub(crate) fn handle_session(orch: &BotOrchestrator, args: &[String]) -> Result<
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
-        "list" | "ls" => {
-            validate_flags(rest, &["--json"], &["--bot", "--state"])?;
-            let state = flag_value(rest, "--state")
-                .map(|s| ProviderSessionState::from_str(&s))
-                .transpose()?;
-            let sessions = orch
-                .session_list(flag_value(rest, "--bot").as_deref(), state, 100)
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "sessions": sessions })).unwrap()
-                );
-            } else if sessions.is_empty() {
-                println!("No persistent sessions found.");
-            } else {
-                for s in sessions {
-                    println!(
-                        "{} bot=@{:<12} provider={:<10} state={:<9} turns={}",
-                        s.id, s.bot_slug, s.provider, s.state, s.turn_count
-                    );
-                }
-            }
-            Ok(())
-        }
-        "start" => {
-            validate_flags(
-                rest,
-                &["--dry-run", "--json"],
-                &[
-                    "--bot",
-                    "--provider",
-                    "--model",
-                    "--account",
-                    "--worktree",
-                    "--native-session-id",
-                    "--pinned-rule",
-                    "--prompt",
-                    "--prompt-file",
-                ],
-            )?;
-            let bot_slug = flag_value(rest, "--bot")
-                .ok_or_else(|| "session start requires --bot <slug>".to_string())?;
-            let initial_prompt = read_prompt_or_file(rest)?;
-            let detail = orch
-                .session_start(&SessionStartRequest {
-                    bot_slug,
-                    provider: flag_value(rest, "--provider"),
-                    model: flag_value(rest, "--model"),
-                    account_id: flag_value(rest, "--account"),
-                    worktree_path: flag_value(rest, "--worktree"),
-                    native_session_id: flag_value(rest, "--native-session-id"),
-                    initial_prompt,
-                    pinned_rule: flag_value(rest, "--pinned-rule"),
-                    dry_run: has_flag(rest, "--dry-run"),
-                })
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&detail).unwrap());
-            } else {
-                println!(
-                    "Started session {} (bot=@{}, provider={}, native={}, turns={})",
-                    detail.session.id,
-                    detail.session.bot_slug,
-                    detail.session.provider,
-                    detail.session.native_session_id.as_deref().unwrap_or("-"),
-                    detail.session.turn_count
-                );
-            }
-            Ok(())
-        }
-        "send" => {
-            validate_flags(
-                rest,
-                &["--pinned", "--dry-run", "--json"],
-                &["--prompt", "--prompt-file"],
-            )?;
-            let pos = positionals(rest);
-            let sid = pos.first().ok_or_else(|| {
-                "usage: jeo-bot session send <session_id> (--prompt <text> | --prompt-file <path>) [--pinned] [--dry-run] [--json]"
-                    .to_string()
-            })?;
-            let prompt = read_prompt_or_file(rest)?
-                .ok_or_else(|| "session send requires --prompt or --prompt-file".to_string())?;
-            let res = orch
-                .session_send(&SessionSendRequest {
-                    session_id: sid.clone(),
-                    prompt,
-                    pinned: has_flag(rest, "--pinned"),
-                    dispatch_id: None,
-                    dry_run: has_flag(rest, "--dry-run"),
-                })
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                println!("{}", res.reply_text);
-            }
-            Ok(())
-        }
-        "show" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let pos = positionals(rest);
-            let sid = pos
-                .first()
-                .ok_or_else(|| "usage: jeo-bot session show <session_id> [--json]".to_string())?;
-            let detail = orch.session_show(sid).map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&detail).unwrap());
-            } else {
-                println!(
-                    "{} bot=@{} provider={} state={} turns={} parent={:?}",
-                    detail.session.id,
-                    detail.session.bot_slug,
-                    detail.session.provider,
-                    detail.session.state,
-                    detail.session.turn_count,
-                    detail.session.parent_session_id
-                );
-                for t in detail.turns {
-                    let tag = if t.pinned {
-                        " [PINNED]"
-                    } else if t.compacted {
-                        " [COMPACTED]"
-                    } else {
-                        ""
-                    };
-                    println!("  #{}{tag} {}: {}", t.turn_index, t.role, t.content);
-                }
-            }
-            Ok(())
-        }
-        "resume" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let pos = positionals(rest);
-            let sid = pos
-                .first()
-                .ok_or_else(|| "usage: jeo-bot session resume <session_id> [--json]".to_string())?;
-            let rec = orch.session_resume(sid).map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&rec).unwrap());
-            } else {
-                println!("Resumed session {} (state={})", rec.id, rec.state);
-            }
-            Ok(())
-        }
-        "fork" => {
-            validate_flags(rest, &["--dry-run", "--json"], &["--prompt", "--prompt-file"])?;
-            let pos = positionals(rest);
-            let sid = pos.first().ok_or_else(|| {
-                "usage: jeo-bot session fork <session_id> [--prompt <text>] [--dry-run] [--json]"
-                    .to_string()
-            })?;
-            let prompt = read_prompt_or_file(rest)?;
-            let detail = orch
-                .session_fork(sid, prompt.as_deref(), has_flag(rest, "--dry-run"))
-                .map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&detail).unwrap());
-            } else {
-                println!(
-                    "Forked session {} -> {} (turns={})",
-                    sid, detail.session.id, detail.session.turn_count
-                );
-            }
-            Ok(())
-        }
-        "compact" => {
-            validate_flags(rest, &["--json"], &["--keep"])?;
-            let pos = positionals(rest);
-            let sid = pos.first().ok_or_else(|| {
-                "usage: jeo-bot session compact <session_id> [--keep <n>] [--json]".to_string()
-            })?;
-            let keep = flag_value(rest, "--keep")
-                .map(|s| s.parse::<usize>().map_err(|_| format!("invalid --keep '{s}'")))
-                .transpose()?
-                .unwrap_or(4);
-            let rep = orch.session_compact(sid, keep).map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-            } else {
-                println!(
-                    "Compacted session {}: compacted={} pinned_preserved={} kept={} used_jev={}",
-                    rep.session.id,
-                    rep.compacted_turns,
-                    rep.pinned_preserved,
-                    rep.kept_turns,
-                    rep.used_jev_prune
-                );
-            }
-            Ok(())
-        }
-        "stop" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let pos = positionals(rest);
-            let sid = pos
-                .first()
-                .ok_or_else(|| "usage: jeo-bot session stop <session_id> [--json]".to_string())?;
-            let rec = orch.session_stop(sid).map_err(|e| e.to_string())?;
-            if has_flag(rest, "--json") {
-                println!("{}", serde_json::to_string_pretty(&rec).unwrap());
-            } else {
-                println!("Stopped session {} (state={})", rec.id, rec.state);
-            }
-            Ok(())
-        }
+        "list" | "ls" => handle_session_list(orch, rest),
+        "start" => handle_session_start(orch, rest),
+        "send" => handle_session_send(orch, rest),
+        "show" => handle_session_show(orch, rest),
+        "resume" => handle_session_resume(orch, rest),
+        "fork" => handle_session_fork(orch, rest),
+        "compact" => handle_session_compact(orch, rest),
+        "stop" => handle_session_stop(orch, rest),
         other => Err(format!(
             "unknown session subcommand '{other}' (expected: list, start, send, show, resume, fork, compact, stop)"
         )),
     }
+}
+
+fn handle_session_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &["--bot", "--state"])?;
+    let state = flag_value(rest, "--state")
+        .map(|s| ProviderSessionState::from_str(&s))
+        .transpose()?;
+    let sessions = orch
+        .session_list(flag_value(rest, "--bot").as_deref(), state, 100)
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "sessions": sessions })).unwrap()
+        );
+    } else if sessions.is_empty() {
+        println!("No persistent sessions found.");
+    } else {
+        for s in sessions {
+            println!(
+                "{} bot=@{:<12} provider={:<10} state={:<9} turns={}",
+                s.id, s.bot_slug, s.provider, s.state, s.turn_count
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_session_start(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(
+        rest,
+        &["--dry-run", "--json"],
+        &[
+            "--bot",
+            "--provider",
+            "--model",
+            "--account",
+            "--worktree",
+            "--native-session-id",
+            "--pinned-rule",
+            "--prompt",
+            "--prompt-file",
+        ],
+    )?;
+    let bot_slug = flag_value(rest, "--bot")
+        .ok_or_else(|| "session start requires --bot <slug>".to_string())?;
+    let initial_prompt = read_prompt_or_file(rest)?;
+    let detail = orch
+        .session_start(&SessionStartRequest {
+            bot_slug,
+            provider: flag_value(rest, "--provider"),
+            model: flag_value(rest, "--model"),
+            account_id: flag_value(rest, "--account"),
+            worktree_path: flag_value(rest, "--worktree"),
+            native_session_id: flag_value(rest, "--native-session-id"),
+            initial_prompt,
+            pinned_rule: flag_value(rest, "--pinned-rule"),
+            dry_run: has_flag(rest, "--dry-run"),
+        })
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+    } else {
+        println!(
+            "Started session {} (bot=@{}, provider={}, native={}, turns={})",
+            detail.session.id,
+            detail.session.bot_slug,
+            detail.session.provider,
+            detail.session.native_session_id.as_deref().unwrap_or("-"),
+            detail.session.turn_count
+        );
+    }
+    Ok(())
+}
+
+fn handle_session_send(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(
+        rest,
+        &["--pinned", "--dry-run", "--json"],
+        &["--prompt", "--prompt-file"],
+    )?;
+    let pos = positionals(rest);
+    let sid = pos.first().ok_or_else(|| {
+        "usage: jeo-bot session send <session_id> (--prompt <text> | --prompt-file <path>) [--pinned] [--dry-run] [--json]"
+            .to_string()
+    })?;
+    let prompt = read_prompt_or_file(rest)?
+        .ok_or_else(|| "session send requires --prompt or --prompt-file".to_string())?;
+    let res = orch
+        .session_send(&SessionSendRequest {
+            session_id: sid.clone(),
+            prompt,
+            pinned: has_flag(rest, "--pinned"),
+            dispatch_id: None,
+            dry_run: has_flag(rest, "--dry-run"),
+        })
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+    } else {
+        println!("{}", res.reply_text);
+    }
+    Ok(())
+}
+
+fn handle_session_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let pos = positionals(rest);
+    let sid = pos
+        .first()
+        .ok_or_else(|| "usage: jeo-bot session show <session_id> [--json]".to_string())?;
+    let detail = orch.session_show(sid).map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+    } else {
+        println!(
+            "{} bot=@{} provider={} state={} turns={} parent={:?}",
+            detail.session.id,
+            detail.session.bot_slug,
+            detail.session.provider,
+            detail.session.state,
+            detail.session.turn_count,
+            detail.session.parent_session_id
+        );
+        for t in detail.turns {
+            let tag = if t.pinned {
+                " [PINNED]"
+            } else if t.compacted {
+                " [COMPACTED]"
+            } else {
+                ""
+            };
+            println!("  #{}{tag} {}: {}", t.turn_index, t.role, t.content);
+        }
+    }
+    Ok(())
+}
+
+fn handle_session_resume(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let pos = positionals(rest);
+    let sid = pos
+        .first()
+        .ok_or_else(|| "usage: jeo-bot session resume <session_id> [--json]".to_string())?;
+    let rec = orch.session_resume(sid).map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&rec).unwrap());
+    } else {
+        println!("Resumed session {} (state={})", rec.id, rec.state);
+    }
+    Ok(())
+}
+
+fn handle_session_fork(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(
+        rest,
+        &["--dry-run", "--json"],
+        &["--prompt", "--prompt-file"],
+    )?;
+    let pos = positionals(rest);
+    let sid = pos.first().ok_or_else(|| {
+        "usage: jeo-bot session fork <session_id> [--prompt <text>] [--dry-run] [--json]"
+            .to_string()
+    })?;
+    let prompt = read_prompt_or_file(rest)?;
+    let detail = orch
+        .session_fork(sid, prompt.as_deref(), has_flag(rest, "--dry-run"))
+        .map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+    } else {
+        println!(
+            "Forked session {} -> {} (turns={})",
+            sid, detail.session.id, detail.session.turn_count
+        );
+    }
+    Ok(())
+}
+
+fn handle_session_compact(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &["--keep"])?;
+    let pos = positionals(rest);
+    let sid = pos.first().ok_or_else(|| {
+        "usage: jeo-bot session compact <session_id> [--keep <n>] [--json]".to_string()
+    })?;
+    let keep = flag_value(rest, "--keep")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("invalid --keep '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(4);
+    let rep = orch.session_compact(sid, keep).map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+    } else {
+        println!(
+            "Compacted session {}: compacted={} pinned_preserved={} kept={} used_jev={}",
+            rep.session.id,
+            rep.compacted_turns,
+            rep.pinned_preserved,
+            rep.kept_turns,
+            rep.used_jev_prune
+        );
+    }
+    Ok(())
+}
+
+fn handle_session_stop(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
+    validate_flags(rest, &["--json"], &[])?;
+    let pos = positionals(rest);
+    let sid = pos
+        .first()
+        .ok_or_else(|| "usage: jeo-bot session stop <session_id> [--json]".to_string())?;
+    let rec = orch.session_stop(sid).map_err(|e| e.to_string())?;
+    if has_flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&rec).unwrap());
+    } else {
+        println!("Stopped session {} (state={})", rec.id, rec.state);
+    }
+    Ok(())
 }

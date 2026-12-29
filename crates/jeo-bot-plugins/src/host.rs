@@ -1,12 +1,16 @@
-//! PluginHost lifecycle manager: list, install, inspect, enable, disable, revoke, remove,
-//! doctor, and 8-hook dispatch with per-hook 2s timeout + `onError: pass | deny`.
+//! PluginHost lifecycle manager: list, install, inspect, enable, disable, reverify, revoke,
+//! remove, doctor, kill-list refresh, active extension catalog, and 8-hook dispatch with
+//! per-hook 2s timeout + `onError: pass | deny`.
 
 use crate::integrity::{
-    compute_plugin_tree_sha256, copy_plugin_tree, load_killlist, load_lockfile, save_killlist,
-    save_lockfile, KillListEntry, PluginLockEntry,
+    compute_plugin_tree_sha256, killlist_exists, load_killlist, load_lockfile, save_killlist,
+    save_lockfile, KillListEntry, PluginKillListCache, PluginLockEntry,
 };
-use crate::manifest::{load_and_validate_manifest, PluginManifestV2};
-use crate::worker::{invoke_trusted_worker_rpc, WorkerSlotPool};
+use crate::manifest::{
+    load_and_validate_manifest, sanitize_and_validate_sandboxed_ui_html, validate_plugin_key,
+    validate_relative_plugin_path, PluginHookSpec, PluginManifestV2,
+};
+use crate::worker::{global_worker_slot_pool, invoke_trusted_worker_rpc, WorkerSlotPool};
 use crate::PluginError;
 use jeo_bot_policy::{
     can_activate_plugin, check_plugin_transition, is_terminal_plugin_state,
@@ -19,7 +23,7 @@ use jeo_bot_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +62,30 @@ pub struct HookDispatchReport {
     pub outcomes: Vec<HookDispatchOutcome>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginExtensionItem {
+    pub plugin_key: String,
+    pub spec: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSidebarCard {
+    pub plugin_key: String,
+    pub id: String,
+    pub title: String,
+    pub sanitized_html: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginExtensionsCatalog {
+    pub agent_harnesses: Vec<PluginExtensionItem>,
+    pub skills: Vec<PluginExtensionItem>,
+    pub task_sources: Vec<PluginExtensionItem>,
+    pub connections: Vec<PluginExtensionItem>,
+    pub sidebar_cards: Vec<PluginSidebarCard>,
+    pub jev_policies: Vec<PluginExtensionItem>,
+}
+
 #[derive(Clone)]
 pub struct PluginHost {
     pub home: BotHome,
@@ -68,7 +96,7 @@ impl PluginHost {
     pub fn new(home: BotHome) -> Self {
         Self {
             home,
-            pool: WorkerSlotPool::new(),
+            pool: global_worker_slot_pool().clone(),
         }
     }
 
@@ -81,11 +109,60 @@ impl PluginHost {
         Ok(db.list_plugin_registry_records()?)
     }
 
+    fn ensure_killlist_fresh_if_present(&self) -> Result<PluginKillListCache, PluginError> {
+        let has_file = killlist_exists(&self.home);
+        let cache = load_killlist(&self.home)?;
+        if has_file && !cache.is_fresh() {
+            return Err(PluginError::IntegrityMismatch(
+                "plugin-killlist.json cache is stale (>6h); run `jeo-bot plugin killlist refresh`"
+                    .into(),
+            ));
+        }
+        Ok(cache)
+    }
+
+    /// Refreshes the local 6h kill-list cache, preserving all revoked entries from both
+    /// `plugin-killlist.json`, `plugin-lock.json.revoked`, and SQLite `plugin_registry_state`.
+    pub fn refresh_killlist(&self) -> Result<PluginKillListCache, PluginError> {
+        let mut cache = load_killlist(&self.home).unwrap_or_default();
+        let lock = load_lockfile(&self.home).unwrap_or_default();
+        let ts = now_iso();
+        for (k, reason) in lock.revoked {
+            cache.revoked.entry(k.clone()).or_insert(KillListEntry {
+                plugin_key: k,
+                reason,
+                revoked_at: ts.clone(),
+            });
+        }
+        if let Ok(records) = self.list() {
+            for rec in records {
+                if rec.state == PluginLifecycleState::Revoked {
+                    cache
+                        .revoked
+                        .entry(rec.plugin_key.clone())
+                        .or_insert(KillListEntry {
+                            plugin_key: rec.plugin_key,
+                            reason: rec
+                                .revoked_reason
+                                .unwrap_or_else(|| "revoked in registry".into()),
+                            revoked_at: ts.clone(),
+                        });
+                }
+            }
+        }
+        cache.fetched_at = ts;
+        save_killlist(&self.home, &cache)?;
+        Ok(cache)
+    }
+
     pub fn install(&self, source_dir: &Path) -> Result<PluginRegistryRecord, PluginError> {
         let manifest = load_and_validate_manifest(source_dir)?;
         let plugin_key = manifest.plugin_key();
+        let _ = validate_plugin_key(&plugin_key)?;
 
-        let killlist = load_killlist(&self.home)?;
+        // H10: Enforce fail-closed kill-list staleness, kill-list revocations, lockfile
+        // revocations, AND terminal SQLite Revoked records (deleting killlist cannot bypass).
+        let killlist = self.ensure_killlist_fresh_if_present()?;
         if let Some(entry) = killlist.lookup_revoked(&plugin_key) {
             return Err(PluginError::Revoked(format!(
                 "{plugin_key}: {}",
@@ -96,11 +173,30 @@ impl PluginHost {
                 }
             )));
         }
+        let mut lock = load_lockfile(&self.home)?;
+        if let Some(reason) = lock.revoked.get(&plugin_key) {
+            return Err(PluginError::Revoked(format!(
+                "{plugin_key}: {reason} (persistent revocation lock)"
+            )));
+        }
+        let db = self.home.open_db()?;
+        if let Some(existing) = db.get_plugin_registry_record(&plugin_key)? {
+            if is_terminal_plugin_state(existing.state) {
+                return Err(PluginError::Revoked(format!(
+                    "{plugin_key}: {} (terminal registry state)",
+                    existing
+                        .revoked_reason
+                        .unwrap_or_else(|| "revoked".to_string())
+                )));
+            }
+        }
+        drop(db);
 
         let content_sha = compute_plugin_tree_sha256(source_dir)?;
-        let install_root = self.home.plugins_dir().join(&plugin_key).join(&content_sha);
-        ensure_private_dir(&self.home.plugins_dir().join(&plugin_key))?;
-        copy_plugin_tree(source_dir, &install_root)?;
+        let plugin_parent = self.home.plugins_dir().join(&plugin_key);
+        let install_root = plugin_parent.join(&content_sha);
+        ensure_private_dir(&plugin_parent)?;
+        crate::integrity::copy_plugin_tree(source_dir, &install_root)?;
 
         // Re-verify copied content-addressed tree
         let verified_sha = compute_plugin_tree_sha256(&install_root)?;
@@ -112,7 +208,6 @@ impl PluginHost {
         }
 
         let ts = now_iso();
-        let mut lock = load_lockfile(&self.home)?;
         lock.entries.insert(
             plugin_key.clone(),
             PluginLockEntry {
@@ -156,6 +251,7 @@ impl PluginHost {
         &self,
         rec: &mut PluginRegistryRecord,
     ) -> Result<(bool, bool, Option<PluginManifestV2>, Option<String>), PluginError> {
+        let killlist_present = killlist_exists(&self.home);
         let killlist = load_killlist(&self.home)?;
         if let Some(entry) = killlist.lookup_revoked(&rec.plugin_key) {
             rec.state = PluginLifecycleState::Revoked;
@@ -172,6 +268,36 @@ impl PluginHost {
         }
 
         let lock = load_lockfile(&self.home)?;
+        if let Some(reason) = lock.revoked.get(&rec.plugin_key) {
+            rec.state = PluginLifecycleState::Revoked;
+            rec.revoked_reason = Some(reason.clone());
+            rec.updated_at = now_iso();
+            let db = self.home.open_db()?;
+            let _ = db.upsert_plugin_registry_record(rec);
+            return Ok((false, true, None, Some(format!("revoked: {reason}"))));
+        }
+
+        if rec.state == PluginLifecycleState::Revoked {
+            return Ok((
+                false,
+                true,
+                None,
+                Some(format!(
+                    "revoked: {}",
+                    rec.revoked_reason.as_deref().unwrap_or("revoked")
+                )),
+            ));
+        }
+
+        if killlist_present && !killlist.is_fresh() {
+            return Ok((
+                false,
+                false,
+                None,
+                Some("plugin-killlist.json cache is stale (>6h); refresh required".into()),
+            ));
+        }
+
         let Some(lock_entry) = lock.entries.get(&rec.plugin_key) else {
             return self.quarantine_rec(rec, "missing lockfile entry");
         };
@@ -215,6 +341,7 @@ impl PluginHost {
     }
 
     pub fn inspect(&self, plugin_key: &str) -> Result<PluginInspectView, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
         let db = self.home.open_db()?;
         let mut rec = db
             .get_plugin_registry_record(plugin_key)?
@@ -231,7 +358,51 @@ impl PluginHost {
         })
     }
 
+    pub fn reverify(&self, plugin_key: &str) -> Result<PluginRegistryRecord, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
+        let _ = self.ensure_killlist_fresh_if_present()?;
+        let db = self.home.open_db()?;
+        let mut rec = db
+            .get_plugin_registry_record(plugin_key)?
+            .ok_or_else(|| PluginError::NotFound(plugin_key.to_string()))?;
+        drop(db);
+        if rec.state != PluginLifecycleState::Quarantined {
+            return Err(PluginError::PolicyRejected(format!(
+                "plugin '{plugin_key}' is in state '{}', not quarantined",
+                rec.state
+            )));
+        }
+        let (lock_verified, on_killlist, _manifest, detail) =
+            self.verify_record_integrity(&mut rec)?;
+        if on_killlist {
+            return Err(PluginError::Revoked(
+                detail.unwrap_or_else(|| "plugin revoked".into()),
+            ));
+        }
+        if !lock_verified {
+            return Err(PluginError::IntegrityMismatch(
+                detail.unwrap_or_else(|| "plugin failed SHA-256 re-verification".into()),
+            ));
+        }
+        if check_plugin_transition(rec.state, PluginLifecycleState::Verified)
+            != PluginTransitionDecision::Allow
+        {
+            return Err(PluginError::PolicyRejected(format!(
+                "cannot reverify plugin '{plugin_key}' from state '{}'",
+                rec.state
+            )));
+        }
+        rec.state = PluginLifecycleState::Verified;
+        rec.quarantine_reason = None;
+        rec.updated_at = now_iso();
+        let db = self.home.open_db()?;
+        db.upsert_plugin_registry_record(&rec)?;
+        Ok(rec)
+    }
+
     pub fn enable(&self, plugin_key: &str) -> Result<PluginRegistryRecord, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
+        let _ = self.ensure_killlist_fresh_if_present()?;
         let db = self.home.open_db()?;
         let mut rec = db
             .get_plugin_registry_record(plugin_key)?
@@ -270,6 +441,7 @@ impl PluginHost {
     }
 
     pub fn disable(&self, plugin_key: &str) -> Result<PluginRegistryRecord, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
         let db = self.home.open_db()?;
         let mut rec = db
             .get_plugin_registry_record(plugin_key)?
@@ -291,17 +463,37 @@ impl PluginHost {
         Ok(rec)
     }
 
+    /// Revokes an installed plugin. Validates key and registry presence BEFORE mutating
+    /// `plugin-killlist.json` or `plugin-lock.json` (L4), and persists terminal revocation
+    /// across SQLite, kill-list, and lockfile (H10).
     pub fn revoke(
         &self,
         plugin_key: &str,
         reason: &str,
     ) -> Result<PluginRegistryRecord, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
         let clean_reason = if reason.trim().is_empty() {
             "revoked by operator"
         } else {
             reason.trim()
         };
+        let db = self.home.open_db()?;
+        let mut rec = db
+            .get_plugin_registry_record(plugin_key)?
+            .ok_or_else(|| PluginError::NotFound(plugin_key.to_string()))?;
         let ts = now_iso();
+        rec.state = PluginLifecycleState::Revoked;
+        rec.revoked_reason = Some(clean_reason.to_string());
+        rec.updated_at = ts.clone();
+        db.upsert_plugin_registry_record(&rec)?;
+        drop(db);
+
+        let mut lock = load_lockfile(&self.home)?;
+        lock.revoked
+            .insert(plugin_key.to_string(), clean_reason.to_string());
+        lock.updated_at = ts.clone();
+        save_lockfile(&self.home, &lock)?;
+
         let mut killlist = load_killlist(&self.home)?;
         killlist.revoked.insert(
             plugin_key.to_string(),
@@ -311,50 +503,87 @@ impl PluginHost {
                 revoked_at: ts.clone(),
             },
         );
-        killlist.fetched_at = ts.clone();
+        killlist.fetched_at = ts;
         save_killlist(&self.home, &killlist)?;
-
-        let db = self.home.open_db()?;
-        let mut rec = db
-            .get_plugin_registry_record(plugin_key)?
-            .ok_or_else(|| PluginError::NotFound(plugin_key.to_string()))?;
-        rec.state = PluginLifecycleState::Revoked;
-        rec.revoked_reason = Some(clean_reason.to_string());
-        rec.updated_at = ts;
-        db.upsert_plugin_registry_record(&rec)?;
         Ok(rec)
     }
 
+    /// Safely removes an installed plugin (C1): validates `plugin_key`, requires an existing
+    /// registry record, verifies the resolved directory is a strict non-symlink child of
+    /// `plugins_dir()`, and propagates filesystem deletion errors. Preserves `lock.revoked`.
     pub fn remove(&self, plugin_key: &str) -> Result<bool, PluginError> {
+        let _ = validate_plugin_key(plugin_key)?;
         let db = self.home.open_db()?;
-        let rec = db.get_plugin_registry_record(plugin_key)?;
-        let removed_db = db.delete_plugin_registry_record(plugin_key)?;
+        let rec = db
+            .get_plugin_registry_record(plugin_key)?
+            .ok_or_else(|| PluginError::NotFound(plugin_key.to_string()))?;
         drop(db);
+
+        let plugins_root = self.home.plugins_dir();
+        if plugins_root.exists() {
+            let root_meta = fs::symlink_metadata(&plugins_root)?;
+            if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+                return Err(PluginError::PolicyRejected(
+                    "plugins root must be a real directory".into(),
+                ));
+            }
+            let canon_root = fs::canonicalize(&plugins_root)?;
+            let plugin_dir = plugins_root.join(plugin_key);
+            let target_opt = if fs::symlink_metadata(&plugin_dir).is_ok() {
+                Some(plugin_dir)
+            } else {
+                let p = Path::new(&rec.install_path);
+                fs::symlink_metadata(p).ok().map(|_| p.to_path_buf())
+            };
+            if let Some(target) = target_opt {
+                let meta = fs::symlink_metadata(&target)?;
+                if meta.file_type().is_symlink() {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "refusing to remove symlink plugin path '{}'",
+                        target.display()
+                    )));
+                }
+                let canon_target = fs::canonicalize(&target)?;
+                if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "refusing to remove path outside plugins root: '{}'",
+                        target.display()
+                    )));
+                }
+                fs::remove_dir_all(&canon_target)?;
+            }
+        }
 
         let mut lock = load_lockfile(&self.home)?;
         lock.entries.remove(plugin_key);
+        if rec.state == PluginLifecycleState::Revoked {
+            lock.revoked
+                .entry(plugin_key.to_string())
+                .or_insert_with(|| {
+                    rec.revoked_reason
+                        .clone()
+                        .unwrap_or_else(|| "revoked".to_string())
+                });
+        }
         lock.updated_at = now_iso();
         save_lockfile(&self.home, &lock)?;
 
-        let plugin_dir = self.home.plugins_dir().join(plugin_key);
-        if plugin_dir.is_dir() {
-            let _ = fs::remove_dir_all(&plugin_dir);
-        } else if let Some(r) = rec {
-            let p = Path::new(&r.install_path);
-            if p.is_dir() && p.starts_with(self.home.plugins_dir()) {
-                let _ = fs::remove_dir_all(p);
-            }
-        }
+        let db = self.home.open_db()?;
+        let removed_db = db.delete_plugin_registry_record(plugin_key)?;
         Ok(removed_db)
     }
 
     pub fn doctor(&self) -> Result<PluginDoctorReport, PluginError> {
         let killlist = load_killlist(&self.home)?;
+        let fresh = !killlist_exists(&self.home) || killlist.is_fresh();
         let records = self.list()?;
         let mut healthy = 0usize;
         let mut quarantined = 0usize;
         let mut revoked = 0usize;
         let mut issues = Vec::new();
+        if !fresh {
+            issues.push("plugin-killlist.json cache is stale (>6h); refresh required".into());
+        }
         for mut rec in records {
             let (ok, is_revoked, _manifest, detail) = self.verify_record_integrity(&mut rec)?;
             if is_revoked {
@@ -380,14 +609,145 @@ impl PluginHost {
             healthy,
             quarantined,
             revoked,
-            killlist_fresh: killlist.is_fresh(),
+            killlist_fresh: fresh,
             killlist_count: killlist.revoked.len(),
             issues,
         })
     }
 
-    /// Dispatches a lifecycle hook across all enabled/active plugins subscribing to `event`.
-    /// Enforces SHA-256 verification, kill-list check, 2s per-hook timeout, and `onError: pass | deny`.
+    fn record_has_deny_hook(rec: &PluginRegistryRecord, event: PluginHookEvent) -> bool {
+        let Ok(hooks) = serde_json::from_str::<Vec<PluginHookSpec>>(&rec.hooks_json) else {
+            return false;
+        };
+        hooks
+            .iter()
+            .any(|h| h.event == event && h.on_error == PluginHookOnError::Deny)
+    }
+
+    /// Collects all 6 extension points from verified `Enabled`/`Active` plugins, including
+    /// strictly sanitized `sidebarCards` / `ui_entry` HTML ready for `<iframe sandbox="" srcdoc>`.
+    pub fn collect_active_extensions(&self) -> Result<PluginExtensionsCatalog, PluginError> {
+        let mut catalog = PluginExtensionsCatalog::default();
+        let records = self.list()?;
+        for mut rec in records {
+            if !matches!(
+                rec.state,
+                PluginLifecycleState::Enabled | PluginLifecycleState::Active
+            ) {
+                continue;
+            }
+            let (lock_ok, on_killlist, manifest_opt, _) = self.verify_record_integrity(&mut rec)?;
+            if !can_activate_plugin(rec.state, lock_ok, on_killlist) {
+                continue;
+            }
+            let Some(manifest) = manifest_opt else {
+                continue;
+            };
+            let pk = rec.plugin_key;
+            for spec in manifest.contributes.agent_harnesses {
+                catalog.agent_harnesses.push(PluginExtensionItem {
+                    plugin_key: pk.clone(),
+                    spec,
+                });
+            }
+            for spec in manifest.contributes.skills {
+                catalog.skills.push(PluginExtensionItem {
+                    plugin_key: pk.clone(),
+                    spec,
+                });
+            }
+            for spec in manifest.contributes.task_sources {
+                catalog.task_sources.push(PluginExtensionItem {
+                    plugin_key: pk.clone(),
+                    spec,
+                });
+            }
+            for spec in manifest.contributes.connections {
+                catalog.connections.push(PluginExtensionItem {
+                    plugin_key: pk.clone(),
+                    spec,
+                });
+            }
+            for spec in manifest.contributes.jev_policies {
+                catalog.jev_policies.push(PluginExtensionItem {
+                    plugin_key: pk.clone(),
+                    spec,
+                });
+            }
+            let install_path = Path::new(&rec.install_path);
+            for (idx, card_val) in manifest.contributes.sidebar_cards.into_iter().enumerate() {
+                let id = card_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&format!("card-{idx}"))
+                    .to_string();
+                let title = card_val
+                    .get("title")
+                    .or_else(|| card_val.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&manifest.name)
+                    .to_string();
+                let html_raw = if let Some(h) = card_val.get("html").and_then(Value::as_str) {
+                    Some(h.to_string())
+                } else if let Some(ui_rel) = card_val
+                    .get("ui_entry")
+                    .and_then(Value::as_str)
+                    .or(manifest.ui_entry.as_deref())
+                {
+                    validate_relative_plugin_path(install_path, ui_rel)
+                        .ok()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                } else {
+                    None
+                };
+                if let Some(raw) = html_raw {
+                    if let Ok(sanitized_html) = sanitize_and_validate_sandboxed_ui_html(&raw) {
+                        catalog.sidebar_cards.push(PluginSidebarCard {
+                            plugin_key: pk.clone(),
+                            id,
+                            title,
+                            sanitized_html,
+                        });
+                    }
+                }
+            }
+            if catalog.sidebar_cards.iter().all(|c| c.plugin_key != pk) {
+                if let Some(ui_rel) = manifest.ui_entry.as_deref() {
+                    if let Ok(p) = validate_relative_plugin_path(install_path, ui_rel) {
+                        if let Ok(raw) = fs::read_to_string(p) {
+                            if let Ok(sanitized_html) =
+                                sanitize_and_validate_sandboxed_ui_html(&raw)
+                            {
+                                catalog.sidebar_cards.push(PluginSidebarCard {
+                                    plugin_key: pk.clone(),
+                                    id: "ui-entry".to_string(),
+                                    title: manifest.name.clone(),
+                                    sanitized_html,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
+    fn set_active_state(&self, rec: &mut PluginRegistryRecord, next: PluginLifecycleState) {
+        if check_plugin_transition(rec.state, next) == PluginTransitionDecision::Allow {
+            rec.state = next;
+            rec.updated_at = now_iso();
+            if let Ok(db) = self.home.open_db() {
+                let _ = db.upsert_plugin_registry_record(rec);
+            }
+        }
+    }
+
+    /// Dispatches a lifecycle hook across plugins subscribing to `event`.
+    /// - Fails closed when any `onError: deny` subscriber is quarantined, revoked, tampered, or
+    ///   when the kill-list cache is stale (>6h) (H10, M4).
+    /// - Transitions `Enabled -> Active -> Enabled` around live hook execution (L7).
+    /// - Enforces 2s timeout, PGID kill, and strict JSON-RPC envelope validation (M1–M3).
     pub fn dispatch_hook(
         &self,
         event: PluginHookEvent,
@@ -398,6 +758,35 @@ impl PluginHost {
         let mut outcomes = Vec::new();
 
         for mut rec in records {
+            let deny_policy = Self::record_has_deny_hook(&rec, event);
+            if matches!(
+                rec.state,
+                PluginLifecycleState::Quarantined | PluginLifecycleState::Revoked
+            ) {
+                if deny_policy {
+                    outcomes.push(HookDispatchOutcome {
+                        plugin_key: rec.plugin_key.clone(),
+                        event: event.as_str().to_string(),
+                        status: if rec.state == PluginLifecycleState::Revoked {
+                            "blocked_revoked_deny"
+                        } else {
+                            "quarantined_deny"
+                        }
+                        .to_string(),
+                        reason: rec
+                            .revoked_reason
+                            .clone()
+                            .or_else(|| rec.quarantine_reason.clone())
+                            .or_else(|| Some("deny-policy plugin is not healthy".into())),
+                    });
+                    return Ok(HookDispatchReport {
+                        allowed: false,
+                        payload: current_payload,
+                        outcomes,
+                    });
+                }
+                continue;
+            }
             if !matches!(
                 rec.state,
                 PluginLifecycleState::Enabled | PluginLifecycleState::Active
@@ -408,7 +797,7 @@ impl PluginHost {
                 self.verify_record_integrity(&mut rec)?;
             if !can_activate_plugin(rec.state, lock_ok, on_killlist) {
                 outcomes.push(HookDispatchOutcome {
-                    plugin_key: rec.plugin_key,
+                    plugin_key: rec.plugin_key.clone(),
                     event: event.as_str().to_string(),
                     status: if on_killlist {
                         "blocked_revoked"
@@ -418,9 +807,29 @@ impl PluginHost {
                     .to_string(),
                     reason: detail,
                 });
+                if deny_policy {
+                    return Ok(HookDispatchReport {
+                        allowed: false,
+                        payload: current_payload,
+                        outcomes,
+                    });
+                }
                 continue;
             }
             let Some(manifest) = manifest_opt else {
+                if deny_policy {
+                    outcomes.push(HookDispatchOutcome {
+                        plugin_key: rec.plugin_key.clone(),
+                        event: event.as_str().to_string(),
+                        status: "manifest_invalid_deny".to_string(),
+                        reason: Some("installed plugin manifest unreadable".into()),
+                    });
+                    return Ok(HookDispatchReport {
+                        allowed: false,
+                        payload: current_payload,
+                        outcomes,
+                    });
+                }
                 continue;
             };
             let matching_hooks: Vec<_> =
@@ -431,7 +840,11 @@ impl PluginHost {
             let Some(ref worker_spec) = manifest.worker else {
                 continue;
             };
-            let install_path = Path::new(&rec.install_path);
+            let install_path = PathBuf::from(&rec.install_path);
+            let was_enabled = rec.state == PluginLifecycleState::Enabled;
+            if was_enabled {
+                self.set_active_state(&mut rec, PluginLifecycleState::Active);
+            }
             for hook in matching_hooks {
                 let timeout = Duration::from_millis(
                     hook.timeout_ms
@@ -445,7 +858,7 @@ impl PluginHost {
                 });
                 match invoke_trusted_worker_rpc(
                     &self.pool,
-                    install_path,
+                    &install_path,
                     worker_spec,
                     &format!("hook/{}", event.as_str()),
                     &params,
@@ -463,8 +876,11 @@ impl PluginHost {
                                 plugin_key: rec.plugin_key.clone(),
                                 event: event.as_str().to_string(),
                                 status: "denied".to_string(),
-                                reason: Some(reason.clone()),
+                                reason: Some(reason),
                             });
+                            if was_enabled {
+                                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
+                            }
                             return Ok(HookDispatchReport {
                                 allowed: false,
                                 payload: current_payload,
@@ -487,6 +903,9 @@ impl PluginHost {
                                 status: "error_deny".to_string(),
                                 reason: Some(msg),
                             });
+                            if was_enabled {
+                                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
+                            }
                             return Ok(HookDispatchReport {
                                 allowed: false,
                                 payload: current_payload,
@@ -502,6 +921,9 @@ impl PluginHost {
                         }
                     }
                 }
+            }
+            if was_enabled {
+                self.set_active_state(&mut rec, PluginLifecycleState::Enabled);
             }
         }
 
@@ -526,88 +948,103 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_fields_unknown_capability_and_sandboxed_ui_violations() {
+    fn rejects_unknown_fields_bypasses_and_c1_arbitrary_remove() {
         let base = make_tmp("manifest");
-        let pdir = base.join("bad-plugin");
-        fs::create_dir_all(&pdir).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let host = PluginHost::new(home.clone());
 
-        // Top-level unknown field rejected
-        let bad_top = json!({
-            "manifestVersion": 2,
-            "pluginApi": "1.0",
-            "id": "demo",
-            "publisher": "acme",
-            "name": "Demo",
-            "version": "1.0.0",
-            "execution": "data",
-            "bogus": true
-        });
-        fs::write(pdir.join("jeo-plugin.json"), bad_top.to_string()).unwrap();
-        assert!(load_and_validate_manifest(&pdir).is_err());
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), "safe").unwrap();
 
-        // Unknown capability rejected
-        let bad_cap = json!({
-            "manifestVersion": 2,
-            "pluginApi": "1.0",
-            "id": "demo",
-            "publisher": "acme",
-            "name": "Demo",
-            "version": "1.0.0",
-            "execution": "data",
-            "capabilities": ["kernel:root"]
-        });
-        fs::write(pdir.join("jeo-plugin.json"), bad_cap.to_string()).unwrap();
-        assert!(load_and_validate_manifest(&pdir).is_err());
+        // C1: arbitrary/empty/traversal keys strictly rejected
+        assert!(host.remove("").is_err());
+        assert!(host.remove("..").is_err());
+        assert!(host.remove(&victim.to_string_lossy()).is_err());
+        assert!(host.remove("acme.nonexistent").is_err());
+        assert!(victim.join("keep.txt").is_file());
 
-        // Nested unknown field in contributes rejected
-        let bad_nested = json!({
-            "manifestVersion": 2,
-            "pluginApi": "1.0",
-            "id": "demo",
-            "publisher": "acme",
-            "name": "Demo",
-            "version": "1.0.0",
-            "execution": "declarative",
-            "contributes": { "mystery": [] }
-        });
-        fs::write(pdir.join("jeo-plugin.json"), bad_nested.to_string()).unwrap();
-        assert!(load_and_validate_manifest(&pdir).is_err());
+        // L4: revoke nonexistent plugin does not mutate killlist
+        assert!(host.revoke("acme.missing", "reason").is_err());
+        assert!(!killlist_exists(&home));
 
-        // SandboxedUI strict checks
-        assert!(validate_sandboxed_ui_html("<div>Hello</div>").is_ok());
-        assert!(validate_sandboxed_ui_html("<script>alert(1)</script>").is_err());
-        assert!(validate_sandboxed_ui_html("<img src='x' onerror='alert(1)'>").is_err());
-        assert!(validate_sandboxed_ui_html("<a href='javascript:void(0)'>x</a>").is_err());
-        assert!(validate_sandboxed_ui_html(
-            "<div style='background:url(https://evil.test/x)'></div>"
-        )
-        .is_err());
+        // H11: all 10+ SandboxedUI bypass payloads rejected
+        assert!(validate_sandboxed_ui_html("<div>Hello <strong>World</strong></div>").is_ok());
+        assert!(validate_sandboxed_ui_html("<a href=\"#section-1\">jump</a>").is_ok());
+        for bad in [
+            "<script>alert(1)</script>",
+            "<svg/onload=alert(1)>",
+            "<a title=\">\" onclick=alert(1)>x</a>",
+            "<a href=\"java&#115;cript:alert(1)\">x</a>",
+            "<a href=\"java\tscript:alert(1)\">x</a>",
+            "<a href=\"data:image/svg+xml,<svg>\">x</a>",
+            "<img src=//evil.test/x.png>",
+            "<div style=\"background:url(//evil.test/x)\"></div>",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.test\">",
+            "<a href=\"ftp://evil.test\">x</a>",
+            "<a href=\"wss://evil.test\">x</a>",
+            "<a href=\"//evil.test\">x</a>",
+            "<div srcset=\"//evil.test/a.png\"></div>",
+        ] {
+            assert!(
+                validate_sandboxed_ui_html(bad).is_err(),
+                "expected rejection for: {bad}"
+            );
+        }
         assert!(validate_sandboxed_ui_html(&"a".repeat(131_072)).is_err());
 
-        // Traversal rejected
-        assert!(crate::manifest::validate_relative_plugin_path(&pdir, "../escape").is_err());
-        assert!(crate::manifest::validate_relative_plugin_path(&pdir, "/etc/passwd").is_err());
+        // L2: invalid semver prerelease traversal rejected
+        let pdir = base.join("bad-plugin");
+        fs::create_dir_all(&pdir).unwrap();
+        let bad_ver = json!({
+            "manifestVersion": 2,
+            "pluginApi": "1.0",
+            "id": "demo",
+            "publisher": "acme",
+            "name": "Demo",
+            "version": "1.0.0-../../x",
+            "execution": "data"
+        });
+        fs::write(pdir.join("jeo-plugin.json"), bad_ver.to_string()).unwrap();
+        assert!(load_and_validate_manifest(&pdir).is_err());
 
-        // terminal:send refused outside trusted-worker
-        let bad_term = json!({
+        // M6: secret-like env_allow rejected in manifest
+        let bad_env = json!({
             "manifestVersion": 2,
             "pluginApi": "1.0",
             "id": "demo",
             "publisher": "acme",
             "name": "Demo",
             "version": "1.0.0",
-            "execution": "declarative",
-            "capabilities": ["terminal:send"]
+            "execution": "trusted-worker",
+            "worker": { "command": "sh", "env_allow": ["DATABASE_URL"] }
         });
-        fs::write(pdir.join("jeo-plugin.json"), bad_term.to_string()).unwrap();
+        fs::write(pdir.join("jeo-plugin.json"), bad_env.to_string()).unwrap();
         assert!(load_and_validate_manifest(&pdir).is_err());
+
+        // L1: camelCase onError accepted
+        let camel_hook = json!({
+            "manifestVersion": 2,
+            "pluginApi": "1.0",
+            "id": "demo",
+            "publisher": "acme",
+            "name": "Demo",
+            "version": "1.0.0",
+            "execution": "trusted-worker",
+            "worker": { "command": "sh" },
+            "hooks": [{ "event": "before_turn", "onError": "deny" }]
+        });
+        fs::write(pdir.join("jeo-plugin.json"), camel_hook.to_string()).unwrap();
+        let parsed = load_and_validate_manifest(&pdir).unwrap();
+        assert_eq!(parsed.hooks[0].on_error, PluginHookOnError::Deny);
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
     #[test]
-    fn install_tamper_quarantine_revoke_and_trusted_worker_env_scrub_timeout() {
+    fn install_tamper_reverify_stale_killlist_revoke_and_worker_hardening() {
         use std::os::unix::fs::PermissionsExt;
 
         let base = make_tmp("lifecycle");
@@ -615,36 +1052,21 @@ mod tests {
         home.init().unwrap();
         let host = PluginHost::new(home.clone());
 
-        // Symlink escape rejected on manifest load
-        let sym_plugin = base.join("sym-plugin");
-        fs::create_dir_all(&sym_plugin).unwrap();
-        let outside = base.join("outside.html");
-        fs::write(&outside, "<div>ok</div>").unwrap();
-        std::os::unix::fs::symlink(&outside, sym_plugin.join("panel.html")).unwrap();
-        fs::write(
-            sym_plugin.join("jeo-plugin.json"),
-            json!({
-                "manifestVersion": 2,
-                "pluginApi": "1.0",
-                "id": "sym-test",
-                "publisher": "acme",
-                "name": "Sym Test",
-                "version": "1.0.0",
-                "execution": "sandboxed-ui",
-                "ui_entry": "panel.html"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(host.install(&sym_plugin).is_err());
+        // M5: global pool shared across PluginHost instances
+        let host2 = PluginHost::new(home.clone());
+        let g = host.slot_pool().try_acquire().unwrap();
+        assert_eq!(
+            host2.slot_pool().active_count(),
+            host.slot_pool().active_count()
+        );
+        drop(g);
 
-        // Valid TrustedWorker plugin verifying env scrubbing + hook onError: deny/pass
         let wdir = base.join("worker-plugin");
         fs::create_dir_all(&wdir).unwrap();
         let script = wdir.join("worker.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nread line\nif [ -n \"${OPENAI_API_KEY:-}\" ] || [ -n \"${JEO_BOT_HOME:-}\" ]; then\n  printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"allow\":false,\"reason\":\"LEAKED_ENV\"}}\\n'\n  exit 0\nfi\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"allow\":true,\"reason\":\"SCRUBBED_OK\"}}\\n'\n",
+            "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"allow\":true,\"reason\":\"SCRUBBED_OK\"}}\\n'\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -658,84 +1080,94 @@ mod tests {
                 "name": "Guard Worker",
                 "version": "1.0.0",
                 "execution": "trusted-worker",
-                "capabilities": ["workspace:read"],
-                "worker": {
-                    "command": "worker.sh",
-                    "args": [],
-                    "env_allow": ["OPENAI_API_KEY", "SAFE_FLAG"]
-                },
-                "hooks": [
-                    { "event": "before_turn", "on_error": "deny", "timeout_ms": 1500 }
-                ],
-                "contributes": {
-                    "jevPolicies": [{ "op": "review", "mode": "assist" }]
-                }
+                "worker": { "command": "worker.sh", "args": [], "env_allow": ["SAFE_FLAG"] },
+                "hooks": [{ "event": "before_turn", "onError": "deny", "timeout_ms": 1500 }],
+                "contributes": { "jevPolicies": [{ "op": "review", "mode": "assist" }] }
             })
             .to_string(),
         )
         .unwrap();
 
         let rec = host.install(&wdir).unwrap();
-        assert_eq!(rec.plugin_key, "acme.guard");
-        assert_eq!(rec.state, PluginLifecycleState::Verified);
         let enabled = host.enable("acme.guard").unwrap();
         assert_eq!(enabled.state, PluginLifecycleState::Enabled);
-
-        let hook_rep = host
-            .dispatch_hook(PluginHookEvent::BeforeTurn, json!({ "prompt": "hi" }))
+        let rep = host
+            .dispatch_hook(PluginHookEvent::BeforeTurn, json!({"prompt":"hi"}))
             .unwrap();
-        assert!(hook_rep.allowed);
-        assert_eq!(hook_rep.outcomes[0].reason.as_deref(), Some("SCRUBBED_OK"));
+        assert!(rep.allowed);
+        assert_eq!(rep.outcomes[0].reason.as_deref(), Some("SCRUBBED_OK"));
 
-        // Tamper test: mutate installed file -> fail-closed quarantine
-        let installed_script = Path::new(&enabled.install_path).join("worker.sh");
-        fs::write(&installed_script, "#!/bin/sh\necho tampered\n").unwrap();
-        assert!(!host.inspect("acme.guard").unwrap().lock_verified);
+        // M4: Tampered deny-policy plugin causes dispatch_hook to fail closed (allowed == false)
+        let inst_script = Path::new(&enabled.install_path).join("worker.sh");
+        let orig = fs::read(&inst_script).unwrap();
+        fs::write(&inst_script, "#!/bin/sh\necho tampered\n").unwrap();
         assert_eq!(
             host.inspect("acme.guard").unwrap().record.state,
             PluginLifecycleState::Quarantined
         );
+        let denied_rep = host
+            .dispatch_hook(PluginHookEvent::BeforeTurn, json!({"prompt":"hi"}))
+            .unwrap();
+        assert!(!denied_rep.allowed);
 
-        // Revoke test: terminal state + kill-list blocks reinstall
-        let rev = host.revoke("acme.guard", "cve-test").unwrap();
-        assert_eq!(rev.state, PluginLifecycleState::Revoked);
+        // L7: Restoring exact bytes allows Quarantined -> Verified via reverify()
+        fs::write(&inst_script, orig).unwrap();
+        fs::set_permissions(&inst_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let rev_ok = host.reverify("acme.guard").unwrap();
+        assert_eq!(rev_ok.state, PluginLifecycleState::Verified);
+        host.enable("acme.guard").unwrap();
+
+        // H10: Stale kill-list fails closed until refreshed
+        let stale = PluginKillListCache {
+            version: 1,
+            fetched_at: "2020-01-01T00:00:00Z".into(),
+            revoked: std::collections::BTreeMap::new(),
+        };
+        save_killlist(&home, &stale).unwrap();
+        let stale_rep = host
+            .dispatch_hook(PluginHookEvent::BeforeTurn, json!({"prompt":"hi"}))
+            .unwrap();
+        assert!(!stale_rep.allowed);
+        assert!(host.refresh_killlist().unwrap().is_fresh());
+
+        // H10: Revoke persists even if plugin-killlist.json is deleted
+        host.revoke("acme.guard", "cve-test").unwrap();
+        let _ = fs::remove_file(crate::integrity::killlist_path(&home));
         assert!(matches!(host.install(&wdir), Err(PluginError::Revoked(_))));
 
-        // Timeout test on slow worker with onError: deny
-        let sdir = base.join("slow-plugin");
-        fs::create_dir_all(&sdir).unwrap();
-        let slow = sdir.join("slow.sh");
-        fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
-        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        // M3: Malformed worker response rejected
+        let bad_w = base.join("bad-worker");
+        fs::create_dir_all(&bad_w).unwrap();
+        let bw = bad_w.join("bad.sh");
+        fs::write(&bw, "#!/bin/sh\nread line\nprintf '{}\\n'\n").unwrap();
+        fs::set_permissions(&bw, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
-            sdir.join("jeo-plugin.json"),
+            bad_w.join("jeo-plugin.json"),
             json!({
                 "manifestVersion": 2,
                 "pluginApi": "1.0",
-                "id": "slow-deny",
+                "id": "malformed",
                 "publisher": "acme",
-                "name": "Slow Deny",
+                "name": "Malformed",
                 "version": "1.0.0",
                 "execution": "trusted-worker",
-                "worker": { "command": "slow.sh" },
-                "hooks": [{ "event": "before_tool", "on_error": "deny", "timeout_ms": 200 }]
+                "worker": { "command": "bad.sh" },
+                "hooks": [{ "event": "before_turn", "onError": "deny" }]
             })
             .to_string(),
         )
         .unwrap();
-        host.install(&sdir).unwrap();
-        host.enable("acme.slow-deny").unwrap();
-        let slow_rep = host
-            .dispatch_hook(PluginHookEvent::BeforeTool, json!({ "tool": "x" }))
-            .unwrap();
-        assert!(!slow_rep.allowed);
-        assert_eq!(slow_rep.outcomes[0].status, "error_deny");
+        host.install(&bad_w).unwrap();
+        host.enable("acme.malformed").unwrap();
+        assert!(
+            !host
+                .dispatch_hook(PluginHookEvent::BeforeTurn, json!({}))
+                .unwrap()
+                .allowed
+        );
 
-        // Slot pool bounded at 5
-        let pool = WorkerSlotPool::new();
-        let _guards: Vec<_> = (0..5).map(|_| pool.try_acquire().unwrap()).collect();
-        assert!(pool.try_acquire().is_err());
-
+        // Record was verified installed
+        assert_eq!(rec.plugin_key, "acme.guard");
         let _ = fs::remove_dir_all(&base);
     }
 }

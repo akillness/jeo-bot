@@ -3,15 +3,118 @@
 
 use crate::McpError;
 use jeo_bot_policy::{canonical_url_origin, ct_eq, hex_encode, sha256_hex};
-use jeo_bot_store::{now_iso, BotHome};
+use jeo_bot_store::{ensure_private_dir, now_iso, write_private_file, BotHome};
 use jeo_bot_types::SecretRelayGrantRecord;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub const KEYCHAIN_SERVICE: &str = "jeo-bot.mcp.relay";
 pub const RELAY_TOKEN_PREFIX: &str = "jeo_relay_";
+pub const RELAY_HANDLES_FILENAME: &str = "relay-handles.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityStderrClass {
+    Ok,
+    ItemNotFound,
+    KeychainUnavailableOrDenied,
+}
+
+/// Strictly distinguishes `errSecItemNotFound` (missing item) from missing default keychain,
+/// locked keychain, or permission denial (`M16`).
+pub fn classify_security_stderr(stderr: &str) -> SecurityStderrClass {
+    let low = stderr.to_ascii_lowercase();
+    if low.contains("could not find keychain")
+        || low.contains("default keychain")
+        || low.contains("no such keychain")
+        || low.contains("interaction is not allowed")
+        || low.contains("user interaction is not allowed")
+        || low.contains("denied")
+        || low.contains("errsecnodefaultkeychain")
+        || low.contains("errsecauthfailed")
+        || low.contains("errsecinteractionnotallowed")
+    {
+        return SecurityStderrClass::KeychainUnavailableOrDenied;
+    }
+    if low.contains("errsecitemnotfound")
+        || low.contains("the specified item could not be found in the keychain")
+    {
+        return SecurityStderrClass::ItemNotFound;
+    }
+    if low.contains("secerr") || low.contains("error:") || low.contains("could not") {
+        return SecurityStderrClass::KeychainUnavailableOrDenied;
+    }
+    SecurityStderrClass::Ok
+}
+
+fn relay_handles_path(home: &BotHome, bot_slug: &str) -> std::path::PathBuf {
+    home.bot_dir(bot_slug).join(RELAY_HANDLES_FILENAME)
+}
+
+fn load_relay_handles_map(
+    home: &BotHome,
+    bot_slug: &str,
+) -> Result<BTreeMap<String, String>, McpError> {
+    let p = relay_handles_path(home, bot_slug);
+    if !p.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let meta = fs::symlink_metadata(&p)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(McpError::Policy(
+            "relay-handles.json must be a regular file".into(),
+        ));
+    }
+    let raw = fs::read_to_string(&p)?;
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| McpError::Policy(format!("corrupt relay-handles.json: {e}")))?;
+    Ok(map)
+}
+
+/// Loads the opaque `jeo_relay_...` handle for `(bot_slug, server_name)` (never raw secrets).
+pub fn load_relay_handle(
+    home: &BotHome,
+    bot_slug: &str,
+    server_name: &str,
+) -> Result<Option<String>, McpError> {
+    let map = load_relay_handles_map(home, bot_slug)?;
+    Ok(map.get(server_name).cloned())
+}
+
+pub fn save_relay_handle(
+    home: &BotHome,
+    bot_slug: &str,
+    server_name: &str,
+    opaque_token: &str,
+) -> Result<(), McpError> {
+    if !opaque_token.starts_with(RELAY_TOKEN_PREFIX) {
+        return Err(McpError::Policy(
+            "refusing to store non-opaque relay handle".into(),
+        ));
+    }
+    let mut map = load_relay_handles_map(home, bot_slug)?;
+    map.insert(server_name.to_string(), opaque_token.to_string());
+    ensure_private_dir(&home.bot_dir(bot_slug))?;
+    let bytes = serde_json::to_vec_pretty(&map)?;
+    write_private_file(&relay_handles_path(home, bot_slug), &bytes)?;
+    Ok(())
+}
+
+pub fn remove_relay_handle(
+    home: &BotHome,
+    bot_slug: &str,
+    server_name: &str,
+) -> Result<(), McpError> {
+    let mut map = load_relay_handles_map(home, bot_slug)?;
+    if map.remove(server_name).is_some() {
+        ensure_private_dir(&home.bot_dir(bot_slug))?;
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        write_private_file(&relay_handles_path(home, bot_slug), &bytes)?;
+    }
+    Ok(())
+}
 
 pub trait SecretKeychain: Send + Sync {
     fn is_available(&self) -> bool;
@@ -122,19 +225,19 @@ impl SecretKeychain for MacOsKeychain {
             let line =
                 format!("add-generic-password -U -s {KEYCHAIN_SERVICE} -a {account} -w {encoded}");
             let (_stdout, stderr) = self.run_security_stdin(&line)?;
-            let low = stderr.to_ascii_lowercase();
-            if low.contains("secerr")
-                || low.contains("could not")
-                || low.contains("error:")
-                || low.contains("denied")
-                || low.contains("interaction is not allowed")
-            {
+            if classify_security_stderr(&stderr) != SecurityStderrClass::Ok {
                 return Err(McpError::Unavailable(format!(
                     "keychain store failed: {}",
                     stderr.trim()
                 )));
             }
-            Ok(())
+            // M16: Verify write via read-back instead of trusting stderr alone.
+            match self.get_secret(account)? {
+                Some(stored) if ct_eq(stored.as_bytes(), secret.as_bytes()) => Ok(()),
+                _ => Err(McpError::Unavailable(
+                    "keychain write verification read-back failed".into(),
+                )),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -156,19 +259,15 @@ impl SecretKeychain for MacOsKeychain {
         {
             let line = format!("find-generic-password -s {KEYCHAIN_SERVICE} -a {account} -w");
             let (stdout, stderr) = self.run_security_stdin(&line)?;
-            let low = stderr.to_ascii_lowercase();
-            if low.contains("could not be found") || low.contains("item not found") {
-                return Ok(None);
-            }
-            if low.contains("secerr")
-                || low.contains("error:")
-                || low.contains("denied")
-                || low.contains("interaction is not allowed")
-            {
-                return Err(McpError::Unavailable(format!(
-                    "keychain lookup failed: {}",
-                    stderr.trim()
-                )));
+            match classify_security_stderr(&stderr) {
+                SecurityStderrClass::ItemNotFound => return Ok(None),
+                SecurityStderrClass::KeychainUnavailableOrDenied => {
+                    return Err(McpError::Unavailable(format!(
+                        "keychain lookup failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                SecurityStderrClass::Ok => {}
             }
             let val = stdout.trim();
             if val.is_empty() {
@@ -202,17 +301,12 @@ impl SecretKeychain for MacOsKeychain {
         {
             let line = format!("delete-generic-password -s {KEYCHAIN_SERVICE} -a {account}");
             let (_stdout, stderr) = self.run_security_stdin(&line)?;
-            let low = stderr.to_ascii_lowercase();
-            if low.contains("could not be found") || low.contains("item not found") {
-                return Ok(());
+            match classify_security_stderr(&stderr) {
+                SecurityStderrClass::ItemNotFound | SecurityStderrClass::Ok => Ok(()),
+                SecurityStderrClass::KeychainUnavailableOrDenied => Err(McpError::Unavailable(
+                    format!("keychain delete failed: {}", stderr.trim()),
+                )),
             }
-            if low.contains("secerr") || low.contains("error:") {
-                return Err(McpError::Unavailable(format!(
-                    "keychain delete failed: {}",
-                    stderr.trim()
-                )));
-            }
-            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -497,6 +591,20 @@ mod tests {
         assert!(mgr
             .resolve_auth_header_for_origin(&tok, "https://mcp.example.com/v1")
             .is_err());
+
+        // M16: classify_security_stderr distinguishes item-not-found from missing keychain
+        assert_eq!(
+            classify_security_stderr("The specified item could not be found in the keychain."),
+            SecurityStderrClass::ItemNotFound
+        );
+        assert_eq!(
+            classify_security_stderr("A default keychain could not be found."),
+            SecurityStderrClass::KeychainUnavailableOrDenied
+        );
+        assert_eq!(
+            classify_security_stderr("User interaction is not allowed."),
+            SecurityStderrClass::KeychainUnavailableOrDenied
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

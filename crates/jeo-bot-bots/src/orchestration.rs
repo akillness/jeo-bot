@@ -848,6 +848,71 @@ impl BotOrchestrator {
         Ok(db.list_orch_tasks(run_id)?)
     }
 
+    fn check_worker_start_guards(
+        &self,
+        req: &WorkerStartRequest,
+    ) -> Result<(Option<String>, u32, Option<String>), BotsError> {
+        let effective_parent_id = req.parent_dispatch_id.clone().or_else(|| {
+            std::env::var("JEO_BOT_DISPATCH_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(ref tid) = req.task_id {
+            let active_for_task = {
+                let db = self.home.open_db()?;
+                db.list_active_workers_for_task(tid)?
+            };
+            let mut still_active = Vec::new();
+            for existing_w in active_for_task {
+                match self.orch_worker_status(&existing_w.id) {
+                    Ok(refreshed) if refreshed.state.is_active() => {
+                        still_active.push(refreshed.id);
+                    }
+                    Ok(_) => {}
+                    Err(_) => still_active.push(existing_w.id),
+                }
+            }
+            if !still_active.is_empty() && !req.force_supersede {
+                return Err(BotsError::Conflict(format!(
+                    "task '{tid}' already has active worker(s): {}; stop them or pass --force to supersede",
+                    still_active.join(", ")
+                )));
+            }
+        }
+        let db = self.home.open_db()?;
+        let mut inherited_run_id: Option<String> = None;
+        let delegation_depth = if let Some(ref parent_id) = effective_parent_id {
+            let parent = db.get_worker_dispatch(parent_id)?.ok_or_else(|| {
+                BotsError::InvalidArg(format!("parent dispatch '{parent_id}' not found"))
+            })?;
+            inherited_run_id = Some(parent.run_id);
+            parent.delegation_depth.saturating_add(1)
+        } else {
+            0
+        };
+        if let Err(e) = validate_delegation_depth(delegation_depth) {
+            return Err(BotsError::InvalidArg(e.to_string()));
+        }
+        if let Some(ref tid) = req.task_id {
+            let existing = db
+                .get_orch_task(tid)?
+                .ok_or_else(|| BotsError::InvalidArg(format!("orch task '{tid}' not found")))?;
+            if existing.status == OrchTaskStatus::CircuitBroken
+                || matches!(
+                    evaluate_start_failure_circuit(existing.consecutive_start_failures),
+                    CircuitDecision::Tripped { .. }
+                )
+            {
+                return Err(BotsError::InvalidArg(format!(
+                    "circuit breaker tripped for task '{}' after {} consecutive start failures (max {MAX_CONSECUTIVE_START_FAILURES})",
+                    existing.id, existing.consecutive_start_failures
+                )));
+            }
+        }
+        Ok((effective_parent_id, delegation_depth, inherited_run_id))
+    }
+
     pub fn orch_worker_start(&self, req: &WorkerStartRequest) -> Result<WorkerDispatch, BotsError> {
         self.orch_worker_start_with_reaper(req, false, None)
     }
@@ -865,12 +930,22 @@ impl BotOrchestrator {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&req.command);
+            // M12: Enforce identical delegation depth, circuit breaker, and duplicate active worker guards.
+            let (effective_parent_id, delegation_depth, inherited_run_id) =
+                self.check_worker_start_guards(req)?;
             let db = self.home.open_db()?;
             let sess = db
                 .get_provider_session(sid)?
                 .ok_or_else(|| BotsError::InvalidArg(format!("session '{sid}' not found")))?;
+            if sess.state == jeo_bot_types::ProviderSessionState::Stopped {
+                return Err(BotsError::InvalidArg(format!(
+                    "session '{sid}' is stopped; resume it before starting a worker"
+                )));
+            }
             let run_id = if let Some(ref rid) = req.run_id {
                 rid.clone()
+            } else if let Some(rid) = inherited_run_id {
+                rid
             } else {
                 let ts = now_iso();
                 let rid = format!("run_{}", &random_hex(6)?);
@@ -897,7 +972,7 @@ impl BotOrchestrator {
                     prompt: prompt_text.to_string(),
                     deps: Vec::new(),
                     status: OrchTaskStatus::Dispatched,
-                    delegation_depth: 0,
+                    delegation_depth,
                     consecutive_start_failures: 0,
                     item_id: req.item_id,
                     worktree_id: req.worktree_id.clone(),
@@ -913,8 +988,8 @@ impl BotOrchestrator {
                 id: dispatch_id.clone(),
                 run_id: run_id.clone(),
                 task_id: task_id.clone(),
-                parent_dispatch_id: req.parent_dispatch_id.clone(),
-                delegation_depth: 0,
+                parent_dispatch_id: effective_parent_id,
+                delegation_depth,
                 bot_slug: sess.bot_slug.clone(),
                 agent: Some(sess.provider.clone()),
                 command: format!("session:{sid}"),
@@ -936,6 +1011,13 @@ impl BotOrchestrator {
             };
             db.insert_worker_dispatch(&dispatch)?;
             drop(db);
+
+            // H1: Fire on_worker_event hook on session worker start.
+            let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+            let _ = phost.dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                serde_json::json!({ "action": "start", "dispatch_id": dispatch_id, "session_id": sid, "bot": dispatch.bot_slug }),
+            );
 
             match self.session_send(&crate::sessions::SessionSendRequest {
                 session_id: sid.clone(),
@@ -964,6 +1046,10 @@ impl BotOrchestrator {
                     dispatch.exit_code = Some(0);
                     dispatch.stdout_preview = Some(prev);
                     dispatch.finished_at = Some(fin_ts);
+                    let _ = phost.dispatch_hook(
+                        jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                        serde_json::json!({ "action": "finish", "dispatch_id": dispatch.id, "state": dispatch.state.as_str() }),
+                    );
                     if let Some(cb) = on_finish {
                         cb();
                     }
@@ -978,6 +1064,10 @@ impl BotOrchestrator {
                         "session_turn_failed",
                         None,
                         Some(&emsg),
+                    );
+                    let _ = phost.dispatch_hook(
+                        jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                        serde_json::json!({ "action": "failed", "dispatch_id": dispatch.id, "error": emsg }),
                     );
                     if let Some(cb) = on_finish {
                         cb();
@@ -1177,6 +1267,11 @@ impl BotOrchestrator {
                 active_ids.join(", ")
             )));
         }
+        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let _ = phost_w.dispatch_hook(
+            jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+            serde_json::json!({ "action": "start", "dispatch_id": dispatch.id, "task_id": task.id, "bot": dispatch.bot_slug }),
+        );
 
         // Prepare scrubbed child env propagating BOTH JEO_BOT_RUN_ID and JEO_BOT_DISPATCH_ID (M2).
         let base_env: BTreeMap<String, String> = std::env::vars().collect();
@@ -1785,6 +1880,11 @@ impl BotOrchestrator {
         )?;
         if !won {
             let cur = db.get_worker_dispatch(&w.id)?.unwrap_or(w);
+            let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
+            let _ = phost_w.dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                serde_json::json!({ "action": "stop", "dispatch_id": cur.id, "already_exited": true }),
+            );
             return Ok(WorkerStopResult {
                 dispatch: cur,
                 signal_sent,
@@ -1818,6 +1918,16 @@ impl BotOrchestrator {
         w.liveness_reason = Some("stopped_by_pgid_signal".to_string());
         w.exit_code = exit_code;
         w.finished_at = Some(fin);
+        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let _ = phost_w.dispatch_hook(
+            jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+            serde_json::json!({
+                "action": "stop",
+                "dispatch_id": w.id,
+                "bot": w.bot_slug,
+                "already_exited": false
+            }),
+        );
         Ok(WorkerStopResult {
             dispatch: w,
             signal_sent,
@@ -1916,11 +2026,24 @@ impl BotOrchestrator {
             } else {
                 req.body.trim()
             };
-            let dry_run = payload_json
+            let caller_payload = payload_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let dry_run = caller_payload
+                .as_ref()
                 .and_then(|v| v.get("dry_run").and_then(serde_json::Value::as_bool))
                 .unwrap_or(false);
+            // M11: Reject stopped/missing sessions cleanly before persisting/losing mail.
+            let db_chk = self.home.open_db()?;
+            let target_sess = db_chk
+                .get_provider_session(&sid)?
+                .ok_or_else(|| BotsError::InvalidArg(format!("session '{sid}' not found")))?;
+            drop(db_chk);
+            if target_sess.state == jeo_bot_types::ProviderSessionState::Stopped {
+                return Err(BotsError::InvalidArg(format!(
+                    "session '{sid}' is stopped; resume it before sending mail"
+                )));
+            }
             let send_res = self.session_send(&crate::sessions::SessionSendRequest {
                 session_id: sid.clone(),
                 prompt: prompt_body.to_string(),
@@ -1928,16 +2051,21 @@ impl BotOrchestrator {
                 dispatch_id: req.dispatch_id.clone(),
                 dry_run,
             })?;
-            payload_json = Some(
+            let mut meta = serde_json::Map::new();
+            if let Some(cp) = caller_payload {
+                meta.insert("caller_payload".to_string(), cp);
+            }
+            meta.insert(
+                "session_delivery".to_string(),
                 serde_json::json!({
                     "session_id": send_res.session.id,
                     "native_session_id": send_res.session.native_session_id,
                     "turn_count": send_res.session.turn_count,
                     "reply_preview": send_res.reply_text.chars().take(512).collect::<String>(),
                     "dry_run": send_res.dry_run,
-                })
-                .to_string(),
+                }),
             );
+            payload_json = Some(serde_json::Value::Object(meta).to_string());
             let db = self.home.open_db()?;
             let mail = db.insert_agent_mail(&NewAgentMailInput {
                 run_id: req.run_id.clone(),

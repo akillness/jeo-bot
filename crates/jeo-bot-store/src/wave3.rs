@@ -282,6 +282,7 @@ impl StateDb {
         native_session_id: Option<&str>,
     ) -> Result<bool, StoreError> {
         let ts = now_iso();
+        let state_s = state.as_str();
         let stopped_at = (state == ProviderSessionState::Stopped).then_some(ts.as_str());
         self.with_savepoint("sp_upd_prov_sess_state", |conn| {
             let changed = conn.execute(
@@ -289,17 +290,132 @@ impl StateDb {
                  SET state = ?1,
                      native_session_id = COALESCE(?2, native_session_id),
                      updated_at = ?3,
-                     stopped_at = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE stopped_at END
+                     stopped_at = CASE WHEN ?1 = 'stopped' THEN ?4 ELSE NULL END
                  WHERE id = ?5",
-                params![
-                    state.as_str(),
-                    native_session_id,
-                    ts,
-                    stopped_at,
-                    session_id
-                ],
+                params![state_s, native_session_id, ts, stopped_at, session_id],
             )?;
             Ok(changed > 0)
+        })
+    }
+
+    pub fn delete_provider_session(&self, session_id: &str) -> Result<bool, StoreError> {
+        self.with_savepoint("sp_del_prov_sess", |conn| {
+            let _ = conn.execute(
+                "DELETE FROM provider_session_turns WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            let changed = conn.execute(
+                "DELETE FROM provider_sessions WHERE id = ?1",
+                params![session_id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically appends a `(user, assistant)` turn pair inside a single transaction/savepoint,
+    /// computing `turn_index` and unique `native_turn_ref` without races and updating
+    /// `native_session_id` only from real provider IDs (never overwriting with `native_turn_ref`).
+    pub fn append_provider_session_turn_pair(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        user_pinned: bool,
+        assistant_content: &str,
+        dispatch_id: Option<&str>,
+        new_native_session_id: Option<&str>,
+    ) -> Result<(ProviderSessionTurn, ProviderSessionTurn), StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_append_sess_turn_pair", |conn| {
+            let existing_native: Option<String> = conn
+                .query_row(
+                    "SELECT native_session_id FROM provider_sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let effective_native = new_native_session_id
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or(existing_native);
+            let next_idx: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(turn_index) + 1, 0) FROM provider_session_turns WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )?;
+            let user_turn_ref = effective_native
+                .as_deref()
+                .map(|n| format!("{n}:t{next_idx}"));
+            conn.execute(
+                "INSERT INTO provider_session_turns(
+                    session_id, turn_index, role, content, pinned, compacted,
+                    dispatch_id, native_turn_ref, created_at
+                ) VALUES (?1, ?2, 'user', ?3, ?4, 0, ?5, ?6, ?7)",
+                params![
+                    session_id,
+                    next_idx,
+                    user_content,
+                    i64::from(user_pinned),
+                    dispatch_id,
+                    user_turn_ref,
+                    ts,
+                ],
+            )?;
+            let user_id = conn.last_insert_rowid();
+            let asst_idx = next_idx + 1;
+            let asst_turn_ref = effective_native
+                .as_deref()
+                .map(|n| format!("{n}:t{asst_idx}"));
+            conn.execute(
+                "INSERT INTO provider_session_turns(
+                    session_id, turn_index, role, content, pinned, compacted,
+                    dispatch_id, native_turn_ref, created_at
+                ) VALUES (?1, ?2, 'assistant', ?3, 0, 0, ?4, ?5, ?6)",
+                params![
+                    session_id,
+                    asst_idx,
+                    assistant_content,
+                    dispatch_id,
+                    asst_turn_ref,
+                    ts,
+                ],
+            )?;
+            let asst_id = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE provider_sessions
+                 SET turn_count = turn_count + 2,
+                     native_session_id = COALESCE(?1, native_session_id),
+                     state = 'active',
+                     stopped_at = NULL,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![new_native_session_id, ts, session_id],
+            )?;
+            let u = ProviderSessionTurn {
+                id: user_id.max(0) as u64,
+                session_id: session_id.to_string(),
+                turn_index: next_idx.max(0) as u32,
+                role: "user".to_string(),
+                content: user_content.to_string(),
+                pinned: user_pinned,
+                compacted: false,
+                dispatch_id: dispatch_id.map(str::to_string),
+                native_turn_ref: user_turn_ref,
+                created_at: ts.clone(),
+            };
+            let a = ProviderSessionTurn {
+                id: asst_id.max(0) as u64,
+                session_id: session_id.to_string(),
+                turn_index: asst_idx.max(0) as u32,
+                role: "assistant".to_string(),
+                content: assistant_content.to_string(),
+                pinned: false,
+                compacted: false,
+                dispatch_id: dispatch_id.map(str::to_string),
+                native_turn_ref: asst_turn_ref,
+                created_at: ts,
+            };
+            Ok((u, a))
         })
     }
 

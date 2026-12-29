@@ -4446,6 +4446,9 @@ fn handle_ui_code(
             confirm_owner: false,
             http_origin: true,
             claude_config_dir: None,
+            history: Vec::new(),
+            persistent_session: false,
+            resume_session_id: None,
         },
     ) {
         Ok(r) => r,
@@ -5062,11 +5065,18 @@ fn handle_ui_evolve_slice(
     match orch.evolve_overview(bot.as_deref()) {
         Ok(ov) => {
             let body = match slice {
-                "jev" => json!({
-                    "bot": ov.bot,
-                    "jev": ov.jev,
-                    "rattle_compiler_executed": ov.rattle_compiler_executed,
-                }),
+                "jev" => {
+                    let plugin_jev_policies = jeo_bot_plugins::PluginHost::new(home.clone())
+                        .collect_active_extensions()
+                        .map(|c| c.jev_policies)
+                        .unwrap_or_default();
+                    json!({
+                        "bot": ov.bot,
+                        "jev": ov.jev,
+                        "plugin_jev_policies": plugin_jev_policies,
+                        "rattle_compiler_executed": ov.rattle_compiler_executed,
+                    })
+                }
                 "ontology" => json!({
                     "bot": ov.bot,
                     "ontology": ov.ontology,
@@ -6316,6 +6326,8 @@ fn handle_ui_bot_config(
             clear_provider,
             clear_agent,
             clear_role,
+            clear_model: false,
+            clear_managed_account: false,
         },
     ) {
         Ok(b) => b,
@@ -10786,6 +10798,8 @@ esac"#,
                 clear_provider: false,
                 clear_agent: false,
                 clear_role: false,
+                clear_model: false,
+                clear_managed_account: false,
             },
         )
         .unwrap();

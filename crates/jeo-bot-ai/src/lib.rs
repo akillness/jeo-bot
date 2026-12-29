@@ -408,6 +408,10 @@ pub struct ChatRequest {
     pub parallel_tool_calls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_account_override: Option<String>,
+    #[serde(default)]
+    pub persistent_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session_id: Option<String>,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
 }
@@ -469,6 +473,10 @@ pub struct ChatResponse {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default)]
+    pub needs_confirm: bool,
 }
 
 pub fn is_openai_reasoning_model(model: &str) -> bool {
@@ -764,6 +772,7 @@ fn sweep_stale_prompt_files(dir: &Path, max_age: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_claude_args(
     use_safe_mode: bool,
     use_setting_sources: bool,
@@ -772,6 +781,8 @@ pub(crate) fn build_claude_args(
     system_prompt: &str,
     requested_model: Option<&str>,
     effort: Option<&str>,
+    persistent_session: bool,
+    resume_session_id: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec!["-p".to_string()];
     if use_safe_mode {
@@ -784,9 +795,14 @@ pub(crate) fn build_claude_args(
             args.push(String::new());
         }
     }
+    if !persistent_session {
+        args.push("--no-session-persistence".to_string());
+    } else if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--resume".to_string());
+        args.push(sid.to_string());
+    }
     args.extend(
         [
-            "--no-session-persistence",
             "--permission-mode",
             "dontAsk",
             "--tools",
@@ -2964,6 +2980,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 
@@ -2999,6 +3017,8 @@ impl AiRouter {
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         }
     }
 
@@ -3100,8 +3120,10 @@ impl AiRouter {
             "messages": messages_json,
         });
         apply_anthropic_tools_and_choice(&mut body, req);
-        if !req.system_prompt.trim().is_empty() {
-            body["system"] = json!(req.system_prompt);
+        let merged_system =
+            merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        if !merged_system.trim().is_empty() {
+            body["system"] = json!(merged_system);
         }
         if let Some(budget) = active_budget {
             body["thinking"] = json!({
@@ -3200,6 +3222,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 
@@ -3239,9 +3263,11 @@ impl AiRouter {
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
             .clamp(1, MAX_CLI_TIMEOUT_SECS);
 
+        let merged_system =
+            merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
         // Keep the system prompt out of process argv via a 0600 RAII temp file.
-        let prompt_file_guard = if !req.system_prompt.trim().is_empty() {
-            Some(PrivatePromptFile::create(&req.system_prompt)?)
+        let prompt_file_guard = if !merged_system.trim().is_empty() {
+            Some(PrivatePromptFile::create(&merged_system)?)
         } else {
             None
         };
@@ -3287,13 +3313,15 @@ impl AiRouter {
             use_setting_sources,
             use_prompt_file,
             prompt_file_path,
-            &req.system_prompt,
+            &merged_system,
             requested_model,
             if use_effort {
                 Some(requested_thinking.as_str())
             } else {
                 None
             },
+            req.persistent_session,
+            req.resume_session_id.as_deref(),
         );
         let claude_bin = self.effective_claude_bin();
         let mut output = run_cli_bounded(
@@ -3329,7 +3357,7 @@ impl AiRouter {
                 && stderr_lower.contains("unknown option")
                 && stderr_lower.contains("--system-prompt-file")
             {
-                if req.system_prompt.len() > 32 * 1024 {
+                if merged_system.len() > 32 * 1024 {
                     return Err(AiError::Cli {
                         provider: "claude-cli",
                         message: "claude CLI lacks --system-prompt-file and system prompt exceeds 32 KiB argv fallback limit".to_string(),
@@ -3365,13 +3393,15 @@ impl AiRouter {
                 use_setting_sources,
                 use_prompt_file,
                 prompt_file_path,
-                &req.system_prompt,
+                &merged_system,
                 requested_model,
                 if use_effort {
                     Some(requested_thinking.as_str())
                 } else {
                     None
                 },
+                req.persistent_session,
+                req.resume_session_id.as_deref(),
             );
             output = run_cli_bounded(
                 "claude-cli",
@@ -3431,6 +3461,13 @@ impl AiRouter {
                 .and_then(|map| map.keys().next().cloned())
                 .or_else(|| requested_model.map(str::to_string))
                 .unwrap_or_else(|| "claude-cli-default".to_string());
+            let native_session_id = val
+                .get("session_id")
+                .or_else(|| val.get("sessionId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             return Ok(ChatResponse {
                 provider: ProviderKind::ClaudeCli,
                 model,
@@ -3445,6 +3482,8 @@ impl AiRouter {
                 account_rotation: None,
                 usage: None,
                 review_status: None,
+                native_session_id,
+                needs_confirm: false,
             });
         }
 
@@ -3469,6 +3508,8 @@ impl AiRouter {
                 account_rotation: None,
                 usage: None,
                 review_status: None,
+                native_session_id: None,
+                needs_confirm: false,
             });
         }
 
@@ -3624,6 +3665,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 
@@ -3740,6 +3783,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 
@@ -3800,8 +3845,10 @@ impl AiRouter {
         let mut body = json!({
             "contents": contents,
         });
-        if !req.system_prompt.trim().is_empty() {
-            body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
+        let merged_system =
+            merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        if !merged_system.trim().is_empty() {
+            body["system_instruction"] = json!({ "parts": [{ "text": merged_system }] });
         }
         if req.max_tokens.is_some() || req.temperature.is_some() || thinking_budget.is_some() {
             let mut gen_cfg = serde_json::Map::new();
@@ -3885,6 +3932,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 
@@ -3989,6 +4038,8 @@ impl AiRouter {
             account_rotation: None,
             usage,
             review_status: None,
+            native_session_id: None,
+            needs_confirm: false,
         })
     }
 }
@@ -4480,16 +4531,46 @@ fn escape_closing_fence_tags(text: &str) -> String {
     escape_tag_prefix_ci(&step1, b"</conversation-history")
 }
 
-pub(crate) fn build_claude_cli_stdin_prompt(req: &ChatRequest) -> String {
-    let Some(ref history) = req.messages else {
-        return req.user_prompt.clone();
+/// Merges `req.system_prompt` with any `system`/`developer` role entries carried inside
+/// `messages` (such as persistent-session pinned rules and compaction summaries) so ALL
+/// providers receive them (`H3`).
+pub fn merge_system_prompt_and_messages(
+    base_system: &str,
+    messages: Option<&[ChatMessage]>,
+) -> String {
+    let mut parts = Vec::new();
+    let bt = base_system.trim();
+    if !bt.is_empty() {
+        parts.push(bt.to_string());
+    }
+    if let Some(history) = messages {
+        for m in history {
+            if matches!(m.role.to_ascii_lowercase().as_str(), "system" | "developer") {
+                let ct = m.content.trim();
+                if !ct.is_empty() {
+                    parts.push(ct.to_string());
+                }
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Renders conversation history (excluding `system`/`developer`, which are merged via
+/// [`merge_system_prompt_and_messages`]) followed by the latest user turn (`H4`).
+pub(crate) fn build_history_stdin_prompt(
+    messages: Option<&[ChatMessage]>,
+    fallback_user_prompt: &str,
+) -> String {
+    let Some(history) = messages else {
+        return fallback_user_prompt.to_string();
     };
     let turns: Vec<&ChatMessage> = history
         .iter()
         .filter(|m| !matches!(m.role.to_ascii_lowercase().as_str(), "system" | "developer"))
         .collect();
     if turns.is_empty() {
-        return req.user_prompt.clone();
+        return fallback_user_prompt.to_string();
     }
     if turns.len() == 1 && turns[0].role.eq_ignore_ascii_case("user") {
         return turns[0].content.clone();
@@ -4526,6 +4607,10 @@ pub(crate) fn build_claude_cli_stdin_prompt(req: &ChatRequest) -> String {
         }
     }
     out
+}
+
+pub(crate) fn build_claude_cli_stdin_prompt(req: &ChatRequest) -> String {
+    build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt)
 }
 
 pub(crate) fn is_context_overflow_raw(raw: &str) -> bool {

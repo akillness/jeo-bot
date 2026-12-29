@@ -435,7 +435,12 @@ jeo-bot evolve jev shadow-report
 | `jeo-bot memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
 | `jeo-bot schedule add\|list\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원) |
-| `jeo-bot mcp list\|check\|call` | 봇별 MCP `tools.json` 검증, 허용 목록 확인 및 정책 게이트 기반 stdio 호출 |
+| `jeo-bot mcp list\|check\|call\|serve` | 봇별 MCP `tools.json` 검증, 허용 목록/핀 확인, stdio/HTTP 서버 모드(`--allow-writes`) |
+| `jeo-bot bot tools list\|add\|rm\|connect\|revoke` | SHA-256 rug-pull 피닝 및 Keychain 시크릿 릴레이 기반 동적 봇 MCP 서버 |
+| `jeo-bot bot set-provider <bot> --provider <p>` | 봇별 독립 CLI/ACP/API/로컬 프로바이더 지정 |
+| `jeo-bot plugin list\|install\|inspect\|reverify\|enable\|disable\|revoke\|remove\|doctor\|extensions\|killlist` | SHA-256 락파일, 6시간 kill-list, 샌드박스 UI 카드, 8개 라이프사이클 훅 지원 Plugins v2 엔진 |
+| `jeo-bot skills list\|get\|sync\|unsync` | 독립형 스킬 레지스트리(`SKILL.toon <= 1536 B`) 및 다이제스트 검증 팬아웃 |
+| `jeo-bot session list\|start\|send\|show\|resume\|fork\|compact\|stop` | 네이티브 재개·포크·고정 규칙 압축을 지원하는 지속형 멀티턴 프로바이더 세션 |
 | `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev [status\|set-backend\|trace]\|code` | 자가 진화 현황, CUA 게이트 상태/평가, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 멀티 백엔드 설정/추적(`RouteSkills`/`PruneContext`/`Review`), 코드 인덱스 |
 | `jeo-bot orch status\|backends [--json]` | 독립 실행 네이티브 오케스트레이션 백엔드 (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | 시크릿 마스킹 이식형 봇 디렉터리 가져오기 (`SOUL.md`, `MEMORY.md`, `bot.json`) |

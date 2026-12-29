@@ -1421,7 +1421,8 @@ fn run_acp_jsonrpc_session(
     fallback_model: &str,
     timeout_secs: u64,
     is_coding: bool,
-) -> Result<(String, String, i32), AiError> {
+    resume_session_id: Option<&str>,
+) -> Result<(String, String, i32, Option<String>), AiError> {
     let deadline =
         Instant::now() + Duration::from_secs(timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS));
     let mut guard = spawn_acp_child(provider, bin, args, env, cwd)?;
@@ -1451,7 +1452,7 @@ fn run_acp_jsonrpc_session(
         }
     });
     writer.write_jsonrpc_bounded(&init, deadline, provider, timeout_secs)?;
-    loop {
+    let supports_load_session = loop {
         let Some(val) = recv_jsonrpc_value(&rx, deadline, provider, timeout_secs)? else {
             drop(guard);
             let stderr_bytes = collect_stderr_bounded(&stderr_rx);
@@ -1473,72 +1474,137 @@ fn run_acp_jsonrpc_session(
             if let Some(err_msg) = extract_rpc_error_message(&val) {
                 return Err(make_acp_error(provider, err_msg));
             }
-            break;
+            break val
+                .get("result")
+                .and_then(|r| r.get("agentCapabilities"))
+                .and_then(|c| c.get("loadSession"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         }
-    }
+    };
 
-    // Step 2: session/new
+    // Step 2: session/load when resuming a real prior ACP sessionId (and agent advertises loadSession),
+    // otherwise fall back cleanly to session/new (full history is already in `prompt`).
     let cwd_str = cwd
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".to_string());
-    let mut new_params = json!({
-        "cwd": cwd_str,
-        "mcpServers": [],
-    });
-    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-        new_params["model"] = Value::String(m.to_string());
-    }
-    let session_new = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": new_params
-    });
-    writer.write_jsonrpc_bounded(&session_new, deadline, provider, timeout_secs)?;
     let mut served_model: Option<String> = None;
-    let session_id = loop {
-        let Some(val) = recv_jsonrpc_value(&rx, deadline, provider, timeout_secs)? else {
-            drop(guard);
-            let stderr_bytes = collect_stderr_bounded(&stderr_rx);
-            let err = sanitize_output(&String::from_utf8_lossy(&stderr_bytes));
-            return Err(make_acp_error(
-                provider,
-                if err.is_empty() {
-                    "ACP agent closed stdout before session/new response".to_string()
-                } else {
-                    err
-                },
-            ));
-        };
-        if val.get("method").is_some() && val.get("id").is_some() {
-            let _ = reply_to_server_request(&writer, &val, deadline, provider, timeout_secs);
-            continue;
+    let mut loaded_sid: Option<String> = None;
+    if let Some(prev_sid) = resume_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && supports_load_session)
+    {
+        let load_req = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "session/load",
+            "params": {
+                "sessionId": prev_sid,
+                "cwd": cwd_str,
+                "mcpServers": [],
+            }
+        });
+        if writer
+            .write_jsonrpc_bounded(&load_req, deadline, provider, timeout_secs)
+            .is_ok()
+        {
+            loop {
+                let Ok(Some(val)) = recv_jsonrpc_value(&rx, deadline, provider, timeout_secs)
+                else {
+                    break;
+                };
+                if val.get("method").is_some() && val.get("id").is_some() {
+                    let _ =
+                        reply_to_server_request(&writer, &val, deadline, provider, timeout_secs);
+                    continue;
+                }
+                if rpc_id_matches(&val, 20) {
+                    if extract_rpc_error_message(&val).is_none() {
+                        if let Some(m) = val
+                            .get("result")
+                            .and_then(|r| r.get("model"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            served_model = Some(m.trim().to_string());
+                        }
+                        loaded_sid = Some(
+                            val.get("result")
+                                .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(prev_sid)
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
+            }
         }
-        if rpc_id_matches(&val, 2) {
-            if let Some(err_msg) = extract_rpc_error_message(&val) {
-                return Err(make_acp_error(provider, err_msg));
-            }
-            if let Some(m) = val
-                .get("result")
-                .and_then(|r| r.get("model"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                served_model = Some(m.trim().to_string());
-            }
-            let sid = val
-                .get("result")
-                .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| AiError::Cli {
+    }
+
+    let session_id = if let Some(existing) = loaded_sid {
+        existing
+    } else {
+        let mut new_params = json!({
+            "cwd": cwd_str,
+            "mcpServers": [],
+        });
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            new_params["model"] = Value::String(m.to_string());
+        }
+        let session_new = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": new_params
+        });
+        writer.write_jsonrpc_bounded(&session_new, deadline, provider, timeout_secs)?;
+        loop {
+            let Some(val) = recv_jsonrpc_value(&rx, deadline, provider, timeout_secs)? else {
+                drop(guard);
+                let stderr_bytes = collect_stderr_bounded(&stderr_rx);
+                let err = sanitize_output(&String::from_utf8_lossy(&stderr_bytes));
+                return Err(make_acp_error(
                     provider,
-                    message: "ACP session/new response missing non-empty result.sessionId"
-                        .to_string(),
-                    retryable: false,
-                })?;
-            break sid.to_string();
+                    if err.is_empty() {
+                        "ACP agent closed stdout before session/new response".to_string()
+                    } else {
+                        err
+                    },
+                ));
+            };
+            if val.get("method").is_some() && val.get("id").is_some() {
+                let _ = reply_to_server_request(&writer, &val, deadline, provider, timeout_secs);
+                continue;
+            }
+            if rpc_id_matches(&val, 2) {
+                if let Some(err_msg) = extract_rpc_error_message(&val) {
+                    return Err(make_acp_error(provider, err_msg));
+                }
+                if let Some(m) = val
+                    .get("result")
+                    .and_then(|r| r.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    served_model = Some(m.trim().to_string());
+                }
+                let sid = val
+                    .get("result")
+                    .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AiError::Cli {
+                        provider,
+                        message: "ACP session/new response missing non-empty result.sessionId"
+                            .to_string(),
+                        retryable: false,
+                    })?;
+                break sid.to_string();
+            }
         }
     };
 
@@ -1694,7 +1760,7 @@ fn run_acp_jsonrpc_session(
     drop(guard);
     // N2: Never block unconditionally on stderr EOF (background children may keep stderr open).
     let _ = collect_stderr_bounded(&stderr_rx);
-    Ok((text, final_model, exit_code))
+    Ok((text, final_model, exit_code, Some(session_id)))
 }
 
 pub struct GenericAcpAdapter {
@@ -1976,7 +2042,11 @@ impl CliAgentAdapter for GenericAcpAdapter {
             message: msg,
             retryable: false,
         })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let merged_system =
+            crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        let rendered_user =
+            crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        let prompt = compose_cli_prompt(&merged_system, &rendered_user);
         let timeout_secs = req
             .timeout_secs
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
@@ -1999,9 +2069,9 @@ impl CliAgentAdapter for GenericAcpAdapter {
         }
 
         let fallback_model = model.as_deref().unwrap_or(self.spec.default_model);
-        let (text, served_model) = match self.spec.transport {
+        let (text, served_model, native_session_id) = match self.spec.transport {
             AcpTransport::JsonRpcStdio => {
-                let (t, m, _) = run_acp_jsonrpc_session(
+                let (t, m, _, nsid) = run_acp_jsonrpc_session(
                     provider,
                     self.spec.kind,
                     bin,
@@ -2013,13 +2083,14 @@ impl CliAgentAdapter for GenericAcpAdapter {
                     fallback_model,
                     timeout_secs,
                     false,
+                    req.resume_session_id.as_deref(),
                 )?;
-                (t, m)
+                (t, m, nsid)
             }
             AcpTransport::CliFlag => {
                 let _prompt_file_guard = if let Some(pflag) = self.spec.prompt_file_flag {
-                    if !req.system_prompt.trim().is_empty() {
-                        let pf = PrivatePromptFile::create(&req.system_prompt)?;
+                    if !merged_system.trim().is_empty() {
+                        let pf = PrivatePromptFile::create(&merged_system)?;
                         args.push(pflag.to_string());
                         args.push(pf.path().to_string_lossy().into_owned());
                         Some(pf)
@@ -2029,10 +2100,15 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 } else {
                     None
                 };
-                let safe_user = if req.user_prompt.starts_with('-') {
-                    format!("Prompt:\n{}", req.user_prompt)
+                let user_payload = if self.spec.prompt_file_flag.is_some() {
+                    rendered_user.clone()
                 } else {
-                    req.user_prompt.clone()
+                    prompt.clone()
+                };
+                let safe_user = if user_payload.starts_with('-') {
+                    format!("Prompt:\n{user_payload}")
+                } else {
+                    user_payload
                 };
                 args.push("--".to_string());
                 args.push(safe_user);
@@ -2058,7 +2134,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 if is_rpc_err {
                     return Err(make_acp_error(provider, t));
                 }
-                (t, m)
+                (t, m, None)
             }
         };
 
@@ -2076,6 +2152,8 @@ impl CliAgentAdapter for GenericAcpAdapter {
             account_rotation: None,
             usage: None,
             review_status: None,
+            native_session_id,
+            needs_confirm: false,
         })
     }
 
@@ -2092,12 +2170,16 @@ impl CliAgentAdapter for GenericAcpAdapter {
             message: msg,
             retryable: false,
         })?;
-        let prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let merged_system =
+            crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
+        let rendered_user =
+            crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        let prompt = compose_cli_prompt(&merged_system, &rendered_user);
         let _pf_guard = if self.spec.transport == AcpTransport::CliFlag
             && self.spec.prompt_file_flag.is_some()
-            && !req.system_prompt.trim().is_empty()
+            && !merged_system.trim().is_empty()
         {
-            Some(PrivatePromptFile::create(&req.system_prompt)?)
+            Some(PrivatePromptFile::create(&merged_system)?)
         } else {
             None
         };
@@ -2105,7 +2187,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
             model.as_deref(),
             &req.workspace,
             if _pf_guard.is_some() {
-                &req.user_prompt
+                &rendered_user
             } else {
                 &prompt
             },
@@ -2116,7 +2198,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
         let start = Instant::now();
         let fallback_model = model.as_deref().unwrap_or(self.spec.default_model);
         let timeout_secs = req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
-        let (output, served_model, exit_code) = if uses_stdin {
+        let (output, served_model, exit_code, native_session_id) = if uses_stdin {
             run_acp_jsonrpc_session(
                 provider,
                 self.spec.kind,
@@ -2129,6 +2211,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 fallback_model,
                 timeout_secs,
                 true,
+                req.resume_session_id.as_deref(),
             )?
         } else {
             let out = run_cli_bounded(
@@ -2161,7 +2244,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
             if is_rpc_err {
                 return Err(make_acp_error(provider, o));
             }
-            (o, m, out.status.code().unwrap_or(0))
+            (o, m, out.status.code().unwrap_or(0), None)
         };
         let latency_ms = start.elapsed().as_millis() as u64;
         Ok(CliCodingOutput {
@@ -2169,6 +2252,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
             output,
             exit_code,
             latency_ms,
+            native_session_id,
         })
     }
 }
@@ -2843,6 +2927,9 @@ for line in sys.stdin:
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    messages: None,
+                    persistent_session: false,
+                    resume_session_id: None,
                 },
             )
             .unwrap_err();

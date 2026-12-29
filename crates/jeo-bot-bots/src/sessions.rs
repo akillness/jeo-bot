@@ -100,11 +100,23 @@ pub fn canonicalize_session_provider(raw: &str) -> Result<String, BotsError> {
 
 fn build_session_capabilities_json(provider: &str) -> String {
     if let Ok(agent) = CliAgentKind::from_str(provider) {
-        let caps = agent.session_capabilities();
-        return serde_json::to_string(&caps).unwrap_or_else(|_| "{}".to_string());
+        let mut caps = agent.session_capabilities();
+        let genuine_resume = matches!(agent, CliAgentKind::Claude | CliAgentKind::Codex)
+            || jeo_bot_ai::acp_adapter::acp_spec_for(agent).is_some_and(|s| {
+                s.transport == jeo_bot_ai::acp_adapter::AcpTransport::JsonRpcStdio
+            });
+        // H2: report resume honestly (true only where native resume/loadSession is wired).
+        caps.resume = genuine_resume;
+        let mut v = serde_json::to_value(&caps).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("resume".to_string(), json!(genuine_resume));
+            obj.insert("history_replay".to_string(), json!(true));
+        }
+        return v.to_string();
     }
     json!({
-        "resume": true,
+        "resume": false,
+        "history_replay": true,
         "fork": "session_copy",
         "compact": true,
         "steering": "queue",
@@ -167,28 +179,71 @@ impl BotOrchestrator {
             "router".to_string()
         };
 
+        let bot_provider_canonical = bot
+            .agent
+            .map(|a| a.as_str().to_string())
+            .or_else(|| bot.provider.clone());
+        let same_provider_as_bot = bot_provider_canonical.as_deref() == Some(provider.as_str());
+
+        // M10: Never inherit incompatible model/account across mismatched providers.
         let model = req
             .model
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| bot.model.clone());
+            .or_else(|| same_provider_as_bot.then(|| bot.model.clone()).flatten());
         let account_id = req
             .account_id
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| bot.managed_account.clone());
-        let worktree_path = req
+            .or_else(|| {
+                same_provider_as_bot
+                    .then(|| bot.managed_account.clone())
+                    .flatten()
+            });
+        let worktree_path = if let Some(ref wt) = req
             .worktree_path
-            .clone()
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| bot.workspace.clone());
+        {
+            let p = PathBuf::from(wt);
+            if !p.is_dir() {
+                return Err(BotsError::InvalidArg(format!(
+                    "session --worktree '{}' does not exist or is not a directory",
+                    p.display()
+                )));
+            }
+            std::fs::canonicalize(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            bot.workspace.clone()
+        };
 
         let session_id = format!("sess_{}", random_hex(6)?);
+        // H2: Never fabricate native_session_id; capture only real provider IDs (or caller override).
         let native_sid = req
             .native_session_id
             .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(format!("nat_{provider}_{}", &session_id[5..])));
+            .filter(|s| !s.trim().is_empty());
+        let phost = PluginHost::new(self.home.clone());
+        let hk = phost
+            .dispatch_hook(
+                PluginHookEvent::OnSessionEvent,
+                json!({ "action": "start", "session_id": session_id, "bot": req.bot_slug, "provider": provider }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk.allowed {
+            let reason = hk
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_session_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "session start blocked by plugin hook: {reason}"
+            )));
+        }
+
         let ts = now_iso();
         let rec = ProviderSessionRecord {
             id: session_id.clone(),
@@ -224,21 +279,21 @@ impl BotOrchestrator {
         }
         drop(db);
 
-        let phost = PluginHost::new(self.home.clone());
-        let _ = phost.dispatch_hook(
-            PluginHookEvent::OnSessionEvent,
-            json!({ "action": "start", "session_id": session_id, "bot": req.bot_slug, "provider": provider }),
-        );
-
+        // L8: Roll back newly created session if initial prompt fails (no orphan row).
         if let Some(ref prompt) = req.initial_prompt {
             if !prompt.trim().is_empty() {
-                let _ = self.session_send(&SessionSendRequest {
+                if let Err(err) = self.session_send(&SessionSendRequest {
                     session_id: session_id.clone(),
                     prompt: prompt.clone(),
                     pinned: false,
                     dispatch_id: None,
                     dry_run: req.dry_run,
-                })?;
+                }) {
+                    if let Ok(db) = self.home.open_db() {
+                        let _ = db.delete_provider_session(&session_id);
+                    }
+                    return Err(err);
+                }
             }
         }
         self.session_show(&session_id)
@@ -322,6 +377,9 @@ impl BotOrchestrator {
                 .is_dir()
                 .then(|| PathBuf::from(&session.worktree_path)),
             history,
+            persistent_session: true,
+            resume_session_id: session.native_session_id.clone(),
+            skip_plugin_turn_hooks: true,
             ..Default::default()
         };
         if let Ok(agent) = CliAgentKind::from_str(&session.provider) {
@@ -332,48 +390,42 @@ impl BotOrchestrator {
         }
 
         let scrubbed_prompt = redact_secrets_and_pii(prompt_clean).text;
-        let reply_text = if req.dry_run {
-            format!(
-                "[session:{} native:{} provider:{} turn:{}] {}",
-                session.id,
-                session.native_session_id.as_deref().unwrap_or("-"),
-                session.provider,
-                session.turn_count + 1,
-                scrubbed_prompt
+        let (reply_text, captured_native_id) = if req.dry_run {
+            (
+                format!(
+                    "[session:{} native:{} provider:{} turn:{}] {}",
+                    session.id,
+                    session.native_session_id.as_deref().unwrap_or("-"),
+                    session.provider,
+                    session.turn_count + 1,
+                    scrubbed_prompt
+                ),
+                None,
             )
         } else {
             let resp = self.ask(&session.bot_slug, &scrubbed_prompt, &ask_opts)?;
-            redact_secrets_and_pii(&resp.text).text
+            // H14: Never record a confirmation-required gate prompt as a completed assistant turn.
+            if resp.needs_confirm {
+                return Err(BotsError::InvalidArg(format!(
+                    "confirmation required before running turn: {}",
+                    resp.text
+                )));
+            }
+            (
+                redact_secrets_and_pii(&resp.text).text,
+                resp.native_session_id,
+            )
         };
 
         let db = self.home.open_db()?;
-        let turn_ref = session
-            .native_session_id
-            .as_deref()
-            .map(|n| format!("{n}:t{}", session.turn_count + 1));
-        let user_turn = db.append_provider_session_turn(
+        let (user_turn, assistant_turn) = db.append_provider_session_turn_pair(
             &session.id,
-            "user",
             &scrubbed_prompt,
             req.pinned,
-            req.dispatch_id.as_deref(),
-            turn_ref.as_deref(),
-        )?;
-        let assistant_turn = db.append_provider_session_turn(
-            &session.id,
-            "assistant",
             &reply_text,
-            false,
             req.dispatch_id.as_deref(),
-            turn_ref.as_deref(),
+            captured_native_id.as_deref(),
         )?;
-        if session.state != ProviderSessionState::Active {
-            let _ = db.update_provider_session_state(
-                &session.id,
-                ProviderSessionState::Active,
-                session.native_session_id.as_deref(),
-            )?;
-        }
         let updated = db.get_provider_session(&session.id)?.unwrap_or(session);
         drop(db);
 
@@ -457,7 +509,7 @@ impl BotOrchestrator {
             model: parent.model.clone(),
             account_id: parent.account_id.clone(),
             worktree_path: parent.worktree_path.clone(),
-            native_session_id: Some(format!("nat_{}_{}", parent.provider, &child_id[5..])),
+            native_session_id: None,
             state: ProviderSessionState::Active,
             turn_count: 0,
             parent_session_id: Some(parent.id.clone()),
@@ -662,7 +714,7 @@ mod tests {
         })
         .unwrap();
 
-        // Start session with pinned invariant rule
+        // Start session with pinned invariant rule (H2: dry-run never fabricates native_session_id)
         let started = orch
             .session_start(&SessionStartRequest {
                 bot_slug: "alpha".into(),
@@ -677,11 +729,67 @@ mod tests {
             })
             .unwrap();
         let sid = started.session.id.clone();
-        let nat = started.session.native_session_id.clone().unwrap();
+        assert_eq!(started.session.native_session_id, None);
         assert_eq!(started.session.provider, "codex");
         assert_eq!(started.session.turn_count, 3); // pinned + user + assistant
 
-        // Multi-turn send reuses SAME session ID and native_session_id
+        // Explicit real native_session_id is preserved verbatim across multi-turn sends
+        let real_nat_sess = orch
+            .session_start(&SessionStartRequest {
+                bot_slug: "alpha".into(),
+                provider: Some("claude".into()),
+                model: None,
+                account_id: None,
+                worktree_path: Some(ws.to_string_lossy().to_string()),
+                native_session_id: Some("real-thread-42".into()),
+                initial_prompt: Some("hello".into()),
+                pinned_rule: None,
+                dry_run: true,
+            })
+            .unwrap();
+        assert_eq!(
+            real_nat_sess.session.native_session_id.as_deref(),
+            Some("real-thread-42")
+        );
+        let rnat_t2 = orch
+            .session_send(&SessionSendRequest {
+                session_id: real_nat_sess.session.id.clone(),
+                prompt: "follow up".into(),
+                pinned: false,
+                dispatch_id: None,
+                dry_run: true,
+            })
+            .unwrap();
+        assert_eq!(
+            rnat_t2.session.native_session_id.as_deref(),
+            Some("real-thread-42")
+        );
+        assert_ne!(
+            rnat_t2.user_turn.native_turn_ref,
+            rnat_t2.assistant_turn.native_turn_ref
+        );
+
+        // L8: invalid worktree fails cleanly without leaving an orphan session
+        let count_before_fail = orch.session_list(Some("alpha"), None, 50).unwrap().len();
+        assert!(orch
+            .session_start(&SessionStartRequest {
+                bot_slug: "alpha".into(),
+                provider: Some("codex".into()),
+                model: None,
+                account_id: None,
+                worktree_path: Some(base.join("does-not-exist").to_string_lossy().to_string()),
+                native_session_id: None,
+                initial_prompt: None,
+                pinned_rule: None,
+                dry_run: true,
+            })
+            .is_err());
+        assert_eq!(
+            orch.session_list(Some("alpha"), None, 50).unwrap().len(),
+            count_before_fail
+        );
+
+        // Multi-turn send reuses SAME session ID without fabricating native_session_id
         let t2 = orch
             .session_send(&SessionSendRequest {
                 session_id: sid.clone(),
@@ -692,7 +800,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(t2.session.id, sid);
-        assert_eq!(t2.session.native_session_id.as_deref(), Some(nat.as_str()));
+        assert_eq!(t2.session.native_session_id, None);
         assert_eq!(t2.session.turn_count, 5);
 
         let t3 = orch
@@ -726,9 +834,10 @@ mod tests {
             .iter()
             .any(|t| t.pinned && !t.compacted && t.content.contains("INVARIANT")));
 
-        // Stop blocks send until resumed
+        // Stop blocks send and orch mail (M11) until resumed; resume clears stopped_at (L3)
         let stopped = orch.session_stop(&sid).unwrap();
         assert_eq!(stopped.state, ProviderSessionState::Stopped);
+        assert!(stopped.stopped_at.is_some());
         assert!(orch
             .session_send(&SessionSendRequest {
                 session_id: sid.clone(),
@@ -738,10 +847,28 @@ mod tests {
                 dry_run: true,
             })
             .is_err());
+        assert!(orch
+            .orch_mail_send(&crate::MailSendRequest {
+                run_id: None,
+                task_id: None,
+                dispatch_id: None,
+                item_id: None,
+                thread_id: None,
+                reply_to_id: None,
+                from_addr: "coordinator".into(),
+                to_addr: format!("session:{sid}"),
+                kind: jeo_bot_types::AgentMailKind::Handoff,
+                priority: jeo_bot_types::MailPriority::Normal,
+                subject: "Blocked".into(),
+                body: "should fail".into(),
+                payload_json: Some(r#"{"dry_run":true}"#.into()),
+            })
+            .is_err());
         let resumed = orch.session_resume(&sid).unwrap();
         assert_eq!(resumed.state, ProviderSessionState::Active);
+        assert_eq!(resumed.stopped_at, None);
 
-        // Multi-provider canonicalization & per-bot independent targeting
+        // Multi-provider canonicalization & per-bot independent targeting (M10 clears stale model)
         for p in [
             "agy", "claude", "codex", "jeo", "kimi", "openai", "ollama", "lmstudio", "vllm",
             "router",
@@ -755,6 +882,10 @@ mod tests {
             .unwrap();
         assert_eq!(switched.agent, Some(CliAgentKind::Agy));
         assert_eq!(switched.model.as_deref(), Some("gemini-2.5-pro"));
+        let switched_reset = orch.bot_set_provider("alpha", "codex", None, None).unwrap();
+        assert_eq!(switched_reset.agent, Some(CliAgentKind::Codex));
+        assert_eq!(switched_reset.model, None);
+        assert_eq!(switched_reset.managed_account, None);
         let switched_api = orch
             .bot_set_provider("alpha", "ollama", Some("qwen3:8b"), None)
             .unwrap();

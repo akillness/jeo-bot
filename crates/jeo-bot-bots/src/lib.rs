@@ -42,8 +42,8 @@ pub use jeo_bot_jev::{
 use jeo_bot_jev::{JevRouter, LocalBgeM3Http, LocalBgeRerankerClient};
 pub use jeo_bot_kg::{KgDb, KgError};
 use jeo_bot_mcp::{
-    call_http_tool, call_stdio_tool, list_bot_mcp_summaries, load_bot_tools, qualify_mcp_tool,
-    McpError, McpServerSummary, OpenOntologiesBridge,
+    call_stdio_tool, list_bot_mcp_summaries, load_bot_tools, qualify_mcp_tool, McpError,
+    McpServerSummary, OpenOntologiesBridge,
 };
 use jeo_bot_policy::{
     build_bot_child_env, effective_due_timestamp, extract_room_mentions, hash_normalized_output,
@@ -155,6 +155,8 @@ pub struct EditBotParams {
     pub clear_provider: bool,
     pub clear_agent: bool,
     pub clear_role: bool,
+    pub clear_model: bool,
+    pub clear_managed_account: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +180,10 @@ pub struct AskOptions {
     pub router_profile: Option<RouterProfile>,
     /// Earlier turns of this conversation, oldest first; used by `ask` only.
     pub history: Vec<ChatMessage>,
+    pub persistent_session: bool,
+    pub resume_session_id: Option<String>,
+    /// Internal guard so `session_send` does not double-fire plugin `before_turn`/`after_turn`.
+    pub skip_plugin_turn_hooks: bool,
     pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
 }
 
@@ -492,7 +498,43 @@ impl BotOrchestrator {
             )));
         };
         let qualified = qualify_mcp_tool(server_name, tool_name);
-        let raw_args = serde_json::to_string(arguments).unwrap_or_default();
+        // H1: Plugin v2 before_tool hook (fail-closed if denied; allow safe arguments override).
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let pre_hook = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::BeforeTool,
+                json!({
+                    "bot": slug,
+                    "server": server_name,
+                    "tool": tool_name,
+                    "qualified": qualified,
+                    "arguments": arguments,
+                }),
+            )
+            .map_err(|e| {
+                BotsError::Agent(AgentError::ToolDenied(
+                    qualified.clone(),
+                    bot.slug.clone(),
+                    e.to_string(),
+                ))
+            })?;
+        if !pre_hook.allowed {
+            let reason = pre_hook
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin before_tool hook".to_string());
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                qualified, bot.slug, reason,
+            )));
+        }
+        let eff_args = pre_hook
+            .payload
+            .get("arguments")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| arguments.clone());
+        let raw_args = serde_json::to_string(&eff_args).unwrap_or_default();
         let verdict = self.authorize_tool_guarded(slug, &qualified, &raw_args)?;
         if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
@@ -501,6 +543,26 @@ impl BotOrchestrator {
                 "JEV gate-tool requires explicit owner confirmation".to_string(),
             )));
         }
+        // H8 + M13: Load persisted SHA-256 tool schema pins strictly (fail closed on corrupt JSON).
+        let pinned_map: Option<BTreeMap<String, String>> = {
+            let db = self.home.open_db()?;
+            match db.get_bot_mcp_tool(slug, server_name)? {
+                Some(rec) => {
+                    let parsed: BTreeMap<String, String> =
+                        serde_json::from_str(&rec.tool_digests_json).map_err(|e| {
+                            BotsError::Mcp(McpError::Policy(format!(
+                                "corrupt pinned tool digests for '{slug}/{server_name}': {e}"
+                            )))
+                        })?;
+                    if parsed.is_empty() {
+                        None
+                    } else {
+                        Some(parsed)
+                    }
+                }
+                None => None,
+            }
+        };
         let res = match server {
             jeo_bot_types::McpServerConfig::Stdio {
                 enabled,
@@ -521,9 +583,9 @@ impl BotOrchestrator {
                     args,
                     env_refs,
                     tool_name,
-                    arguments,
+                    &eff_args,
                     tools_allow.as_deref(),
-                    None,
+                    pinned_map.as_ref(),
                 )?
             }
             jeo_bot_types::McpServerConfig::Http {
@@ -537,17 +599,38 @@ impl BotOrchestrator {
                         "MCP server '{server_name}' is disabled"
                     ))));
                 }
-                call_http_tool(
+                // H9: Resolve origin-bound relay grant when present so Authorization header is
+                // injected ONLY on exact origin match and matching revocation_generation.
+                let mut extra_headers = Vec::new();
+                if let Some(handle) = jeo_bot_mcp::load_relay_handle(&self.home, slug, server_name)?
+                {
+                    let mgr = jeo_bot_mcp::SecretRelayManager::production(self.home.clone());
+                    let auth_hdr = mgr.resolve_auth_header_for_origin(&handle, url)?;
+                    extra_headers.push(("Authorization".to_string(), auth_hdr));
+                }
+                jeo_bot_mcp::call_http_tool_with_headers_and_timeout(
                     server_name,
                     url,
                     header_secret_refs,
+                    &extra_headers,
                     tool_name,
-                    arguments,
+                    &eff_args,
                     tools_allow.as_deref(),
-                    None,
+                    pinned_map.as_ref(),
+                    jeo_bot_mcp::MCP_CALL_TIMEOUT,
                 )?
             }
         };
+        let _ = phost.dispatch_hook(
+            jeo_bot_types::PluginHookEvent::AfterTool,
+            json!({
+                "bot": slug,
+                "server": server_name,
+                "tool": tool_name,
+                "qualified": qualified,
+                "ok": true,
+            }),
+        );
         Ok(res)
     }
 
@@ -562,7 +645,32 @@ impl BotOrchestrator {
         owner_confirmed: bool,
     ) -> Result<serde_json::Value, BotsError> {
         let qualified = format!("mcp:open-ontologies:{tool_name}");
-        let raw_args = serde_json::to_string(arguments).unwrap_or_default();
+        let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let pre_hook = phost
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::BeforeTool,
+                json!({ "bot": slug, "server": "open-ontologies", "tool": tool_name, "qualified": qualified, "arguments": arguments }),
+            )
+            .map_err(|e| BotsError::Agent(AgentError::ToolDenied(qualified.clone(), slug.to_string(), e.to_string())))?;
+        if !pre_hook.allowed {
+            let reason = pre_hook
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin before_tool hook".to_string());
+            return Err(BotsError::Agent(AgentError::ToolDenied(
+                qualified,
+                slug.to_string(),
+                reason,
+            )));
+        }
+        let eff_args = pre_hook
+            .payload
+            .get("arguments")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| arguments.clone());
+        let raw_args = serde_json::to_string(&eff_args).unwrap_or_default();
         let verdict = self.authorize_tool_guarded(slug, &qualified, &raw_args)?;
         if verdict != jeo_bot_types::JevGateVerdict::Permit && !owner_confirmed {
             return Err(BotsError::Agent(AgentError::ToolDenied(
@@ -571,7 +679,12 @@ impl BotOrchestrator {
                 "JEV gate-tool requires explicit owner confirmation".to_string(),
             )));
         }
-        Ok(bridge.call_op(tool_name, arguments)?)
+        let out = bridge.call_op(tool_name, &eff_args)?;
+        let _ = phost.dispatch_hook(
+            jeo_bot_types::PluginHookEvent::AfterTool,
+            json!({ "bot": slug, "server": "open-ontologies", "tool": tool_name, "qualified": qualified, "ok": true }),
+        );
+        Ok(out)
     }
 
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {
@@ -806,6 +919,12 @@ impl BotOrchestrator {
             bot.agent = None;
             bot.managed_account = None;
         }
+        if params.clear_model {
+            bot.model = None;
+        }
+        if params.clear_managed_account {
+            bot.managed_account = None;
+        }
         if params.clear_role {
             bot.role = None;
         }
@@ -919,6 +1038,40 @@ impl BotOrchestrator {
         }
         let mut runtime_guard = TurnRuntimeGuard::new(1, DEFAULT_MAX_REPEATS);
         runtime_guard.record_step(&format!("ask:{}", bot.slug))?;
+        // H1: Plugin v2 before_turn hook covers ordinary `ask` turns (skip only when called from session_send).
+        let phost_ask = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let effective_prompt_owned: String;
+        let prompt = if !opts.skip_plugin_turn_hooks {
+            let hk = phost_ask
+                .dispatch_hook(
+                    jeo_bot_types::PluginHookEvent::BeforeTurn,
+                    json!({
+                        "bot": bot.slug,
+                        "prompt": redact_secrets(prompt).text,
+                        "dry_run": opts.dry_run,
+                    }),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if !hk.allowed {
+                let reason = hk
+                    .outcomes
+                    .iter()
+                    .find_map(|o| o.reason.clone())
+                    .unwrap_or_else(|| "denied by plugin before_turn hook".to_string());
+                return Err(BotsError::InvalidArg(format!(
+                    "ask turn blocked by plugin before_turn hook: {reason}"
+                )));
+            }
+            effective_prompt_owned = hk
+                .payload
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| prompt.to_string());
+            effective_prompt_owned.as_str()
+        } else {
+            prompt
+        };
         if let Some(ref tx) = opts.progress_tx {
             let _ = tx.send(jeo_bot_types::TaskProgressSignal::Stage {
                 stage: "assembling_prompt".to_string(),
@@ -1053,6 +1206,14 @@ impl BotOrchestrator {
             kg_packed.as_ref(),
             Some(&blocked_skills),
         )?;
+        // H1: Fire on_skill_route hook for skill routing decisions.
+        let _ = phost_ask.dispatch_hook(
+            jeo_bot_types::PluginHookEvent::OnSkillRoute,
+            json!({
+                "bot": bot.slug,
+                "selected_skills": assembled.selected_skill_names,
+            }),
+        );
         for tr in &assembled.jev_traces {
             let _ = db.append_audit_event(
                 "jev_receipt",
@@ -1115,6 +1276,9 @@ impl BotOrchestrator {
                     },
                     http_origin: opts.http_origin,
                     claude_config_dir: opts.claude_config_dir.clone(),
+                    history: opts.history.clone(),
+                    persistent_session: opts.persistent_session,
+                    resume_session_id: opts.resume_session_id.clone(),
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);
@@ -1141,6 +1305,8 @@ impl BotOrchestrator {
                 account_rotation: res.account_rotation,
                 usage: None,
                 review_status: None,
+                native_session_id: res.native_session_id,
+                needs_confirm: res.needs_confirm,
             });
         }
         let provider = match opts.provider {
@@ -1225,7 +1391,13 @@ impl BotOrchestrator {
             mock_replies: opts.mock_replies.clone(),
             claude_config_dir: opts.claude_config_dir.clone(),
             profile_dir: resolved_profile_dir.clone(),
-            workspace: Some(bot.workspace.clone()),
+            // H5: Apply session/caller workspace_override for ALL bots (not coding-role only).
+            workspace: Some(
+                opts.workspace_override
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| bot.workspace.clone()),
+            ),
             timeout_secs: opts.timeout_secs,
             fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
             messages: messages_with_history(&opts.history, prompt),
@@ -1240,6 +1412,8 @@ impl BotOrchestrator {
                 .clone()
                 .or_else(|| bot.managed_account.clone()),
             progress_tx: opts.progress_tx.clone(),
+            persistent_session: opts.persistent_session,
+            resume_session_id: opts.resume_session_id.clone(),
         };
         let turn_start = std::time::Instant::now();
         // S-M1 / S-M2: On unpinned auto-switch CLI/ACP agents, skip an already-cooling active
@@ -1627,6 +1801,16 @@ impl BotOrchestrator {
             });
         }
         let _ = db.append_audit_event("bot", "ask", Some(&bot.slug), None, audit_detail);
+        if !opts.skip_plugin_turn_hooks {
+            let _ = phost_ask.dispatch_hook(
+                jeo_bot_types::PluginHookEvent::AfterTurn,
+                json!({
+                    "bot": bot.slug,
+                    "provider": resp.provider.as_str(),
+                    "dry_run": resp.dry_run,
+                }),
+            );
+        }
         Ok(resp)
     }
 
@@ -1875,6 +2059,8 @@ impl BotOrchestrator {
                                                         .managed_account
                                                         .clone(),
                                                     progress_tx: opts.progress_tx.clone(),
+                                                    persistent_session: false,
+                                                    resume_session_id: None,
                                                 };
                                                 let room_trigger_copy = req.user_prompt.clone();
                                                 self.complete_chat(&req)

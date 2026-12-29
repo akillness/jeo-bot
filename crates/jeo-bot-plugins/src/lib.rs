@@ -6,19 +6,22 @@ pub mod manifest;
 pub mod worker;
 
 pub use host::{
-    HookDispatchOutcome, HookDispatchReport, PluginDoctorReport, PluginHost, PluginInspectView,
+    HookDispatchOutcome, HookDispatchReport, PluginDoctorReport, PluginExtensionItem,
+    PluginExtensionsCatalog, PluginHost, PluginInspectView, PluginSidebarCard,
 };
 pub use integrity::{
-    compute_plugin_tree_sha256, KillListEntry, PluginKillListCache, PluginLockEntry,
-    PluginLockfile, PLUGIN_KILLLIST_FILENAME, PLUGIN_LOCKFILE_FILENAME,
+    compute_plugin_tree_sha256, killlist_exists, load_killlist, KillListEntry, PluginKillListCache,
+    PluginLockEntry, PluginLockfile, PLUGIN_KILLLIST_FILENAME, PLUGIN_LOCKFILE_FILENAME,
 };
 pub use manifest::{
-    load_and_validate_manifest, validate_manifest_v2, validate_relative_plugin_path,
-    validate_sandboxed_ui_html, PluginExtensions, PluginHookSpec, PluginManifestV2,
-    PluginWorkerSpec, PLUGIN_API_VERSION, PLUGIN_MANIFEST_FILENAME,
+    load_and_validate_manifest, sanitize_and_validate_sandboxed_ui_html, validate_manifest_v2,
+    validate_plugin_key, validate_relative_plugin_path, validate_sandboxed_ui_html,
+    PluginExtensions, PluginHookSpec, PluginManifestV2, PluginWorkerSpec, PLUGIN_API_VERSION,
+    PLUGIN_MANIFEST_FILENAME,
 };
 pub use worker::{
-    build_worker_scrubbed_env, invoke_trusted_worker_rpc, WorkerRpcResponse, WorkerSlotPool,
+    build_worker_scrubbed_env, global_worker_slot_pool, invoke_trusted_worker_rpc,
+    is_secret_like_env_key, WorkerRpcResponse, WorkerSlotPool,
 };
 
 use thiserror::Error;

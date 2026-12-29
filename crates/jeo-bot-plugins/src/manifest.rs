@@ -1,6 +1,8 @@
-//! Strict Manifest v2 validation, closed 15-variant capabilities, 4-tier execution ladder,
-//! SandboxedUI HTML/CSS sanitization, and 6 extension points.
+//! Strict Manifest v2 validation, canonical plugin key validation, strict SemVer,
+//! closed 15-variant capabilities, 4-tier execution ladder, tokenizing SandboxedUI
+//! HTML allowlist sanitizer, and 6 validated extension points.
 
+use crate::worker::is_secret_like_env_key;
 use crate::PluginError;
 use jeo_bot_policy::{
     is_sandboxed_ui_size_allowed, MAX_PLUGIN_CAPABILITIES, MAX_SANDBOXED_UI_BYTES,
@@ -15,14 +17,72 @@ use std::path::{Component, Path, PathBuf};
 
 pub const PLUGIN_MANIFEST_FILENAME: &str = "jeo-plugin.json";
 pub const PLUGIN_API_VERSION: &str = "1.0";
+const MAX_EXTENSION_ITEMS_PER_POINT: usize = 32;
 
 const RESERVED_IDS: &[&str] = &["constructor", "prototype", "__proto__", "default", "all"];
+
+const ALLOWED_HTML_TAGS: &[&str] = &[
+    "div",
+    "span",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "li",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+    "strong",
+    "em",
+    "b",
+    "i",
+    "code",
+    "pre",
+    "br",
+    "hr",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "nav",
+    "main",
+    "small",
+    "dl",
+    "dt",
+    "dd",
+    "blockquote",
+    "label",
+    "a",
+];
+
+const VOID_HTML_TAGS: &[&str] = &["br", "hr"];
+
+const ALLOWED_HTML_ATTRS: &[&str] = &[
+    "class",
+    "id",
+    "title",
+    "role",
+    "dir",
+    "lang",
+    "colspan",
+    "rowspan",
+    "aria-label",
+    "aria-hidden",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginHookSpec {
     pub event: PluginHookEvent,
-    #[serde(default)]
+    #[serde(default, rename = "onError", alias = "on_error")]
     pub on_error: PluginHookOnError,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -131,9 +191,88 @@ pub fn validate_kebab_ident(label: &str, raw: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
+/// Validates a canonical `publisher.id` plugin key, rejecting empty strings, `..`,
+/// slashes, backslashes, absolute paths, and non-kebab-case segments.
+pub fn validate_plugin_key(plugin_key: &str) -> Result<(&str, &str), PluginError> {
+    if plugin_key.is_empty()
+        || plugin_key.contains('\0')
+        || plugin_key.contains('/')
+        || plugin_key.contains('\\')
+        || plugin_key.contains("..")
+    {
+        return Err(PluginError::PolicyRejected(format!(
+            "invalid plugin key '{plugin_key}' (expected canonical <publisher>.<id>)"
+        )));
+    }
+    let Some((publisher, id)) = plugin_key.split_once('.') else {
+        return Err(PluginError::PolicyRejected(format!(
+            "invalid plugin key '{plugin_key}' (expected canonical <publisher>.<id>)"
+        )));
+    };
+    if id.contains('.') {
+        return Err(PluginError::PolicyRejected(format!(
+            "invalid plugin key '{plugin_key}' (must contain exactly one '.')"
+        )));
+    }
+    validate_kebab_ident("publisher", publisher)?;
+    validate_kebab_ident("id", id)?;
+    Ok((publisher, id))
+}
+
+fn validate_semver_ident(
+    label: &str,
+    raw: &str,
+    forbid_leading_zero_num: bool,
+) -> Result<(), PluginError> {
+    if raw.is_empty() {
+        return Err(PluginError::ManifestInvalid(format!(
+            "empty semver {label} identifier"
+        )));
+    }
+    for part in raw.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(PluginError::ManifestInvalid(format!(
+                "invalid semver {label} identifier '{part}'"
+            )));
+        }
+        if forbid_leading_zero_num
+            && part.len() > 1
+            && part.starts_with('0')
+            && part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(PluginError::ManifestInvalid(format!(
+                "numeric semver {label} identifier '{part}' must not have leading zeros"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_semver(raw: &str) -> Result<(), PluginError> {
-    let core = raw.split_once('-').map_or(raw, |(c, _)| c);
-    let core = core.split_once('+').map_or(core, |(c, _)| c);
+    if raw.is_empty()
+        || raw.len() > 64
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+    {
+        return Err(PluginError::ManifestInvalid(format!(
+            "version '{raw}' is not valid strict semver"
+        )));
+    }
+    let (without_build, build) = match raw.split_once('+') {
+        Some((l, r)) => (l, Some(r)),
+        None => (raw, None),
+    };
+    if let Some(b) = build {
+        validate_semver_ident("build", b, false)?;
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_build, None),
+    };
+    if let Some(p) = pre {
+        validate_semver_ident("prerelease", p, true)?;
+    }
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() != 3 {
         return Err(PluginError::ManifestInvalid(format!(
@@ -220,87 +359,343 @@ pub fn validate_relative_plugin_path(
     }
 }
 
-/// Validates SandboxedUI HTML/CSS asset:
-/// - size strictly `< 128 KiB` (131072 bytes)
-/// - rejects `<script`, inline `on*=` event attributes, `javascript:`, `vbscript:`,
-///   `data:text/html`, `<iframe>`, `<object>`, `<embed>`, and external URLs (`http://`, `https://`, `//`).
-pub fn validate_sandboxed_ui_html(raw: &str) -> Result<(), PluginError> {
+fn decode_html_entities_once(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '&' {
+            if let Some(semi_rel) = chars[i + 1..].iter().take(12).position(|&c| c == ';') {
+                let ent: String = chars[i + 1..i + 1 + semi_rel].iter().collect();
+                let decoded =
+                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = ent.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        match ent.to_ascii_lowercase().as_str() {
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "amp" => Some('&'),
+                            "colon" => Some(':'),
+                            "tab" => Some('\t'),
+                            "newline" => Some('\n'),
+                            _ => None,
+                        }
+                    };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_and_strip_controls(s: &str) -> String {
+    let pass1 = decode_html_entities_once(s);
+    let pass2 = decode_html_entities_once(&pass1);
+    pass2
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Strictly parses, validates against a closed tag/attribute allowlist, and re-emits canonical
+/// sanitized HTML (`< 128 KiB`). Rejects `<script>`, `<svg>`, `<math>`, `<style>`, `<meta>`,
+/// `<img>`, `<iframe>`, `on*`, `style`, `src`, `srcset`, `javascript:`, `data:`, `vbscript:`,
+/// `http://`, `https://`, `ftp://`, `ws://`, `wss://`, `//`, `url(`, comments, DOCTYPE, and
+/// malformed/unclosed tags.
+pub fn sanitize_and_validate_sandboxed_ui_html(raw: &str) -> Result<String, PluginError> {
     let bytes = raw.len();
     if bytes > u32::MAX as usize || !is_sandboxed_ui_size_allowed(bytes as u32) {
         return Err(PluginError::PolicyRejected(format!(
             "sandboxed UI payload size {bytes} must be strictly < {MAX_SANDBOXED_UI_BYTES} bytes"
         )));
     }
-    let lower = raw.to_ascii_lowercase();
-    for forbidden in [
-        "<script",
-        "</script",
-        "javascript:",
-        "vbscript:",
-        "data:text/html",
-        "<iframe",
-        "<object",
-        "<embed",
-        "http://",
-        "https://",
-        "@import",
-    ] {
-        if lower.contains(forbidden) {
-            return Err(PluginError::PolicyRejected(format!(
-                "sandboxed UI contains forbidden construct '{forbidden}'"
-            )));
-        }
-    }
-    // Reject protocol-relative URLs in src/href/url(...)
-    if lower.contains("src=\"//")
-        || lower.contains("src='//")
-        || lower.contains("href=\"//")
-        || lower.contains("href='//")
-        || lower.contains("url(//")
-        || lower.contains("url(\"//")
-        || lower.contains("url('//")
-    {
+    if raw.contains('\0') {
         return Err(PluginError::PolicyRejected(
-            "sandboxed UI contains forbidden protocol-relative external URL".into(),
+            "sandboxed UI contains forbidden NUL byte".into(),
         ));
     }
-    // Reject inline `on*=` event handlers inside HTML tags
-    let b = lower.as_bytes();
-    let mut in_tag = false;
+
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'<' => in_tag = true,
-            b'>' => in_tag = false,
-            _ if in_tag
-                && i + 3 < b.len()
-                && b[i] == b'o'
-                && b[i + 1] == b'n'
-                && (i == 0
-                    || b[i - 1].is_ascii_whitespace()
-                    || b[i - 1] == b'"'
-                    || b[i - 1] == b'\'') =>
+    let n = chars.len();
+
+    while i < n {
+        if chars[i] != '<' {
+            let start = i;
+            while i < n && chars[i] != '<' {
+                i += 1;
+            }
+            let text: String = chars[start..i].iter().collect();
+            let decoded_check = decode_and_strip_controls(&text);
+            if decoded_check.contains("javascript:")
+                || decoded_check.contains("vbscript:")
+                || decoded_check.contains("url(")
             {
-                let mut j = i + 2;
-                while j < b.len() && b[j].is_ascii_alphabetic() {
-                    j += 1;
+                return Err(PluginError::PolicyRejected(
+                    "sandboxed UI text contains forbidden script/url construct".into(),
+                ));
+            }
+            out.push_str(&escape_html_text(&decode_html_entities_once(&text)));
+            continue;
+        }
+
+        i += 1; // skip '<'
+        if i >= n {
+            return Err(PluginError::PolicyRejected(
+                "sandboxed UI contains truncated tag".into(),
+            ));
+        }
+        if chars[i] == '!' || chars[i] == '?' {
+            return Err(PluginError::PolicyRejected(
+                "sandboxed UI forbids comments, DOCTYPE, and processing instructions".into(),
+            ));
+        }
+        let closing = if chars[i] == '/' {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        while i < n && chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '-') {
+            i += 1;
+        }
+        let tag: String = chars[name_start..i]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if tag.is_empty() || !ALLOWED_HTML_TAGS.contains(&tag.as_str()) {
+            return Err(PluginError::PolicyRejected(format!(
+                "sandboxed UI forbids tag '<{tag}>'"
+            )));
+        }
+
+        if closing {
+            while i < n && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n || chars[i] != '>' {
+                return Err(PluginError::PolicyRejected(format!(
+                    "sandboxed UI malformed closing tag '</{tag}>'"
+                )));
+            }
+            i += 1;
+            out.push_str(&format!("</{tag}>"));
+            continue;
+        }
+
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        let mut self_closing = false;
+        loop {
+            while i < n && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                return Err(PluginError::PolicyRejected(format!(
+                    "sandboxed UI unclosed tag '<{tag}>'"
+                )));
+            }
+            if chars[i] == '>' {
+                i += 1;
+                break;
+            }
+            if chars[i] == '/' {
+                i += 1;
+                while i < n && chars[i].is_ascii_whitespace() {
+                    i += 1;
                 }
-                if j > i + 2 {
-                    let mut k = j;
-                    while k < b.len() && b[k].is_ascii_whitespace() {
-                        k += 1;
+                if i >= n || chars[i] != '>' {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "sandboxed UI malformed self-closing tag '<{tag}>'"
+                    )));
+                }
+                self_closing = true;
+                i += 1;
+                break;
+            }
+
+            let attr_start = i;
+            while i < n
+                && (chars[i].is_ascii_alphanumeric()
+                    || chars[i] == '-'
+                    || chars[i] == '_'
+                    || chars[i] == ':')
+            {
+                i += 1;
+            }
+            let attr_name: String = chars[attr_start..i]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if attr_name.is_empty() {
+                return Err(PluginError::PolicyRejected(format!(
+                    "sandboxed UI contains invalid attribute character in '<{tag}>'"
+                )));
+            }
+            while i < n && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_val = if i < n && chars[i] == '=' {
+                i += 1;
+                while i < n && chars[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= n {
+                    return Err(PluginError::PolicyRejected(
+                        "sandboxed UI truncated attribute value".into(),
+                    ));
+                }
+                if chars[i] == '"' || chars[i] == '\'' {
+                    let q = chars[i];
+                    i += 1;
+                    let vstart = i;
+                    while i < n && chars[i] != q {
+                        i += 1;
                     }
-                    if k < b.len() && b[k] == b'=' {
-                        let attr = String::from_utf8_lossy(&b[i..j]);
-                        return Err(PluginError::PolicyRejected(format!(
-                            "sandboxed UI contains forbidden inline event attribute '{attr}='"
-                        )));
+                    if i >= n {
+                        return Err(PluginError::PolicyRejected(
+                            "sandboxed UI unclosed quoted attribute value".into(),
+                        ));
                     }
+                    let val: String = chars[vstart..i].iter().collect();
+                    i += 1;
+                    val
+                } else {
+                    let vstart = i;
+                    while i < n && !chars[i].is_ascii_whitespace() && chars[i] != '>' {
+                        i += 1;
+                    }
+                    chars[vstart..i].iter().collect()
+                }
+            } else {
+                String::new()
+            };
+
+            if attr_name.starts_with("on") {
+                return Err(PluginError::PolicyRejected(format!(
+                    "sandboxed UI forbids inline event attribute '{attr_name}'"
+                )));
+            }
+            let folded = decode_and_strip_controls(&attr_val);
+            for bad in [
+                "javascript:",
+                "vbscript:",
+                "data:",
+                "http://",
+                "https://",
+                "ftp://",
+                "ws://",
+                "wss://",
+                "url(",
+                "@import",
+            ] {
+                if folded.contains(bad) {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "sandboxed UI attribute '{attr_name}' contains forbidden construct '{bad}'"
+                    )));
                 }
             }
-            _ => {}
+            if attr_name == "href" {
+                if tag != "a" {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "sandboxed UI forbids 'href' on '<{tag}>'"
+                    )));
+                }
+                if folded.starts_with("//") || !folded.starts_with('#') {
+                    return Err(PluginError::PolicyRejected(format!(
+                        "sandboxed UI only allows fragment '#...' href values, got '{attr_val}'"
+                    )));
+                }
+            } else if !ALLOWED_HTML_ATTRS.contains(&attr_name.as_str()) {
+                return Err(PluginError::PolicyRejected(format!(
+                    "sandboxed UI forbids attribute '{attr_name}' on '<{tag}>'"
+                )));
+            }
+            let clean_val = decode_html_entities_once(&attr_val);
+            attrs.push((attr_name, clean_val));
         }
-        i += 1;
+
+        out.push('<');
+        out.push_str(&tag);
+        for (k, v) in attrs {
+            out.push(' ');
+            out.push_str(&k);
+            out.push_str("=\"");
+            out.push_str(&escape_html_text(&v));
+            out.push('"');
+        }
+        if self_closing && VOID_HTML_TAGS.contains(&tag.as_str()) {
+            out.push_str(" />");
+        } else {
+            out.push('>');
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn validate_sandboxed_ui_html(raw: &str) -> Result<(), PluginError> {
+    let _ = sanitize_and_validate_sandboxed_ui_html(raw)?;
+    Ok(())
+}
+
+fn validate_extension_array(label: &str, items: &[Value]) -> Result<(), PluginError> {
+    if items.len() > MAX_EXTENSION_ITEMS_PER_POINT {
+        return Err(PluginError::ManifestInvalid(format!(
+            "contributes.{label} exceeds max {MAX_EXTENSION_ITEMS_PER_POINT} entries"
+        )));
+    }
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            PluginError::ManifestInvalid(format!(
+                "contributes.{label}[{idx}] must be a JSON object"
+            ))
+        })?;
+        let has_ident = ["id", "name", "title", "op"].iter().any(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        if !has_ident {
+            return Err(PluginError::ManifestInvalid(format!(
+                "contributes.{label}[{idx}] requires non-empty id, name, title, or op"
+            )));
+        }
+        if label == "sidebarCards" {
+            if let Some(html) = obj.get("html").and_then(Value::as_str) {
+                validate_sandboxed_ui_html(html)?;
+            }
+        }
     }
     Ok(())
 }
@@ -323,6 +718,7 @@ pub fn validate_manifest_v2(
     }
     validate_kebab_ident("id", &manifest.id)?;
     validate_kebab_ident("publisher", &manifest.publisher)?;
+    let _ = validate_plugin_key(&manifest.plugin_key())?;
     validate_semver(&manifest.version)?;
     if manifest.name.trim().is_empty() || manifest.name.len() > 80 {
         return Err(PluginError::ManifestInvalid(
@@ -348,9 +744,30 @@ pub fn validate_manifest_v2(
         ));
     }
 
+    // L2: every declared data_file must exist as a regular non-symlink file inside plugin_root.
     for rel in &manifest.data_files {
-        let _ = validate_relative_plugin_path(plugin_root, rel)?;
+        let p = validate_relative_plugin_path(plugin_root, rel)?;
+        let meta = fs::symlink_metadata(&p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PluginError::ManifestInvalid(format!("declared data_file '{rel}' does not exist"))
+            } else {
+                PluginError::Io(e)
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PluginError::PolicyRejected(format!(
+                "declared data_file '{rel}' must be a regular file"
+            )));
+        }
     }
+
+    // L2: validate contributes shapes for all 6 extension points.
+    validate_extension_array("agentHarnesses", &manifest.contributes.agent_harnesses)?;
+    validate_extension_array("skills", &manifest.contributes.skills)?;
+    validate_extension_array("taskSources", &manifest.contributes.task_sources)?;
+    validate_extension_array("connections", &manifest.contributes.connections)?;
+    validate_extension_array("sidebarCards", &manifest.contributes.sidebar_cards)?;
+    validate_extension_array("jevPolicies", &manifest.contributes.jev_policies)?;
 
     match manifest.execution {
         PluginExecutionTier::Data => {
@@ -401,7 +818,6 @@ pub fn validate_manifest_v2(
                     "worker.command must not be empty".into(),
                 ));
             }
-            // If command is a relative script path or exists inside plugin_root, validate containment.
             if worker.command.contains('/')
                 || worker.command.starts_with('.')
                 || plugin_root.join(&worker.command).exists()
@@ -413,13 +829,11 @@ pub fn validate_manifest_v2(
                 let html = fs::read_to_string(&path)?;
                 validate_sandboxed_ui_html(&html)?;
             }
+            // M6: Reject secret-like env_allow entries at manifest load time too.
             for env_key in &worker.env_allow {
-                if env_key.is_empty()
-                    || env_key.contains('=')
-                    || jeo_bot_policy::is_forbidden_env_key(env_key)
-                {
+                if env_key.is_empty() || env_key.contains('=') || is_secret_like_env_key(env_key) {
                     return Err(PluginError::PolicyRejected(format!(
-                        "forbidden worker env_allow key '{env_key}'"
+                        "forbidden secret-like worker env_allow key '{env_key}'"
                     )));
                 }
             }

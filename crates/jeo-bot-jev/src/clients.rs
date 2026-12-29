@@ -2095,11 +2095,7 @@ fn execute_jev_ureq_with_deadline(
     }
 }
 
-fn compute_per_addr_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
-    let div = addrs_left.max(1) as u32;
-    let fair = (remaining / div).max(Duration::from_millis(500));
-    remaining.min(fair)
-}
+use jeo_bot_policy::compute_per_addr_connect_timeout;
 
 /// Whole-request wall-clock deadline HTTP executor for JEV/BGE without `ureq::AgentBuilder::timeout()`
 /// (avoids Darwin `DeadlineStream` EINVAL while bounding connect, write, headers, and body strictly).
