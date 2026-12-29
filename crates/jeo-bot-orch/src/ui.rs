@@ -6931,7 +6931,13 @@ mod tests {
     fn connect_loopback_with_retry(addr: SocketAddr) -> TcpStream {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            match TcpStream::connect(addr) {
+            let res = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+            };
+            match res {
                 Ok(s) => return s,
                 Err(e)
                     if matches!(
@@ -6939,6 +6945,7 @@ mod tests {
                         ErrorKind::ConnectionRefused
                             | ErrorKind::Interrupted
                             | ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut
                     ) && Instant::now() < deadline =>
                 {
                     thread::sleep(Duration::from_millis(15));
@@ -6968,15 +6975,87 @@ mod tests {
 
     fn send_http(addr: SocketAddr, req: &str) -> String {
         let req_line = req.lines().next().unwrap_or("");
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut s = connect_loopback_with_retry(addr);
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.write_all(req.as_bytes()).unwrap();
-        s.flush().unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        s.set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let bytes = req.as_bytes();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let end = (written + 64 * 1024).min(bytes.len());
+            let wres = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                s.write(&bytes[written..end])
+            };
+            match wres {
+                Ok(0) => panic!("send_http write zero for {req_line:?} on {addr}"),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && s.peer_addr().is_ok()
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(e) => panic!("send_http write failed for {req_line:?} on {addr}: {e:?}"),
+            }
+        }
+        loop {
+            let fres = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                s.flush()
+            };
+            match fres {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && s.peer_addr().is_ok()
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(e) => panic!("send_http flush failed for {req_line:?} on {addr}: {e:?}"),
+            }
+        }
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            match s.read(&mut chunk) {
+            let rres = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                s.read(&mut chunk)
+            };
+            match rres {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
@@ -6985,6 +7064,24 @@ mod tests {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && s.peer_addr().is_ok()
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
                 Err(e) => panic!(
                     "send_http failed for {req_line:?} on {addr} (bytes_read={}): {e:?}; partial={:?}",
                     buf.len(),
@@ -7003,14 +7100,33 @@ mod tests {
         let req = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
-                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                if s.write_all(req.as_bytes()).is_ok() && s.flush().is_ok() {
+            let conn = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+            };
+            if let Ok(mut s) = conn {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
+                let wrote = {
+                    let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    s.write_all(req.as_bytes()).and_then(|()| s.flush())
+                };
+                if wrote.is_ok() {
+                    let rdl = (Instant::now() + Duration::from_millis(500)).min(deadline);
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
                     loop {
-                        match s.read(&mut chunk) {
+                        let rres = {
+                            let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            s.read(&mut chunk)
+                        };
+                        match rres {
                             Ok(0) => break,
                             Ok(n) => {
                                 buf.extend_from_slice(&chunk[..n]);
@@ -7019,6 +7135,25 @@ mod tests {
                                 }
                             }
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if cfg!(target_os = "macos")
+                                    && e.raw_os_error() == Some(9)
+                                    && s.peer_addr().is_ok()
+                                    && Instant::now() < rdl =>
+                            {
+                                thread::sleep(
+                                    rdl.saturating_duration_since(Instant::now())
+                                        .min(Duration::from_millis(5)),
+                                );
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::TimedOut | ErrorKind::WouldBlock
+                                ) && Instant::now() < rdl =>
+                            {
+                                thread::yield_now();
+                            }
                             Err(_) => break,
                         }
                     }
@@ -7093,10 +7228,16 @@ mod tests {
         while Instant::now() < deadline {
             let rem = deadline
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(150))
+                .min(Duration::from_millis(20))
                 .max(Duration::from_millis(1));
-            let _ = stream.set_read_timeout(Some(rem));
-            match stream.read(&mut chunk) {
+            let res = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = stream.set_read_timeout(Some(rem));
+                stream.read(&mut chunk)
+            };
+            match res {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
@@ -7106,10 +7247,25 @@ mod tests {
                     }
                 }
                 Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && stream.peer_addr().is_ok()
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                    ) =>
+                {
+                    thread::yield_now();
+                }
                 Err(_) => break,
             }
         }
@@ -10201,14 +10357,11 @@ esac"#,
         );
         let fake_missing = bins_dir.join("missing-bin").to_string_lossy().to_string();
 
-        let bins = AgentBinaryOverrides::default()
+        let bins = AgentBinaryOverrides::all_missing(fake_missing.clone())
             .with_bin(CliAgentKind::Agy, fake_agy)
             .with_bin(CliAgentKind::Claude, fake_claude)
             .with_bin(CliAgentKind::Codex, fake_codex)
             .with_bin(CliAgentKind::Jeo, fake_jeo)
-            .with_bin(CliAgentKind::Gemini, fake_missing.clone())
-            .with_bin(CliAgentKind::OpenCode, fake_missing.clone())
-            .with_bin(CliAgentKind::Pi, fake_missing)
             .with_orca_bin(fake_orca);
 
         let home = BotHome::new(base.join("home"));
@@ -10938,13 +11091,7 @@ exit 0
         }
         let home = BotHome::new(home_dir);
         let no_cli = bin_dir.join("no-cli").to_string_lossy().to_string();
-        let bins = jeo_bot_ai::AgentBinaryOverrides::default()
-            .with_bin(CliAgentKind::Agy, no_cli.clone())
-            .with_bin(CliAgentKind::Claude, no_cli.clone())
-            .with_bin(CliAgentKind::Codex, no_cli.clone())
-            .with_bin(CliAgentKind::Gemini, no_cli.clone())
-            .with_bin(CliAgentKind::OpenCode, no_cli.clone())
-            .with_bin(CliAgentKind::Pi, no_cli)
+        let bins = jeo_bot_ai::AgentBinaryOverrides::all_missing(no_cli)
             .with_bin(CliAgentKind::Jeo, mock_jeo.to_string_lossy().to_string())
             .with_orca_bin(bin_dir.join("no-orca").to_string_lossy().to_string());
         let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
@@ -11217,6 +11364,7 @@ exit 0
         let t_c = token.clone();
         let e_c = Arc::clone(&exec);
         let s_c = Arc::clone(&shutdown);
+        let missing_bin_c = base.join("missing-bin").to_string_lossy().to_string();
         let handle = thread::spawn(move || {
             let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
                 addr,
@@ -11225,7 +11373,7 @@ exit 0
                 Some(e_c),
                 Arc::clone(&s_c),
                 Some(t_c.clone()),
-                jeo_bot_ai::AgentBinaryOverrides::default(),
+                jeo_bot_ai::AgentBinaryOverrides::all_missing(missing_bin_c),
             ));
             let runtime = RuntimeIngressConfig {
                 sse_poll_interval: Duration::from_millis(40),
@@ -11303,6 +11451,7 @@ exit 0
         let h_c = home.clone();
         let t_c = token.clone();
         let s_c = Arc::clone(&shutdown);
+        let missing_bin_c = base.join("missing-bin").to_string_lossy().to_string();
         let handle = thread::spawn(move || {
             let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
                 addr,
@@ -11311,7 +11460,7 @@ exit 0
                 None,
                 Arc::clone(&s_c),
                 Some(t_c.clone()),
-                jeo_bot_ai::AgentBinaryOverrides::default(),
+                jeo_bot_ai::AgentBinaryOverrides::all_missing(missing_bin_c),
             ));
             let runtime = RuntimeIngressConfig {
                 sse_poll_interval: Duration::from_millis(40),

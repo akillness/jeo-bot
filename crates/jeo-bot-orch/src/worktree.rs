@@ -112,6 +112,10 @@ fn scrubbed_git_env() -> BTreeMap<String, String> {
 }
 
 fn git_cmd(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    #[cfg(test)]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     Command::new("git")
         .env_clear()
         .envs(scrubbed_git_env())
@@ -217,18 +221,24 @@ fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> Worktr
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return WorktreeHookExecResult {
-                executed: false,
-                skipped_reason: Some(format!("spawn_error:{e}")),
-                command: Some(command.to_string()),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: e.to_string(),
-                timed_out: false,
-            };
+    let mut child = {
+        #[cfg(test)]
+        let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return WorktreeHookExecResult {
+                    executed: false,
+                    skipped_reason: Some(format!("spawn_error:{e}")),
+                    command: Some(command.to_string()),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    timed_out: false,
+                };
+            }
         }
     };
     let pgid = child.id();
@@ -794,6 +804,9 @@ mod tests {
     fn init_temp_git_repo(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         let status = |args: &[&str]| {
+            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let out = Command::new("git")
                 .arg("-C")
                 .arg(dir)
@@ -912,6 +925,9 @@ mod tests {
         let home = BotHome::new(base.join("home"));
         fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
+            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let out = Command::new("git")
                 .arg("-C")
                 .arg(&repo)

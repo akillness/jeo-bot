@@ -113,6 +113,10 @@ fn resolve_ps_bin() -> &'static str {
 #[cfg(unix)]
 pub fn current_process_pgid() -> Option<u32> {
     let pid_s = std::process::id().to_string();
+    #[cfg(feature = "test-loopback")]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let out = Command::new(resolve_ps_bin())
         .env("LC_ALL", "C")
         .args(["-o", "pgid=", "-p", &pid_s])
@@ -144,6 +148,10 @@ pub fn read_process_start_time(pid: u32) -> Option<String> {
         return None;
     }
     let pid_s = pid.to_string();
+    #[cfg(feature = "test-loopback")]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let out = Command::new(resolve_ps_bin())
         .env("LC_ALL", "C")
         .args(["-o", "lstart=", "-p", &pid_s])
@@ -171,6 +179,10 @@ fn is_pid_zombie(pid: u32) -> bool {
         return false;
     }
     let pid_s = pid.to_string();
+    #[cfg(feature = "test-loopback")]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(out) = Command::new(resolve_ps_bin())
         .env("LC_ALL", "C")
         .args(["-o", "stat=", "-p", &pid_s])
@@ -196,6 +208,10 @@ fn pgid_has_only_zombies_or_none(pgid: u32) -> Option<bool> {
     if pgid <= 1 || pgid > i32::MAX as u32 {
         return None;
     }
+    #[cfg(feature = "test-loopback")]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let out = Command::new(resolve_ps_bin())
         .env("LC_ALL", "C")
         .args(["-ax", "-o", "pgid=,stat="])
@@ -244,26 +260,38 @@ pub fn signal_process_group_esrch(pgid: u32, signal: &str) -> Result<bool, Strin
     }
     let kill_bin = resolve_kill_bin();
     let neg_pgid = format!("-{pgid}");
-    let output = Command::new(kill_bin)
-        .env("LC_ALL", "C")
-        .args(["-s", signal, "--", &neg_pgid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to invoke kill: {e}"))?;
+    let output = {
+        #[cfg(feature = "test-loopback")]
+        let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Command::new(kill_bin)
+            .env("LC_ALL", "C")
+            .args(["-s", signal, "--", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+    }
+    .map_err(|e| format!("failed to invoke kill: {e}"))?;
     if output.status.success() || is_esrch_stderr(&output.stderr) {
         return Ok(true);
     }
     // Fallback without `--` for strict POSIX kill implementations.
-    let output2 = Command::new(kill_bin)
-        .env("LC_ALL", "C")
-        .args(["-s", signal, &neg_pgid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to invoke kill fallback: {e}"))?;
+    let output2 = {
+        #[cfg(feature = "test-loopback")]
+        let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Command::new(kill_bin)
+            .env("LC_ALL", "C")
+            .args(["-s", signal, &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+    }
+    .map_err(|e| format!("failed to invoke kill fallback: {e}"))?;
     if output2.status.success() || is_esrch_stderr(&output2.stderr) {
         return Ok(true);
     }
@@ -301,6 +329,10 @@ pub fn probe_pgid_liveness(pgid: u32) -> (LivenessVerdict, String) {
         } else {
             cmd.args(["-s", "0", &neg_pgid]);
         }
+        #[cfg(feature = "test-loopback")]
+        let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         cmd.output()
     };
     let output = match run_probe(true) {
@@ -420,14 +452,20 @@ pub fn probe_pid_liveness(pid: Option<u32>, remote_unreachable: bool) -> (Livene
     {
         let kill_bin = resolve_kill_bin();
         let pid_s = pid_val.to_string();
-        let output = match Command::new(kill_bin)
-            .env("LC_ALL", "C")
-            .args(["-0", &pid_s])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
+        let output = {
+            #[cfg(feature = "test-loopback")]
+            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            Command::new(kill_bin)
+                .env("LC_ALL", "C")
+                .args(["-0", &pid_s])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+        };
+        let output = match output {
             Ok(out) => out,
             Err(e) => {
                 let (v, r) = classify_liveness(&ProbeOutcome::ProbeError(e.to_string()));
@@ -1037,6 +1075,10 @@ impl BotOrchestrator {
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
             }
+            #[cfg(feature = "test-loopback")]
+            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
         } else {
             // H3 + L5 + N1 + N7: wrapper preserves caller umask for the inner command,
@@ -1070,6 +1112,10 @@ impl BotOrchestrator {
                         use std::os::unix::process::CommandExt;
                         cmd.process_group(0);
                     }
+                    #[cfg(feature = "test-loopback")]
+                    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
                     cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
                 }
             }

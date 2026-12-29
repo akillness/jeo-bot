@@ -150,9 +150,15 @@ pub fn run_precheck_command(cmd: &str, timeout_secs: u64) -> (Option<i32>, Strin
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => return (None, format!("precheck spawn error: {e}"), false),
+    let mut child = {
+        #[cfg(feature = "test-loopback")]
+        let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match command.spawn() {
+            Ok(c) => c,
+            Err(e) => return (None, format!("precheck spawn error: {e}"), false),
+        }
     };
     let pgid = child.id();
     let out_reader = child.stdout.take().map(BoundedPipeReader::spawn);

@@ -258,19 +258,27 @@ impl OrcaAccountBridge {
         } else {
             std::process::Stdio::inherit()
         };
-        let status = std::process::Command::new(&self.bin)
-            .args(["account", "add", "--agent", orca_id])
-            .env_clear()
-            .envs(&env)
-            .stdin(std::process::Stdio::inherit())
-            .stdout(stdout_cfg)
-            .stderr(std::process::Stdio::inherit())
-            .status()
-            .map_err(|e| AiError::Cli {
-                provider: "orca",
-                message: format!("failed to spawn '{}': {e}", self.bin),
-                retryable: false,
-            })?;
+        let mut child = {
+            let _spawn_guard = crate::spawn_lock();
+            std::process::Command::new(&self.bin)
+                .args(["account", "add", "--agent", orca_id])
+                .env_clear()
+                .envs(&env)
+                .stdin(std::process::Stdio::inherit())
+                .stdout(stdout_cfg)
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+        }
+        .map_err(|e| AiError::Cli {
+            provider: "orca",
+            message: format!("failed to spawn '{}': {e}", self.bin),
+            retryable: false,
+        })?;
+        let status = child.wait().map_err(|e| AiError::Cli {
+            provider: "orca",
+            message: format!("failed waiting for '{}': {e}", self.bin),
+            retryable: false,
+        })?;
         Ok(status.code().unwrap_or(1))
     }
 }

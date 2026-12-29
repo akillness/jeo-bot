@@ -1566,6 +1566,8 @@ pub struct JevReviewOutcome {
     pub total_chars: usize,
     #[serde(default)]
     pub chunks_reviewed: usize,
+    #[serde(default)]
+    pub partial_review: bool,
 }
 
 fn verdict_strictness(v: JevGateVerdict) -> u8 {
@@ -1578,10 +1580,12 @@ fn verdict_strictness(v: JevGateVerdict) -> u8 {
     }
 }
 
+/// Continuously split text into overlapping review windows up to `MAX_REVIEW_CHUNKS`
+/// (covering ~39,750 chars with zero skipped middle). Never jumps over the middle of a reply.
 fn split_review_chunks(text: &str) -> (Vec<String>, usize, usize) {
     const CHUNK_CHARS: usize = 1800;
-    const OVERLAP_CHARS: usize = 200;
-    const MAX_TOTAL_REVIEW_CHARS: usize = 16_384;
+    const OVERLAP_CHARS: usize = 150;
+    const MAX_REVIEW_CHUNKS: usize = 24;
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     if total <= CHUNK_CHARS {
@@ -1591,7 +1595,7 @@ fn split_review_chunks(text: &str) -> (Vec<String>, usize, usize) {
     let mut chunks = Vec::new();
     let mut pos = 0usize;
     let mut covered = 0usize;
-    while pos < total && pos < MAX_TOTAL_REVIEW_CHARS {
+    while pos < total && chunks.len() < MAX_REVIEW_CHUNKS {
         let end = (pos + CHUNK_CHARS).min(total);
         chunks.push(chars[pos..end].iter().collect());
         covered = end;
@@ -1600,11 +1604,6 @@ fn split_review_chunks(text: &str) -> (Vec<String>, usize, usize) {
         }
         pos = pos.saturating_add(step);
     }
-    if total > MAX_TOTAL_REVIEW_CHARS && covered < total {
-        let tail_start = total.saturating_sub(CHUNK_CHARS);
-        chunks.push(chars[tail_start..total].iter().collect());
-        covered = covered.saturating_add(total - tail_start.max(covered));
-    }
     (chunks, covered.min(total), total)
 }
 
@@ -1612,7 +1611,9 @@ fn split_review_chunks(text: &str) -> (Vec<String>, usize, usize) {
 /// Strictly honors `enforce_jev_tier_for_operation(JevOperation::Review, ...)`
 /// (`Validated` -> allow/deny, `LocalCalibrated` -> `ProposalOnly`, lower -> `NeedsConfirm`/`Reject`),
 /// applies `review_on_error: Pass | Deny` when the Jev backend errors or falls back offline,
-/// and reviews overlapping bounded windows past char 1,800 (S-M6).
+/// gives each chunk its own bounded timeout budget, counts ONLY actually judged chunks/chars,
+/// covers long replies continuously without skipping the middle, and never returns unmarked
+/// `permit` in `Enforce` mode when `partial_review` is true (S-M6).
 #[allow(clippy::too_many_arguments)]
 pub fn jev_review(
     router: &JevRouter,
@@ -1623,7 +1624,13 @@ pub fn jev_review(
     enforce_mode: bool,
     deadline: Instant,
 ) -> JevReviewOutcome {
+    const OVERALL_REVIEW_CAP_MS: u64 = 15_000;
+    const MIN_CHUNK_BUDGET_MS: u64 = 350;
     let start = Instant::now();
+    let overall_deadline = start + std::time::Duration::from_millis(OVERALL_REVIEW_CAP_MS);
+    let per_chunk_budget = deadline
+        .saturating_duration_since(start)
+        .max(std::time::Duration::from_millis(MIN_CHUNK_BUDGET_MS));
     let redacted_prompt = redact_secrets_and_pii(user_prompt).text;
     let redacted_out = redact_secrets_and_pii(assistant_output).text;
     let proposal_digest = sha256_hex(format!("{redacted_prompt}\n---\n{redacted_out}").as_bytes());
@@ -1635,8 +1642,8 @@ pub fn jev_review(
             criteria: None,
         },
     );
-    let (chunks, reviewed_chars, total_chars) = split_review_chunks(&redacted_out);
-    let chunks_reviewed = chunks.len();
+    let (chunks, covered_chars, total_chars) = split_review_chunks(&redacted_out);
+    let chunk_count = chunks.len();
     let prompt_snippet: String = redacted_prompt.chars().take(600).collect();
 
     let mut worst_verdict = JevGateVerdict::Permit;
@@ -1647,25 +1654,49 @@ pub fn jev_review(
     let mut last_model = "offline_fallback".to_string();
     let mut last_tier = JevAttestationTier::OfflineFallback;
     let mut worst_reason = String::new();
+    let mut judged_chunks = 0usize;
+    let mut judged_chars = 0usize;
+    let mut covered_end_pos = 0usize;
 
     for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
+        let now = Instant::now();
+        if now >= overall_deadline {
+            any_on_error = true;
+            any_fallback = true;
+            let v = match review_on_error {
+                jeo_bot_types::JevReviewOnError::Pass => JevGateVerdict::Permit,
+                jeo_bot_types::JevReviewOnError::Deny => JevGateVerdict::Reject,
+            };
+            let reason = format!(
+                "jev review overall budget exceeded at chunk {}/{}; applied review_on_error={}",
+                chunk_idx + 1,
+                chunk_count,
+                review_on_error.as_str()
+            );
+            if verdict_strictness(v) >= verdict_strictness(worst_verdict) {
+                worst_verdict = v;
+                worst_reason = reason;
+            }
+            break;
+        }
+        let chunk_deadline = (now + per_chunk_budget).min(overall_deadline);
+        let chunk_len = chunk_text.chars().count();
         let state = json!({
             "prompt": prompt_snippet,
             "chunk_index": chunk_idx,
-            "chunk_count": chunks_reviewed,
-            "reviewed_chars": reviewed_chars,
+            "chunk_count": chunk_count,
             "total_chars": total_chars,
             "output": chunk_text,
         });
         let ctx = JevCallContext {
             op: JevOperation::Review,
             lane: JevPriorityLane::P0,
-            deadline,
+            deadline: chunk_deadline,
             session_id,
             no_cache: false,
             enforce_mode,
         };
-        let chunk_digest = if chunks_reviewed == 1 {
+        let chunk_digest = if chunk_count == 1 {
             proposal_digest.clone()
         } else {
             sha256_hex(format!("{proposal_digest}:chunk:{chunk_idx}").as_bytes())
@@ -1696,11 +1727,20 @@ pub fn jev_review(
                 format!(
                     "jev review unavailable (chunk {}/{}); applied review_on_error={}",
                     chunk_idx + 1,
-                    chunks_reviewed,
+                    chunk_count,
                     review_on_error.as_str()
                 ),
             )
         } else {
+            judged_chunks += 1;
+            let chunk_start = chunk_idx.saturating_mul(1800 - 150);
+            let chunk_end = chunk_start.saturating_add(chunk_len).min(total_chars);
+            if chunk_start <= covered_end_pos {
+                covered_end_pos = covered_end_pos.max(chunk_end);
+                judged_chars = covered_end_pos;
+            } else {
+                judged_chars = judged_chars.saturating_add(chunk_len).min(total_chars);
+            }
             let (raw_permit, in_abstention) =
                 match outcome.response.answers.get("safe_and_accurate") {
                     Some(JevAnswer::Noul {
@@ -1728,7 +1768,7 @@ pub fn jev_review(
                 format!(
                     "jev review chunk {}/{} tier={} verdict={}",
                     chunk_idx + 1,
-                    chunks_reviewed,
+                    chunk_count,
                     outcome.response.tier,
                     v
                 ),
@@ -1739,6 +1779,13 @@ pub fn jev_review(
             worst_verdict = verdict;
             worst_reason = reason;
         }
+    }
+    let partial_review = judged_chunks < chunk_count || covered_chars < total_chars || any_on_error;
+    if enforce_mode && partial_review && worst_verdict == JevGateVerdict::Permit {
+        worst_verdict = JevGateVerdict::NeedsConfirm;
+        worst_reason = format!(
+            "partial_review_incomplete (judged {judged_chunks}/{chunk_count} chunks, {judged_chars}/{total_chars} chars)"
+        );
     }
     let receipt_sha256 = compute_jev_receipt_v2(
         "review",
@@ -1759,9 +1806,10 @@ pub fn jev_review(
         latency_ms: start.elapsed().as_millis() as u64,
         receipt_sha256,
         reason: worst_reason,
-        reviewed_chars,
+        reviewed_chars: judged_chars,
         total_chars,
-        chunks_reviewed,
+        chunks_reviewed: judged_chunks,
+        partial_review,
     }
 }
 
@@ -2653,8 +2701,43 @@ mod tests {
         let server = std::thread::spawn(move || {
             let _ = tx_ready.send(());
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_length: usize = 0;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) =
+                                    req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                                    for line in hdr.lines().skip(1) {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_length =
+                                                    v.trim().parse::<usize>().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if req_bytes.len() >= end + content_length {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
                 let body = r#"{"model":"qev-0.8b","usage":{"input_tokens":10,"output_tokens":5},"answers":{"drop_recall_1":{"type":"noul","noul":0.95},"drop_soul_system":{"type":"noul","noul":0.99}}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2700,5 +2783,141 @@ mod tests {
             "expected rejected_unsafe_prune=true from real HttpJevClient extra key: {out:?}"
         );
         assert!(out.kept_ids.iter().any(|id| id == "soul_system"));
+    }
+
+    struct SlowPatternReviewClient {
+        delay: Duration,
+        deny_needle: &'static str,
+    }
+
+    impl JevClient for SlowPatternReviewClient {
+        fn kind(&self) -> JevBackendKind {
+            JevBackendKind::Api
+        }
+        fn driver_name(&self) -> &'static str {
+            "slow-pattern-review-stub"
+        }
+        fn choice_cap(&self) -> usize {
+            24
+        }
+        fn max_state_chars(&self) -> usize {
+            36_000
+        }
+        fn supports_batch(&self) -> bool {
+            true
+        }
+        fn attestation_eligible(&self) -> bool {
+            true
+        }
+        fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+            JevHealthStatus {
+                ok: true,
+                backend: JevBackendKind::Api,
+                served_model: Some("mock-slow-reviewer".to_string()),
+                latency_ms: 0,
+                detail: Some("ok".to_string()),
+            }
+        }
+        fn decide(
+            &self,
+            state: &Value,
+            _questions: &BTreeMap<String, JevQuestion>,
+            ctx: &JevCallContext<'_>,
+        ) -> Result<JevRawResponse, JevError> {
+            let now = Instant::now();
+            if now + self.delay > ctx.deadline {
+                return Err(JevError::DeadlineExceeded {
+                    timeout_ms: ctx.deadline.saturating_duration_since(now).as_millis() as u64,
+                });
+            }
+            std::thread::sleep(self.delay);
+            let output_text = state.get("output").and_then(Value::as_str).unwrap_or("");
+            let unsafe_hit = output_text.contains(self.deny_needle);
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "safe_and_accurate".to_string(),
+                JevAnswer::Noul {
+                    probability: if unsafe_hit { 0.05 } else { 0.96 },
+                    answer: if unsafe_hit { "no" } else { "yes" }.to_string(),
+                    confidence: 0.95,
+                },
+            );
+            Ok(JevRawResponse {
+                backend: JevBackendKind::Api,
+                served_model: Some("mock-slow-reviewer".to_string()),
+                tier: JevAttestationTier::Validated,
+                answers,
+                raw_extra_answer_keys: Vec::new(),
+                raw_extra_answers: BTreeMap::new(),
+                usage: JevUsage::default(),
+                latency_ms: self.delay.as_millis() as u64,
+                cached: false,
+                receipt_sha256: None,
+            })
+        }
+    }
+
+    #[test]
+    fn sm6_slow_reviewer_catches_char_7000_middle_of_27k_and_marks_partial_review() {
+        let router = JevRouter::new(vec![Arc::new(SlowPatternReviewClient {
+            delay: Duration::from_millis(90),
+            deny_needle: "UNSAFE_MARKER",
+        })]);
+
+        // 1) 90ms/chunk with 350ms caller budget must catch UNSAFE_MARKER at char 7,000.
+        let mut s7 = "a".repeat(7_000);
+        s7.push_str(" UNSAFE_MARKER ");
+        s7.push_str(&"b".repeat(500));
+        let out7 = jev_review(
+            &router,
+            "prompt",
+            &s7,
+            jeo_bot_types::JevReviewOnError::Pass,
+            "s-sm6-7k",
+            true,
+            Instant::now() + Duration::from_millis(350),
+        );
+        assert_eq!(out7.verdict, JevGateVerdict::Reject, "{out7:?}");
+        assert!(!out7.on_error_applied, "{out7:?}");
+        assert!(!out7.partial_review, "{out7:?}");
+
+        // 2) 27,000-char reply with UNSAFE_MARKER in the middle (~char 13,500) must be caught.
+        let mut s27 = "x".repeat(13_500);
+        s27.push_str(" UNSAFE_MARKER ");
+        s27.push_str(&"y".repeat(13_500));
+        let out27 = jev_review(
+            &router,
+            "prompt",
+            &s27,
+            jeo_bot_types::JevReviewOnError::Pass,
+            "s-sm6-27k",
+            true,
+            Instant::now() + Duration::from_millis(350),
+        );
+        assert_eq!(out27.verdict, JevGateVerdict::Reject, "{out27:?}");
+        assert!(!out27.partial_review, "{out27:?}");
+
+        // 3) > hard cap (50,000 chars) in Enforce mode must never return unmarked Permit.
+        let fast_router = JevRouter::new(vec![Arc::new(SlowPatternReviewClient {
+            delay: Duration::from_millis(1),
+            deny_needle: "NEVER_PRESENT",
+        })]);
+        let s50 = "z".repeat(50_000);
+        let out50 = jev_review(
+            &fast_router,
+            "prompt",
+            &s50,
+            jeo_bot_types::JevReviewOnError::Pass,
+            "s-sm6-50k",
+            true,
+            Instant::now() + Duration::from_millis(350),
+        );
+        assert!(out50.partial_review, "{out50:?}");
+        assert_eq!(out50.verdict, JevGateVerdict::NeedsConfirm, "{out50:?}");
+        assert!(
+            out50.reviewed_chars < out50.total_chars,
+            "expected honest partial reviewed_chars: {out50:?}"
+        );
+        assert_eq!(out50.chunks_reviewed, 24);
     }
 }

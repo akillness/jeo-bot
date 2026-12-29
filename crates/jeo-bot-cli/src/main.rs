@@ -3990,7 +3990,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         providers = detection.suggested_providers.clone();
     }
 
-    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`.";
+    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth/ACP CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi|grok|cursor|copilot|kimi|kiro|goose|hermes|qwen-code|cline|droid|devin>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|deepseek|ollama|lmstudio|llama-cpp|vllm|openai-compat> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`.";
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
@@ -4364,7 +4364,7 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                     providers = det.suggested_providers;
                 } else {
                     return Err(
-                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|ollama> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`."
+                        "No OAuth or API providers configured yet. Configure either an OAuth/ACP CLI agent (`jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi|grok|cursor|copilot|kimi|kiro|goose|hermes|qwen-code|cline|droid|devin>`) or an API/local provider (`jeo-bot provider set <openai|anthropic|gemini|openrouter|deepseek|ollama|lmstudio|llama-cpp|vllm|openai-compat> --model <id> [--api-key-stdin | --api-key-env <VAR>]`), or pass `--providers <list>`."
                             .to_string(),
                     );
                 }
@@ -5149,10 +5149,12 @@ ID="SYSTEM"
 echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"CODEX_ID=${ID}\"}}"
 exit 0"#,
         );
-        let bins = jeo_bot_bots::AgentBinaryOverrides::default()
-            .with_bin(jeo_bot_types::CliAgentKind::Claude, mock_claude)
-            .with_bin(jeo_bot_types::CliAgentKind::Codex, mock_codex)
-            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        let bins = jeo_bot_bots::AgentBinaryOverrides::all_missing(
+            bin_dir.join("missing").to_string_lossy(),
+        )
+        .with_bin(jeo_bot_types::CliAgentKind::Claude, mock_claude)
+        .with_bin(jeo_bot_types::CliAgentKind::Codex, mock_codex)
+        .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
         let home = BotHome::new(dir.join("home"));
         let orch = BotOrchestrator::new(home).with_binary_overrides(bins);
         orch.init().unwrap();

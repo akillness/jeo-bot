@@ -80,6 +80,20 @@ impl Default for AgentBinaryOverrides {
 }
 
 impl AgentBinaryOverrides {
+    /// Seal every known CLI agent binary (all 18 in `CliAgentKind::ALL`) plus `orca`
+    /// to a nonexistent path so unit tests can never accidentally invoke real host CLIs (N8).
+    pub fn all_missing(missing_bin: impl Into<String>) -> Self {
+        let missing = missing_bin.into();
+        let mut bins = BTreeMap::new();
+        for kind in CliAgentKind::ALL {
+            bins.insert(kind, missing.clone());
+        }
+        Self {
+            bins,
+            orca_bin: missing,
+        }
+    }
+
     pub fn with_bin(mut self, kind: CliAgentKind, bin: impl Into<String>) -> Self {
         self.bins.insert(kind, bin.into());
         self
@@ -3905,19 +3919,27 @@ impl AgentLoginManager {
         };
         let bin = self.overrides.resolve_bin(agent);
         let env = env_with_bin_dir_in_path(&bin, &env);
-        let status = Command::new(&bin)
-            .args(&argv)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::inherit())
-            .stdout(stdout_cfg)
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| AiError::Cli {
-                provider: agent.provider_name(),
-                message: format!("failed to spawn '{bin}': {e}"),
-                retryable: false,
-            })?;
+        let mut child = {
+            let _spawn_guard = crate::spawn_lock();
+            Command::new(&bin)
+                .args(&argv)
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::inherit())
+                .stdout(stdout_cfg)
+                .stderr(Stdio::inherit())
+                .spawn()
+        }
+        .map_err(|e| AiError::Cli {
+            provider: agent.provider_name(),
+            message: format!("failed to spawn '{bin}': {e}"),
+            retryable: false,
+        })?;
+        let status = child.wait().map_err(|e| AiError::Cli {
+            provider: agent.provider_name(),
+            message: format!("failed waiting for '{bin}': {e}"),
+            retryable: false,
+        })?;
         Self::invalidate_cache();
         Ok(status.code().unwrap_or(1))
     }
@@ -3968,19 +3990,27 @@ impl AgentLoginManager {
             };
             let bin = self.overrides.resolve_bin(agent);
             let env = env_with_bin_dir_in_path(&bin, &env);
-            let status = Command::new(&bin)
-                .args(&argv)
-                .env_clear()
-                .envs(&env)
-                .stdin(Stdio::inherit())
-                .stdout(stdout_cfg)
-                .stderr(Stdio::inherit())
-                .status()
-                .map_err(|e| AiError::Cli {
-                    provider: agent.provider_name(),
-                    message: format!("failed to spawn '{bin}': {e}"),
-                    retryable: false,
-                })?;
+            let mut child = {
+                let _spawn_guard = crate::spawn_lock();
+                Command::new(&bin)
+                    .args(&argv)
+                    .env_clear()
+                    .envs(&env)
+                    .stdin(Stdio::inherit())
+                    .stdout(stdout_cfg)
+                    .stderr(Stdio::inherit())
+                    .spawn()
+            }
+            .map_err(|e| AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!("failed to spawn '{bin}': {e}"),
+                retryable: false,
+            })?;
+            let status = child.wait().map_err(|e| AiError::Cli {
+                provider: agent.provider_name(),
+                message: format!("failed waiting for '{bin}': {e}"),
+                retryable: false,
+            })?;
             status.code().unwrap_or(1)
         };
         Self::invalidate_cache();
@@ -4020,19 +4050,27 @@ impl AgentLoginManager {
         };
         let bin = self.overrides.resolve_bin(agent);
         let env = env_with_bin_dir_in_path(&bin, &env);
-        let status = Command::new(&bin)
-            .args(&argv)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::inherit())
-            .stdout(stdout_cfg)
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| AiError::Cli {
-                provider: agent.provider_name(),
-                message: format!("failed to spawn '{bin}': {e}"),
-                retryable: false,
-            })?;
+        let mut child = {
+            let _spawn_guard = crate::spawn_lock();
+            Command::new(&bin)
+                .args(&argv)
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::inherit())
+                .stdout(stdout_cfg)
+                .stderr(Stdio::inherit())
+                .spawn()
+        }
+        .map_err(|e| AiError::Cli {
+            provider: agent.provider_name(),
+            message: format!("failed to spawn '{bin}': {e}"),
+            retryable: false,
+        })?;
+        let status = child.wait().map_err(|e| AiError::Cli {
+            provider: agent.provider_name(),
+            message: format!("failed waiting for '{bin}': {e}"),
+            retryable: false,
+        })?;
         Self::invalidate_cache();
         Ok(status.code().unwrap_or(1))
     }

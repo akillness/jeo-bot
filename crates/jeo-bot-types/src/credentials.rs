@@ -365,6 +365,45 @@ pub fn curated_models_for_api_provider(provider: &str) -> &'static [&'static str
         .unwrap_or(&[])
 }
 
+pub fn api_provider_supports_local(provider: &str) -> bool {
+    api_provider_spec(provider).is_some_and(|s| s.supports_local)
+}
+
+pub fn api_provider_is_keyless_local(provider: &str) -> bool {
+    api_provider_spec(provider).is_some_and(|s| s.keyless_local_default)
+}
+
+pub fn api_provider_is_strict_pinned(provider: &str) -> bool {
+    api_provider_spec(provider).is_some_and(|s| s.strict_pinned_origin)
+}
+
+pub fn api_provider_supports_tools_and_images(provider: &str) -> bool {
+    api_provider_spec(provider).is_some_and(|s| s.supports_tools_and_images)
+}
+
+pub fn api_provider_default_key_env(provider: &str) -> Option<&'static str> {
+    api_provider_spec(provider).and_then(|s| s.default_api_key_env)
+}
+
+pub fn api_provider_base_url_env(provider: &str) -> Option<&'static str> {
+    api_provider_spec(provider).and_then(|s| s.base_url_env)
+}
+
+pub fn api_provider_is_openai_compat_wire(provider: &str) -> bool {
+    matches!(
+        api_provider_spec(provider).map(|s| s.name),
+        Some(
+            "openai"
+                | "openrouter"
+                | "deepseek"
+                | "lmstudio"
+                | "llama-cpp"
+                | "vllm"
+                | "openai-compat"
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

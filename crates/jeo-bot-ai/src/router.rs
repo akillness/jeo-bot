@@ -22,10 +22,12 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, api_provider_spec, AccountRotationTrace, CliAgentKind, CostTier,
-    ManagedAccountEntry, ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo,
-    RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow,
-    RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
+    api_provider_base_url_env, api_provider_default_base_url, api_provider_is_keyless_local,
+    api_provider_is_openai_compat_wire, api_provider_is_strict_pinned, api_provider_spec,
+    api_provider_supports_local, AccountRotationTrace, CliAgentKind, CostTier, ManagedAccountEntry,
+    ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo, RouteDecision,
+    RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow, RouterProfile,
+    RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -691,7 +693,7 @@ impl SmartRouterProvider {
         }
         validate_provider_base_url_with_local_opt_in(provider, url, allow_local)
             .map_err(|e| AiError::Router(e.to_string()))?;
-        if matches!(provider, "openai-compat" | "llama-cpp" | "vllm") {
+        if api_provider_supports_local(provider) && !api_provider_is_keyless_local(provider) {
             let is_loop =
                 parse_http_url_host(url).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
             if !is_loop {
@@ -913,25 +915,15 @@ impl SmartRouterProvider {
         {
             return Ok(u.to_string());
         }
-        let env_base = match provider {
-            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
-            "openai" => self.read_env("OPENAI_BASE_URL"),
-            "deepseek" => self.read_env("DEEPSEEK_BASE_URL"),
-            "ollama" => self
-                .read_env("OLLAMA_HOST")
-                .map(|h| normalize_ollama_host(&h)),
-            "lmstudio" => self
-                .read_env("LM_STUDIO_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "llama-cpp" => self
-                .read_env("LLAMA_CPP_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "vllm" => self
-                .read_env("VLLM_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "openai-compat" => self.read_env("OPENAI_COMPAT_BASE_URL"),
-            _ => None,
-        };
+        let env_base = api_provider_base_url_env(provider).and_then(|env_name| {
+            self.read_env(env_name).map(|val| {
+                if api_provider_supports_local(provider) && provider != "openai-compat" {
+                    normalize_ollama_host(&val)
+                } else {
+                    val
+                }
+            })
+        });
         Ok(env_base.unwrap_or_else(|| api_provider_default_base_url(provider).to_string()))
     }
 
@@ -1128,7 +1120,7 @@ impl SmartRouterProvider {
                     Err(e) => (false, format!("credentials.json error: {e}")),
                 }
             }
-            "lmstudio" | "llama-cpp" | "vllm" | "openai-compat" => {
+            p if api_provider_supports_local(p) && p != "ollama" => {
                 let base =
                     match self.resolve_route_base_url(&route.provider, route.base_url.as_deref()) {
                         Ok(b) => b,
@@ -1144,9 +1136,8 @@ impl SmartRouterProvider {
                         format!("{} base_url rejected by SSRF policy", route.provider),
                     );
                 }
-                let keyless_local =
-                    matches!(route.provider.as_str(), "lmstudio" | "llama-cpp" | "vllm")
-                        || (route.provider == "openai-compat" && allow_local);
+                let keyless_local = api_provider_supports_local(&route.provider)
+                    && (route.provider != "openai-compat" || allow_local);
                 match self.resolve_route_api_key_for_base(
                     &route.provider,
                     route.api_key_env.as_deref(),
@@ -2421,13 +2412,13 @@ impl SmartRouterProvider {
                 )
                 .map_err(|e| scrub_ai_error(e, &key))
             }
-            "lmstudio" | "llama-cpp" | "vllm" | "openai-compat" => {
-                let (prov_kind, prov_label, allow_keyless_default) = match route.provider.as_str() {
-                    "lmstudio" => (ProviderKind::LmStudio, "lmstudio", true),
-                    "llama-cpp" => (ProviderKind::LlamaCpp, "llama-cpp", true),
-                    "vllm" => (ProviderKind::Vllm, "vllm", true),
-                    _ => (ProviderKind::OpenAiCompat, "openai-compat", false),
-                };
+            p if api_provider_supports_local(p) && p != "ollama" => {
+                let spec = api_provider_spec(p).ok_or_else(|| {
+                    AiError::Router(format!("unsupported local/compat provider '{p}'"))
+                })?;
+                let prov_kind = ProviderKind::from_str(spec.name).map_err(AiError::Router)?;
+                let prov_label = spec.name;
+                let allow_keyless_default = spec.name != "openai-compat";
                 let base = self.resolve_route_base_url(prov_label, route.base_url.as_deref())?;
                 let allow_local = self.resolve_provider_allow_local(prov_label);
                 self.verify_url_with_local(prov_label, &base, allow_local)?;
@@ -2508,14 +2499,9 @@ fn is_rotation_trigger_error(err: &AiError) -> Option<&'static str> {
 }
 
 fn is_local_route(route: &ProviderRouteEntry) -> bool {
-    matches!(
-        route.provider.as_str(),
-        "ollama" | "lmstudio" | "llama-cpp" | "vllm"
-    ) || (route.profiles.contains(&RouterProfile::Local)
-        && !matches!(
-            route.provider.as_str(),
-            "anthropic" | "openai" | "gemini" | "openrouter" | "deepseek"
-        ))
+    (api_provider_supports_local(&route.provider) && route.provider != "openai-compat")
+        || (route.profiles.contains(&RouterProfile::Local)
+            && !api_provider_is_strict_pinned(&route.provider))
 }
 
 fn profile_match_rank(route: &ProviderRouteEntry, profile: RouterProfile) -> u8 {
@@ -2543,16 +2529,17 @@ fn task_affinity_rank(route: &ProviderRouteEntry, task: TaskKind) -> u8 {
             "agy-cli" | "claude-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli"
             | "pi-cli" | "anthropic" | "deepseek" => 0,
             p if p.ends_with("-acp") => 0,
-            "openai" | "openrouter" | "openai-compat" => 1,
+            p if api_provider_is_openai_compat_wire(p) && !api_provider_supports_local(p) => 1,
+            "openai-compat" => 1,
             "gemini" => 2,
-            "ollama" | "lmstudio" | "llama-cpp" | "vllm" => 3,
+            p if api_provider_supports_local(p) => 3,
             _ => 4,
         },
         TaskKind::Reasoning => match route.provider.as_str() {
             "agy-cli" | "anthropic" | "claude-cli" | "codex-cli" | "jeo-cli" | "deepseek" => 0,
             p if p.ends_with("-acp") => 0,
             "gemini" | "gemini-cli" | "openai" | "openrouter" | "openai-compat" => 1,
-            "ollama" | "lmstudio" | "llama-cpp" | "vllm" => 2,
+            p if api_provider_supports_local(p) => 2,
             _ => 3,
         },
         TaskKind::Balanced => 0,
@@ -4320,7 +4307,7 @@ for line in sys.stdin:
         fs::write(&shim, script).unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let bins = AgentBinaryOverrides::default()
+        let bins = AgentBinaryOverrides::all_missing(dir.join("missing").to_string_lossy())
             .with_bin(CliAgentKind::Grok, shim.to_string_lossy().to_string());
         let caps = CliAgentKind::Grok.session_capabilities();
         assert_eq!(caps.protocol, "acp-jsonrpc-stdio");

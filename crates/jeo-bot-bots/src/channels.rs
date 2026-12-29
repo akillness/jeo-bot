@@ -2,7 +2,7 @@
 //! and shared dispatch helpers for signed HTTP ingress and scheduled rules.
 
 use crate::{AskOptions, BotOrchestrator, BotsError};
-use jeo_bot_ai::{AiError, AiRouter};
+use jeo_bot_ai::{execute_raw_http_with_deadline, AiError, AiRouter, HttpRequestSpec};
 use jeo_bot_policy::{
     discord_message_payload, is_quiet_reply, prepare_outbound_chunks, redact_secrets,
     slack_message_payload, validate_channel_id, validate_channel_name, validate_cursor_or_ts,
@@ -69,42 +69,24 @@ pub struct ChannelTransport {
     slack_api_base: String,
     #[cfg(any(test, feature = "test-loopback"))]
     allow_test_loopback: bool,
-    agent: ureq::Agent,
 }
 
 impl ChannelTransport {
     pub(crate) fn production() -> Self {
-        let d = Duration::from_secs(15);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(d)
-            .timeout_read(d)
-            .timeout_write(d)
-            .redirects(0)
-            .build();
         Self {
             discord_api_base: DISCORD_API_BASE.to_string(),
             slack_api_base: SLACK_API_BASE.to_string(),
             #[cfg(any(test, feature = "test-loopback"))]
             allow_test_loopback: false,
-            agent,
         }
     }
 
     #[cfg(any(test, feature = "test-loopback"))]
     pub fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
-        let d = Duration::from_secs(15);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(d)
-            .timeout_read(d)
-            .timeout_write(d)
-            .max_idle_connections(0)
-            .redirects(0)
-            .build();
         Self {
             discord_api_base,
             slack_api_base,
             allow_test_loopback: true,
-            agent,
         }
     }
 
@@ -146,6 +128,75 @@ impl ChannelTransport {
         Ok(())
     }
 
+    /// Execute channel HTTP calls with a true 15s total wall-clock deadline (N10)
+    /// via `jeo_bot_ai::execute_raw_http_with_deadline` (also eliminating Darwin `ureq` EINVAL, N8).
+    fn request_with_retry(
+        &self,
+        method: &'static str,
+        url: &str,
+        auth_header: Option<&str>,
+        secret_to_scrub: Option<&str>,
+        body_bytes: Option<Vec<u8>>,
+        content_type: Option<&str>,
+    ) -> Result<String, BotsError> {
+        const CHANNEL_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+        const CHANNEL_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+        let deadline = std::time::Instant::now() + CHANNEL_TOTAL_TIMEOUT;
+        let mut attempts = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BotsError::Channel(
+                    "channel HTTP request timed out (15s total deadline)".to_string(),
+                ));
+            }
+            let mut headers = Vec::new();
+            if let Some(ct) = content_type {
+                headers.push(("content-type".to_string(), ct.to_string()));
+            }
+            if let Some(auth) = auth_header {
+                headers.push(("authorization".to_string(), auth.to_string()));
+            }
+            let spec = HttpRequestSpec {
+                method,
+                url: url.to_string(),
+                headers,
+                body: body_bytes.clone(),
+            };
+            let resp = execute_raw_http_with_deadline(
+                "channel",
+                remaining,
+                CHANNEL_MAX_BODY_BYTES,
+                secret_to_scrub,
+                spec,
+            )
+            .map_err(|e| BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub)))?;
+            let text = String::from_utf8_lossy(&resp.body).into_owned();
+            if (200..300).contains(&resp.status) {
+                return Ok(text);
+            }
+            if resp.status == 429 && attempts < MAX_RATE_RETRIES {
+                attempts += 1;
+                let wait = parse_retry_after_secs(resp.retry_after.as_deref(), &text);
+                let sleep_rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if sleep_rem.is_zero() {
+                    return Err(BotsError::Channel(scrub_err(
+                        &format!("HTTP 429: {text}"),
+                        secret_to_scrub,
+                    )));
+                }
+                if wait > 0 {
+                    std::thread::sleep(Duration::from_secs(wait).min(sleep_rem));
+                }
+                continue;
+            }
+            return Err(BotsError::Channel(scrub_err(
+                &format!("HTTP {}: {text}", resp.status),
+                secret_to_scrub,
+            )));
+        }
+    }
+
     fn post_json_with_retry(
         &self,
         url: &str,
@@ -168,51 +219,22 @@ impl ChannelTransport {
 
     fn send_json_with_retry(
         &self,
-        method: &str,
+        method: &'static str,
         url: &str,
         auth_header: Option<&str>,
         secret_to_scrub: Option<&str>,
         payload: &Value,
     ) -> Result<String, BotsError> {
-        let mut attempts = 0usize;
-        loop {
-            let mut req = self
-                .agent
-                .request(method, url)
-                .set("content-type", "application/json");
-            if let Some(auth) = auth_header {
-                req = req.set("authorization", auth);
-            }
-            match req.send_json(payload.clone()) {
-                Ok(resp) => {
-                    return resp.into_string().map_err(|e| {
-                        BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
-                    });
-                }
-                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
-                    attempts += 1;
-                    let header_wait = resp.header("retry-after").map(str::to_string);
-                    let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
-                    }
-                }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let body = resp.into_string().unwrap_or_default();
-                    return Err(BotsError::Channel(scrub_err(
-                        &format!("HTTP {code}: {body}"),
-                        secret_to_scrub,
-                    )));
-                }
-                Err(e) => {
-                    return Err(BotsError::Channel(scrub_err(
-                        &e.to_string(),
-                        secret_to_scrub,
-                    )));
-                }
-            }
-        }
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| BotsError::Channel(format!("channel JSON encode failed: {e}")))?;
+        self.request_with_retry(
+            method,
+            url,
+            auth_header,
+            secret_to_scrub,
+            Some(body),
+            Some("application/json"),
+        )
     }
 
     fn delete_with_retry(
@@ -221,42 +243,7 @@ impl ChannelTransport {
         auth_header: Option<&str>,
         secret_to_scrub: Option<&str>,
     ) -> Result<String, BotsError> {
-        let mut attempts = 0usize;
-        loop {
-            let mut req = self.agent.delete(url);
-            if let Some(auth) = auth_header {
-                req = req.set("authorization", auth);
-            }
-            match req.call() {
-                Ok(resp) => {
-                    return resp.into_string().map_err(|e| {
-                        BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
-                    });
-                }
-                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
-                    attempts += 1;
-                    let header_wait = resp.header("retry-after").map(str::to_string);
-                    let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
-                    }
-                }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let body = resp.into_string().unwrap_or_default();
-                    return Err(BotsError::Channel(scrub_err(
-                        &format!("HTTP {code}: {body}"),
-                        secret_to_scrub,
-                    )));
-                }
-                Err(e) => {
-                    return Err(BotsError::Channel(scrub_err(
-                        &e.to_string(),
-                        secret_to_scrub,
-                    )));
-                }
-            }
-        }
+        self.request_with_retry("DELETE", url, auth_header, secret_to_scrub, None, None)
     }
 
     fn get_with_retry(
@@ -265,38 +252,14 @@ impl ChannelTransport {
         auth_header: &str,
         secret_to_scrub: &str,
     ) -> Result<String, BotsError> {
-        let mut attempts = 0usize;
-        loop {
-            match self.agent.get(url).set("authorization", auth_header).call() {
-                Ok(resp) => {
-                    return resp.into_string().map_err(|e| {
-                        BotsError::Channel(scrub_err(&e.to_string(), Some(secret_to_scrub)))
-                    });
-                }
-                Err(ureq::Error::Status(429, resp)) if attempts < MAX_RATE_RETRIES => {
-                    attempts += 1;
-                    let header_wait = resp.header("retry-after").map(str::to_string);
-                    let body = resp.into_string().unwrap_or_default();
-                    let wait = parse_retry_after_secs(header_wait.as_deref(), &body);
-                    if wait > 0 {
-                        std::thread::sleep(Duration::from_secs(wait));
-                    }
-                }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let body = resp.into_string().unwrap_or_default();
-                    return Err(BotsError::Channel(scrub_err(
-                        &format!("HTTP {code}: {body}"),
-                        Some(secret_to_scrub),
-                    )));
-                }
-                Err(e) => {
-                    return Err(BotsError::Channel(scrub_err(
-                        &e.to_string(),
-                        Some(secret_to_scrub),
-                    )));
-                }
-            }
-        }
+        self.request_with_retry(
+            "GET",
+            url,
+            Some(auth_header),
+            Some(secret_to_scrub),
+            None,
+            None,
+        )
     }
 }
 
@@ -2556,7 +2519,10 @@ mod tests {
             std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(
-            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+            jeo_bot_ai::AgentBinaryOverrides::all_missing(
+                base.join("missing-bin").to_string_lossy(),
+            )
+            .with_bin(
                 jeo_bot_types::CliAgentKind::Codex,
                 mock_codex.to_string_lossy(),
             ),

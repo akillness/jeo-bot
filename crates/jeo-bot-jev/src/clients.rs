@@ -534,7 +534,7 @@ impl JevClient for HttpJevClient {
             }
         };
 
-        let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
+        let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, ctx.deadline)?;
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|e| JevError::MalformedResponse(format!("invalid JSON response: {e}")))?;
         let (served_model, answers, usage, raw_extra_answer_keys, raw_extra_answers) =
@@ -1102,7 +1102,8 @@ impl RerankClient for LocalBgeRerankerClient {
                 .send_json(body)
             {
                 Ok(resp) => {
-                    let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
+                    let bytes =
+                        read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, deadline)?;
                     let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         JevError::MalformedResponse(format!("invalid rerank JSON: {e}"))
                     })?;
@@ -1325,7 +1326,8 @@ impl EmbeddingProvider for LocalBgeM3Http {
                 .send_json(body)
             {
                 Ok(resp) => {
-                    let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
+                    let bytes =
+                        read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES, deadline)?;
                     let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         JevError::MalformedResponse(format!("invalid embedding JSON: {e}"))
                     })?;
@@ -1725,12 +1727,13 @@ fn pick_heuristic_choice(state_lower: &str, criteria: &BTreeMap<String, Option<S
 }
 
 fn build_agent(timeout: Duration) -> ureq::Agent {
+    let effective = timeout.max(Duration::from_millis(1));
     ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(timeout)
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
+        .max_idle_connections(0)
+        .timeout_connect(effective)
+        .timeout_read(effective)
+        .timeout_write(effective)
         .build()
 }
 
@@ -1751,16 +1754,40 @@ fn url_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}"))
 }
 
-fn read_bounded_body(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>, JevError> {
+fn read_bounded_body(
+    mut reader: impl Read,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, JevError> {
     let mut buf = Vec::new();
-    reader
-        .take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| JevError::Transport(format!("failed reading response body: {e}")))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(JevError::MalformedResponse(
-            "response body exceeded maximum allowed size".into(),
-        ));
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(JevError::DeadlineExceeded { timeout_ms: 0 });
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+                    return Err(JevError::MalformedResponse(
+                        "response body exceeded maximum allowed size".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms: 0 });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(JevError::DeadlineExceeded { timeout_ms: 0 });
+                }
+                return Err(JevError::Transport(format!(
+                    "failed reading response body: {e}"
+                )));
+            }
+        }
     }
     Ok(buf)
 }

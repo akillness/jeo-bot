@@ -111,6 +111,10 @@ impl Drop for ActiveConnGuard {
 }
 
 pub fn probe_tmux() -> bool {
+    #[cfg(test)]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     Command::new("tmux")
         .arg("-V")
         .output()
@@ -514,18 +518,63 @@ struct DeadlineReader {
     deadline: Instant,
 }
 
+#[cfg(target_os = "macos")]
+fn is_spurious_darwin_socket_ebadf(stream: &TcpStream, err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(9) && stream.peer_addr().is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_spurious_darwin_socket_ebadf(_stream: &TcpStream, _err: &std::io::Error) -> bool {
+    false
+}
+
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let now = Instant::now();
-        if now >= self.deadline {
-            return Err(std::io::Error::new(
-                ErrorKind::TimedOut,
-                "request_deadline_exceeded",
-            ));
+        loop {
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "request_deadline_exceeded",
+                ));
+            }
+            let rem = self.deadline.saturating_duration_since(now);
+            #[cfg(test)]
+            let slice = rem.min(Duration::from_millis(20));
+            #[cfg(not(test))]
+            let slice = rem;
+            let res = {
+                #[cfg(test)]
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = self.stream.set_read_timeout(Some(slice));
+                self.stream.read(buf)
+            };
+            match res {
+                Err(e) if is_spurious_darwin_socket_ebadf(&self.stream, &e) => {
+                    let now = Instant::now();
+                    if now >= self.deadline {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "request_deadline_exceeded",
+                        ));
+                    }
+                    let rem = self.deadline.saturating_duration_since(now);
+                    thread::sleep(rem.min(Duration::from_millis(5)));
+                }
+                #[cfg(test)]
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && Instant::now() < self.deadline =>
+                {
+                    thread::yield_now();
+                }
+                #[cfg(test)]
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                other => return other,
+            }
         }
-        let rem = self.deadline.saturating_duration_since(now);
-        let _ = self.stream.set_read_timeout(Some(rem));
-        self.stream.read(buf)
     }
 }
 
@@ -718,7 +767,13 @@ fn serve_with_runtime(
         let active_sse_c = Arc::clone(&active_sse);
         let guard = ActiveConnGuard::new(Arc::clone(&active));
 
-        let spawn_stream = stream.try_clone().ok();
+        let spawn_stream = {
+            #[cfg(test)]
+            let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            stream.try_clone().ok()
+        };
         let spawned = thread::Builder::new().spawn(move || {
             let _ = handle_connection(
                 &home_c,
@@ -762,9 +817,22 @@ fn serve_with_runtime(
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            match listener.accept() {
+            let accept_res = {
+                #[cfg(test)]
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                listener.accept()
+            };
+            match accept_res {
                 Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
+                    {
+                        #[cfg(test)]
+                        let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let _ = stream.set_nonblocking(false);
+                    }
                     if dispatch(stream) {
                         handled += 1;
                         if let Some(limit) = max_requests {
@@ -840,6 +908,42 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid_utf8"))
 }
 
+fn read_exact_incremental_with_deadline<R: Read>(
+    reader: &mut R,
+    content_len: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while body.len() < content_len {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request_deadline_exceeded",
+            ));
+        }
+        let want = (content_len - body.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => {
+                if body.is_empty() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "empty_body_eof",
+                    ));
+                }
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "incomplete_request_body",
+                ));
+            }
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(body)
+}
+
 fn read_exact_with_deadline<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
@@ -880,15 +984,22 @@ fn handle_connection(
     mut conn_guard: ActiveConnGuard,
 ) -> Result<(), std::io::Error> {
     let deadline = Instant::now() + runtime.read_deadline;
-    let _ = stream.set_read_timeout(Some(runtime.read_deadline));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let peer_ip = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
+    let cloned_stream = {
+        #[cfg(test)]
+        let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = stream.set_read_timeout(Some(runtime.read_deadline));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream.try_clone()?
+    };
 
     let mut reader = BufReader::new(DeadlineReader {
-        stream: stream.try_clone()?,
+        stream: cloned_stream,
         deadline,
     });
     let Some(request_line) = (match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
@@ -903,7 +1014,7 @@ fn handle_connection(
                 false,
             );
         }
-        Err(_) => {
+        Err(e) if e.kind() == ErrorKind::InvalidData && e.to_string() == "line_too_long" => {
             return write_http_json_and_close(
                 &stream,
                 431,
@@ -913,6 +1024,17 @@ fn handle_connection(
                 false,
             );
         }
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return write_http_json_and_close(
+                &stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid_request_line" }),
+                None,
+                false,
+            );
+        }
+        Err(e) => return Err(e),
     }) else {
         return Ok(());
     };
@@ -1340,31 +1462,43 @@ fn handle_connection(
         } else {
             None
         };
-        let mut body: Vec<u8> = if is_proxy_completion
-            && content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize
-        {
-            // Bounded first-byte peek (250ms) so header-only >1 MiB probes return 413 immediately
-            // without allocating 48 MiB.
-            let mut first = [0u8; 1];
-            let peek_wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(250))
-                .max(Duration::from_millis(1));
-            let saved_deadline = reader.get_ref().deadline;
-            reader.get_mut().deadline = (Instant::now() + peek_wait).min(saved_deadline);
-            let peek_res = reader.read_exact(&mut first);
-            reader.get_mut().deadline = saved_deadline;
-            let restore_wait = saved_deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1));
-            let _ = reader.get_ref().stream.set_read_timeout(Some(restore_wait));
-            match peek_res {
-                Ok(()) => {
-                    let mut buf = vec![0u8; content_len];
-                    buf[0] = first[0];
-                    buf
+        // S-M12: Remove premature 250ms first-byte peek 413. After auth, rate limit, size cap,
+        // and proxy slot acquisition have ALL succeeded, honor `Expect: 100-continue` properly,
+        // then read incrementally up to `content_len` under the normal request deadline.
+        let expects_continue = headers
+            .get("expect")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"));
+        if expects_continue && content_len > 0 {
+            let mut s = &stream;
+            let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = s.flush();
+        }
+        let body: Vec<u8> = if content_len == 0 {
+            Vec::new()
+        } else {
+            match read_exact_incremental_with_deadline(&mut reader, content_len, deadline) {
+                Ok(b) => b,
+                Err(e) if is_timeout_error(&e) => {
+                    return write_http_json_and_close(
+                        &stream,
+                        408,
+                        "Request Timeout",
+                        &proxy::proxy_error_payload(
+                            path,
+                            "timeout_error",
+                            "request_timeout",
+                            "request_timeout",
+                        ),
+                        None,
+                        false,
+                    );
                 }
-                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(e)
+                    if e.kind() == ErrorKind::UnexpectedEof
+                        && is_proxy_completion
+                        && content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize
+                        && e.to_string().contains("empty_body_eof") =>
+                {
                     return write_http_json_reject_and_drain(
                         &stream,
                         413,
@@ -1380,34 +1514,24 @@ fn handle_connection(
                         runtime.drain_deadline,
                     );
                 }
-                Err(e) => return Err(e),
-            }
-        } else {
-            vec![0u8; content_len]
-        };
-        let read_start =
-            usize::from(is_proxy_completion && content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize);
-        if content_len > read_start {
-            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body[read_start..], deadline)
-            {
-                if is_timeout_error(&e) {
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                     return write_http_json_and_close(
                         &stream,
-                        408,
-                        "Request Timeout",
+                        400,
+                        "Bad Request",
                         &proxy::proxy_error_payload(
                             path,
-                            "timeout_error",
-                            "request_timeout",
-                            "request_timeout",
+                            "invalid_request_error",
+                            "incomplete_request_body",
+                            "incomplete_request_body",
                         ),
                         None,
                         false,
                     );
                 }
-                return Err(e);
+                Err(e) => return Err(e),
             }
-        }
+        };
         return proxy::handle_proxy_request(home, runtime, method, path, &body, &stream);
     }
 

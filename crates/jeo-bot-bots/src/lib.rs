@@ -1533,6 +1533,7 @@ impl BotOrchestrator {
                         "lane": "P0",
                         "verdict": rev.verdict.as_str(),
                         "on_error_applied": rev.on_error_applied,
+                        "partial_review": rev.partial_review,
                         "receipt_sha256": rev.receipt_sha256,
                         "backend": rev.backend.as_str(),
                         "model": rev.model,
@@ -1881,7 +1882,7 @@ impl BotOrchestrator {
                                                             Ok((r.text, r.router_trace))
                                                         } else {
                                                             self.jev_review_output_and_audit(
-                                                                &bot.slug,
+                                                                Some(&bot.slug),
                                                                 &format!("room:{room_id}"),
                                                                 &room_trigger_copy,
                                                                 &r.text,
@@ -2486,7 +2487,7 @@ impl BotOrchestrator {
     /// and visibly prefixes `NeedsConfirm`/`ProposalOnly` so they are never delivered unmarked.
     pub fn jev_review_output_and_audit(
         &self,
-        bot_slug: &str,
+        bot_slug: Option<&str>,
         session_id: &str,
         prompt: &str,
         output: &str,
@@ -2514,14 +2515,16 @@ impl BotOrchestrator {
             let _ = db.append_audit_event(
                 "jev_receipt",
                 "review",
-                Some(bot_slug),
+                bot_slug,
                 None,
                 json!({
                     "op": "review",
                     "lane": "P0",
                     "surface": session_id,
+                    "scope": bot_slug.unwrap_or("_global"),
                     "verdict": rev.verdict.as_str(),
                     "on_error_applied": rev.on_error_applied,
+                    "partial_review": rev.partial_review,
                     "receipt_sha256": rev.receipt_sha256,
                     "backend": rev.backend.as_str(),
                     "model": rev.model,

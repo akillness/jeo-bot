@@ -47,6 +47,32 @@ fn messages_have_images(messages: &[ChatMessage]) -> bool {
     })
 }
 
+/// N13: Count exact validated base64 image bytes so non-image text payloads stay strictly
+/// capped at `MAX_PROXY_REQUEST_BODY_BYTES` (1 MiB) even when an image block is attached.
+fn sum_validated_image_data_bytes(messages: &[ChatMessage]) -> usize {
+    let mut total = 0usize;
+    for m in messages {
+        for p in &m.parts {
+            match p {
+                ContentPart::Image {
+                    source: jeo_bot_ai::ImageSource::Base64 { data, .. },
+                } => {
+                    total = total.saturating_add(data.len());
+                }
+                ContentPart::ToolResult { images, .. } => {
+                    for img in images {
+                        if let jeo_bot_ai::ImageSource::Base64 { data, .. } = img {
+                            total = total.saturating_add(data.len());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
 fn is_known_non_vision_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(lower.as_str());
@@ -1319,7 +1345,7 @@ fn execute_proxy_target(
             };
             // S-M7: Run JEV Review on proxy bot: outputs too.
             match orch.jev_review_output_and_audit(
-                &bot.slug,
+                Some(&bot.slug),
                 &format!("proxy:bot:{slug}"),
                 &last_user_prompt,
                 &resp.text,
@@ -1526,7 +1552,10 @@ fn handle_openai_chat(
             );
         }
     };
-    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages) {
+    let image_data_bytes = sum_validated_image_data_bytes(&messages);
+    if body.len().saturating_sub(image_data_bytes) > MAX_PROXY_REQUEST_BODY_BYTES as usize
+        || (body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages))
+    {
         return write_proxy_json(
             stream,
             413,
@@ -1873,7 +1902,10 @@ fn handle_anthropic_messages(
             );
         }
     };
-    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages) {
+    let image_data_bytes = sum_validated_image_data_bytes(&messages);
+    if body.len().saturating_sub(image_data_bytes) > MAX_PROXY_REQUEST_BODY_BYTES as usize
+        || (body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages))
+    {
         return write_proxy_json(
             stream,
             413,
@@ -2376,12 +2408,90 @@ mod tests {
     const PROXY_TOKEN: &str = "proxy-secret-token-0123456789abcdef";
 
     fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        s.write_all(req.as_bytes()).unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        out
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut s = {
+            let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap()
+        };
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        s.set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let bytes = req.as_bytes();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let end = (written + 64 * 1024).min(bytes.len());
+            let wres = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                s.write(&bytes[written..end])
+            };
+            match wres {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && s.peer_addr().is_ok()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(_) => break,
+            }
+        }
+        let mut out_bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let rres = {
+                let _io_read = jeo_bot_ai::test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                s.read(&mut chunk)
+            };
+            match rres {
+                Ok(0) => break,
+                Ok(n) => out_bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if cfg!(target_os = "macos")
+                        && e.raw_os_error() == Some(9)
+                        && s.peer_addr().is_ok()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out_bytes).into_owned()
     }
 
     use std::time::Duration;
@@ -2749,11 +2859,17 @@ mod tests {
         assert!(!r_status.contains("upstream-openai-only-key"));
         assert!(!r_status.contains(PROXY_TOKEN));
 
-        // 10. > 1 MiB body -> 413
+        // 10. > 1 MiB plain-text body -> 413
+        let big_plain_body = json!({
+            "model": "router",
+            "messages": [{ "role": "user", "content": "x".repeat(1_048_577) }]
+        })
+        .to_string();
         let r_big = send_http(
             addr,
             &format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Length: 1048577\r\n\r\n"
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big_plain_body}",
+                big_plain_body.len()
             ),
         );
         assert!(
@@ -3183,10 +3299,18 @@ mod tests {
             assert_eq!(j["error"]["type"], "invalid_request_error");
         }
 
-        // OpenAI 413 envelope
+        // OpenAI 413 envelope (real > 1 MiB plain-text body)
+        let big_plain_413 = json!({
+            "model": "openai/ok",
+            "messages": [{ "role": "user", "content": "y".repeat(1_048_577) }]
+        })
+        .to_string();
         let r_413 = send_http(
             addr,
-            &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Length: 1048577\r\n\r\n"),
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big_plain_413}",
+                big_plain_413.len()
+            ),
         );
         assert!(r_413.starts_with("HTTP/1.1 413 Payload Too Large"));
         assert_eq!(
@@ -3931,12 +4055,14 @@ exit 0
 
         let home = BotHome::new(base.join("home"));
         let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
-            jeo_bot_ai::AgentBinaryOverrides::default()
-                .with_bin(
-                    jeo_bot_types::CliAgentKind::Claude,
-                    claude_path.to_string_lossy().to_string(),
-                )
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string()),
+            jeo_bot_ai::AgentBinaryOverrides::all_missing(
+                bin_dir.join("missing-bin").to_string_lossy(),
+            )
+            .with_bin(
+                jeo_bot_types::CliAgentKind::Claude,
+                claude_path.to_string_lossy().to_string(),
+            )
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string()),
         );
         orch.init().unwrap();
         orch.account_add(jeo_bot_bots::AccountAddParams {
@@ -4143,6 +4269,175 @@ exit 0
 
         let _ = srv.join();
         let _ = mock_handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sm12_and_n13_expect_100_continue_delayed_1_1mib_image_and_large_text_cap() {
+        let openai_ok = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "img-ok" },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let (u_ok, _cap, h_ok) =
+            spawn_upstream(vec![(200, "OK", openai_ok.clone()), (200, "OK", openai_ok)]);
+        let routes = vec![ProviderRouteEntry {
+            provider: "openai".into(),
+            model: "gpt-vision".into(),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            base_url: Some(u_ok),
+            cost_tier: CostTier::Low,
+            max_context_tokens: 128_000,
+            priority: 1,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default],
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        }];
+        let (base, home) = setup_proxy_env("sm12-n13", routes);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some(PROXY_TOKEN.into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+            enable_ui: false,
+            dry_run: false,
+            scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let mut test_env = BTreeMap::new();
+        test_env.insert("OPENAI_API_KEY".into(), "upstream-key".into());
+        let runtime = RuntimeIngressConfig {
+            router_test_loopback: true,
+            router_test_env: Some(test_env),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(4), runtime);
+        });
+
+        let encode_b64 = |bytes: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+                out.push(TBL[b0 >> 2] as char);
+                out.push(TBL[((b0 & 3) << 4) | (b1 >> 4)] as char);
+                if chunk.len() > 1 {
+                    out.push(TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(TBL[b2 & 0x3f] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        };
+
+        // Build ~1.1 MiB valid base64 PNG body
+        let raw_png = vec![0x89u8; 850 * 1024];
+        let b64_png = encode_b64(&raw_png);
+        let img_body = json!({
+            "model": "openai/gpt-vision",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe" },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64_png}") } }
+                ]
+            }]
+        })
+        .to_string();
+        assert!(img_body.len() > 1_048_576);
+
+        // 1) Unauthenticated Expect: 100-continue must get 401 WITHOUT 100 Continue
+        let r_unauth = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                img_body.len()
+            ),
+        );
+        assert!(
+            r_unauth.starts_with("HTTP/1.1 401 Unauthorized") && !r_unauth.contains("100 Continue"),
+            "{r_unauth}"
+        );
+
+        // 2) Authenticated Expect: 100-continue receives 100 Continue then 200 OK
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let hdr = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            img_body.len()
+        );
+        s.write_all(hdr.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut cont = [0u8; 25];
+        s.read_exact(&mut cont).unwrap();
+        assert_eq!(&cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+        s.write_all(img_body.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp_100 = String::new();
+        s.read_to_string(&mut resp_100).unwrap();
+        assert!(resp_100.starts_with("HTTP/1.1 200 OK"), "{resp_100}");
+        assert!(resp_100.contains("img-ok"), "{resp_100}");
+
+        // 3) 0.4s delayed 1.1 MiB image upload without Expect header returns 200 OK
+        let mut s2 = std::net::TcpStream::connect(addr).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let hdr2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            img_body.len()
+        );
+        s2.write_all(hdr2.as_bytes()).unwrap();
+        s2.flush().unwrap();
+        thread::sleep(Duration::from_millis(400));
+        s2.write_all(img_body.as_bytes()).unwrap();
+        s2.flush().unwrap();
+        let mut resp_delay = String::new();
+        s2.read_to_string(&mut resp_delay).unwrap();
+        assert!(resp_delay.starts_with("HTTP/1.1 200 OK"), "{resp_delay}");
+
+        // 4) N13: 1 tiny PNG + 2 MiB text rejected with 413
+        let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let big_text_body = json!({
+            "model": "openai/gpt-vision",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "t".repeat(2 * 1024 * 1024) },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{tiny_png}") } }
+                ]
+            }]
+        })
+        .to_string();
+        let r_big_text = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big_text_body}",
+                big_text_body.len()
+            ),
+        );
+        assert!(
+            r_big_text.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{r_big_text}"
+        );
+
+        let _ = srv.join();
+        let _ = h_ok.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

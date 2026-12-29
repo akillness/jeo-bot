@@ -16,7 +16,8 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, api_provider_default_model, api_provider_spec,
+    api_provider_base_url_env, api_provider_default_base_url, api_provider_default_model,
+    api_provider_is_keyless_local, api_provider_spec, api_provider_supports_local,
     AccountRotationTrace, AgentRole, CliAgentKind, PromptBudgetStats, ProviderCredentialEntry,
     RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
 };
@@ -923,11 +924,158 @@ pub(crate) fn env_key_origin_matches(
     expected_origin.is_some_and(|exp| exp == target_origin)
 }
 
-pub(crate) struct HttpRequestSpec {
+pub struct HttpRequestSpec {
     pub method: &'static str,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Strictly enforce whole-request wall-clock deadlines for HTTP(S) requests, returning
+/// raw HTTP status, optional `Retry-After` header, and bounded body bytes (N10).
+/// Plain `http://` uses a dependency-free `TcpStream` HTTP/1.1 client (avoiding `ureq 2.12.1`'s
+/// macOS `response.rs:364` `ErrorReader(EINVAL)` race on fast `Connection: close` loopback servers).
+pub fn execute_raw_http_with_deadline(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    req: HttpRequestSpec,
+) -> Result<RawHttpResponse, AiError> {
+    if req.url.len() >= 7 && req.url[..7].eq_ignore_ascii_case("http://") {
+        return execute_plain_http1_raw_with_deadline(provider, timeout, max_bytes, key, req);
+    }
+    let effective = timeout.max(Duration::from_millis(100));
+    let timeout_secs_label = effective.as_secs().max(1);
+    let deadline = Instant::now() + effective;
+    let key_owned = key.map(str::to_string);
+    let (tx, rx) = mpsc::sync_channel::<Result<RawHttpResponse, AiError>>(1);
+    thread::spawn(move || {
+        let per_io = effective.min(Duration::from_secs(5));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(per_io)
+            .timeout_read(per_io)
+            .timeout_write(per_io)
+            .max_idle_connections(0)
+            .redirects(0)
+            .build();
+        let mut r = agent.request(req.method, &req.url);
+        for (k, v) in &req.headers {
+            r = r.set(k, v);
+        }
+        let resp_res = match req.body {
+            Some(ref bytes) => r.send_bytes(bytes),
+            None => r.call(),
+        };
+        let (status, resp) = match resp_res {
+            Ok(resp) => (resp.status(), resp),
+            Err(ureq::Error::Status(code, resp)) => (code, resp),
+            Err(e) => {
+                let _ = tx.send(Err(map_ureq_err(
+                    provider,
+                    e,
+                    key_owned.as_deref(),
+                    Some(timeout_secs_label),
+                )));
+                return;
+            }
+        };
+        let retry_after = resp.header("retry-after").map(str::to_string);
+        let cap = if status >= 400 {
+            max_bytes.min(64 * 1024)
+        } else {
+            max_bytes
+        };
+        let mut reader = resp.into_reader();
+        let mut body = Vec::new();
+        let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
+        let outcome = loop {
+            if Instant::now() >= deadline {
+                break Err(AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                });
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    break Ok(RawHttpResponse {
+                        status,
+                        retry_after,
+                        body,
+                    });
+                }
+                Ok(n) => {
+                    let take = if status >= 400 {
+                        n.min(cap.saturating_sub(body.len()))
+                    } else {
+                        n
+                    };
+                    if status < 400 && body.len().saturating_add(n) > max_bytes {
+                        break Err(AiError::BadResponse {
+                            provider,
+                            message: format!(
+                                "HTTP response exceeded {max_bytes} byte safety limit"
+                            ),
+                        });
+                    }
+                    body.extend_from_slice(&chunk[..take]);
+                    if status >= 400 && body.len() >= cap {
+                        break Ok(RawHttpResponse {
+                            status,
+                            retry_after,
+                            body,
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let raw = e.to_string();
+                    let lower = raw.to_ascii_lowercase();
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                        || lower.contains("timed out")
+                        || lower.contains("timeout")
+                        || Instant::now() >= deadline
+                    {
+                        break Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    let scrubbed = match key_owned.as_deref() {
+                        Some(k) => scrub_key(&raw, k),
+                        None => raw,
+                    };
+                    break Err(AiError::Http {
+                        provider,
+                        message: redact_secrets(&scrubbed).text,
+                    });
+                }
+            }
+        };
+        let _ = tx.send(outcome);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(_) => Err(AiError::Timeout {
+            provider,
+            timeout_secs: timeout_secs_label,
+        }),
+    }
 }
 
 /// Strictly enforce whole-request wall-clock deadlines for HTTP(S) requests.
@@ -1017,8 +1165,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-fn decode_chunked_body<R: Read>(
-    stream: &mut R,
+fn decode_chunked_body(
+    stream: &mut std::net::TcpStream,
     initial: &[u8],
     max_bytes: usize,
     deadline: Instant,
@@ -1032,7 +1180,10 @@ fn decode_chunked_body<R: Read>(
     let mut tmp = [0u8; HTTP_READ_CHUNK_BYTES];
     let max_raw_overhead = max_bytes.saturating_add(64 * 1024);
 
-    let read_more = |raw: &mut Vec<u8>, stream: &mut R, tmp: &mut [u8]| -> Result<usize, AiError> {
+    let read_more = |raw: &mut Vec<u8>,
+                     stream: &mut std::net::TcpStream,
+                     tmp: &mut [u8]|
+     -> Result<usize, AiError> {
         if Instant::now() >= deadline {
             return Err(AiError::Timeout {
                 provider,
@@ -1053,7 +1204,7 @@ fn decode_chunked_body<R: Read>(
                 });
             }
             let read_res = {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-loopback"))]
                 let _io_read = test_http_spawn_rwlock()
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
@@ -1071,6 +1222,21 @@ fn decode_chunked_body<R: Read>(
                     return Ok(n);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(5)),
+                    );
+                    continue;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -1078,7 +1244,7 @@ fn decode_chunked_body<R: Read>(
                     ) =>
                 {
                     if Instant::now() < deadline {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-loopback"))]
                         thread::yield_now();
                         continue;
                     }
@@ -1166,6 +1332,146 @@ fn decode_chunked_body<R: Read>(
     Ok(out)
 }
 
+#[cfg(target_os = "macos")]
+fn is_spurious_darwin_socket_ebadf(stream: &std::net::TcpStream, err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(9) && stream.peer_addr().is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_spurious_darwin_socket_ebadf(_stream: &std::net::TcpStream, _err: &std::io::Error) -> bool {
+    false
+}
+
+fn write_all_with_deadline(
+    stream: &mut std::net::TcpStream,
+    data: &[u8],
+    deadline: Instant,
+    provider: &'static str,
+    timeout_secs_label: u64,
+    map_io: &impl Fn(&str, std::io::Error) -> AiError,
+) -> Result<(), AiError> {
+    let mut written = 0usize;
+    while written < data.len() {
+        if Instant::now() >= deadline {
+            return Err(AiError::Timeout {
+                provider,
+                timeout_secs: timeout_secs_label,
+            });
+        }
+        let end = (written + 64 * 1024).min(data.len());
+        let res = {
+            #[cfg(any(test, feature = "test-loopback"))]
+            let _io_read = test_http_spawn_rwlock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            stream.write(&data[written..end])
+        };
+        match res {
+            Ok(0) => {
+                return Err(map_io(
+                    "write",
+                    std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write HTTP body"),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs: timeout_secs_label,
+                    });
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(5)),
+                );
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() < deadline {
+                    #[cfg(any(test, feature = "test-loopback"))]
+                    thread::yield_now();
+                    continue;
+                }
+                return Err(AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                });
+            }
+            Err(e) => return Err(map_io("write", e)),
+        }
+    }
+    Ok(())
+}
+
+fn flush_with_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: Instant,
+    provider: &'static str,
+    timeout_secs_label: u64,
+    map_io: &impl Fn(&str, std::io::Error) -> AiError,
+) -> Result<(), AiError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(AiError::Timeout {
+                provider,
+                timeout_secs: timeout_secs_label,
+            });
+        }
+        let res = {
+            #[cfg(any(test, feature = "test-loopback"))]
+            let _io_read = test_http_spawn_rwlock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            stream.flush()
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs: timeout_secs_label,
+                    });
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(5)),
+                );
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() < deadline {
+                    #[cfg(any(test, feature = "test-loopback"))]
+                    thread::yield_now();
+                    continue;
+                }
+                return Err(AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                });
+            }
+            Err(e) => return Err(map_io("write", e)),
+        }
+    }
+}
+
 fn execute_plain_http1_with_deadline(
     provider: &'static str,
     timeout: Duration,
@@ -1173,15 +1479,46 @@ fn execute_plain_http1_with_deadline(
     key: Option<&str>,
     req: HttpRequestSpec,
 ) -> Result<Vec<u8>, AiError> {
+    let raw = execute_plain_http1_raw_with_deadline(provider, timeout, max_bytes, key, req)?;
+    if raw.status >= 400 {
+        let raw_body = String::from_utf8_lossy(&raw.body[..raw.body.len().min(4096)]);
+        let context_overflow = raw.status == 400 && is_context_overflow_raw(&raw_body);
+        let scrubbed = match key {
+            Some(k) => scrub_key(&raw_body, k),
+            None => raw_body.into_owned(),
+        };
+        let msg = redact_secrets(&scrubbed)
+            .text
+            .chars()
+            .take(400)
+            .collect::<String>();
+        return Err(AiError::HttpStatus {
+            provider,
+            status: raw.status,
+            message: msg,
+            context_overflow,
+        });
+    }
+    Ok(raw.body)
+}
+
+fn execute_plain_http1_raw_with_deadline(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    req: HttpRequestSpec,
+) -> Result<RawHttpResponse, AiError> {
     use std::net::{TcpStream, ToSocketAddrs};
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_INTERIM_RESPONSES: usize = 4;
     let effective = timeout.max(Duration::from_millis(100));
     let timeout_secs_label = effective.as_secs().max(1);
     let deadline = Instant::now() + effective;
     let key_owned = key.map(str::to_string);
 
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, AiError>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<RawHttpResponse, AiError>>(1);
     thread::spawn(move || {
         let map_io = |stage: &str, e: std::io::Error| -> AiError {
             let raw = e.to_string();
@@ -1208,7 +1545,7 @@ fn execute_plain_http1_with_deadline(
             }
         };
 
-        let outcome = (|| -> Result<Vec<u8>, AiError> {
+        let outcome = (|| -> Result<RawHttpResponse, AiError> {
             let (host, port, authority, path_and_query) =
                 parse_plain_http_url(&req.url).map_err(|m| AiError::Http {
                     provider,
@@ -1227,9 +1564,9 @@ fn execute_plain_http1_with_deadline(
                 }
             }
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-loopback"))]
             let per_io = effective.min(Duration::from_millis(10));
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-loopback")))]
             let per_io = effective.min(Duration::from_millis(500));
             let addrs = (host.as_str(), port)
                 .to_socket_addrs()
@@ -1244,12 +1581,12 @@ fn execute_plain_http1_with_deadline(
                         timeout_secs: timeout_secs_label,
                     });
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-loopback"))]
                 let connect_wait = rem.min(Duration::from_millis(100));
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-loopback")))]
                 let connect_wait = rem.min(Duration::from_secs(5));
                 let conn_res = {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-loopback"))]
                     let _io_read = test_http_spawn_rwlock()
                         .read()
                         .unwrap_or_else(|e| e.into_inner());
@@ -1304,121 +1641,182 @@ fn execute_plain_http1_with_deadline(
                 }
             }
             head.push_str("\r\n");
-            {
-                #[cfg(test)]
-                let _io_read = test_http_spawn_rwlock()
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                stream
-                    .write_all(head.as_bytes())
-                    .map_err(|e| map_io("write", e))?;
-                if let Some(ref b) = req.body {
-                    stream.write_all(b).map_err(|e| map_io("write", e))?;
-                }
-                stream.flush().map_err(|e| map_io("write", e))?;
+            // N7: Retry write/flush across WouldBlock/TimedOut until whole-request deadline.
+            write_all_with_deadline(
+                &mut stream,
+                head.as_bytes(),
+                deadline,
+                provider,
+                timeout_secs_label,
+                &map_io,
+            )?;
+            if let Some(ref b) = req.body {
+                write_all_with_deadline(
+                    &mut stream,
+                    b,
+                    deadline,
+                    provider,
+                    timeout_secs_label,
+                    &map_io,
+                )?;
             }
+            flush_with_deadline(&mut stream, deadline, provider, timeout_secs_label, &map_io)?;
 
+            // N12: Loop past interim 1xx responses (e.g. 100 Continue).
             let mut raw = Vec::new();
             let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
-            let hdr_end = loop {
-                if Instant::now() >= deadline {
-                    return Err(AiError::Timeout {
-                        provider,
-                        timeout_secs: timeout_secs_label,
-                    });
-                }
-                let read_res = {
-                    #[cfg(test)]
-                    let _io_read = test_http_spawn_rwlock()
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    stream.read(&mut chunk)
-                };
-                match read_res {
-                    Ok(0) => {
-                        return Err(AiError::BadResponse {
-                            provider,
-                            message: "EOF before HTTP response headers".to_string(),
-                        });
+            let mut interim_count = 0usize;
+            let (status, hdr_end, content_length, is_chunked, retry_after) = loop {
+                let hdr_end = loop {
+                    if let Some(end) = find_header_end(&raw) {
+                        break end;
                     }
-                    Ok(n) => {
-                        raw.extend_from_slice(&chunk[..n]);
-                        if let Some(end) = find_header_end(&raw) {
-                            break end;
-                        }
-                        if raw.len() > MAX_HEADER_BYTES {
-                            return Err(AiError::BadResponse {
-                                provider,
-                                message: "HTTP response headers exceeded safety limit".to_string(),
-                            });
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(AiError::Timeout {
-                                provider,
-                                timeout_secs: timeout_secs_label,
-                            });
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        if Instant::now() < deadline {
-                            #[cfg(test)]
-                            thread::yield_now();
-                            continue;
-                        }
+                    if Instant::now() >= deadline {
                         return Err(AiError::Timeout {
                             provider,
                             timeout_secs: timeout_secs_label,
                         });
                     }
-                    Err(e) => return Err(map_io("read", e)),
-                }
-            };
+                    let read_res = {
+                        #[cfg(any(test, feature = "test-loopback"))]
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        stream.read(&mut chunk)
+                    };
+                    match read_res {
+                        Ok(0) => {
+                            return Err(AiError::BadResponse {
+                                provider,
+                                message: "EOF before HTTP response headers".to_string(),
+                            });
+                        }
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = find_header_end(&raw) {
+                                break end;
+                            }
+                            if raw.len() > MAX_HEADER_BYTES {
+                                return Err(AiError::BadResponse {
+                                    provider,
+                                    message: "HTTP response headers exceeded safety limit"
+                                        .to_string(),
+                                });
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_spurious_darwin_socket_ebadf(&stream, &e) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                            thread::sleep(
+                                deadline
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(5)),
+                            );
+                            continue;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if Instant::now() < deadline {
+                                #[cfg(any(test, feature = "test-loopback"))]
+                                thread::yield_now();
+                                continue;
+                            }
+                            return Err(AiError::Timeout {
+                                provider,
+                                timeout_secs: timeout_secs_label,
+                            });
+                        }
+                        Err(e) => return Err(map_io("read", e)),
+                    }
+                };
 
-            let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
-            let mut lines = hdr_text.split("\r\n");
-            let status_line = lines.next().unwrap_or("");
-            let status: u16 = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| AiError::BadResponse {
-                    provider,
-                    message: "malformed HTTP status line".to_string(),
-                })?;
-            if (300..400).contains(&status) {
-                return Err(AiError::Http {
-                    provider,
-                    message: format!("HTTP redirect {status} refused (redirects disabled)"),
-                });
-            }
-
-            let mut content_length: Option<usize> = None;
-            let mut is_chunked = false;
-            for line in lines {
-                if line.is_empty() {
-                    break;
+                let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                let mut lines = hdr_text.split("\r\n");
+                let status_line = lines.next().unwrap_or("");
+                let status: u16 = status_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| AiError::BadResponse {
+                        provider,
+                        message: "malformed HTTP status line".to_string(),
+                    })?;
+                if (100..200).contains(&status) {
+                    interim_count += 1;
+                    if interim_count > MAX_INTERIM_RESPONSES {
+                        return Err(AiError::BadResponse {
+                            provider,
+                            message: "too many interim 1xx HTTP responses".to_string(),
+                        });
+                    }
+                    raw.drain(..hdr_end);
+                    continue;
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    let kl = k.trim();
-                    let vl = v.trim();
-                    if kl.eq_ignore_ascii_case("content-length") {
-                        content_length = vl.parse::<usize>().ok();
-                    } else if kl.eq_ignore_ascii_case("transfer-encoding")
-                        && vl.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    return Err(AiError::Http {
+                        provider,
+                        message: format!("HTTP redirect {status} refused (redirects disabled)"),
+                    });
+                }
+                if status == 304 {
+                    return Err(AiError::HttpStatus {
+                        provider,
+                        status: 304,
+                        message: "HTTP 304 Not Modified".to_string(),
+                        context_overflow: false,
+                    });
+                }
+                if (300..400).contains(&status) {
+                    return Err(AiError::HttpStatus {
+                        provider,
+                        status,
+                        message: format!("HTTP {status}"),
+                        context_overflow: false,
+                    });
+                }
+
+                let mut content_length: Option<usize> = None;
+                let mut is_chunked = false;
+                let mut retry_after: Option<String> = None;
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim();
+                        let vl = v.trim();
+                        if kl.eq_ignore_ascii_case("content-length") {
+                            content_length = vl.parse::<usize>().ok();
+                        } else if kl.eq_ignore_ascii_case("transfer-encoding")
+                            && vl.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        } else if kl.eq_ignore_ascii_case("retry-after") {
+                            retry_after = Some(vl.to_string());
+                        }
                     }
                 }
-            }
+                break (status, hdr_end, content_length, is_chunked, retry_after);
+            };
 
             let effective_cap = if status >= 400 {
-                max_bytes.min(4096)
+                max_bytes.min(64 * 1024)
             } else {
                 max_bytes
             };
@@ -1428,7 +1826,7 @@ fn execute_plain_http1_with_deadline(
                 decode_chunked_body(
                     &mut stream,
                     &raw[hdr_end..],
-                    max_bytes,
+                    effective_cap,
                     deadline,
                     provider,
                     timeout_secs_label,
@@ -1467,14 +1865,30 @@ fn execute_plain_http1_with_deadline(
                         });
                     }
                     let read_res = {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-loopback"))]
                         let _io_read = test_http_spawn_rwlock()
                             .read()
                             .unwrap_or_else(|e| e.into_inner());
                         stream.read(&mut chunk)
                     };
                     match read_res {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            // N12: Reject truncated bodies shorter than declared Content-Length.
+                            if status < 400 {
+                                if let Some(cl) = content_length {
+                                    if b.len() < cl {
+                                        return Err(AiError::BadResponse {
+                                            provider,
+                                            message: format!(
+                                                "truncated HTTP body: expected {cl} bytes, got {}",
+                                                b.len()
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         Ok(n) => {
                             if status < 400 && b.len().saturating_add(n) > max_bytes {
                                 return Err(AiError::BadResponse {
@@ -1503,6 +1917,21 @@ fn execute_plain_http1_with_deadline(
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_spurious_darwin_socket_ebadf(&stream, &e) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                            thread::sleep(
+                                deadline
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(5)),
+                            );
+                            continue;
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),
@@ -1510,7 +1939,7 @@ fn execute_plain_http1_with_deadline(
                             ) =>
                         {
                             if Instant::now() < deadline {
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "test-loopback"))]
                                 thread::yield_now();
                                 continue;
                             }
@@ -1525,26 +1954,11 @@ fn execute_plain_http1_with_deadline(
                 b
             };
 
-            if status >= 400 {
-                let raw_body = String::from_utf8_lossy(&body[..body.len().min(4096)]);
-                let context_overflow = status == 400 && is_context_overflow_raw(&raw_body);
-                let scrubbed = match key_owned.as_deref() {
-                    Some(k) => scrub_key(&raw_body, k),
-                    None => raw_body.into_owned(),
-                };
-                let msg = redact_secrets(&scrubbed)
-                    .text
-                    .chars()
-                    .take(400)
-                    .collect::<String>();
-                return Err(AiError::HttpStatus {
-                    provider,
-                    status,
-                    message: msg,
-                    context_overflow,
-                });
-            }
-            Ok(body)
+            Ok(RawHttpResponse {
+                status,
+                retry_after,
+                body,
+            })
         })();
         let _ = tx.send(outcome);
     });
@@ -1871,7 +2285,7 @@ impl AiRouter {
         }
         validate_provider_base_url_with_local_opt_in(provider, url, allow_local)
             .map_err(|e| AiError::Router(e.to_string()))?;
-        if matches!(provider, "openai-compat" | "llama-cpp" | "vllm") {
+        if api_provider_supports_local(provider) && !api_provider_is_keyless_local(provider) {
             let is_loop =
                 parse_http_url_host(url).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
             if !is_loop {
@@ -1954,30 +2368,20 @@ impl AiRouter {
             .and_then(|f| f.providers.get(provider).cloned())
             .filter(|e| e.enabled);
 
-        let env_base = match provider {
-            "anthropic" => self.read_env("ANTHROPIC_BASE_URL"),
-            "openai" => self.read_env("OPENAI_BASE_URL"),
-            "deepseek" => self.read_env("DEEPSEEK_BASE_URL"),
-            "ollama" => self
-                .read_env("OLLAMA_HOST")
-                .map(|h| normalize_ollama_host(&h)),
-            "lmstudio" => self
-                .read_env("LM_STUDIO_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "llama-cpp" => self
-                .read_env("LLAMA_CPP_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "vllm" => self
-                .read_env("VLLM_BASE_URL")
-                .map(|h| normalize_ollama_host(&h)),
-            "openai-compat" => self.read_env("OPENAI_COMPAT_BASE_URL"),
-            _ => None,
-        };
+        let env_base = api_provider_base_url_env(provider).and_then(|env_name| {
+            self.read_env(env_name).map(|val| {
+                if api_provider_supports_local(provider) && provider != "openai-compat" {
+                    normalize_ollama_host(&val)
+                } else {
+                    val
+                }
+            })
+        });
         let base_url = explicit_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                if matches!(provider, "ollama" | "lmstudio" | "llama-cpp" | "vllm") {
+                if api_provider_supports_local(provider) && provider != "openai-compat" {
                     normalize_ollama_host(s)
                 } else {
                     s.to_string()
@@ -1988,7 +2392,7 @@ impl AiRouter {
                     .as_ref()
                     .and_then(|e| e.base_url.clone())
                     .map(|s| {
-                        if matches!(provider, "ollama" | "lmstudio" | "llama-cpp" | "vllm") {
+                        if api_provider_supports_local(provider) && provider != "openai-compat" {
                             normalize_ollama_host(&s)
                         } else {
                             s
@@ -2067,10 +2471,7 @@ impl AiRouter {
             })?;
             for e in file.providers.values() {
                 if !e.enabled
-                    || matches!(
-                        e.provider.as_str(),
-                        "ollama" | "lmstudio" | "llama-cpp" | "vllm"
-                    )
+                    || (api_provider_supports_local(&e.provider) && e.provider != "openai-compat")
                 {
                     continue;
                 }
@@ -2165,8 +2566,8 @@ impl AiRouter {
                         ollama_configured = true;
                         continue;
                     }
-                    let keyless_local = matches!(name, "lmstudio" | "llama-cpp" | "vllm")
-                        || (name == "openai-compat" && entry.allow_local);
+                    let keyless_local = api_provider_supports_local(name)
+                        && (name != "openai-compat" || entry.allow_local);
                     let ready = keyless_local
                         || entry.has_stored_key()
                         || entry
@@ -3797,18 +4198,29 @@ fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
                             tool_use_id,
                             content,
                             images,
-                            ..
+                            is_error,
                         } => {
+                            let formatted_text = if *is_error {
+                                if content.trim().is_empty() {
+                                    "[tool_error] tool execution failed".to_string()
+                                } else if !content.starts_with("[tool_error]") {
+                                    format!("[tool_error] {content}")
+                                } else {
+                                    content.clone()
+                                }
+                            } else {
+                                content.clone()
+                            };
                             if images.is_empty() {
                                 tool_result_msgs.push(json!({
                                     "role": "tool",
                                     "tool_call_id": tool_use_id,
-                                    "content": content,
+                                    "content": formatted_text,
                                 }));
                             } else {
                                 let mut arr = Vec::with_capacity(images.len() + 1);
-                                if !content.is_empty() {
-                                    arr.push(json!({ "type": "text", "text": content }));
+                                if !formatted_text.is_empty() {
+                                    arr.push(json!({ "type": "text", "text": formatted_text }));
                                 }
                                 for img in images {
                                     arr.push(json!({
@@ -4093,75 +4505,109 @@ pub(crate) fn is_context_overflow_raw(raw: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Single shared classifier for managed-account cooldown rotation (STD-L1, S-M4).
+fn looks_like_code_or_test_output(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("tests/")
+        || lower.contains("test_")
+        || lower.contains("_test.")
+        || lower.contains("failed tests/")
+        || lower.contains("::")
+        || lower.contains("expected ")
+        || lower.contains("got 200")
+        || lower.contains("assertion")
+        || lower.contains("panicked at")
+        || lower.contains(".rs:")
+        || lower.contains(".py:")
+        || lower.contains(".ts:")
+        || lower.contains(".js:")
+        || lower.contains(".go:")
+        || lower.contains("compile error")
+}
+
+/// Single shared classifier for managed-account cooldown rotation (STD-L1, S-M4, N9).
 /// Requires real HTTP/rate-limit/quota/auth context — NEVER matches source line numbers
-/// like `compile error at src/main.rs:429`.
+/// like `compile error at src/main.rs:429` or coding/test output like
+/// `tests/auth.rs expected 401 unauthorized, got 200` or
+/// `FAILED tests/rate_limit_test.rs::rate_limit_resets`.
 pub fn classify_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
     match err {
         AiError::HttpStatus { status: 429, .. } => Some("http_429"),
         AiError::NotAuthenticated { .. } => Some("not_authenticated"),
         AiError::Cli { message, .. } => {
-            let lower = message
-                .replace(['\u{2019}', '\u{2018}'], "'")
-                .to_ascii_lowercase();
-            let is_auth = [
-                "not authenticated",
-                "not logged in",
-                "not signed in",
-                "login required",
-                "please sign in",
-                "unauthenticated",
-                "401 unauthorized",
-                "http 401",
-                "status 401",
-                "authentication failed",
-                "invalid api key",
-                "unauthorized",
-            ]
-            .iter()
-            .any(|p| lower.contains(p));
-            if is_auth {
-                return Some("not_authenticated");
+            let normalized = message.replace(['\u{2019}', '\u{2018}'], "'");
+            for raw_line in normalized.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || looks_like_code_or_test_output(line) {
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                let is_auth = [
+                    "not authenticated",
+                    "authentication required",
+                    "not logged in",
+                    "not signed in",
+                    "login required",
+                    "please sign in",
+                    "unauthenticated",
+                    "invalid api key",
+                    "invalid x-api-key",
+                    "oauth token expired",
+                    "token expired",
+                    "http 401",
+                    "http/1.1 401",
+                    "http/2 401",
+                    "status 401",
+                    "status: 401",
+                    "status_code: 401",
+                    "api error: 401",
+                    "error: unauthorized",
+                ]
+                .iter()
+                .any(|p| lower.contains(p));
+                if is_auth {
+                    return Some("not_authenticated");
+                }
+                let is_rate_or_quota = [
+                    "http 429",
+                    "http/1.1 429",
+                    "http/2 429",
+                    "status 429",
+                    "status: 429",
+                    "status_code: 429",
+                    "status_code=429",
+                    "error 429",
+                    "code 429",
+                    "code: 429",
+                    "api error: 429",
+                    "429 too many requests",
+                    "too many requests",
+                    "rate limit exceeded",
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    "ratelimitexceeded",
+                    "quota exceeded",
+                    "insufficient_quota",
+                    "you've hit your limit",
+                    "hit your limit",
+                    "hit your session limit",
+                    "session limit",
+                    "usage limit",
+                    "monthly spend limit",
+                    "spend limit",
+                    "out of usage credits",
+                    "limit reached",
+                    "5-hour limit",
+                    "credit balance too low",
+                    "credit balance is too low",
+                    "credit balance exhausted",
+                ]
+                .iter()
+                .any(|p| lower.contains(p));
+                if is_rate_or_quota {
+                    return Some("rate_limit");
+                }
             }
-            let is_rate_or_quota = [
-                "http 429",
-                "http/1.1 429",
-                "http/2 429",
-                "status 429",
-                "status: 429",
-                "status_code: 429",
-                "status_code=429",
-                "error 429",
-                "code 429",
-                "code: 429",
-                "429 too many",
-                "too many requests",
-                "rate limit",
-                "rate_limit",
-                "ratelimit",
-                "quota exceeded",
-                "insufficient_quota",
-                "you've hit your limit",
-                "hit your limit",
-                "hit your session limit",
-                "session limit",
-                "usage limit",
-                "monthly spend limit",
-                "spend limit",
-                "out of usage credits",
-                "limit reached",
-                "5-hour limit",
-                "credit balance too low",
-                "credit balance is too low",
-                "credit balance exhausted",
-            ]
-            .iter()
-            .any(|p| lower.contains(p));
-            if is_rate_or_quota {
-                Some("rate_limit")
-            } else {
-                None
-            }
+            None
         }
         _ => None,
     }
@@ -4436,15 +4882,15 @@ pub(crate) fn signal_process_group(pgid: u32, signal: &str) -> bool {
     sh_status.map(|s| s.success()).unwrap_or(false)
 }
 
-#[cfg(test)]
-pub(crate) fn test_http_spawn_rwlock() -> &'static std::sync::RwLock<()> {
+#[cfg(any(test, feature = "test-loopback"))]
+pub fn test_http_spawn_rwlock() -> &'static std::sync::RwLock<()> {
     static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::RwLock::new(()))
 }
 
 pub(crate) struct SpawnGuard {
     _mutex: std::sync::MutexGuard<'static, ()>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     _io_write: std::sync::RwLockWriteGuard<'static, ()>,
 }
 
@@ -4454,13 +4900,13 @@ pub(crate) fn spawn_lock() -> SpawnGuard {
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     let io_write = test_http_spawn_rwlock()
         .write()
         .unwrap_or_else(|e| e.into_inner());
     SpawnGuard {
         _mutex: mutex,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-loopback"))]
         _io_write: io_write,
     }
 }
@@ -6629,5 +7075,257 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             .resolve_api_provider_runtime("vllm", None, Some("http://127.0.0.1:9999/v1"))
             .unwrap();
         assert!(other_k.is_none(), "env key leaked to retargeted origin");
+    }
+
+    #[test]
+    fn sm4_and_n9_cooldown_classifier_rejects_test_output_and_accepts_auth_required() {
+        for benign in [
+            "compile error at src/main.rs:429",
+            "tests/auth.rs expected 401 unauthorized, got 200",
+            "FAILED tests/rate_limit_test.rs::rate_limit_resets",
+            "unit output mentioned bare unauthorized word",
+            "variable rate_limit initialized to 10",
+            "authentication failed in mock fixture tests/login.py:42",
+        ] {
+            let err = AiError::Cli {
+                provider: "claude-cli",
+                message: benign.into(),
+                retryable: false,
+            };
+            assert_eq!(
+                classify_cooldown_trigger_error(&err),
+                None,
+                "false positive cooldown classification for: {benign}"
+            );
+        }
+        for auth in [
+            "Authentication required",
+            "HTTP 401 Unauthorized",
+            "not logged in",
+        ] {
+            let err = AiError::Cli {
+                provider: "kimi-acp",
+                message: auth.into(),
+                retryable: false,
+            };
+            assert_eq!(
+                classify_cooldown_trigger_error(&err),
+                Some("not_authenticated"),
+                "expected not_authenticated for: {auth}"
+            );
+        }
+        for rl in [
+            "HTTP 429 Too Many Requests",
+            "rate_limit_exceeded",
+            "insufficient_quota",
+        ] {
+            let err = AiError::Cli {
+                provider: "codex-cli",
+                message: rl.into(),
+                retryable: true,
+            };
+            assert_eq!(
+                classify_cooldown_trigger_error(&err),
+                Some("rate_limit"),
+                "expected rate_limit for: {rl}"
+            );
+        }
+    }
+
+    #[test]
+    fn sl7_openai_tool_result_preserves_is_error_marker() {
+        let req = ChatRequest {
+            bot_slug: "sl7".into(),
+            messages: Some(vec![ChatMessage {
+                role: "user".into(),
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                parts: vec![
+                    ContentPart::ToolResult {
+                        tool_use_id: "call_err".into(),
+                        content: "permission denied".into(),
+                        images: Vec::new(),
+                        is_error: true,
+                    },
+                    ContentPart::ToolResult {
+                        tool_use_id: "call_ok".into(),
+                        content: "done".into(),
+                        images: Vec::new(),
+                        is_error: false,
+                    },
+                ],
+            }]),
+            ..Default::default()
+        };
+        let out = build_openai_messages(&req);
+        assert_eq!(out[0]["content"], "[tool_error] permission denied");
+        assert_eq!(out[1]["content"], "done");
+    }
+
+    #[test]
+    fn n7_plain_http1_3mib_upload_to_paused_upstream_succeeds() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind paused upstream");
+        let addr = listener.local_addr().unwrap();
+        let expected_len = 3 * 1024 * 1024usize;
+        let (tx_ready, rx_ready) = mpsc::sync_channel(1);
+        let srv = thread::spawn(move || {
+            let _ = tx_ready.send(());
+            if let Ok((mut s, _)) = listener.accept() {
+                // Pause 1.5s before reading so client hits multiple per_io write timeouts!
+                thread::sleep(Duration::from_millis(1500));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut total = 0usize;
+                let mut buf = [0u8; 65_536];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                let mut hdr_buf = Vec::new();
+                while total < expected_len + 512 {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if header_end.is_none() {
+                                hdr_buf.extend_from_slice(&buf[..n]);
+                                if let Some(he) = find_header_end(&hdr_buf) {
+                                    let htext = String::from_utf8_lossy(&hdr_buf[..he]);
+                                    for l in htext.split("\r\n") {
+                                        if let Some((k, v)) = l.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    header_end = Some(he);
+                                    total = hdr_buf.len() - he;
+                                }
+                            } else {
+                                total += n;
+                            }
+                            if header_end.is_some() && total >= content_len {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("{{\"received\":{total}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let _ = rx_ready.recv();
+        let payload = vec![b'x'; expected_len];
+        let raw = execute_raw_http_with_deadline(
+            "n7-test",
+            Duration::from_secs(10),
+            65_536,
+            None,
+            HttpRequestSpec {
+                method: "POST",
+                url: format!("http://{addr}/upload"),
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: Some(payload),
+            },
+        )
+        .expect("3 MiB upload to paused upstream must succeed");
+        let _ = srv.join();
+        assert_eq!(raw.status, 200);
+        assert!(
+            String::from_utf8_lossy(&raw.body).contains(&format!("\"received\":{expected_len}")),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&raw.body)
+        );
+    }
+
+    #[test]
+    fn n12_plain_http1_skips_100_continue_rejects_truncated_and_reports_304() {
+        use std::net::TcpListener;
+
+        let spawn_once = |resp_bytes: Vec<u8>| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&resp_bytes);
+                    let _ = s.flush();
+                }
+            });
+            (a, h)
+        };
+
+        // 1) Interim 100 Continue followed by 200 OK
+        let (a1, h1) = spawn_once(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        );
+        let r1 = execute_raw_http_with_deadline(
+            "n12-100",
+            Duration::from_secs(3),
+            4096,
+            None,
+            HttpRequestSpec {
+                method: "GET",
+                url: format!("http://{a1}/"),
+                headers: Vec::new(),
+                body: None,
+            },
+        )
+        .expect("100 Continue + 200 OK must succeed");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"ok");
+        let _ = h1.join();
+
+        // 2) Truncated body shorter than declared Content-Length (even if valid JSON!)
+        let (a2, h2) = spawn_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"a\":1}".to_vec(),
+        );
+        let e2 = execute_raw_http_with_deadline(
+            "n12-trunc",
+            Duration::from_secs(3),
+            4096,
+            None,
+            HttpRequestSpec {
+                method: "GET",
+                url: format!("http://{a2}/"),
+                headers: Vec::new(),
+                body: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            e2.to_string().contains("truncated HTTP body"),
+            "expected truncated error, got: {e2}"
+        );
+        let _ = h2.join();
+
+        // 3) 304 Not Modified must NOT be reported as a refused redirect
+        let (a3, h3) = spawn_once(b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec());
+        let e3 = execute_raw_http_with_deadline(
+            "n12-304",
+            Duration::from_secs(3),
+            4096,
+            None,
+            HttpRequestSpec {
+                method: "GET",
+                url: format!("http://{a3}/"),
+                headers: Vec::new(),
+                body: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e3, AiError::HttpStatus { status: 304, .. }),
+            "expected HttpStatus 304, got: {e3:?}"
+        );
+        assert!(!e3.to_string().to_ascii_lowercase().contains("redirect"));
+        let _ = h3.join();
     }
 }

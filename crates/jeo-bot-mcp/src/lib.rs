@@ -1244,7 +1244,7 @@ fn build_mcp_http_agent(deadline: Instant) -> Result<ureq::Agent, McpError> {
         .ok_or_else(|| McpError::Timeout("HTTP MCP deadline exceeded".to_string()))?;
     Ok(ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(remaining)
+        .max_idle_connections(0)
         .timeout_connect(remaining)
         .timeout_read(remaining)
         .timeout_write(remaining)

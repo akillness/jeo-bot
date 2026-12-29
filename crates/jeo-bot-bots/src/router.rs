@@ -510,12 +510,34 @@ impl BotOrchestrator {
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         }
         let base_default = default_route_for_provider(&norm_provider);
+        // S-L3: Do NOT auto-populate api_key_env when --base-url targets a non-default origin.
+        let base_url_matches_default_origin = match params.base_url.as_deref() {
+            None => true,
+            Some(url) => {
+                let def_url = jeo_bot_types::api_provider_default_base_url(&norm_provider);
+                if def_url.is_empty() {
+                    false
+                } else {
+                    match (
+                        jeo_bot_policy::canonical_url_origin(url),
+                        jeo_bot_policy::canonical_url_origin(def_url),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                }
+            }
+        };
         let entry = ProviderRouteEntry {
             provider: norm_provider.clone(),
             model: params.model.trim().to_string(),
-            api_key_env: params
-                .api_key_env
-                .or_else(|| base_default.as_ref().and_then(|d| d.api_key_env.clone())),
+            api_key_env: params.api_key_env.or_else(|| {
+                if base_url_matches_default_origin {
+                    base_default.as_ref().and_then(|d| d.api_key_env.clone())
+                } else {
+                    None
+                }
+            }),
             base_url: params
                 .base_url
                 .or_else(|| base_default.as_ref().and_then(|d| d.base_url.clone())),
@@ -960,6 +982,55 @@ mod tests {
         assert_eq!(resp_live.provider, ProviderKind::Mock);
         assert!(resp_live.router_trace.is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl3_router_add_does_not_auto_bind_api_key_env_for_non_default_origin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-router-sl3-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home);
+        let cfg = orch
+            .router_add(AddRouteParams {
+                provider: "vllm".into(),
+                model: "m1".into(),
+                api_key_env: None,
+                base_url: Some("http://127.0.0.1:9999/v1".into()),
+                cost_tier: None,
+                max_context_tokens: None,
+                priority: None,
+                cooldown_secs: None,
+                profiles: Vec::new(),
+            })
+            .unwrap();
+        let custom = cfg
+            .routes
+            .iter()
+            .find(|r| r.base_url.as_deref() == Some("http://127.0.0.1:9999/v1"))
+            .unwrap();
+        assert_eq!(
+            custom.api_key_env, None,
+            "S-L3: must not auto-bind VLLM_API_KEY to non-default origin"
+        );
+        let cfg2 = orch
+            .router_add(AddRouteParams {
+                provider: "vllm".into(),
+                model: "m2".into(),
+                api_key_env: None,
+                base_url: None,
+                cost_tier: None,
+                max_context_tokens: None,
+                priority: None,
+                cooldown_secs: None,
+                profiles: Vec::new(),
+            })
+            .unwrap();
+        let def_r = cfg2.routes.iter().find(|r| r.model == "m2").unwrap();
+        assert_eq!(def_r.api_key_env.as_deref(), Some("VLLM_API_KEY"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1956,19 +1956,18 @@ impl BotOrchestrator {
                         }
                         let latency_ms = overall_start.elapsed().as_millis() as u64;
                         let mut safe_output = sanitize_line(&out.output);
-                        if let Some(ref b) = bot {
-                            match self.jev_review_output_and_audit(
-                                &b.slug,
-                                "code",
-                                trimmed_prompt,
-                                &safe_output,
-                            ) {
-                                Ok((reviewed_text, _status)) => {
-                                    safe_output = reviewed_text;
-                                }
-                                Err(rev_err) => {
-                                    return Err(rev_err);
-                                }
+                        // N11: Run JEV Review on `code` even without `--bot` when global Jev mode is active.
+                        match self.jev_review_output_and_audit(
+                            bot.as_ref().map(|b| b.slug.as_str()),
+                            "code",
+                            trimmed_prompt,
+                            &safe_output,
+                        ) {
+                            Ok((reviewed_text, _status)) => {
+                                safe_output = reviewed_text;
+                            }
+                            Err(rev_err) => {
+                                return Err(rev_err);
                             }
                         }
                         if let Ok(db) = self.home.open_db() {
@@ -2913,26 +2912,9 @@ fi"#,
             ),
         );
         let orca_bin = write_exec(&bins_dir, "orca", "exit 1\n");
-        let bins = AgentBinaryOverrides::default()
+        let bins = AgentBinaryOverrides::all_missing(bins_dir.join("missing").to_string_lossy())
             .with_bin(CliAgentKind::Agy, agy_bin)
             .with_bin(CliAgentKind::Codex, codex_bin)
-            .with_bin(
-                CliAgentKind::Claude,
-                bins_dir.join("missing").to_string_lossy(),
-            )
-            .with_bin(
-                CliAgentKind::Jeo,
-                bins_dir.join("missing").to_string_lossy(),
-            )
-            .with_bin(
-                CliAgentKind::Gemini,
-                bins_dir.join("missing").to_string_lossy(),
-            )
-            .with_bin(
-                CliAgentKind::OpenCode,
-                bins_dir.join("missing").to_string_lossy(),
-            )
-            .with_bin(CliAgentKind::Pi, bins_dir.join("missing").to_string_lossy())
             .with_orca_bin(orca_bin);
         orch.auth_sync_router_with_bins(&bins, None).unwrap();
         let err = orch
@@ -3156,7 +3138,7 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo "Signed in as p@example.t
 mkdir -p "$PI_CODING_AGENT_DIR"; echo "PI_OK" > "$PI_CODING_AGENT_DIR/acct.txt"; exit 0"#,
         );
 
-        let bins = AgentBinaryOverrides::default()
+        let bins = AgentBinaryOverrides::all_missing(bin_dir.join("missing").to_string_lossy())
             .with_bin(CliAgentKind::Claude, mock_claude)
             .with_bin(CliAgentKind::Codex, mock_codex)
             .with_bin(CliAgentKind::Jeo, mock_jeo)
@@ -4629,6 +4611,72 @@ esac"#,
             post_rm_chat.text
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn n11_code_without_bot_runs_global_jev_review_and_writes_receipt() {
+        let (base, bin_dir, orch) = temp_setup("n11-code-review");
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mock_claude = write_exec(
+            &bin_dir,
+            "claude",
+            r#"if [ "$1" = "--version" ]; then echo "2.0.0"; exit 0; fi
+if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+echo '{"result":"CODE_DONE_NO_BOT"}'
+exit 0"#,
+        );
+        let bins = isolated_bins(&bin_dir).with_bin(CliAgentKind::Claude, mock_claude);
+        let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins.clone());
+        let mut jev_cfg = jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Enforce,
+            backend: Some(jeo_bot_types::JevBackendKind::OfflineFallback),
+            review_on_error: jeo_bot_types::JevReviewOnError::Pass,
+            ..Default::default()
+        };
+        jev_cfg
+            .op_modes
+            .insert("review".into(), jeo_bot_types::JevRuntimeMode::Enforce);
+        orch.save_jev_config(&jev_cfg).unwrap();
+        let out = orch
+            .run_coding_agent_task_with_bins(
+                &bins,
+                "print hi",
+                &CodingTaskOptions {
+                    agent: Some(CliAgentKind::Claude),
+                    model: None,
+                    managed_account: None,
+                    workspace: ws,
+                    bot_slug: None,
+                    thinking: None,
+                    profile: None,
+                    timeout_secs: Some(5),
+                    parent_task_id: None,
+                    dry_run: false,
+                    confirm_owner: true,
+                    http_origin: false,
+                    claude_config_dir: None,
+                },
+            )
+            .expect("code without --bot with review_on_error=Pass must succeed");
+        assert!(
+            out.output.contains("CODE_DONE_NO_BOT"),
+            "unexpected output: {}",
+            out.output
+        );
+        let db = orch.home.open_db().unwrap();
+        let events = db.list_audit_events(20).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.category == "jev_receipt"
+                    && e.action == "review"
+                    && e.bot_slug.is_none()
+                    && e.detail.get("scope").and_then(|v| v.as_str()) == Some("_global")
+                    && e.detail.get("receipt_sha256").is_some()
+            }),
+            "expected global Jev review receipt audit event, got: {events:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

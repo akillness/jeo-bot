@@ -179,7 +179,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 &[],
             )?;
             let agent_raw = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi> [--via-orca] [--device-auth] [--no-sync] [--json]"
+                "usage: jeo-bot auth login <agy|claude|codex|jeo|gemini|opencode|pi|grok|cursor|copilot|kimi|kiro|goose|hermes|qwen-code|cline|droid|devin> [--via-orca] [--device-auth] [--no-sync] [--json]"
                     .to_string()
             })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;
@@ -402,7 +402,7 @@ pub fn handle_account(orch: &BotOrchestrator, args: &[String]) -> Result<(), Str
             let agent_raw = flag_value(rest, "--agent")
                 .or_else(|| first_positional(rest))
                 .ok_or_else(|| {
-                    "usage: jeo-bot account add --agent <agy|claude|codex|jeo|gemini|opencode|pi> [--label <name>] [--provider <anthropic|openai|gemini|antigravity|ollama>] [--device-auth] [--select] [--no-sync] [--json]"
+                    "usage: jeo-bot account add --agent <agy|claude|codex|jeo|gemini|opencode|pi|grok|cursor|copilot|kimi|kiro|goose|hermes|qwen-code|cline|droid|devin> [--label <name>] [--provider <anthropic|openai|gemini|antigravity|ollama>] [--device-auth] [--select] [--no-sync] [--json]"
                         .to_string()
                 })?;
             let agent = validate_cli_agent_name(&agent_raw).map_err(|e| e.to_string())?;

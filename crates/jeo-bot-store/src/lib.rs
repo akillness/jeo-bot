@@ -217,6 +217,9 @@ fn is_process_definitely_dead(pid: u32) -> bool {
         {
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if stderr.contains("operation not permitted") || stderr.contains("eperm") {
+                    return false;
+                }
                 if stderr.contains("no such process") || stderr.contains("esrch") {
                     return true;
                 }
@@ -234,6 +237,12 @@ fn is_credentials_lock_stale(
 ) -> bool {
     use std::time::{Duration, UNIX_EPOCH};
 
+    // Reclaim dead-PID crash locks immediately instead of waiting for stale_secs (N14).
+    if let Some(pid) = info.pid {
+        if pid != std::process::id() && is_process_definitely_dead(pid) {
+            return true;
+        }
+    }
     let now_unix = now
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -253,15 +262,10 @@ fn is_credentials_lock_stale(
                         return false;
                     }
                 }
-                if let Some(pid) = info.pid {
-                    if is_process_definitely_dead(pid) {
-                        return true;
-                    }
-                    if pid == std::process::id() {
-                        return false;
-                    }
+                if info.pid == Some(std::process::id()) {
+                    return false;
                 }
-                skew_err.duration() > stale_dur && info.pid != Some(std::process::id())
+                skew_err.duration() > stale_dur
             }
         },
         Err(_) => {
@@ -270,7 +274,7 @@ fn is_credentials_lock_stale(
                     return true;
                 }
             }
-            info.pid.is_some_and(is_process_definitely_dead)
+            false
         }
     }
 }
@@ -9741,6 +9745,43 @@ mod tests {
             assert!(!lock_path.exists());
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn n14_dead_pid_fresh_accounts_lock_reclaimed_immediately() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-store-n14-dead-pid-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let lock_path = home.accounts_lock_path();
+        fs::write(
+            &lock_path,
+            format!("pid={dead_pid}\nnonce=dead-crash-nonce\ncreated_unix={now_unix}\n"),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let _ = home
+            .clear_account_cooldown(CliAgentKind::Claude, None)
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "dead-PID lock took too long to reclaim: {:?}",
+            started.elapsed()
+        );
+        assert!(!lock_path.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

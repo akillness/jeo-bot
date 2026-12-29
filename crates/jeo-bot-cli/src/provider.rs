@@ -260,7 +260,7 @@ pub fn handle_provider(orch: &BotOrchestrator, args: &[String]) -> Result<(), St
         "unset" | "rm" | "remove" => {
             validate_provider_flags(rest, &["--sync-router", "--json"], &[])?;
             let provider = first_positional(rest).ok_or_else(|| {
-                "usage: jeo-bot provider unset <openai|anthropic|gemini|openrouter|ollama> [--sync-router] [--json]"
+                "usage: jeo-bot provider unset <openai|anthropic|gemini|openrouter|deepseek|ollama|lmstudio|llama-cpp|vllm|openai-compat> [--sync-router] [--json]"
                     .to_string()
             })?;
             let res = orch
