@@ -32,9 +32,11 @@ const MAX_RETRY_WAIT_SECS: u64 = 5;
 const MAX_POLL_RETRY_WAIT_SECS: u64 = 60;
 const MAX_SLACK_HISTORY_PAGES: usize = 10;
 const MAX_SLACK_BACKFILL_PAGES: usize = 100;
+const MAX_SLACK_REPLIES_PAGES: usize = 5;
 const SLACK_HISTORY_PAGE_LIMIT: usize = 200;
 const CHANNEL_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_POLL_MESSAGE_RETRIES: u32 = 3;
+const MAX_DEAD_LETTER_PAYLOAD_BYTES: usize = 16 * 1024;
 const TRANSIENT_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_SLACK_CURSOR_LEN: usize = 1024;
 
@@ -760,6 +762,59 @@ fn normalize_allowlist(values: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lk = key.to_ascii_lowercase();
+    lk.contains("api_key")
+        || lk.contains("apikey")
+        || lk.split(['_', '-', '.']).any(|w| {
+            matches!(
+                w,
+                "token"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "credential"
+                    | "credentials"
+                    | "authorization"
+                    | "cookie"
+                    | "cookies"
+                    | "bearer"
+            )
+        })
+}
+
+fn redact_json_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_secrets(s).text),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                let ck = redact_secrets(k).text;
+                if is_sensitive_json_key(k) {
+                    out.insert(ck, Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(ck, redact_json_value(val));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn parse_slack_ts_key(ts: &str) -> (u64, u64) {
@@ -1997,6 +2052,7 @@ impl BotOrchestrator {
         cfg: &ChannelConfig,
         event_keys: &[String],
         message_id: &str,
+        raw_message: &Value,
         monotonic_cursor: &str,
         attempts: u32,
         reason: &str,
@@ -2011,6 +2067,19 @@ impl BotOrchestrator {
                 dry_run_seen.insert(k.clone());
             }
         } else {
+            let redacted_payload = serde_json::to_string(&redact_json_value(raw_message))
+                .unwrap_or_else(|_| "{}".into());
+            let payload_capped =
+                truncate_utf8_bytes(&redacted_payload, MAX_DEAD_LETTER_PAYLOAD_BYTES);
+            db.insert_dead_letter_event(
+                &cfg.name,
+                cfg.kind.as_str(),
+                message_id,
+                attempts,
+                reason,
+                &redacted,
+                payload_capped,
+            )?;
             db.record_events_and_advance_cursor(
                 &cfg.name,
                 event_keys,
@@ -2200,6 +2269,7 @@ impl BotOrchestrator {
                             cfg,
                             &event_keys,
                             id,
+                            &msg,
                             &monotonic_cursor,
                             attempts,
                             "retry_cap_exceeded",
@@ -2268,6 +2338,7 @@ impl BotOrchestrator {
                                 cfg,
                                 &event_keys,
                                 id,
+                                &msg,
                                 &monotonic_cursor,
                                 attempts,
                                 "retry_cap_exceeded",
@@ -2560,6 +2631,168 @@ impl BotOrchestrator {
             return Ok(());
         }
 
+        // Fetch thread replies for top-level messages with new thread activity.
+        if let Some(ref cur) = cursor {
+            if !cur.is_empty() && validate_cursor_or_ts(ChannelKind::Slack, cur).is_ok() {
+                let cur_key = parse_slack_ts_key(cur);
+                let mut merged_seen_ts: BTreeSet<String> = items
+                    .iter()
+                    .filter_map(|m| m.get("ts").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let mut parent_candidates = Vec::<String>::new();
+                let mut seen_parents = BTreeSet::<String>::new();
+                for msg in &items {
+                    let reply_count = msg.get("reply_count").and_then(Value::as_u64).unwrap_or(0);
+                    if reply_count == 0 {
+                        continue;
+                    }
+                    let Some(parent_ts) = msg.get("ts").and_then(Value::as_str).filter(|s| {
+                        !s.is_empty() && validate_cursor_or_ts(ChannelKind::Slack, s).is_ok()
+                    }) else {
+                        continue;
+                    };
+                    let Some(latest_reply) =
+                        msg.get("latest_reply").and_then(Value::as_str).filter(|s| {
+                            !s.is_empty() && validate_cursor_or_ts(ChannelKind::Slack, s).is_ok()
+                        })
+                    else {
+                        continue;
+                    };
+                    if parse_slack_ts_key(latest_reply) <= cur_key {
+                        continue;
+                    }
+                    if seen_parents.insert(parent_ts.to_string()) {
+                        parent_candidates.push(parent_ts.to_string());
+                    }
+                }
+                let replies_base = format!(
+                    "{}/conversations.replies?channel={}&limit={SLACK_HISTORY_PAGE_LIMIT}&oldest={}",
+                    transport.slack_api_base.trim_end_matches('/'),
+                    url_encode_query_value(channel_id),
+                    url_encode_query_value(cur)
+                );
+                let mut extra_replies = Vec::<Value>::new();
+                for parent_ts in parent_candidates {
+                    let mut reply_page_cursor: Option<String> = None;
+                    let mut seen_reply_cursors = BTreeSet::<String>::new();
+                    for reply_page in 0..MAX_SLACK_REPLIES_PAGES {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
+                        let mut url =
+                            format!("{replies_base}&ts={}", url_encode_query_value(&parent_ts));
+                        if let Some(ref next_cur) = reply_page_cursor {
+                            url.push_str(&format!("&cursor={}", url_encode_query_value(next_cur)));
+                        }
+                        transport.verify_api_url(ChannelKind::Slack, &url)?;
+                        let raw = match transport.get_with_retry_stop(
+                            &url,
+                            &auth,
+                            token,
+                            stop,
+                            MAX_POLL_RETRY_WAIT_SECS,
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                if stop.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                                let safe = redact_secrets(&err.to_string()).text;
+                                eprintln!(
+                                    "warning: channel '{}' slack conversations.replies failed for thread {}: {}",
+                                    cfg.name, parent_ts, safe
+                                );
+                                break;
+                            }
+                        };
+                        let val: Value = match serde_json::from_str(&raw) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: channel '{}' slack conversations.replies returned invalid JSON for thread {}: {}",
+                                    cfg.name, parent_ts, e
+                                );
+                                break;
+                            }
+                        };
+                        if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let err_code = val
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown_error");
+                            if !matches!(err_code, "thread_not_found" | "message_not_found") {
+                                eprintln!(
+                                    "warning: channel '{}' slack conversations.replies failed for thread {}: {}",
+                                    cfg.name, parent_ts, err_code
+                                );
+                            }
+                            break;
+                        }
+                        if let Some(arr) = val.get("messages").and_then(Value::as_array) {
+                            for rmsg in arr {
+                                let Some(reply_ts) =
+                                    rmsg.get("ts").and_then(Value::as_str).filter(|s| {
+                                        !s.is_empty()
+                                            && validate_cursor_or_ts(ChannelKind::Slack, s).is_ok()
+                                    })
+                                else {
+                                    continue;
+                                };
+                                if reply_ts == parent_ts || parse_slack_ts_key(reply_ts) <= cur_key
+                                {
+                                    continue;
+                                }
+                                let reply_user =
+                                    rmsg.get("user").and_then(Value::as_str).unwrap_or("");
+                                let reply_is_bot = rmsg.get("bot_id").is_some_and(|v| !v.is_null())
+                                    || rmsg.get("bot_profile").is_some_and(|v| !v.is_null())
+                                    || rmsg.get("subtype").and_then(Value::as_str)
+                                        == Some("bot_message")
+                                    || reply_user.is_empty();
+                                if reply_is_bot {
+                                    continue;
+                                }
+                                if merged_seen_ts.insert(reply_ts.to_string()) {
+                                    extra_replies.push(rmsg.clone());
+                                }
+                            }
+                        }
+                        let has_more = val
+                            .get("has_more")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let next_cur = val
+                            .get("response_metadata")
+                            .and_then(|m| m.get("next_cursor"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !has_more || next_cur.is_none() {
+                            break;
+                        }
+                        let next_cur = next_cur.unwrap();
+                        if validate_slack_pagination_cursor(next_cur).is_err()
+                            || reply_page + 1 >= MAX_SLACK_REPLIES_PAGES
+                            || !seen_reply_cursors.insert(next_cur.to_string())
+                        {
+                            break;
+                        }
+                        reply_page_cursor = Some(next_cur.to_string());
+                    }
+                }
+                if !extra_replies.is_empty() {
+                    items.extend(extra_replies);
+                    items.sort_by_key(|m| {
+                        let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
+                        parse_slack_ts_key(ts)
+                    });
+                }
+            }
+        }
+
         for msg in items {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -2689,6 +2922,7 @@ impl BotOrchestrator {
                             cfg,
                             &event_keys,
                             ts,
+                            &msg,
                             &monotonic_cursor,
                             attempts,
                             "retry_cap_exceeded",
@@ -2773,6 +3007,7 @@ impl BotOrchestrator {
                                 cfg,
                                 &event_keys,
                                 ts,
+                                &msg,
                                 &monotonic_cursor,
                                 attempts,
                                 "retry_cap_exceeded",
@@ -4019,6 +4254,11 @@ mod tests {
             audits.iter().any(|e| e.action == "poll_dead_letter"),
             "expected poll_dead_letter audit event: {audits:?}"
         );
+        let dlq = db.list_dead_letter_events(Some("disc-poison"), 10).unwrap();
+        assert_eq!(dlq.len(), 1);
+        assert_eq!(dlq[0].message_id, "20");
+        assert_eq!(dlq[0].attempts, 3);
+        assert_eq!(dlq[0].reason, "retry_cap_exceeded");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4770,6 +5010,252 @@ echo '{{\"result\":\"polled reply\"}}'\n",
                 .unwrap(),
             "retryable failure before any chunk sent must release slack_msg claim"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn poll_dead_letter_persists_redacted_payload_in_db() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_DLQ_REDACT_DISC_TOK", "disc-dlq-redact-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-dlq-redact".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_DLQ_REDACT_DISC_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567891".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("disc-dlq-redact", "10").unwrap();
+
+        let leaked_secret = "sk-proj-secret1234567890abcdef1234567890";
+        let big_note = "한글".repeat(4000);
+        let messages_json = serde_json::to_string(&json!([
+            {
+                "id": "20",
+                "author": {"id": "42", "bot": false},
+                "content": format!("leak {leaked_secret}"),
+                "token": "xoxb-1234567890-abcdef",
+                "z_note": big_note,
+            }
+        ]))
+        .unwrap();
+
+        let (d_url, _, d_handle) = spawn_mock_server(vec![
+            (200, vec![], messages_json.clone()),
+            (400, vec![], r#"{"message":"bad1"}"#.into()),
+            (200, vec![], messages_json.clone()),
+            (400, vec![], r#"{"message":"bad2"}"#.into()),
+            (200, vec![], messages_json),
+            (400, vec![], r#"{"message":"bad3"}"#.into()),
+        ]);
+        let dt = ChannelTransport::for_test(d_url, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs: 5,
+            max_polls: Some(3),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport_stop_and_sleep(
+                "disc-dlq-redact",
+                &opts,
+                &dt,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |_, _| true,
+            )
+            .unwrap();
+        d_handle.join().unwrap();
+        assert_eq!(report.cursor.as_deref(), Some("20"));
+
+        let dlq = db
+            .list_dead_letter_events(Some("disc-dlq-redact"), 10)
+            .unwrap();
+        assert_eq!(dlq.len(), 1);
+        let rec = &dlq[0];
+        assert_eq!(rec.message_id, "20");
+        assert_eq!(rec.kind, "discord");
+        assert_eq!(rec.attempts, 3);
+        assert_eq!(rec.reason, "retry_cap_exceeded");
+        assert!(rec.payload_json.len() <= MAX_DEAD_LETTER_PAYLOAD_BYTES);
+        assert!(
+            !rec.payload_json.contains(leaked_secret),
+            "dead letter payload leaked secret: {}",
+            rec.payload_json
+        );
+        assert!(
+            !rec.payload_json.contains("xoxb-1234567890-abcdef"),
+            "dead letter payload leaked token field: {}",
+            rec.payload_json
+        );
+        assert!(
+            rec.payload_json.contains(r#""id":"20""#),
+            "dead letter payload should preserve structured JSON fields: {}",
+            rec.payload_json
+        );
+        assert!(
+            rec.payload_json.contains("[REDACTED]") && rec.payload_json.contains("[line left out:"),
+            "dead letter payload should contain redaction markers: {}",
+            rec.payload_json
+        );
+        assert!(db
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "poll_dead_letter"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn poll_slack_fetches_conversations_replies_for_updated_threads() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_SLACK_REPLIES_TOK", "xoxb-test-replies-tok");
+        orch.channel_add(AddChannelParams {
+            name: "slack-replies".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_SLACK_REPLIES_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C888888".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("slack-replies", "99.000500").unwrap();
+
+        let (s_url, s_rec, s_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": [
+                        {"ts": "100.000100", "user": "U1", "text": "parent updated", "reply_count": 2, "latest_reply": "104.000100"},
+                        {"ts": "100.000200", "user": "U1", "text": "parent stale", "reply_count": 1, "latest_reply": "99.000100"},
+                        {"ts": "100.000300", "user": "U1", "text": "parent deleted thread", "reply_count": 1, "latest_reply": "105.000100"}
+                    ]
+                })
+                .to_string(),
+            ),
+            // replies page 1 for 100.000100
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "has_more": true,
+                    "response_metadata": {"next_cursor": "rpage2"},
+                    "messages": [
+                        {"ts": "100.000100", "user": "U1", "text": "parent echo"},
+                        {"ts": "102.000100", "bot_id": "B9", "text": "bot reply skip"},
+                        {"ts": "103.000100", "user": "U2", "thread_ts": "100.000100", "text": "reply one"}
+                    ]
+                })
+                .to_string(),
+            ),
+            // replies page 2 for 100.000100
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "has_more": false,
+                    "messages": [
+                        {"ts": "104.000100", "user": "U3", "thread_ts": "100.000100", "text": "reply two"}
+                    ]
+                })
+                .to_string(),
+            ),
+            // deleted thread for 100.000300 must not break top-level handling
+            (
+                200,
+                vec![],
+                r#"{"ok":false,"error":"thread_not_found"}"#.to_string(),
+            ),
+            // 5 chat.postMessage calls: 100.000100, 100.000200, 100.000300, 103.000100, 104.000100
+            (200, vec![], r#"{"ok":true,"ts":"200.1"}"#.into()),
+            (200, vec![], r#"{"ok":true,"ts":"200.2"}"#.into()),
+            (200, vec![], r#"{"ok":true,"ts":"200.3"}"#.into()),
+            (200, vec![], r#"{"ok":true,"ts":"200.4"}"#.into()),
+            (200, vec![], r#"{"ok":true,"ts":"200.5"}"#.into()),
+        ]);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport("slack-replies", &opts, &st)
+            .unwrap();
+        s_handle.join().unwrap();
+
+        assert_eq!(report.messages_processed, 5);
+        assert_eq!(report.replies_sent, 5);
+        assert_eq!(report.cursor.as_deref(), Some("104.000100"));
+
+        let reqs = s_rec.lock().unwrap();
+        let targets: Vec<&str> = reqs.iter().map(|r| r.target.as_str()).collect();
+        assert!(
+            targets.iter().any(|t| t.contains("/conversations.replies?")
+                && t.contains("channel=C888888")
+                && t.contains("ts=100.000100")
+                && t.contains("limit=200")
+                && t.contains("oldest=99.000500")),
+            "missing first conversations.replies call: {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.contains("ts=100.000100") && t.contains("cursor=rpage2")),
+            "missing second paginated conversations.replies call: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t.contains("ts=100.000200")),
+            "stale thread must not fetch conversations.replies: {targets:?}"
+        );
+        assert!(
+            targets.iter().any(|t| t.contains("ts=100.000300")),
+            "expected fetch for deleted thread 100.000300: {targets:?}"
+        );
+        let post_bodies: Vec<&str> = reqs
+            .iter()
+            .filter(|r| r.target.contains("chat.postMessage"))
+            .map(|r| r.body.as_str())
+            .collect();
+        assert_eq!(post_bodies.len(), 5);
+        assert!(post_bodies[3].contains(r#""thread_ts":"100.000100""#));
+        assert!(post_bodies[4].contains(r#""thread_ts":"100.000100""#));
+
+        assert!(db.has_channel_event("slack-replies", "103.000100").unwrap());
+        assert!(db
+            .has_channel_event("slack-replies", "slack_msg:C888888:103.000100")
+            .unwrap());
+        assert!(!db.has_channel_event("slack-replies", "102.000100").unwrap());
 
         let _ = std::fs::remove_dir_all(&base);
     }

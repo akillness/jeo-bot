@@ -19,6 +19,7 @@
   const CUSTOM_PINNED_VALUE = "__custom_pinned__";
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
+  const SSE_WATCHDOG_MS = 35000;
   const TOAST_TTL_MS = 4200;
   const MAX_VISIBLE_TOASTS = 4;
   const STALE_AFTER_MS = 3000;
@@ -1136,6 +1137,9 @@
     sseStatus: "disconnected",
     sseAttempt: 0,
     sseRetryTimer: null,
+    sseWatchdogTimer: null,
+    lastSseActivityAt: 0,
+    sseForbidden: false,
     sseProbing: false,
     modeSelectSig: "",
     thinkingSelectSig: "",
@@ -1182,6 +1186,8 @@
     evolveInFlightBot: "",
     taskDetailFetchSeq: 0,
     lastRenderedDetailTaskId: null,
+    isComposing: false,
+    providersRenderDeferred: false,
     searchComposing: false,
     searchTimer: null
   };
@@ -2162,6 +2168,10 @@
       window.clearTimeout(state.sseRetryTimer);
       state.sseRetryTimer = null;
     }
+    if (state.sseWatchdogTimer !== null) {
+      window.clearInterval(state.sseWatchdogTimer);
+      state.sseWatchdogTimer = null;
+    }
     if (state.sseSource) {
       state.sseSource.close();
       state.sseSource = null;
@@ -2208,6 +2218,10 @@
       state.searchTimer = null;
     }
     state.searchComposing = false;
+    state.isComposing = false;
+    state.providersRenderDeferred = false;
+    state.lastSseActivityAt = 0;
+    state.sseForbidden = false;
     clearDirtyFlags();
     state.csrfToken = "";
     state.bots = [];
@@ -2306,6 +2320,7 @@
 
   function hideAuthOverlay() {
     state.authenticated = true;
+    state.sseForbidden = false;
     dom.authError.hidden = true;
     dom.authError.textContent = "";
     dom.authOverlay.hidden = true;
@@ -5920,7 +5935,13 @@
     let headerSlot = dom.agentsRouterSection.querySelector(".providers-header-slot");
     let apiSlot = dom.agentsRouterSection.querySelector(".providers-api-slot");
     let oauthSlot = dom.agentsRouterSection.querySelector(".providers-oauth-slot");
-    if (forceAll || !headerSlot || !apiSlot || !oauthSlot) {
+    const activeEl = document.activeElement;
+    const composingInsideAgents = Boolean(state.isComposing && activeEl && dom.agentsRouterSection.contains(activeEl));
+    if (forceAll && composingInsideAgents) {
+      state.providersRenderDeferred = true;
+      state.dirty.jev = true;
+    }
+    if ((forceAll && !composingInsideAgents) || !headerSlot || !apiSlot || !oauthSlot) {
       clearNode(dom.agentsRouterSection);
       headerSlot = el("div", "providers-header-slot");
       apiSlot = el("div", "providers-api-slot");
@@ -5978,18 +5999,24 @@
     headerCard.appendChild(summaryRow);
     headerSlot.appendChild(headerCard);
 
+    const composingInsideApi = Boolean(state.isComposing && activeEl && apiSlot.contains(activeEl));
     if (state.providersVaultError) {
-      clearNode(apiSlot);
-      const apiSubErr = el("div", "providers-subhead");
-      apiSubErr.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
-      apiSubErr.appendChild(el("span", "badge badge-danger", t("providersVaultErrorBadge")));
-      apiSlot.appendChild(apiSubErr);
-      const banner = el("div", "alert-banner is-danger providers-vault-error");
-      banner.setAttribute("role", "alert");
-      banner.appendChild(el("strong", "", t("providersVaultErrorTitle")));
-      banner.appendChild(el("div", "providers-vault-error-msg", safeStr(state.providersVaultError)));
-      banner.appendChild(el("div", "providers-vault-error-hint", t("providersVaultErrorHint")));
-      apiSlot.appendChild(banner);
+      if (composingInsideApi) {
+        state.providersRenderDeferred = true;
+        state.dirty.jev = true;
+      } else {
+        clearNode(apiSlot);
+        const apiSubErr = el("div", "providers-subhead");
+        apiSubErr.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
+        apiSubErr.appendChild(el("span", "badge badge-danger", t("providersVaultErrorBadge")));
+        apiSlot.appendChild(apiSubErr);
+        const banner = el("div", "alert-banner is-danger providers-vault-error");
+        banner.setAttribute("role", "alert");
+        banner.appendChild(el("strong", "", t("providersVaultErrorTitle")));
+        banner.appendChild(el("div", "providers-vault-error-msg", safeStr(state.providersVaultError)));
+        banner.appendChild(el("div", "providers-vault-error-hint", t("providersVaultErrorHint")));
+        apiSlot.appendChild(banner);
+      }
     } else if (apiList.length > 0) {
       let apiSub = apiSlot.querySelector(".providers-subhead");
       let apiGrid = apiSlot.querySelector(".providers-api-grid");
@@ -6004,6 +6031,9 @@
       apiSub.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
       apiSub.appendChild(el("span", "badge badge-neutral", readyApiCount + " / " + apiList.length));
       patchApiProvidersGrid(apiGrid, apiList, forceAll, forceCard);
+    } else if (composingInsideApi) {
+      state.providersRenderDeferred = true;
+      state.dirty.jev = true;
     } else {
       clearNode(apiSlot);
     }
@@ -6223,14 +6253,29 @@
       desiredIds.add(aid);
       const existing = existingByAgent[aid] || null;
       const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
-      if (existing && isFocused && !forceAll && forceAgent !== aid) continue;
+      const wantsForce = Boolean(forceAll || forceAgent === aid);
+      if (existing && isFocused && state.isComposing) {
+        if (wantsForce) {
+          state.providersRenderDeferred = true;
+          state.dirty.jev = true;
+        }
+        continue;
+      }
+      if (existing && isFocused && !wantsForce) continue;
       const nextCard = buildOAuthAgentCard(ag, snap);
       if (existing) grid.replaceChild(nextCard, existing);
       else grid.appendChild(nextCard);
     }
     for (let i = 0; i < oldChildren.length; i += 1) {
       const aid = oldChildren[i].getAttribute("data-agent-card");
-      if (aid && !desiredIds.has(aid) && oldChildren[i].parentNode === grid) grid.removeChild(oldChildren[i]);
+      if (aid && !desiredIds.has(aid) && oldChildren[i].parentNode === grid) {
+        if (state.isComposing && activeEl && oldChildren[i].contains(activeEl)) {
+          state.providersRenderDeferred = true;
+          state.dirty.jev = true;
+          continue;
+        }
+        grid.removeChild(oldChildren[i]);
+      }
     }
   }
 
@@ -6476,14 +6521,29 @@
       desiredIds.add(pid);
       const existing = existingByProvider[pid] || null;
       const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
-      if (existing && isFocused && !forceAll && forceCard !== pid) continue;
+      const wantsForce = Boolean(forceAll || forceCard === pid);
+      if (existing && isFocused && state.isComposing) {
+        if (wantsForce) {
+          state.providersRenderDeferred = true;
+          state.dirty.jev = true;
+        }
+        continue;
+      }
+      if (existing && isFocused && !wantsForce) continue;
       const nextCard = buildApiProviderCard(ap);
       if (existing) grid.replaceChild(nextCard, existing);
       else grid.appendChild(nextCard);
     }
     for (let i = 0; i < oldChildren.length; i += 1) {
       const pid = oldChildren[i].getAttribute("data-provider-card");
-      if (pid && !desiredIds.has(pid) && oldChildren[i].parentNode === grid) grid.removeChild(oldChildren[i]);
+      if (pid && !desiredIds.has(pid) && oldChildren[i].parentNode === grid) {
+        if (state.isComposing && activeEl && oldChildren[i].contains(activeEl)) {
+          state.providersRenderDeferred = true;
+          state.dirty.jev = true;
+          continue;
+        }
+        grid.removeChild(oldChildren[i]);
+      }
     }
   }
 
@@ -7100,31 +7160,37 @@
     }
     const d = state.dirty;
     const active = state.activeView;
-    if (d.sidebar) { d.sidebar = false; renderSidebar(); }
-    if (d.topbar) { d.topbar = false; renderTopbar(); }
-    if (d.sessions && active === "sessions") { d.sessions = false; renderSessionsView(); }
-    if (d.channels && active === "channels") { d.channels = false; renderChannelsView(); }
-    if (d.chat && active === "chat") {
+    const isComposingInside = function (container) {
+      return Boolean(state.isComposing && container && document.activeElement && container.contains(document.activeElement));
+    };
+    const topbarEl = dom.topbarTitle && typeof dom.topbarTitle.closest === "function" ? dom.topbarTitle.closest("header") : null;
+    if (d.sidebar && !isComposingInside(dom.navSidebar)) { d.sidebar = false; renderSidebar(); }
+    if (d.topbar && !isComposingInside(topbarEl)) { d.topbar = false; renderTopbar(); }
+    if (d.sessions && active === "sessions" && !isComposingInside(dom.viewSessions)) { d.sessions = false; renderSessionsView(); }
+    if (d.channels && active === "channels" && !isComposingInside(dom.viewChannels)) { d.channels = false; renderChannelsView(); }
+    if (d.chat && active === "chat" && !isComposingInside(dom.viewChat)) {
       const forceScroll = d.forceScrollThread;
       d.chat = false;
       d.forceScrollThread = false;
       renderThread(forceScroll);
       renderCodingPlanCard();
     }
-    if (d.tasks && active === "tasks") { d.tasks = false; renderTaskList(); }
-    if (d.detail && state.inspectorOpen) { d.detail = false; renderDetail(); }
-    if (d.jev && active === "jev") {
+    if (d.tasks && active === "tasks" && !isComposingInside(dom.viewTasks)) { d.tasks = false; renderTaskList(); }
+    if (d.detail && state.inspectorOpen && !isComposingInside(dom.inspectorDrawer)) { d.detail = false; renderDetail(); }
+    if (d.jev && active === "jev" && !isComposingInside(dom.viewJev)) {
       d.jev = false;
+      const replayProviders = state.providersRenderDeferred;
+      state.providersRenderDeferred = false;
       if (state.authenticated && state.providersStale && !state.providersInFlight) {
         state.providersStale = false;
         loadProviders(false, { force: true });
       }
-      renderAgentsSection();
+      renderAgentsSection(replayProviders ? { forceAll: true } : undefined);
       renderJevView(state.evolve);
     }
-    if (d.skills && active === "skills") { d.skills = false; renderSkillsView(state.evolve); }
-    if (d.ontology && active === "ontology") { d.ontology = false; renderOntologyView(state.evolve); }
-    if (d.cua && active === "cua") { d.cua = false; renderCuaView(state.evolve); }
+    if (d.skills && active === "skills" && !isComposingInside(dom.viewSkills)) { d.skills = false; renderSkillsView(state.evolve); }
+    if (d.ontology && active === "ontology" && !isComposingInside(dom.viewOntology)) { d.ontology = false; renderOntologyView(state.evolve); }
+    if (d.cua && active === "cua" && !isComposingInside(dom.viewCua)) { d.cua = false; renderCuaView(state.evolve); }
   }
 
   function scheduleRender(flags) {
@@ -7231,14 +7297,18 @@
     }
   }
 
+  function markSseActivity() {
+    state.lastSseActivityAt = Date.now();
+  }
+
   function scheduleSseReconnect() {
-    if (!state.authenticated || state.sseRetryTimer !== null) return;
+    if (!state.authenticated || state.sseForbidden || state.sseRetryTimer !== null) return;
     const exp = Math.min(SSE_MAX_BACKOFF_MS, SSE_BASE_BACKOFF_MS * Math.pow(2, state.sseAttempt));
     const jitter = Math.floor(Math.random() * 400);
     state.sseAttempt += 1;
     state.sseRetryTimer = window.setTimeout(function () {
       state.sseRetryTimer = null;
-      if (state.authenticated) connectSse();
+      if (state.authenticated && !state.sseForbidden) connectSse();
     }, exp + jitter);
   }
 
@@ -7249,9 +7319,12 @@
       const res = await apiFetch("/api/ui/state");
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
       if (res.status === 403) {
+        closeSse();
         updateSseBadge("disconnected");
-        showToast(extractErrMsg(res.data, 403), "error");
-        scheduleSseReconnect();
+        if (!state.sseForbidden) {
+          state.sseForbidden = true;
+          showToast(extractErrMsg(res.data, 403), "error");
+        }
         return;
       }
       if (res.ok && res.data) applySnapshot(res.data, false);
@@ -7266,29 +7339,44 @@
 
   function connectSse() {
     closeSse();
-    if (!state.authenticated) return;
+    if (!state.authenticated || state.sseForbidden) return;
     updateSseBadge(state.sseAttempt > 0 ? "reconnecting" : "connecting");
     const sseUrl = state.selectedBot
       ? ("/api/ui/events?bot=" + encodeURIComponent(state.selectedBot))
       : "/api/ui/events";
     const source = new EventSource(sseUrl);
     state.sseSource = source;
+    markSseActivity();
+
+    state.sseWatchdogTimer = window.setInterval(function () {
+      if (!state.authenticated || state.sseForbidden) {
+        closeSse();
+        return;
+      }
+      if (state.sseSource === source && Date.now() - state.lastSseActivityAt > SSE_WATCHDOG_MS) {
+        state.sseAttempt = 0;
+        connectSse();
+      }
+    }, Math.min(10000, Math.floor(SSE_WATCHDOG_MS / 3)));
 
     source.addEventListener("open", function () {
+      if (state.sseSource !== source) return;
       state.sseAttempt = 0;
+      markSseActivity();
       updateSseBadge("live");
     });
 
     ["snapshot", "task_update", "needs_confirm", "bot_update", "orch_update", "evolve_update", "ping"].forEach(function (evtName) {
       source.addEventListener(evtName, function (e) {
+        if (state.sseSource !== source) return;
+        markSseActivity();
         if (typeof e.data === "string") handleSseJson(evtName, e.data);
       });
     });
 
     source.addEventListener("error", function () {
       if (state.sseSource !== source) return;
-      source.close();
-      state.sseSource = null;
+      closeSse();
       updateSseBadge("reconnecting");
       probeStateAfterSseError();
     });
@@ -7536,7 +7624,14 @@
       if (!state.authenticated) return;
       const res = await apiFetch("/api/ui/state");
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-      if (res.ok && res.data) applySnapshot(res.data, false);
+      if (res.ok && res.data) {
+        applySnapshot(res.data, false);
+        if (!state.sseSource) {
+          state.sseForbidden = false;
+          state.sseAttempt = 0;
+          connectSse();
+        }
+      }
       const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
       if (state.activeView === "jev") jobs.push(loadProviders(false, { force: true }));
       else state.providersStale = true;
@@ -7706,17 +7801,41 @@
 
     window.addEventListener("pagehide", closeSse);
     window.addEventListener("online", function () {
-      if (state.authenticated && !state.sseSource) {
+      if (state.authenticated && !state.sseForbidden && !state.sseSource) {
         state.sseAttempt = 0;
         connectSse();
       }
     });
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible" && state.authenticated && !state.sseSource) {
-        state.sseAttempt = 0;
-        connectSse();
+      if (document.visibilityState === "visible" && state.authenticated && !state.sseForbidden) {
+        if (!state.sseSource || Date.now() - state.lastSseActivityAt > SSE_WATCHDOG_MS) {
+          state.sseAttempt = 0;
+          connectSse();
+        }
       }
     });
+    document.addEventListener("compositionstart", function () {
+      state.isComposing = true;
+    }, true);
+    document.addEventListener("compositionend", function () {
+      state.isComposing = false;
+      const flushAfterCompose = function () {
+        if (state.isComposing) return;
+        if (state.providersRenderDeferred) state.dirty.jev = true;
+        const d = state.dirty;
+        if (
+          d.sidebar || d.topbar || d.sessions || d.channels || d.chat ||
+          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua
+        ) {
+          flushRender();
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(flushAfterCompose);
+      } else {
+        window.setTimeout(flushAfterCompose, 0);
+      }
+    }, true);
 
     document.addEventListener("keydown", function (e) {
       if (!dom.authOverlay.hidden) {

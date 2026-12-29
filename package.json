@@ -1,6 +1,6 @@
 {
   "name": "jeobts",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "JeoBts: Rust SuperAgent secretary bot framework with a Rattle verified policy core and thin cross-platform npm CLI",
   "license": "MIT",
   "type": "module",

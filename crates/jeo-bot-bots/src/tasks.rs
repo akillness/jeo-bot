@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_STALE_TASK_SECS: i64 = 120;
 pub const TASK_LEASE_TTL_MS: i64 = 30_000;
 const TASK_HEARTBEAT_INTERVAL_SECS: u64 = 10;
+const IDLE_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 const TASK_HISTORY_MAX_MESSAGES: usize = 40;
 const TASK_HISTORY_MAX_TOKENS: usize = 16_000;
 
@@ -426,6 +427,7 @@ struct ExecutorShared {
     stale_task_secs: i64,
     recovery_interval: Duration,
     last_recovery: Mutex<Instant>,
+    last_idle_checkpoint: Mutex<Instant>,
 }
 
 #[derive(Default)]
@@ -540,6 +542,7 @@ impl TaskExecutor {
             stale_task_secs,
             recovery_interval,
             last_recovery: Mutex::new(Instant::now()),
+            last_idle_checkpoint: Mutex::new(Instant::now()),
         });
 
         let mut workers = Vec::with_capacity(MAX_CONCURRENT_TASKS as usize);
@@ -886,6 +889,27 @@ fn maybe_recover_stale_tasks(shared: &ExecutorShared) {
     }
 }
 
+fn maybe_checkpoint_idle_wal(shared: &ExecutorShared) {
+    let should_run = {
+        let mut last = shared
+            .last_idle_checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() >= IDLE_WAL_CHECKPOINT_INTERVAL {
+            *last = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if !should_run {
+        return;
+    }
+    if let Ok(db) = shared.orch.home.open_db() {
+        let _ = db.try_checkpoint_truncate_idle();
+    }
+}
+
 struct IdleLeaderGuard<'a>(&'a AtomicBool);
 
 impl Drop for IdleLeaderGuard<'_> {
@@ -935,6 +959,7 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         if !should_claim {
             if shared.in_flight.load(Ordering::SeqCst) == 0 {
                 let _ = shared.orch.drain_deferred_p2_eval_if_idle(None);
+                maybe_checkpoint_idle_wal(&shared);
             }
             let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if shared.shutdown.load(Ordering::SeqCst) {
@@ -980,6 +1005,9 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         let Some((db, task, pre_cancelled, runtime)) = claimed_with_opts else {
             if shared.in_flight.load(Ordering::SeqCst) == 0 {
                 let _ = shared.orch.drain_deferred_p2_eval_if_idle(None);
+                if leader_guard.is_some() {
+                    maybe_checkpoint_idle_wal(&shared);
+                }
             }
             let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if shared.shutdown.load(Ordering::SeqCst) {
@@ -2789,6 +2817,7 @@ mod tests {
             stale_task_secs: DEFAULT_STALE_TASK_SECS,
             recovery_interval: Duration::from_secs(10),
             last_recovery: Mutex::new(Instant::now()),
+            last_idle_checkpoint: Mutex::new(Instant::now()),
         });
         run_claimed_task(&shared, &db, claimed, None);
         let after = db.get_task(task.id).unwrap().unwrap();
@@ -2894,6 +2923,7 @@ mod tests {
             stale_task_secs: DEFAULT_STALE_TASK_SECS,
             recovery_interval: Duration::from_secs(10),
             last_recovery: Mutex::new(Instant::now()),
+            last_idle_checkpoint: Mutex::new(Instant::now()),
         });
         // Mark runtime confirmed=true so it skips the pre-ask card and hits ask()'s http_origin/needs_confirm path.
         let rt = TaskRuntimeOptions {
@@ -3034,6 +3064,7 @@ echo '{{\"result\":\"first draft answer\"}}'\n",
             stale_task_secs: DEFAULT_STALE_TASK_SECS,
             recovery_interval: Duration::from_secs(10),
             last_recovery: Mutex::new(Instant::now()),
+            last_idle_checkpoint: Mutex::new(Instant::now()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

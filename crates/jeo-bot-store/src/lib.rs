@@ -36,7 +36,8 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
+pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -66,6 +67,19 @@ pub struct PendingKgForget {
     pub raw_content: String,
     #[serde(default)]
     pub memory_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterEventRecord {
+    pub id: i64,
+    pub channel_name: String,
+    pub kind: String,
+    pub message_id: String,
+    pub attempts: u32,
+    pub reason: String,
+    pub error_text: String,
+    pub payload_json: String,
     pub created_at: String,
 }
 
@@ -201,7 +215,7 @@ fn is_credentials_lock_stale(
     match meta.modified() {
         Ok(mtime) => match now.duration_since(mtime) {
             Ok(age) => {
-                if age > stale_dur {
+                if age > stale_dur && info.pid != Some(std::process::id()) {
                     return true;
                 }
                 age >= Duration::from_millis(500)
@@ -3054,6 +3068,31 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        if version < 8 {
+            self.with_savepoint("sp_migrate_v8", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 8 {
+                    return Ok(());
+                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS dead_letter_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        channel_name TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        message_id TEXT NOT NULL,
+                        attempts INTEGER NOT NULL,
+                        reason TEXT NOT NULL,
+                        error_text TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_dead_letter_events_channel_id
+                        ON dead_letter_events(channel_name, id DESC);
+                    PRAGMA user_version = 8;",
+                )?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -3330,6 +3369,44 @@ impl StateDb {
                 let _ = self.set_pending_wal_scrub_flag(true);
                 Ok(false)
             }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Best-effort idle `PRAGMA wal_checkpoint(TRUNCATE)` that returns `Ok(false)` when busy
+    /// without marking `pending_wal_scrub`, and always restores `busy_timeout`.
+    pub fn try_checkpoint_truncate_idle(&self) -> Result<bool, StoreError> {
+        if self.db_path.is_none() {
+            return Ok(true);
+        }
+        struct BusyTimeoutGuard<'a> {
+            conn: &'a Connection,
+            prev: i64,
+        }
+        impl Drop for BusyTimeoutGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self
+                    .conn
+                    .execute_batch(&format!("PRAGMA busy_timeout = {};", self.prev));
+            }
+        }
+        let prev_timeout: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap_or(10_000);
+        let _ = self.conn.execute_batch("PRAGMA busy_timeout = 0;");
+        let _restore = BusyTimeoutGuard {
+            conn: &self.conn,
+            prev: prev_timeout,
+        };
+        let checkpoint_res: Result<(i64, i64, i64), rusqlite::Error> =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                });
+        match checkpoint_res {
+            Ok((busy, _log, _checkpointed)) => Ok(busy == 0),
+            Err(e) if is_sqlite_busy(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -5134,6 +5211,100 @@ impl StateDb {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_dead_letter_event(
+        &self,
+        channel_name: &str,
+        kind: &str,
+        message_id: &str,
+        attempts: u32,
+        reason: &str,
+        error_text: &str,
+        payload_json: &str,
+    ) -> Result<i64, StoreError> {
+        let ts = now_iso();
+        let clean_channel = jeo_bot_policy::strip_ansi_bidi_and_controls(channel_name);
+        let clean_kind = jeo_bot_policy::strip_ansi_bidi_and_controls(kind);
+        let clean_msg_id = jeo_bot_policy::strip_ansi_bidi_and_controls(message_id);
+        let clean_reason = jeo_bot_policy::strip_ansi_bidi_and_controls(reason);
+        let clean_error = jeo_bot_policy::strip_ansi_bidi_and_controls(error_text);
+        let clean_payload = jeo_bot_policy::strip_ansi_bidi_and_controls(payload_json);
+        self.with_savepoint("sp_insert_dead_letter_event", |conn| {
+            conn.execute(
+                "INSERT INTO dead_letter_events(
+                    channel_name, kind, message_id, attempts, reason, error_text, payload_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    clean_channel,
+                    clean_kind,
+                    clean_msg_id,
+                    i64::from(attempts),
+                    clean_reason,
+                    clean_error,
+                    clean_payload,
+                    ts,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            let cutoff_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM dead_letter_events ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                    params![DEAD_LETTER_EVENTS_MAX_ROWS as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(cutoff) = cutoff_id {
+                conn.execute(
+                    "DELETE FROM dead_letter_events WHERE id <= ?1",
+                    params![cutoff],
+                )?;
+            }
+            Ok(id)
+        })
+    }
+
+    pub fn list_dead_letter_events(
+        &self,
+        channel_name: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeadLetterEventRecord>, StoreError> {
+        let lim = limit.clamp(1, DEAD_LETTER_EVENTS_MAX_ROWS) as i64;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DeadLetterEventRecord> {
+            let attempts_i64: i64 = r.get(4)?;
+            Ok(DeadLetterEventRecord {
+                id: r.get(0)?,
+                channel_name: r.get(1)?,
+                kind: r.get(2)?,
+                message_id: r.get(3)?,
+                attempts: u32::try_from(attempts_i64.max(0)).unwrap_or(u32::MAX),
+                reason: r.get(5)?,
+                error_text: r.get(6)?,
+                payload_json: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        };
+        if let Some(ch) = channel_name {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, channel_name, kind, message_id, attempts, reason, error_text, payload_json, created_at
+                 FROM dead_letter_events
+                 WHERE channel_name = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![ch, lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, channel_name, kind, message_id, attempts, reason, error_text, payload_json, created_at
+                 FROM dead_letter_events
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
     }
 
     pub fn list_audit_events_by_category(
@@ -11016,6 +11187,16 @@ mod tests {
                 "future-dated fresh lock owned by live current PID must not be stolen"
             );
 
+            // Past-dated (> stale_dur) lock owned by live current PID must not be stolen either.
+            let _ = std::process::Command::new("/usr/bin/touch")
+                .args(["-t", "202001010000", lock_path.to_str().unwrap()])
+                .status();
+            let meta_old_self = fs::symlink_metadata(&lock_path).unwrap();
+            assert!(
+                !is_credentials_lock_stale(&meta_old_self, &live_info, now, 30),
+                "aged lock owned by live current PID must not be reclaimed prematurely"
+            );
+
             // Replace with dead PID and far-future mtime -> lease reclaims cleanly!
             fs::write(
                 &lock_path,
@@ -11314,7 +11495,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
 
         let expected_indexes = [
             "idx_tasks_created",
@@ -11918,6 +12099,131 @@ mod tests {
         // Re-acquiring the lease in the same process & thread must succeed immediately.
         assert!(db.try_acquire_lease(&lease_key, 60_000).unwrap());
         db.release_lease(&lease_key).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_checkpoint_truncate_idle_handles_busy_without_scrub_marker_and_truncates_when_idle() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-idle-wal-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.clone());
+        home.init().unwrap();
+        let db = home.open_db().unwrap();
+        db.add_memory("sec", "user", "idle checkpoint test fact", &[])
+            .unwrap();
+        let wal_path = sidecar_path(&home.db_path(), "-wal");
+        let wal_len_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_len_before > 0,
+            "expected non-empty WAL before checkpoint"
+        );
+
+        let reader = Connection::open(home.db_path()).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _cnt: i64 = reader
+            .query_row("SELECT COUNT(*) FROM bot_memories;", [], |r| r.get(0))
+            .unwrap();
+
+        assert!(!db.try_checkpoint_truncate_idle().unwrap());
+        assert!(
+            !db.has_pending_wal_scrub(),
+            "idle checkpoint must never set pending_wal_scrub on busy"
+        );
+        let timeout_busy: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_busy, 10_000);
+
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        assert!(db.try_checkpoint_truncate_idle().unwrap());
+        assert!(!db.has_pending_wal_scrub());
+        let timeout_idle: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_idle, 10_000);
+        let wal_len_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "WAL must be truncated to 0 bytes when idle"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_letter_events_table_caps_at_500_rows_and_upgrades_from_v7() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-store-v8-dlq-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO state_meta(key, value, updated_at) VALUES ('pending_wal_scrub', '0', '2026-12-01T00:00:00Z');
+                 CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_slug TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL, mode TEXT NOT NULL, provider TEXT, model TEXT, requested_thinking TEXT NOT NULL DEFAULT 'auto', effective_thinking TEXT, thinking_note TEXT, stage TEXT NOT NULL DEFAULT 'queued', route_summary TEXT, fallback_count INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER, result_text TEXT, error_text TEXT, confirm_question TEXT, confirm_options_json TEXT NOT NULL DEFAULT '[]', confirm_choice_index INTEGER, confirm_choice_label TEXT, parent_task_id INTEGER, owner_pid INTEGER, options_json TEXT, created_at TEXT NOT NULL, started_at TEXT, updated_at TEXT NOT NULL, finished_at TEXT, session_id TEXT);
+                 CREATE TABLE bot_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, action TEXT NOT NULL, bot_slug TEXT, room_id TEXT, detail_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&db_path).unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 8);
+        assert!(db.list_dead_letter_events(None, 20).unwrap().is_empty());
+
+        let plan: String = {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT id FROM dead_letter_events WHERE channel_name = 'ch-a' ORDER BY id DESC LIMIT 10",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ")
+        };
+        assert!(
+            plan.contains("idx_dead_letter_events_channel_id"),
+            "unexpected query plan: {plan}"
+        );
+
+        for i in 0..505usize {
+            let ch = if i % 2 == 0 { "ch-a" } else { "ch-b" };
+            db.insert_dead_letter_event(
+                ch,
+                "discord",
+                &format!("msg-{i}"),
+                3,
+                "retry_cap_exceeded",
+                "HTTP 400: bad",
+                &format!(r#"{{"id":"msg-{i}"}}"#),
+            )
+            .unwrap();
+        }
+
+        let all = db.list_dead_letter_events(None, 500).unwrap();
+        assert_eq!(all.len(), 500);
+        assert_eq!(all.first().unwrap().message_id, "msg-504");
+        assert_eq!(all.last().unwrap().message_id, "msg-5");
+
+        let only_a = db.list_dead_letter_events(Some("ch-a"), 500).unwrap();
+        assert!(!only_a.is_empty());
+        assert!(only_a.iter().all(|r| r.channel_name == "ch-a"));
+        assert_eq!(only_a.first().unwrap().message_id, "msg-504");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

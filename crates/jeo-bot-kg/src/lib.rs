@@ -670,6 +670,44 @@ impl KgDb {
         }
     }
 
+    /// Best-effort idle `PRAGMA wal_checkpoint(TRUNCATE)` that returns `Ok(false)` when busy
+    /// without marking `pending_wal_scrub`, and always restores `busy_timeout`.
+    pub fn try_checkpoint_truncate_idle(&self) -> Result<bool, KgError> {
+        if self.db_path.is_none() {
+            return Ok(true);
+        }
+        struct BusyTimeoutGuard<'a> {
+            conn: &'a Connection,
+            prev: i64,
+        }
+        impl Drop for BusyTimeoutGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self
+                    .conn
+                    .execute_batch(&format!("PRAGMA busy_timeout = {};", self.prev));
+            }
+        }
+        let prev_timeout: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap_or(10_000);
+        let _ = self.conn.execute_batch("PRAGMA busy_timeout = 0;");
+        let _restore = BusyTimeoutGuard {
+            conn: &self.conn,
+            prev: prev_timeout,
+        };
+        let checkpoint_res: Result<(i64, i64, i64), rusqlite::Error> =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                });
+        match checkpoint_res {
+            Ok((busy, _log, _checkpointed)) => Ok(busy == 0),
+            Err(e) if is_sqlite_busy(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn used_pages(&self) -> Result<(u64, u64, u64), KgError> {
         let page_count: u64 = self
             .conn
@@ -2575,5 +2613,66 @@ END;
             .unwrap();
         assert_eq!(packed_inflected.hits[0].entity_id, ent.id);
         assert_eq!(packed_inflected.hits[0].lex_rank, Some(1));
+    }
+
+    #[test]
+    fn try_checkpoint_truncate_idle_handles_busy_without_scrub_marker_and_truncates_when_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-kg-idle-wal-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kg.db");
+        let db = KgDb::open(&db_path).unwrap();
+        db.ingest_episode(
+            "sec",
+            "turn",
+            ProvenanceTier::UserDirect,
+            "s1",
+            "idle-wal-key",
+            "idle checkpoint episode",
+        )
+        .unwrap();
+        let wal_path = sidecar_path(&db_path, "-wal");
+        let wal_len_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_len_before > 0,
+            "expected non-empty WAL before checkpoint"
+        );
+
+        let reader = Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _cnt: i64 = reader
+            .query_row("SELECT COUNT(*) FROM kg_episodes;", [], |r| r.get(0))
+            .unwrap();
+
+        assert!(!db.try_checkpoint_truncate_idle().unwrap());
+        assert!(
+            !db.has_pending_wal_scrub(),
+            "idle checkpoint must never set pending_wal_scrub on busy"
+        );
+        let timeout_busy: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_busy, 10_000);
+
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        assert!(db.try_checkpoint_truncate_idle().unwrap());
+        assert!(!db.has_pending_wal_scrub());
+        let timeout_idle: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_idle, 10_000);
+        let wal_len_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "WAL must be truncated to 0 bytes when idle"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

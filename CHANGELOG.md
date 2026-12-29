@@ -2,6 +2,15 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.3] - 2026-12-29
+
+Wave 7 self-improvement fixes addressing verified findings from the live Gemini Web (`Neon, Pro`) review (5 real bugs fixed, 6 already mitigated in code, 3 deferred with technical rationale). *(Claude review cadence: `2/5` toward next scheduled review at Wave 10.)*
+
+- **MCP `FrameReader` response/notification demux**: Split `FrameReader::spawn` onto an unbounded RPC response channel (`resp_tx`/`resp_rx`) and a bounded non-blocking `sync_channel(16)` notification queue (`try_send` with `dropped_notifications` counter), preventing >16 notification bursts before `send()` from blocking stdout drains.
+- **Idle WAL checkpoint & `dead_letter_events` (`state.db` `SCHEMA_VERSION = 8`)**: Added non-marking `try_checkpoint_truncate_idle()` on `StateDb` and `KgDb` (invoked every 5 min from `TaskExecutor`'s idle poll leader without creating `pending_wal_scrub` markers on busy), added capped `dead_letter_events` (500 rows, recursive JSON secret redaction + 16 KiB UTF-8 truncation) persisted before poison-pill cursor advancement, and exempted same-process PIDs during aged `credentials.lock` checks.
+- **Slack `conversations.replies` backfill**: Fetched updated thread replies (`reply_count > 0 && latest_reply > cur`, paginated up to 5 pages, filtered & deduped atomically alongside top-level messages, tolerating `thread_not_found`).
+- **Web UI SSE watchdog & global IME `isComposing` guard**: Added a 35s SSE activity watchdog (`>2x` 15s server `ping`), forced stale-socket reconnection on iOS Safari `visibilitychange`, stopped infinite `403` reconnect loops (manual Refresh clears), and added document-level capture `compositionstart`/`compositionend` guards across rAF `flushRender()` and card patchers (`patchOAuthAgentsGrid`/`patchApiProvidersGrid`) so Korean/CJK IME composition is never interrupted.
+
 ## [0.0.2] - 2026-12-29
 
 Wave 6 post-review self-improvement fixes addressing findings from the scheduled 5th-wave Claude Code review (0 P0, 5 P1, 12 P2) and Gemini App architecture review. *(Claude review cadence: `1/5` toward next scheduled review at Wave 10.)*

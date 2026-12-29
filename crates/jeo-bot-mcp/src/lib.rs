@@ -18,7 +18,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -849,28 +850,66 @@ pub fn read_jsonrpc_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, M
     }
 }
 
+const NOTIFICATION_QUEUE_CAPACITY: usize = 16;
+const MAX_SKIPPED_STALE_RESPONSES: usize = 64;
+
 struct FrameReader {
-    rx: mpsc::Receiver<Result<Option<Value>, McpError>>,
+    resp_rx: mpsc::Receiver<Result<Option<Value>, McpError>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    notif_rx: mpsc::Receiver<Value>,
+    dropped_notifications: Arc<AtomicU64>,
     _handle: thread::JoinHandle<()>,
 }
 
 impl FrameReader {
     fn spawn<R: Read + Send + 'static>(reader: R) -> Self {
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let (notif_tx, notif_rx) = mpsc::sync_channel(NOTIFICATION_QUEUE_CAPACITY);
+        let dropped_notifications = Arc::new(AtomicU64::new(0));
+        let dropped_c = Arc::clone(&dropped_notifications);
         let handle = thread::spawn(move || {
             let mut buf_reader = BufReader::new(reader);
             loop {
                 let frame = read_jsonrpc_frame(&mut buf_reader);
-                let stop = !matches!(&frame, Ok(Some(_)));
-                if tx.send(frame).is_err() || stop {
-                    break;
+                match frame {
+                    Ok(Some(val)) => {
+                        let is_rpc_response = val.is_object()
+                            && val.get("method").is_none()
+                            && val.get("id").is_some();
+                        if is_rpc_response {
+                            if resp_tx.send(Ok(Some(val))).is_err() {
+                                break;
+                            }
+                        } else {
+                            match notif_tx.try_send(val) {
+                                Ok(()) => {}
+                                Err(mpsc::TrySendError::Full(_)) => {
+                                    dropped_c.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = resp_tx.send(other);
+                        break;
+                    }
                 }
             }
         });
         Self {
-            rx,
+            resp_rx,
+            notif_rx,
+            dropped_notifications,
             _handle: handle,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn dropped_notifications(&self) -> u64 {
+        self.dropped_notifications.load(Ordering::Relaxed)
     }
 
     fn recv_with_deadline(
@@ -882,15 +921,13 @@ impl FrameReader {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| McpError::Timeout(context.to_string()))?;
-        match self.rx.recv_timeout(remaining) {
+        match self.resp_rx.recv_timeout(remaining) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(McpError::Timeout(context.to_string())),
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
         }
     }
 }
-
-const MAX_SKIPPED_NOTIFICATIONS: usize = 64;
 
 struct FrameWriter {
     tx: mpsc::Sender<(Vec<u8>, mpsc::Sender<std::io::Result<()>>)>,
@@ -962,7 +999,7 @@ impl StdioSession {
     }
 
     fn recv_response_for_id(&mut self, expected_id: u64, context: &str) -> Result<Value, McpError> {
-        for _ in 0..=MAX_SKIPPED_NOTIFICATIONS {
+        for _ in 0..=MAX_SKIPPED_STALE_RESPONSES {
             let frame = self
                 .recv_frame(context)?
                 .ok_or_else(|| McpError::Protocol(format!("server closed during {context}")))?;
@@ -971,10 +1008,10 @@ impl StdioSession {
             {
                 return Ok(frame);
             }
-            // Skip interleaved JSON-RPC notifications and server-initiated requests.
+            // Discard stale mismatched RPC response IDs up to a bounded count.
         }
         Err(McpError::Protocol(format!(
-            "exceeded {MAX_SKIPPED_NOTIFICATIONS} interleaved notifications waiting for {context} (id={expected_id})"
+            "exceeded {MAX_SKIPPED_STALE_RESPONSES} stale responses waiting for {context} (id={expected_id})"
         )))
     }
 
@@ -2487,47 +2524,117 @@ done"#;
 
     #[test]
     fn frame_reader_applies_sync_channel_backpressure() {
-        struct CountingReader {
-            remaining: usize,
-            emitted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        struct BurstReader {
+            sent_notifications: usize,
+            total_notifications: usize,
+            sent_response: bool,
         }
-        impl Read for CountingReader {
+        impl Read for BurstReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    return Ok(0);
+                if self.sent_notifications < self.total_notifications {
+                    let idx = self.sent_notifications;
+                    self.sent_notifications += 1;
+                    let line = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"idx\":{idx}}}}}\n"
+                    );
+                    let bytes = line.as_bytes();
+                    assert!(buf.len() >= bytes.len());
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    return Ok(bytes.len());
                 }
-                let idx = self
-                    .emitted
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.remaining -= 1;
-                let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{idx}}}\n");
-                let bytes = line.as_bytes();
-                assert!(buf.len() >= bytes.len());
-                buf[..bytes.len()].copy_from_slice(bytes);
-                Ok(bytes.len())
+                if !self.sent_response {
+                    self.sent_response = true;
+                    let line = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"ok\":true}}\n";
+                    let bytes = line.as_bytes();
+                    assert!(buf.len() >= bytes.len());
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    return Ok(bytes.len());
+                }
+                Ok(0)
             }
         }
-        let emitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fr = FrameReader::spawn(CountingReader {
-            remaining: 40,
-            emitted: std::sync::Arc::clone(&emitted),
+        let fr = FrameReader::spawn(BurstReader {
+            sent_notifications: 0,
+            total_notifications: 40,
+            sent_response: false,
         });
-        thread::sleep(Duration::from_millis(80));
-        let buffered_before_drain = emitted.load(std::sync::atomic::Ordering::SeqCst);
-        // With sync_channel(16), at most 16 queued + 1 blocked send + 1 BufReader prefetch can exist.
-        assert!(
-            buffered_before_drain <= 18,
-            "expected bounded backpressure <= 18 emitted frames, got {buffered_before_drain}"
-        );
-        let mut received = 0usize;
-        for _ in 0..40 {
-            if let Ok(Some(_)) =
-                fr.recv_with_deadline(Instant::now() + Duration::from_secs(2), "backpressure")
-            {
-                received += 1;
-            }
+        // RPC response must arrive promptly without draining notif_rx first.
+        let resp = fr
+            .recv_with_deadline(Instant::now() + Duration::from_secs(2), "backpressure")
+            .expect("response recv must succeed")
+            .expect("expected RPC response frame");
+        assert_eq!(resp["id"], 99);
+        assert_eq!(resp["result"]["ok"], true);
+
+        let dropped = fr.dropped_notifications();
+        assert!(dropped > 0, "expected excess notifications to be dropped");
+        let mut queued = 0usize;
+        while fr.notif_rx.try_recv().is_ok() {
+            queued += 1;
         }
-        assert_eq!(received, 40);
+        assert!(
+            queued <= NOTIFICATION_QUEUE_CAPACITY,
+            "expected queued notifications <= {NOTIFICATION_QUEUE_CAPACITY}, got {queued}"
+        );
+        assert_eq!(queued + dropped as usize, 40);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_burst_32_notifications_before_send_does_not_deadlock_response() {
+        let script = r#"i=1
+while [ "$i" -le 32 ]; do
+  printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\",\"params\":{\"seq\":$i}}"
+  i=$((i + 1))
+done
+if IFS= read -r line; then
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+fi"#;
+        let start = Instant::now();
+        let mut session = spawn_stdio_session(
+            "burst-srv",
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while session.reader.dropped_notifications() < 16 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            session.reader.dropped_notifications(),
+            16,
+            "expected reader thread to drain all 32 startup notifications and drop 16 without blocking"
+        );
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "jeo-bot", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        session.send(&req, "initialize").unwrap();
+        let resp = session
+            .recv_response_for_id(1, "initialize")
+            .expect("RPC response must succeed after 32 startup notifications");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["ok"], true);
+        assert!(start.elapsed() < MCP_CALL_TIMEOUT);
+
+        let mut queued = 0usize;
+        while session.reader.notif_rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, NOTIFICATION_QUEUE_CAPACITY);
+        session.shutdown();
     }
 
     #[cfg(unix)]
