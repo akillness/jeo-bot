@@ -398,7 +398,277 @@ for (const crate of RATTLE_CRATES) {
   }
 }
 
-// 8. Zero unsafe across all Rust crates (especially policy and bots)
+// 8. Normalized body parity for pure mirrored policy functions between `.rt` and `.rs`
+function stripCommentsAndWs(s) {
+  return s
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractFnRecord(relPath, fnName) {
+  const src = read(relPath);
+  const sigNeedle = `pub fn ${fnName}(`;
+  const start = src.indexOf(sigNeedle);
+  if (start < 0) {
+    errors.push(`${relPath}: missing ${sigNeedle}`);
+    return null;
+  }
+  // Find parameter list end.
+  let parenDepth = 0;
+  let sigEnd = -1;
+  for (let i = src.indexOf("(", start); i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        sigEnd = i;
+        break;
+      }
+    }
+  }
+  if (sigEnd < 0) {
+    errors.push(`${relPath}: unclosed signature for ${fnName}`);
+    return null;
+  }
+  // Scan contract clauses (`requires { ... }` / `ensures { ... }`) until the function body `{`.
+  let cursor = sigEnd + 1;
+  let requiresText = "";
+  let bodyStart = -1;
+  while (cursor < src.length) {
+    const ch = src[cursor];
+    if (ch === "{") {
+      // Check if preceded by `requires` or `ensures`.
+      const before = src.slice(sigEnd + 1, cursor);
+      const kwMatch = before.match(/\b(requires|ensures)\s*$/);
+      let depth = 0;
+      let close = -1;
+      for (let j = cursor; j < src.length; j += 1) {
+        if (src[j] === "{") depth += 1;
+        else if (src[j] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            close = j;
+            break;
+          }
+        }
+      }
+      if (close < 0) {
+        errors.push(`${relPath}: unclosed block in ${fnName}`);
+        return null;
+      }
+      if (kwMatch) {
+        if (kwMatch[1] === "requires") {
+          requiresText = stripCommentsAndWs(src.slice(cursor + 1, close));
+        }
+        sigEnd = close;
+        cursor = close + 1;
+        continue;
+      }
+      bodyStart = cursor;
+      return {
+        requires: requiresText,
+        body: stripCommentsAndWs(src.slice(bodyStart + 1, close)),
+      };
+    }
+    cursor += 1;
+  }
+  errors.push(`${relPath}: missing body for ${fnName}`);
+  return null;
+}
+
+function normalizeExpr(raw) {
+  let s = stripCommentsAndWs(raw);
+  // Normalize `.clamp(lo, hi)` -> `clamp(x, lo, hi)` (stripping optional trailing comma from rustfmt).
+  s = s.replace(
+    /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\.clamp\(\s*([^,]+?)\s*,\s*([^,)]+?)\s*,?\s*\)/g,
+    "clamp($1, $2, $3)",
+  );
+  // Normalize if x < lo { lo } else if x > hi { hi } else { x } -> clamp(x, lo, hi).
+  s = s.replace(
+    /\bif\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*<\s*([A-Z0-9_]+)\s*\{\s*\2\s*\}\s*else\s+if\s+\1\s*>\s*([A-Z0-9_]+)\s*\{\s*\3\s*\}\s*else\s*\{\s*\1\s*\}/g,
+    "clamp($1, $2, $3)",
+  );
+  // Normalize inclusive range contains `(lo..=hi).contains(&x)` -> `in_range(x, lo, hi)`.
+  s = s.replace(
+    /\(\s*([A-Z0-9_]+)\s*\.\.=\s*([A-Z0-9_]+)\s*\)\s*\.contains\(\s*&\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)/g,
+    "in_range($3, $1, $2)",
+  );
+  // Normalize `x >= lo && x <= hi` -> `in_range(x, lo, hi)`.
+  s = s.replace(
+    /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*>=\s*([A-Z0-9_]+)\s*&&\s*\1\s*<=\s*([A-Z0-9_]+)/g,
+    "in_range($1, $2, $3)",
+  );
+  // Normalize chained `a.min(b).min(c)` -> `min(min(a, b), c)`.
+  let prev;
+  do {
+    prev = s;
+    s = s.replace(
+      /\b([a-zA-Z_][a-zA-Z0-9_(), ]*?)\.min\(\s*([a-zA-Z0-9_]+)\s*\)/g,
+      "min($1, $2)",
+    );
+    s = s.replace(
+      /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\.max\(\s*([a-zA-Z0-9_]+)\s*\)/g,
+      "max($1, $2)",
+    );
+  } while (s !== prev);
+  // Normalize `if a > b { b } else { a }` -> `min(a, b)`.
+  s = s.replace(
+    /\bif\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*>\s*([a-zA-Z0-9_]+)\s*\{\s*\2\s*\}\s*else\s*\{\s*\1\s*\}/g,
+    "min($1, $2)",
+  );
+  // Normalize `if a > b { a } else { b }` -> `max(a, b)`.
+  s = s.replace(
+    /\bif\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*>\s*([a-zA-Z0-9_]+)\s*\{\s*\1\s*\}\s*else\s*\{\s*\2\s*\}/g,
+    "max($1, $2)",
+  );
+  // Normalize `1u64 << k` and the exact pow2 ladder -> `pow2(k)`.
+  s = s.replace(/\b1u64\s*<<\s*([a-zA-Z_][a-zA-Z0-9_]*)\b/g, "pow2($1)");
+  s = s.replace(
+    /\bif\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*==\s*0\s*\{\s*1\s*\}\s*else\s+if\s+\1\s*==\s*1\s*\{\s*2\s*\}\s*else\s+if\s+\1\s*==\s*2\s*\{\s*4\s*\}\s*else\s+if\s+\1\s*==\s*3\s*\{\s*8\s*\}\s*else\s*\{\s*16\s*\}/g,
+    "pow2($1)",
+  );
+  // Collapse `let clamped = min(scaled, ceil_backoff); min(clamped, MAX)` into `min(min(scaled, ceil_backoff), MAX)`.
+  s = s.replace(
+    /let\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(min\([^;]+\))\s*;\s*min\(\s*\1\s*,\s*([^)]+)\s*\)/g,
+    "min($2, $3)",
+  );
+  return s.replace(/\s+/g, " ").trim();
+}
+
+const SKILL_STATES = [
+  "Observed",
+  "Drafted",
+  "Linted",
+  "SandboxedEval",
+  "NeedsConfirm",
+  "Active",
+  "Stale",
+  "Quarantined",
+  "Retired",
+  "Rejected",
+];
+
+function parseEnumMatchMap(body, scrutinee, enumName, variants) {
+  const re = new RegExp(`match\\s+${scrutinee}\\s*\\{([\\s\\S]*)\\}`);
+  const m = body.match(re);
+  if (!m) return null;
+  const inner = m[1];
+  const map = new Map();
+  const armRe = /([^,]+?)\s*=>\s*([^,]+)(?:,|$)/g;
+  let arm;
+  let wildcard = null;
+  while ((arm = armRe.exec(inner)) !== null) {
+    const pat = arm[1].trim();
+    const val = arm[2].trim();
+    if (/^[a-z_][a-z0-9_]*$/.test(pat)) {
+      wildcard = { ident: pat, val };
+      continue;
+    }
+    const parts = pat.split("|").map((p) => p.trim());
+    for (const p of parts) {
+      const prefix = `${enumName}::`;
+      if (!p.startsWith(prefix)) return null;
+      const v = p.slice(prefix.length);
+      map.set(v, val);
+    }
+  }
+  if (wildcard) {
+    for (const v of variants) {
+      if (!map.has(v)) {
+        map.set(v, wildcard.val === wildcard.ident ? `${enumName}::${v}` : wildcard.val);
+      }
+    }
+  }
+  return map;
+}
+
+function verifyBodyParity(fnName, rtPath, rsPath, mode) {
+  const rt = extractFnRecord(rtPath, fnName);
+  const rs = extractFnRecord(rsPath, fnName);
+  if (!rt || !rs) return false;
+  if (mode === "can_quarantine_skill") {
+    const rtGuard = rt.body.match(/^if\s+([^{]+)\{\s*false\s*\}\s*else\s*\{([\s\S]*)\}$/);
+    const rsGuard = rs.body.match(/^if\s+([^{]+)\{\s*false\s*\}\s*else\s*\{([\s\S]*)\}$/);
+    if (!rtGuard || !rsGuard || stripCommentsAndWs(rtGuard[1]) !== stripCommentsAndWs(rsGuard[1])) {
+      errors.push(`${fnName}: guard mismatch (.rt vs .rs)`);
+      return false;
+    }
+    const rtMap = parseEnumMatchMap(rtGuard[2], "state", "SkillState", SKILL_STATES);
+    const rsMap = parseEnumMatchMap(rsGuard[2], "state", "SkillState", SKILL_STATES);
+    if (!rtMap || !rsMap || rtMap.size !== SKILL_STATES.length || rsMap.size !== SKILL_STATES.length) {
+      errors.push(`${fnName}: failed to parse all ${SKILL_STATES.length} SkillState arms`);
+      return false;
+    }
+    for (const st of SKILL_STATES) {
+      if (rtMap.get(st) !== rsMap.get(st)) {
+        errors.push(`${fnName}: arm mismatch on SkillState::${st}: .rt=${rtMap.get(st)} vs .rs=${rsMap.get(st)}`);
+        return false;
+      }
+    }
+    return true;
+  }
+  if (mode === "resolve_quarantine_restore_state") {
+    const rtMap = parseEnumMatchMap(rt.body, "pre_state", "SkillState", SKILL_STATES);
+    const rsMap = parseEnumMatchMap(rs.body, "pre_state", "SkillState", SKILL_STATES);
+    if (!rtMap || !rsMap || rtMap.size !== SKILL_STATES.length || rsMap.size !== SKILL_STATES.length) {
+      errors.push(`${fnName}: failed to parse all ${SKILL_STATES.length} SkillState arms`);
+      return false;
+    }
+    for (const st of SKILL_STATES) {
+      if (rtMap.get(st) !== rsMap.get(st)) {
+        errors.push(`${fnName}: arm mismatch on SkillState::${st}: .rt=${rtMap.get(st)} vs .rs=${rsMap.get(st)}`);
+        return false;
+      }
+    }
+    return true;
+  }
+  if (mode === "next_failure_state") {
+    if (!rt.requires.includes("max_failures > 0")) {
+      errors.push(`${fnName}: .rt missing requires { max_failures > 0 }`);
+      return false;
+    }
+    const rsGuardMatch = rs.body.match(/^let\s+threshold\s*=\s*max_failures\.max\(1\)\s*;\s*(.*)$/);
+    if (!rsGuardMatch) {
+      errors.push(`${fnName}: .rs missing max_failures.max(1) runtime guard`);
+      return false;
+    }
+    const normRt = normalizeExpr(rt.body);
+    const normRs = normalizeExpr(rsGuardMatch[1].replace(/\bthreshold\b/g, "max_failures"));
+    if (normRt !== normRs) {
+      errors.push(`${fnName}: normalized body mismatch\n    .rt: ${normRt}\n    .rs: ${normRs}`);
+      return false;
+    }
+    return true;
+  }
+  const normRt = normalizeExpr(rt.body);
+  const normRs = normalizeExpr(rs.body);
+  if (normRt !== normRs) {
+    errors.push(`${fnName}: normalized body mismatch\n    .rt: ${normRt}\n    .rs: ${normRs}`);
+    return false;
+  }
+  return true;
+}
+
+const bodyParityTargets = [
+  ["can_quarantine_skill", "rattle/crates/skill_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "can_quarantine_skill"],
+  ["resolve_quarantine_restore_state", "rattle/crates/skill_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "resolve_quarantine_restore_state"],
+  ["next_channel_poll_backoff_secs", "rattle/crates/policy_gate/src/lib.rt", "crates/jeo-bot-policy/src/policy_gate.rs", "expr"],
+  ["is_valid_channel_poll_interval", "rattle/crates/policy_gate/src/lib.rt", "crates/jeo-bot-policy/src/policy_gate.rs", "expr"],
+  ["clamp_router_cooldown_secs", "rattle/crates/policy_gate/src/lib.rt", "crates/jeo-bot-policy/src/policy_gate.rs", "expr"],
+  ["next_failure_state", "rattle/crates/scheduler_fsm/src/lib.rt", "crates/jeo-bot-policy/src/scheduler_fsm.rs", "next_failure_state"],
+  ["clamp_max_hops", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
+  ["clamp_max_turns", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
+];
+let bodyParityChecks = 0;
+for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
+  if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
+    bodyParityChecks += 1;
+  }
+}
+
+// 9. Zero unsafe across all Rust crates (especially policy and bots)
 for (const entry of fs.readdirSync(path.join(root, "crates"), { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
   const crateDir = path.join(root, "crates", entry.name, "src");
@@ -432,6 +702,7 @@ console.log(
       transitionChecks,
       sessionTransitionChecks,
       anttSpecChecks,
+      bodyParityChecks,
       rattleCompilerExecuted: false,
       note: "Static parity verified; formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel.",
     },

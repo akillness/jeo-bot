@@ -1174,25 +1174,34 @@ impl BotOrchestrator {
             progress_tx: opts.progress_tx.clone(),
         };
         let turn_start = std::time::Instant::now();
+        let deadline_budget_secs = opts.timeout_secs.unwrap_or(if direct_cli_kind.is_some() {
+            jeo_bot_ai::DEFAULT_CLI_TIMEOUT_SECS
+        } else {
+            jeo_bot_ai::DEFAULT_HTTP_TIMEOUT_SECS
+        });
+        let ask_deadline = turn_start + Duration::from_secs(deadline_budget_secs);
         let mut resp = match self.complete_chat(&req) {
             Ok(r) => r,
             Err(first_err) => {
                 // Multi-account Chat failover: when an unpinned CLI agent chat turn hits a
                 // retryable quota/429/rate-limit error, try remaining logged-in managed accounts
-                // for the same agent before giving up.
+                // for the same agent before giving up. Never fail over write-capable CLI turns
+                // on Timeout or BadResponse (the workspace may already be partially mutated).
                 let mut recovered: Option<ChatResponse> = None;
-                let can_failover = !opts.dry_run
-                    && pinned_managed_account.is_none()
-                    && matches!(
-                        first_err,
-                        BotsError::Ai(
-                            AiError::Cli {
-                                retryable: true,
-                                ..
-                            } | AiError::NotAuthenticated { .. }
-                                | AiError::Timeout { .. }
-                        )
-                    );
+                let is_write_capable_cli = direct_cli_kind.is_some()
+                    && (effective_role == Some(AgentRole::Coding)
+                        || bot.access_mode != AccessMode::Readonly);
+                let err_allows_failover = match &first_err {
+                    BotsError::Ai(AiError::Cli {
+                        retryable: true, ..
+                    })
+                    | BotsError::Ai(AiError::NotAuthenticated { .. }) => true,
+                    BotsError::Ai(AiError::Timeout { .. }) => !is_write_capable_cli,
+                    BotsError::Ai(AiError::BadResponse { .. }) => false,
+                    _ => false,
+                };
+                let can_failover =
+                    !opts.dry_run && pinned_managed_account.is_none() && err_allows_failover;
                 if can_failover {
                     if let Some(kind) = direct_cli_kind {
                         let accounts = self.home.load_accounts_file()?;
@@ -1207,6 +1216,14 @@ impl BotOrchestrator {
                             .iter()
                             .filter(|a| a.agent == kind && a.last_logged_in)
                         {
+                            let Some(rem) =
+                                ask_deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
                             if active_id.as_deref() == Some(alt.id.as_str()) {
                                 continue;
                             }
@@ -1241,6 +1258,15 @@ impl BotOrchestrator {
                                         }
                                     }
                                 }
+                                let Some(rem) =
+                                    ask_deadline.checked_duration_since(std::time::Instant::now())
+                                else {
+                                    break;
+                                };
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                alt_req.timeout_secs = Some(rem.as_secs().max(1));
                                 if let Ok(r) = self.complete_chat(&alt_req) {
                                     recovered = Some(r);
                                     break;
@@ -1248,35 +1274,49 @@ impl BotOrchestrator {
                             }
                         }
                         if recovered.is_none() && active_id.is_some() {
-                            let mut sys_req = req.clone();
-                            sys_req.profile_dir = None;
-                            let sys_ok = if kind == CliAgentKind::Jeo {
-                                let st = AgentLoginManager::new(self.binary_overrides.clone())
-                                    .probe_single_with_profile(
-                                        kind,
-                                        opts.claude_config_dir.as_deref(),
-                                        None,
-                                    );
-                                if st.logged_in {
-                                    if let Some(ref cur_model) = sys_req.model {
-                                        if let Some((rep, _)) =
-                                            jeo_bot_types::reconcile_model_for_status(
-                                                cur_model, &st,
-                                            )
+                            if let Some(rem) =
+                                ask_deadline.checked_duration_since(std::time::Instant::now())
+                            {
+                                if !rem.is_zero() {
+                                    let mut sys_req = req.clone();
+                                    sys_req.profile_dir = None;
+                                    let sys_ok = if kind == CliAgentKind::Jeo {
+                                        let st =
+                                            AgentLoginManager::new(self.binary_overrides.clone())
+                                                .probe_single_with_profile(
+                                                    kind,
+                                                    opts.claude_config_dir.as_deref(),
+                                                    None,
+                                                );
+                                        if st.logged_in {
+                                            if let Some(ref cur_model) = sys_req.model {
+                                                if let Some((rep, _)) =
+                                                    jeo_bot_types::reconcile_model_for_status(
+                                                        cur_model, &st,
+                                                    )
+                                                {
+                                                    sys_req.model = Some(rep);
+                                                }
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if sys_ok {
+                                        if let Some(rem) = ask_deadline
+                                            .checked_duration_since(std::time::Instant::now())
                                         {
-                                            sys_req.model = Some(rep);
+                                            if !rem.is_zero() {
+                                                sys_req.timeout_secs = Some(rem.as_secs().max(1));
+                                                if let Ok(r) = self.complete_chat(&sys_req) {
+                                                    recovered = Some(r);
+                                                }
+                                            }
                                         }
                                     }
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                true
-                            };
-                            if sys_ok {
-                                if let Ok(r) = self.complete_chat(&sys_req) {
-                                    recovered = Some(r);
                                 }
                             }
                         }
@@ -1616,7 +1656,9 @@ impl BotOrchestrator {
                 _ => None,
             };
         }
-        if !db.update_session(&rec)? {
+        let expected_status = prev_status;
+        let expected_updated_at = rec.updated_at.clone();
+        if !db.update_session_cas(&rec, expected_status, &expected_updated_at)? {
             return Err(BotsError::InvalidArg("session not found".to_string()));
         }
         db.get_session(id)?
@@ -5319,6 +5361,130 @@ mod tests {
         );
         let _ = release_tx.send(());
         lock_thread.join().unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coding_timeout_does_not_failover_to_second_account() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-coding-timeout-nofailover-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let log_file = base.join("invocations.log");
+        let mock_claude = base.join("mock-claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'claude 1.0'; exit 0; fi\n\
+if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0; fi\n\
+echo \"CALL:${{CLAUDE_CONFIG_DIR:-SYSTEM}}\" >> '{}'\n\
+sleep 3\n\
+echo '{{\"result\":\"late\"}}'\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            AgentBinaryOverrides::default()
+                .with_bin(CliAgentKind::Claude, mock_claude.to_string_lossy()),
+        );
+        // Seed two logged-in managed Claude accounts (acct-a active, acct-b secondary).
+        let prof_a = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-a")
+            .unwrap();
+        let prof_b = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-b")
+            .unwrap();
+        assert!(prof_a.exists() && prof_b.exists());
+        let accounts = jeo_bot_types::ManagedAccountsFile {
+            version: 1,
+            accounts: vec![
+                jeo_bot_types::ManagedAccountEntry {
+                    id: "acct-a".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "A".into(),
+                    jeo_provider: None,
+                    active: true,
+                    created_at_ms: 0,
+                    last_verified_at_ms: Some(0),
+                    last_logged_in: true,
+                    last_model_count: 0,
+                },
+                jeo_bot_types::ManagedAccountEntry {
+                    id: "acct-b".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "B".into(),
+                    jeo_provider: None,
+                    active: false,
+                    created_at_ms: 0,
+                    last_verified_at_ms: Some(0),
+                    last_logged_in: true,
+                    last_model_count: 0,
+                },
+            ],
+            updated_at: now_iso(),
+        };
+        home.save_accounts_file(&accounts).unwrap();
+
+        // Write-capable CLI bot (access_mode != Readonly) must NOT fail over on Timeout.
+        orch.create_bot(CreateBotParams {
+            name: "WriteCli".into(),
+            slug: Some("writecli".into()),
+            description: None,
+            access_mode: AccessMode::WorktreeWrite,
+            workspace: ws,
+            model: None,
+            provider: Some("claude-cli".into()),
+            agent: Some(CliAgentKind::Claude),
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let err = orch
+            .ask(
+                "writecli",
+                "edit something",
+                &AskOptions {
+                    timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BotsError::Ai(AiError::Timeout { .. })),
+            "expected Timeout, got {err:?}"
+        );
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "write-capable CLI timeout must not fail over to acct-b or system: {calls:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

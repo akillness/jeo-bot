@@ -2,18 +2,19 @@
 
 use chrono::Utc;
 use jeo_bot_policy::{
-    assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_transition, check_transition,
-    clamp_fallback_hops, clamp_max_hops, clamp_max_turns, clamp_router_cooldown_secs,
-    clamp_task_title, compute_stop_cutoff, decide_handoff, has_binary_magic_bytes, hex_encode,
-    is_never_read_import_path, is_seq_fenced, is_terminal_state, is_valid_confirm_choice,
-    lint_skill_content_with_warnings, redact_and_collapse_single_line, redact_secrets,
-    redact_secrets_and_pii, scan_risk_findings, sha256_hex, should_trip_circuit_breaker,
-    validate_bot_name, validate_bot_slug, validate_channel_id, validate_channel_name,
-    validate_env_var_name, validate_managed_account_id, validate_managed_account_label,
-    validate_managed_profile_dir_containment, validate_provider_credential_entry,
-    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
-    PolicyGateError, RouterPolicyError, SkillOrigin, TransitionDecision, MAX_CONCURRENT_TASKS,
-    MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
+    assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_session_transition,
+    can_transition, check_transition, clamp_fallback_hops, clamp_max_hops, clamp_max_turns,
+    clamp_router_cooldown_secs, clamp_task_title, compute_stop_cutoff, decide_handoff,
+    has_binary_magic_bytes, hex_encode, is_never_read_import_path, is_seq_fenced,
+    is_terminal_state, is_valid_confirm_choice, lint_skill_content_with_warnings,
+    redact_and_collapse_single_line, redact_secrets, redact_secrets_and_pii, scan_risk_findings,
+    sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
+    validate_channel_id, validate_channel_name, validate_env_var_name, validate_managed_account_id,
+    validate_managed_account_label, validate_managed_profile_dir_containment,
+    validate_provider_credential_entry, validate_router_config, validate_workspace_path,
+    ChannelPolicyError, HandoffDecision, PolicyGateError, RouterPolicyError, SkillOrigin,
+    TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH,
+    SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     redact_workspace_display, AuditEvent, BotConfig, BotSessionRecord, ChannelConfig, ChannelKind,
@@ -203,7 +204,7 @@ fn is_credentials_lock_stale(
                 if age > stale_dur {
                     return true;
                 }
-                age >= Duration::from_millis(200)
+                age >= Duration::from_millis(500)
                     && info.pid.is_some_and(is_process_definitely_dead)
             }
             Err(skew_err) => {
@@ -262,6 +263,119 @@ fn remove_lock_if_nonce_matches(
     } else {
         false
     }
+}
+
+fn credentials_reclaim_guard_path(lock_path: &Path) -> PathBuf {
+    let mut s = lock_path.as_os_str().to_os_string();
+    s.push(".reclaim");
+    PathBuf::from(s)
+}
+
+fn reclaim_credentials_lock_if_stale(lock_path: &Path, stale_secs: u64) -> bool {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const RECLAIM_GUARD_STALE_SECS: u64 = 2;
+
+    struct ReclaimGuard {
+        path: PathBuf,
+        nonce: String,
+    }
+    impl Drop for ReclaimGuard {
+        fn drop(&mut self) {
+            let _ = remove_lock_if_nonce_matches(&self.path, Some(&self.nonce), "");
+        }
+    }
+
+    let reclaim_path = credentials_reclaim_guard_path(lock_path);
+    let mut acquired = None;
+    for attempt in 0..2 {
+        if let Ok(meta) = fs::symlink_metadata(&reclaim_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return false;
+            }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&reclaim_path) {
+            Ok(mut f) => {
+                let nonce = random_hex(12).unwrap_or_else(|_| {
+                    format!(
+                        "reclaim-{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    )
+                });
+                let created_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let _ = write!(
+                    f,
+                    "pid={}\nnonce={nonce}\ncreated_unix={created_unix}\n",
+                    std::process::id()
+                );
+                let _ = f.flush();
+                drop(f);
+                acquired = Some(ReclaimGuard {
+                    path: reclaim_path.clone(),
+                    nonce,
+                });
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                if let Ok(meta) = fs::symlink_metadata(&reclaim_path) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                        let raw = fs::read_to_string(&reclaim_path).unwrap_or_default();
+                        let info = parse_credentials_lock(&raw);
+                        if is_credentials_lock_stale(
+                            &meta,
+                            &info,
+                            SystemTime::now(),
+                            RECLAIM_GUARD_STALE_SECS,
+                        ) {
+                            let _ = remove_lock_if_nonce_matches(
+                                &reclaim_path,
+                                info.nonce.as_deref(),
+                                &raw,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(_guard) = acquired else {
+        return false;
+    };
+
+    // Re-read metadata, contents, and staleness while holding `.reclaim` so two
+    // contenders can never unlink a freshly created third lock.
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(inspected_raw) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let inspected = parse_credentials_lock(&inspected_raw);
+    if !is_credentials_lock_stale(&meta, &inspected, SystemTime::now(), stale_secs) {
+        return false;
+    }
+    remove_lock_if_nonce_matches(lock_path, inspected.nonce.as_deref(), &inspected_raw)
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
@@ -479,24 +593,8 @@ impl BotHome {
                     return op();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-                        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-                            let inspected_raw = fs::read_to_string(&lock_path).unwrap_or_default();
-                            let inspected = parse_credentials_lock(&inspected_raw);
-                            if is_credentials_lock_stale(
-                                &meta,
-                                &inspected,
-                                SystemTime::now(),
-                                CREDENTIALS_LOCK_STALE_SECS,
-                            ) {
-                                let _ = remove_lock_if_nonce_matches(
-                                    &lock_path,
-                                    inspected.nonce.as_deref(),
-                                    &inspected_raw,
-                                );
-                                continue;
-                            }
-                        }
+                    if reclaim_credentials_lock_if_stale(&lock_path, CREDENTIALS_LOCK_STALE_SECS) {
+                        continue;
                     }
                     if Instant::now() >= deadline {
                         return Err(StoreError::Conflict(
@@ -4164,10 +4262,15 @@ impl StateDb {
                  WHERE room_id = ?1 AND source_seq <= ?2 AND status IN ('queued', 'running')",
                 params![room_id, cutoff, ts],
             )?;
+            let lease_prefix = format!("room-bot:{room_id}:");
+            let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
             conn.execute(
                 "DELETE FROM bot_leases WHERE lease_key LIKE ?1",
-                params![format!("room-bot:{room_id}:%")],
+                params![format!("{lease_prefix}%")],
             )?;
+            let inst_key = &self.instance_key;
+            held.retain(|(p, k), _| !(p == inst_key && k.starts_with(&lease_prefix)));
+            drop(held);
             Ok(StopRoomResult {
                 room_id: room_id.to_string(),
                 stopped_through_seq: cutoff,
@@ -5829,6 +5932,26 @@ impl StateDb {
         let ts = now_iso();
 
         self.with_savepoint("sp_create_task", |conn| {
+            if let Some(sid) = session_id {
+                let status_s: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM bot_sessions WHERE id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match status_s.as_deref() {
+                    None => {
+                        return Err(StoreError::InvalidArg(format!("session '{sid}' not found")));
+                    }
+                    Some("active") => {}
+                    Some(other) => {
+                        return Err(StoreError::Conflict(format!(
+                            "cannot create task in session '{sid}' with status '{other}' (must be 'active')"
+                        )));
+                    }
+                }
+            }
             let pending_count: u32 = conn.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE state IN ('queued', 'needs_confirm')",
                 [],
@@ -6309,6 +6432,26 @@ impl StateDb {
         let ts = now_iso();
 
         self.with_savepoint("sp_create_task_confirm", |conn| {
+            if let Some(sid) = session_id {
+                let status_s: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM bot_sessions WHERE id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match status_s.as_deref() {
+                    None => {
+                        return Err(StoreError::InvalidArg(format!("session '{sid}' not found")));
+                    }
+                    Some("active") => {}
+                    Some(other) => {
+                        return Err(StoreError::Conflict(format!(
+                            "cannot create task in session '{sid}' with status '{other}' (must be 'active')"
+                        )));
+                    }
+                }
+            }
             let pending_count: u32 = conn.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE state IN ('queued', 'needs_confirm')",
                 [],
@@ -7019,6 +7162,25 @@ impl StateDb {
     }
 
     pub fn update_session(&self, rec: &BotSessionRecord) -> Result<bool, StoreError> {
+        self.update_session_inner(rec, None)
+    }
+
+    /// Update a session atomically inside `BEGIN IMMEDIATE`, rejecting stale
+    /// status/`updated_at` (CAS) and invalid transitions or archived-session edits.
+    pub fn update_session_cas(
+        &self,
+        rec: &BotSessionRecord,
+        expected_status: SessionStatus,
+        expected_updated_at: &str,
+    ) -> Result<bool, StoreError> {
+        self.update_session_inner(rec, Some((expected_status, expected_updated_at)))
+    }
+
+    fn update_session_inner(
+        &self,
+        rec: &BotSessionRecord,
+        cas: Option<(SessionStatus, &str)>,
+    ) -> Result<bool, StoreError> {
         validate_session_id(&rec.id)?;
         validate_bot_slug(&rec.bot_slug)?;
         let title = redact_secrets(rec.title.trim()).text;
@@ -7036,28 +7198,73 @@ impl StateDb {
             })
             .transpose()?;
         let ts = now_iso();
-        let updated = self.conn.execute(
-            "UPDATE bot_sessions
-             SET title = ?2, status = ?3, bot_slug = ?4, room_id = ?5, channel_name = ?6,
-                 external_thread_id = ?7, mode = ?8, thinking = ?9, workspace = ?10,
-                 last_task_id = ?11, updated_at = ?12
-             WHERE id = ?1",
-            params![
-                rec.id,
-                title,
-                rec.status.as_str(),
-                rec.bot_slug,
-                rec.room_id,
-                rec.channel_name,
-                rec.external_thread_id,
-                rec.mode,
-                rec.thinking.map(ThinkingLevel::as_str),
-                rec.workspace,
-                last_task_i64,
-                ts,
-            ],
-        )?;
-        Ok(updated > 0)
+        self.with_savepoint("sp_update_session", |conn| {
+            let existing = conn
+                .query_row(
+                    "SELECT id, title, kind, status, bot_slug, room_id, channel_name,
+                            external_thread_id, mode, thinking, workspace, last_task_id,
+                            created_at, updated_at
+                     FROM bot_sessions WHERE id = ?1",
+                    params![rec.id],
+                    map_session_row,
+                )
+                .optional()?;
+            let Some(cur) = existing else {
+                return Ok(false);
+            };
+            if let Some((expected_status, expected_updated_at)) = cas {
+                if cur.status != expected_status || cur.updated_at != expected_updated_at {
+                    return Err(StoreError::Conflict(format!(
+                        "session '{}' was modified concurrently (status '{}'); reload and retry",
+                        rec.id, cur.status
+                    )));
+                }
+            }
+            if rec.status != cur.status && !can_session_transition(cur.status, rec.status) {
+                return Err(StoreError::Conflict(format!(
+                    "invalid session status transition: {} -> {}",
+                    cur.status, rec.status
+                )));
+            }
+            let has_non_status_edit = title != cur.title
+                || rec.bot_slug != cur.bot_slug
+                || rec.room_id != cur.room_id
+                || rec.channel_name != cur.channel_name
+                || rec.external_thread_id != cur.external_thread_id
+                || rec.mode != cur.mode
+                || rec.thinking != cur.thinking
+                || rec.workspace != cur.workspace;
+            if cur.status == SessionStatus::Archived
+                && rec.status != SessionStatus::Active
+                && has_non_status_edit
+            {
+                return Err(StoreError::Conflict(
+                    "cannot edit an archived session; restore status to 'active' first".to_string(),
+                ));
+            }
+            let updated = conn.execute(
+                "UPDATE bot_sessions
+                 SET title = ?2, status = ?3, bot_slug = ?4, room_id = ?5, channel_name = ?6,
+                     external_thread_id = ?7, mode = ?8, thinking = ?9, workspace = ?10,
+                     last_task_id = ?11, updated_at = ?12
+                 WHERE id = ?1",
+                params![
+                    rec.id,
+                    title,
+                    rec.status.as_str(),
+                    rec.bot_slug,
+                    rec.room_id,
+                    rec.channel_name,
+                    rec.external_thread_id,
+                    rec.mode,
+                    rec.thinking.map(ThinkingLevel::as_str),
+                    rec.workspace,
+                    last_task_i64,
+                    ts,
+                ],
+            )?;
+            Ok(updated > 0)
+        })
     }
 
     pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
@@ -11582,6 +11789,135 @@ mod tests {
             start.elapsed()
         );
         assert!(!lock_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_task_rejects_archived_session_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-store-archived-session-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.clone());
+        home.init().unwrap();
+        let db = home.open_db().unwrap();
+        let mut sess = db
+            .create_session(&BotSessionRecord {
+                id: "sess-arch-1".into(),
+                title: "Arch test".into(),
+                kind: SessionKind::Direct,
+                status: SessionStatus::Active,
+                bot_slug: "alpha".into(),
+                room_id: None,
+                channel_name: None,
+                external_thread_id: None,
+                mode: None,
+                thinking: None,
+                workspace: None,
+                last_task_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        let orig_updated_at = sess.updated_at.clone();
+
+        // Archive session atomically.
+        sess.status = SessionStatus::Archived;
+        assert!(db
+            .update_session_cas(&sess, SessionStatus::Active, &orig_updated_at)
+            .unwrap());
+
+        // Creating a task (normal or needs_confirm) in an archived session must fail with Conflict.
+        let err = db
+            .create_task_in_session(
+                NewTaskInput {
+                    bot_slug: "alpha".into(),
+                    title: "should fail".into(),
+                    prompt: "p".into(),
+                    mode: "auto".into(),
+                    requested_thinking: ThinkingLevel::Auto,
+                    parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
+                },
+                Some(&sess.id),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Conflict(_)),
+            "expected Conflict on archived session create_task, got {err:?}"
+        );
+
+        let err_confirm = db
+            .create_task_needing_confirm_in_session(
+                NewTaskInput {
+                    bot_slug: "alpha".into(),
+                    title: "should fail confirm".into(),
+                    prompt: "p".into(),
+                    mode: "auto".into(),
+                    requested_thinking: ThinkingLevel::Auto,
+                    parent_task_id: None,
+                    execution_options: TaskExecutionOptions::default(),
+                },
+                "q?",
+                &["ok".into()],
+                Some(&sess.id),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_confirm, StoreError::Conflict(_)),
+            "expected Conflict on archived session create_task_needing_confirm, got {err_confirm:?}"
+        );
+
+        // Stale edit (CAS mismatch after concurrent archive) must fail with Conflict.
+        let mut stale = sess.clone();
+        stale.status = SessionStatus::Active;
+        stale.title = "stale overwrite".into();
+        let err_cas = db
+            .update_session_cas(&stale, SessionStatus::Active, &orig_updated_at)
+            .unwrap_err();
+        assert!(
+            matches!(err_cas, StoreError::Conflict(_)),
+            "expected Conflict on stale session CAS update, got {err_cas:?}"
+        );
+
+        // Direct non-status edit on archived session must also fail with Conflict.
+        let mut archived_edit = db.get_session(&sess.id).unwrap().unwrap();
+        archived_edit.title = "edited while archived".into();
+        let err_arch_edit = db.update_session(&archived_edit).unwrap_err();
+        assert!(
+            matches!(err_arch_edit, StoreError::Conflict(_)),
+            "expected Conflict on archived session edit, got {err_arch_edit:?}"
+        );
+
+        // Verify no tasks were inserted.
+        assert_eq!(db.session_task_stats(&sess.id).unwrap().0, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_stop_clears_in_process_lease_holder() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-store-room-stop-lease-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(dir.clone());
+        home.init().unwrap();
+        let db = home.open_db().unwrap();
+        let room = db
+            .create_room("room-lease-stop", &["alpha".into()], 2, 4)
+            .unwrap();
+        let lease_key = format!("room-bot:{}:alpha", room.id);
+        assert!(db.try_acquire_lease(&lease_key, 60_000).unwrap());
+        assert!(StateDb::is_lease_held_in_proc(&lease_key));
+
+        db.stop_room(&room.id).unwrap();
+        assert!(
+            !StateDb::is_lease_held_in_proc(&lease_key),
+            "stop_room must remove matching in_proc_leases entries"
+        );
+        // Re-acquiring the lease in the same process & thread must succeed immediately.
+        assert!(db.try_acquire_lease(&lease_key, 60_000).unwrap());
+        db.release_lease(&lease_key).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

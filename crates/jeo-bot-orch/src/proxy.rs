@@ -84,10 +84,15 @@ pub(crate) fn handle_proxy_request(
     path: &str,
     body: &[u8],
     stream: &TcpStream,
+    proxy_guard: Option<crate::ActiveConnGuard>,
 ) -> Result<(), std::io::Error> {
     match (method, path) {
-        ("POST", "/v1/chat/completions") => handle_openai_chat(home, runtime, body, stream),
-        ("POST", "/v1/messages") => handle_anthropic_messages(home, runtime, body, stream),
+        ("POST", "/v1/chat/completions") => {
+            handle_openai_chat(home, runtime, body, stream, proxy_guard)
+        }
+        ("POST", "/v1/messages") => {
+            handle_anthropic_messages(home, runtime, body, stream, proxy_guard)
+        }
         ("GET", "/v1/models") => handle_models(home, runtime, stream),
         ("GET", "/v1/router/status") => handle_router_status(home, runtime, stream),
         _ => write_proxy_json(
@@ -804,6 +809,7 @@ fn handle_openai_chat(
     runtime: &RuntimeIngressConfig,
     body: &[u8],
     stream: &TcpStream,
+    proxy_guard: Option<crate::ActiveConnGuard>,
 ) -> Result<(), std::io::Error> {
     const PATH: &str = "/v1/chat/completions";
     let parsed = match serde_json::from_slice::<Value>(body) {
@@ -959,6 +965,7 @@ fn handle_openai_chat(
         let router_cfg_bg = router_cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _proxy_guard = proxy_guard;
             let res = execute_proxy_target(
                 &home_bg,
                 &runtime_bg,
@@ -1099,6 +1106,7 @@ fn handle_anthropic_messages(
     runtime: &RuntimeIngressConfig,
     body: &[u8],
     stream: &TcpStream,
+    proxy_guard: Option<crate::ActiveConnGuard>,
 ) -> Result<(), std::io::Error> {
     const PATH: &str = "/v1/messages";
     let parsed = match serde_json::from_slice::<Value>(body) {
@@ -1260,6 +1268,7 @@ fn handle_anthropic_messages(
         let router_cfg_bg = router_cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _proxy_guard = proxy_guard;
             let res = execute_proxy_target(
                 &home_bg,
                 &runtime_bg,

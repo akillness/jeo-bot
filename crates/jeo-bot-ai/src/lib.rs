@@ -3033,6 +3033,17 @@ struct StreamBuffer {
 
 type SharedStream = Arc<(Mutex<StreamBuffer>, Condvar)>;
 
+struct StreamDoneGuard<'a>(&'a SharedStream);
+
+impl Drop for StreamDoneGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &**self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.done = true;
+        cvar.notify_all();
+    }
+}
+
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
@@ -3049,7 +3060,11 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
         return state;
     };
     let worker_state = Arc::clone(&state);
+    // Intentionally detached (no JoinHandle::join): if a setsid()-escaped grandchild keeps
+    // stdout/stderr open after SIGKILL, run_cli_bounded must still return accumulated bytes
+    // cleanly without hanging. StreamDoneGuard wakes waiters on normal exit or unwind.
     thread::spawn(move || {
+        let _done_guard = StreamDoneGuard(&worker_state);
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk) {
@@ -3072,10 +3087,6 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        let (lock, cvar) = &*worker_state;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.done = true;
-        cvar.notify_all();
     });
     state
 }
@@ -5056,6 +5067,49 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert!(
             stdout.contains("DIRECT_CHILD_PAYLOAD"),
             "expected preserved stdout, got {stdout:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_bounded_does_not_hang_if_setsid_grandchild_keeps_pipe() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-setsid-pipe-{}-{}",
+            std::process::id(),
+            jeo_bot_store::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let py_script = format!(
+            "import os, sys, time\nsys.stdout.write('SETSID_PAYLOAD\\n')\nsys.stdout.flush()\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    with open({:?}, 'w') as f:\n        f.write(str(os.getpid()))\n    time.sleep(10)\n",
+            pid_file.to_string_lossy().to_string()
+        );
+        let env = BTreeMap::new();
+        let args = vec!["-c".to_string(), py_script];
+        let start = Instant::now();
+        let out = run_cli_bounded("test-cli", "python3", &args, &env, None, None, 5).unwrap();
+        let elapsed = start.elapsed();
+
+        // Clean up the escaped setsid grandchild immediately so nothing lingers.
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+            let trimmed = raw_pid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("/bin/kill")
+                    .args(["-s", "KILL", "--", trimmed])
+                    .status();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "run_cli_bounded must not hang waiting on reader join when setsid grandchild keeps pipe open; took {elapsed:?}"
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("SETSID_PAYLOAD"),
+            "expected accumulated StreamBuffer output, got {stdout:?}"
         );
     }
 

@@ -1391,7 +1391,7 @@ impl SmartRouterProvider {
             .collect();
         let now = Utc::now();
         let lookup_cooldown = |entry: &ProviderRouteEntry| {
-            let health = health_map.get(&route_health_key(entry));
+            let health = health_map.get(&route_health_key_with_accounts(entry, Some(&accounts)));
             let cooldown_dt = health
                 .and_then(|h| h.cooldown_until.as_deref())
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -2004,6 +2004,7 @@ impl SmartRouterProvider {
                 },
             );
 
+            let route_health_key_pair = self.resolved_route_health_key(route);
             match self.execute_single_route(route, &route_req, hop_budget) {
                 Ok(mut resp) => {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
@@ -2021,10 +2022,10 @@ impl SmartRouterProvider {
                         latency_ms: lat_ms,
                     });
                     if let Ok(db) = self.home.open_db() {
-                        let (health_provider, health_model) = route_health_key(route);
+                        let (health_provider, health_model) = &route_health_key_pair;
                         let _ = db.record_router_success(
-                            &health_provider,
-                            &health_model,
+                            health_provider,
+                            health_model,
                             lat_ms,
                             fallback_used,
                         );
@@ -2054,7 +2055,7 @@ impl SmartRouterProvider {
                 }
                 Err(err) => {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
-                    let action = classify_failure(&err);
+                    let action = classify_failure_for_route(&err, route, decision.profile);
                     let err_code = failure_code(&err);
                     let safe_err = redact_secrets(&err.to_string()).text;
                     let has_more_hops = hop_count < max_hops && idx + 1 < candidates.len();
@@ -2062,10 +2063,10 @@ impl SmartRouterProvider {
                     match action {
                         FailureAction::FailoverRecordHealth => {
                             if let Ok(db) = self.home.open_db() {
-                                let (health_provider, health_model) = route_health_key(route);
+                                let (health_provider, health_model) = &route_health_key_pair;
                                 let _ = db.record_router_failure(
-                                    &health_provider,
-                                    &health_model,
+                                    health_provider,
+                                    health_model,
                                     &err_code,
                                     lat_ms,
                                     route.cooldown_secs,
@@ -2182,14 +2183,15 @@ impl SmartRouterProvider {
                 route.provider, route.model
             )));
         }
+        let route_health_key_pair = self.resolved_route_health_key(route);
         if self.home.db_path().exists() {
             if let Ok(db) = self.home.open_db() {
                 if let Ok(rows) = db.list_router_health() {
                     let now = Utc::now();
-                    let (health_provider, health_model) = route_health_key(route);
+                    let (health_provider, health_model) = &route_health_key_pair;
                     if let Some(h) = rows
                         .iter()
-                        .find(|r| r.provider == health_provider && r.model == health_model)
+                        .find(|r| r.provider == *health_provider && r.model == *health_model)
                     {
                         if let Some(ref until) = h.cooldown_until {
                             if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
@@ -2244,9 +2246,8 @@ impl SmartRouterProvider {
                 let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
                 resp.thinking_level = Some(final_thinking);
                 if let Ok(db) = self.home.open_db() {
-                    let (health_provider, health_model) = route_health_key(route);
-                    let _ =
-                        db.record_router_success(&health_provider, &health_model, lat_ms, false);
+                    let (health_provider, health_model) = &route_health_key_pair;
+                    let _ = db.record_router_success(health_provider, health_model, lat_ms, false);
                     let _ = db.append_router_audit_with_thinking(
                         profile.as_str(),
                         &route.provider,
@@ -2280,14 +2281,14 @@ impl SmartRouterProvider {
             }
             Err(err) => {
                 let lat_ms = start.elapsed().as_millis() as u64;
-                let action = classify_failure(&err);
+                let action = classify_failure_for_route(&err, route, profile);
                 let err_code = failure_code(&err);
                 if let Ok(db) = self.home.open_db() {
                     if action == FailureAction::FailoverRecordHealth {
-                        let (health_provider, health_model) = route_health_key(route);
+                        let (health_provider, health_model) = &route_health_key_pair;
                         let _ = db.record_router_failure(
-                            &health_provider,
-                            &health_model,
+                            health_provider,
+                            health_model,
                             &err_code,
                             lat_ms,
                             route.cooldown_secs,
@@ -2465,19 +2466,51 @@ impl SmartRouterProvider {
             ))),
         }
     }
+    fn resolved_route_health_key(&self, route: &ProviderRouteEntry) -> (String, String) {
+        if route
+            .managed_account
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || CliAgentKind::from_provider_name(&route.provider).is_none()
+        {
+            return route_health_key(route);
+        }
+        let accounts = self.home.load_accounts_file().ok();
+        route_health_key_with_accounts(route, accounts.as_ref())
+    }
 }
 
-pub(crate) fn route_health_key(route: &ProviderRouteEntry) -> (String, String) {
-    let model_key = match route
+pub(crate) fn route_health_key_with_accounts(
+    route: &ProviderRouteEntry,
+    accounts: Option<&ManagedAccountsFile>,
+) -> (String, String) {
+    let explicit = route
         .managed_account
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let resolved_acct = if let Some(acct) = explicit {
+        Some(acct)
+    } else if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+        accounts.and_then(|file| {
+            file.accounts
+                .iter()
+                .find(|a| a.agent == kind && a.active)
+                .map(|a| a.id.as_str())
+                .or(Some("system"))
+        })
+    } else {
+        None
+    };
+    let model_key = match resolved_acct {
         Some(acct) => format!("{}@{acct}", route.model),
         None => route.model.clone(),
     };
     (route.provider.clone(), model_key)
+}
+
+pub(crate) fn route_health_key(route: &ProviderRouteEntry) -> (String, String) {
+    route_health_key_with_accounts(route, None)
 }
 
 fn is_local_route(route: &ProviderRouteEntry) -> bool {
@@ -2592,6 +2625,26 @@ enum FailureAction {
     FailoverRecordHealth,
     BadRequestCheckContext,
     StopNoRetry,
+}
+
+fn is_write_capable_cli_route(route: &ProviderRouteEntry, profile: RouterProfile) -> bool {
+    CliAgentKind::from_provider_name(&route.provider).is_some()
+        && (profile == RouterProfile::Coding
+            || route.role == Some(jeo_bot_types::AgentRole::Coding)
+            || route.provider == "opencode-cli")
+}
+
+fn classify_failure_for_route(
+    err: &AiError,
+    route: &ProviderRouteEntry,
+    profile: RouterProfile,
+) -> FailureAction {
+    if is_write_capable_cli_route(route, profile)
+        && matches!(err, AiError::Timeout { .. } | AiError::BadResponse { .. })
+    {
+        return FailureAction::StopNoRetry;
+    }
+    classify_failure(err)
 }
 
 fn classify_failure(err: &AiError) -> FailureAction {
@@ -4462,6 +4515,237 @@ mod tests {
         // Primary unpinned route stays healthy (first in ordered) because only sonnet@acct-b cooled down
         assert_eq!(ordered[0].provider, "claude-cli");
         assert_eq!(ordered[0].managed_account, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn router_coding_cli_does_not_failover_on_timeout_or_bad_response() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, home) = make_temp_home("coding-no-failover");
+
+        let timeout_shim = dir.join("claude-timeout");
+        fs::write(&timeout_shim, "#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&timeout_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_resp_shim = dir.join("claude-bad-resp");
+        fs::write(
+            &bad_resp_shim,
+            "#!/bin/sh\necho '{\"is_error\":false}'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bad_resp_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (u_ok, c_ok, h_ok) = spawn_mock_http(vec![(200, "OK", openai_ok("should-not-run"))]);
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key".into());
+
+        let mut claude_route = make_route("claude-cli", "sonnet", None, 1, CostTier::Free, 200_000);
+        claude_route.profiles = vec![RouterProfile::Coding];
+        claude_route.role = Some(jeo_bot_types::AgentRole::Coding);
+        let mut backup_route =
+            make_route("openai", "backup", Some(u_ok), 2, CostTier::Low, 128_000);
+        backup_route.profiles = vec![RouterProfile::Coding];
+
+        // Direct policy helper checks.
+        assert_eq!(
+            classify_failure_for_route(
+                &AiError::Timeout {
+                    provider: "claude-cli",
+                    timeout_secs: 1,
+                },
+                &claude_route,
+                RouterProfile::Coding,
+            ),
+            FailureAction::StopNoRetry
+        );
+        assert_eq!(
+            classify_failure_for_route(
+                &AiError::BadResponse {
+                    provider: "claude-cli",
+                    message: "unparseable".into(),
+                },
+                &claude_route,
+                RouterProfile::Coding,
+            ),
+            FailureAction::StopNoRetry
+        );
+        // Non-coding CLI route still fails over on timeout/bad_response.
+        let chat_cli_route = make_route("claude-cli", "sonnet", None, 1, CostTier::Free, 200_000);
+        assert_eq!(
+            classify_failure_for_route(
+                &AiError::Timeout {
+                    provider: "claude-cli",
+                    timeout_secs: 1,
+                },
+                &chat_cli_route,
+                RouterProfile::Default,
+            ),
+            FailureAction::FailoverRecordHealth
+        );
+        // End-to-end: coding profile CLI timeout does not fail over to backup.
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            default_profile: RouterProfile::Coding,
+            routes: vec![claude_route, backup_route],
+            ..Default::default()
+        };
+        let router_timeout = SmartRouterProvider::new(home.clone())
+            .with_claude_bin(timeout_shim.to_string_lossy())
+            .with_test_loopback(true)
+            .with_test_env(env.clone())
+            .with_test_probes(Some(true), Some(false));
+        let err_timeout = router_timeout
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "refactor code".into(),
+                    router_profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_timeout, AiError::Timeout { .. }),
+            "expected Timeout, got {err_timeout:?}"
+        );
+        assert_eq!(
+            *c_ok.lock().unwrap(),
+            0,
+            "coding CLI timeout must never fail over to backup route"
+        );
+
+        // End-to-end: coding profile CLI bad response does not fail over to backup.
+        let router_bad = SmartRouterProvider::new(home.clone())
+            .with_claude_bin(bad_resp_shim.to_string_lossy())
+            .with_test_loopback(true)
+            .with_test_env(env)
+            .with_test_probes(Some(true), Some(false));
+        let err_bad = router_bad
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "fix bug".into(),
+                    router_profile: Some(RouterProfile::Coding),
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_bad, AiError::BadResponse { .. }),
+            "expected BadResponse, got {err_bad:?}"
+        );
+        assert_eq!(
+            *c_ok.lock().unwrap(),
+            0,
+            "coding CLI timeout/bad_response must never fail over to backup route"
+        );
+        drop(h_ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_select_clears_old_account_cooldown() {
+        use jeo_bot_types::ManagedAccountEntry;
+
+        let (dir, home) = make_temp_home("unpinned-acct-cooldown");
+        let _ = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-a")
+            .unwrap();
+        let _ = home
+            .ensure_account_profile_dir(CliAgentKind::Claude, "acct-b")
+            .unwrap();
+        let accounts_a = ManagedAccountsFile {
+            version: 1,
+            accounts: vec![
+                ManagedAccountEntry {
+                    id: "acct-a".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "Acct A".into(),
+                    jeo_provider: None,
+                    active: true,
+                    created_at_ms: 1,
+                    last_verified_at_ms: Some(1),
+                    last_logged_in: true,
+                    last_model_count: 1,
+                },
+                ManagedAccountEntry {
+                    id: "acct-b".into(),
+                    agent: CliAgentKind::Claude,
+                    label: "Acct B".into(),
+                    jeo_provider: None,
+                    active: false,
+                    created_at_ms: 2,
+                    last_verified_at_ms: Some(2),
+                    last_logged_in: true,
+                    last_model_count: 1,
+                },
+            ],
+            updated_at: String::new(),
+        };
+        home.save_accounts_file(&accounts_a).unwrap();
+
+        let unpinned = make_route("claude-cli", "sonnet", None, 1, CostTier::Medium, 200_000);
+        let key_a = route_health_key_with_accounts(&unpinned, Some(&accounts_a));
+        assert_eq!(
+            key_a,
+            ("claude-cli".to_string(), "sonnet@acct-a".to_string())
+        );
+
+        // Trip circuit breaker for acct-a only.
+        let db = home.open_db().unwrap();
+        for _ in 0..3 {
+            db.record_router_failure(&key_a.0, &key_a.1, "cli_error", 10, 120, false)
+                .unwrap();
+        }
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            routes: vec![unpinned.clone()],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home.clone())
+            .with_test_probes(Some(true), None)
+            .with_test_agent_logins([(CliAgentKind::Claude, true)].into_iter().collect());
+
+        let (dec_a, _) = router.plan_routes(&cfg, "hi", None, false, None).unwrap();
+        let primary_a = dec_a
+            .candidates
+            .iter()
+            .find(|c| c.provider == "claude-cli" && c.in_cooldown);
+        assert!(primary_a.is_some(), "active acct-a must be in cooldown");
+
+        // Switch active account to acct-b (simulating account_select_with_bins).
+        let mut accounts_b = accounts_a.clone();
+        accounts_b.accounts[0].active = false;
+        accounts_b.accounts[1].active = true;
+        home.save_accounts_file(&accounts_b).unwrap();
+
+        assert_eq!(
+            route_health_key_with_accounts(&unpinned, Some(&accounts_b)),
+            ("claude-cli".to_string(), "sonnet@acct-b".to_string())
+        );
+        let (dec_b, ordered_b) = router.plan_routes(&cfg, "hi", None, false, None).unwrap();
+        assert_eq!(ordered_b[0].provider, "claude-cli");
+        assert_eq!(ordered_b[0].managed_account, None);
+        assert!(
+            !dec_b.candidates[0].in_cooldown,
+            "switching active account to acct-b must not inherit acct-a cooldown: {:?}",
+            dec_b.candidates
+        );
+
+        // Switching to implicit system account also uses its own health key.
+        let mut accounts_sys = accounts_b;
+        accounts_sys.accounts[1].active = false;
+        home.save_accounts_file(&accounts_sys).unwrap();
+        assert_eq!(
+            route_health_key_with_accounts(&unpinned, Some(&accounts_sys)),
+            ("claude-cli".to_string(), "sonnet@system".to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

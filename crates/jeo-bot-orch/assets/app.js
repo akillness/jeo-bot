@@ -3953,6 +3953,7 @@
     const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
     dispBtn.type = "button";
     const submitDispatch = async function () {
+      if (dispBtn.disabled) return;
       const prompt = dispInp.value.trim();
       if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       dispBtn.disabled = true;
@@ -4360,6 +4361,7 @@
     const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
     sendBtn.type = "button";
     const submitSend = async function () {
+      if (sendBtn.disabled) return;
       const txt = sendInp.value.trim();
       if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       sendBtn.disabled = true;
@@ -7569,12 +7571,23 @@
       state.searchQuery = val;
       renderTaskRowsOnly();
     };
+    const scheduleSearchQuery = function () {
+      if (state.searchTimer !== null) window.clearTimeout(state.searchTimer);
+      state.searchTimer = window.setTimeout(function () {
+        state.searchTimer = null;
+        const next = dom.taskSearchInput.value;
+        if (next === state.searchQuery) return;
+        state.searchQuery = next;
+        renderTaskRowsOnly();
+      }, SEARCH_DEBOUNCE_MS);
+    };
     dom.taskSearchInput.addEventListener("compositionstart", function () {
       state.searchComposing = true;
     });
     dom.taskSearchInput.addEventListener("compositionend", function () {
       state.searchComposing = false;
-      flushSearchQuery(dom.taskSearchInput.value);
+      // Safari Korean IME may fire `input` before `compositionend` and commit `.value` after.
+      scheduleSearchQuery();
     });
     dom.taskSearchInput.addEventListener("input", function (e) {
       const val = dom.taskSearchInput.value;
@@ -7583,12 +7596,7 @@
         return;
       }
       if (e.isComposing || state.searchComposing) return;
-      if (state.searchTimer !== null) window.clearTimeout(state.searchTimer);
-      state.searchTimer = window.setTimeout(function () {
-        state.searchTimer = null;
-        state.searchQuery = dom.taskSearchInput.value;
-        renderTaskRowsOnly();
-      }, SEARCH_DEBOUNCE_MS);
+      scheduleSearchQuery();
     });
 
     const bindRovingTablist = function (container) {

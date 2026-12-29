@@ -9,7 +9,8 @@ use jeo_bot_policy::{
     validate_channel_id, validate_channel_name, validate_cursor_or_ts, validate_discord_api_url,
     validate_discord_application_id, validate_discord_interaction_token,
     validate_discord_webhook_url, validate_env_var_name, validate_slack_api_url,
-    validate_slack_webhook_url, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    validate_slack_webhook_url, CHANNEL_POLL_MAX_BACKOFF_SECS, CHANNEL_POLL_MAX_INTERVAL_SECS,
+    CHANNEL_POLL_MIN_INTERVAL_SECS,
 };
 #[cfg(any(test, feature = "test-loopback"))]
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
@@ -30,6 +31,9 @@ const MAX_RATE_RETRIES: usize = 3;
 const MAX_RETRY_WAIT_SECS: u64 = 5;
 const MAX_POLL_RETRY_WAIT_SECS: u64 = 60;
 const MAX_SLACK_HISTORY_PAGES: usize = 10;
+const MAX_SLACK_BACKFILL_PAGES: usize = 100;
+const SLACK_HISTORY_PAGE_LIMIT: usize = 200;
+const CHANNEL_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_POLL_MESSAGE_RETRIES: u32 = 3;
 const TRANSIENT_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_SLACK_CURSOR_LEN: usize = 1024;
@@ -79,6 +83,57 @@ fn sleep_with_stop(duration: Duration, stop: &AtomicBool) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
+fn sleep_with_stop_and_renew<R>(
+    duration: Duration,
+    stop: &AtomicBool,
+    mut renew: R,
+) -> Result<bool, BotsError>
+where
+    R: FnMut() -> Result<(), BotsError>,
+{
+    let mut remaining = duration;
+    let mut since_renew = Duration::ZERO;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let slice = remaining.min(Duration::from_millis(250));
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+        since_renew = since_renew.saturating_add(slice);
+        if since_renew >= CHANNEL_LEASE_RENEW_INTERVAL && !remaining.is_zero() {
+            renew()?;
+            since_renew = Duration::ZERO;
+        }
+    }
+    Ok(!stop.load(Ordering::Relaxed))
+}
+
+fn ensure_channel_lease(
+    db: &jeo_bot_store::StateDb,
+    lease_key: &str,
+    channel_name: &str,
+    ttl_ms: i64,
+) -> Result<(), BotsError> {
+    if db.renew_lease(lease_key, ttl_ms)? {
+        return Ok(());
+    }
+    if db.try_acquire_lease(lease_key, ttl_ms)? {
+        return Ok(());
+    }
+    Err(BotsError::Store(StoreError::Conflict(format!(
+        "channel listener '{channel_name}' lost lease"
+    ))))
+}
+
+fn channel_lease_ttl_ms(interval_secs: u64) -> i64 {
+    let secs = CHANNEL_POLL_MAX_BACKOFF_SECS
+        .saturating_add(120)
+        .max(interval_secs.saturating_mul(3))
+        .max(60);
+    secs.saturating_mul(1000) as i64
+}
+
 fn backoff_delay_with_jitter(retry_idx: usize) -> Duration {
     let base_ms = TRANSIENT_BACKOFF_MS
         .get(retry_idx)
@@ -95,6 +150,13 @@ fn is_retryable_status(code: u16) -> bool {
     matches!(code, 500 | 502 | 503 | 504)
 }
 
+fn is_pre_send_transport_err(err: &ureq::Transport) -> bool {
+    matches!(
+        err.kind(),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+    )
+}
+
 fn is_transient_transport_err(err: &ureq::Transport) -> bool {
     matches!(
         err.kind(),
@@ -102,9 +164,87 @@ fn is_transient_transport_err(err: &ureq::Transport) -> bool {
     )
 }
 
-fn is_non_retryable_poll_error(err: &BotsError) -> bool {
-    matches!(err, BotsError::BotPaused(_) | BotsError::InvalidArg(_))
-        || matches!(err, BotsError::Channel(msg) if msg.contains("is paused"))
+fn parse_http_status_from_channel_err(msg: &str) -> Option<u16> {
+    let rest = msg.strip_prefix("HTTP ")?;
+    let (code_s, _) = rest.split_once(':')?;
+    code_s.trim().parse::<u16>().ok()
+}
+
+/// Returns `true` only for permanent / message-specific errors that should count
+/// toward the per-message poison-pill cap (`MAX_POLL_MESSAGE_RETRIES`).
+/// Transient outages (`Io`, `Timeout`, `Dns`, `ConnectionFailed`, HTTP `429`/`5xx`,
+/// `SQLITE_BUSY`) and listener stop signals always return `false`.
+fn is_permanent_poll_error(err: &BotsError, stop: &AtomicBool) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    match err {
+        BotsError::BotPaused(_) | BotsError::InvalidArg(_) | BotsError::ChannelPolicy(_) => true,
+        BotsError::Store(StoreError::InvalidArg(_) | StoreError::BotNotFound(_)) => true,
+        BotsError::Store(_) | BotsError::Io(_) => false,
+        BotsError::Ai(ai_err) => match ai_err {
+            AiError::HttpStatus { status, .. } => {
+                (400..=499).contains(status) && !matches!(status, 408 | 429)
+            }
+            AiError::Cli {
+                retryable: false, ..
+            }
+            | AiError::BadResponse { .. } => true,
+            AiError::Timeout { .. }
+            | AiError::Http { .. }
+            | AiError::Cli {
+                retryable: true, ..
+            }
+            | AiError::NotAuthenticated { .. }
+            | AiError::NotInstalled { .. }
+            | AiError::MissingApiKey(..)
+            | AiError::NoProviderConfigured(..)
+            | AiError::Router(_) => false,
+        },
+        BotsError::Channel(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("channel listener stopped") {
+                return false;
+            }
+            if lower.contains("is paused") {
+                return true;
+            }
+            if let Some(code) = parse_http_status_from_channel_err(msg) {
+                return (400..=499).contains(&code) && !matches!(code, 408 | 429);
+            }
+            if lower.contains("sqlite_busy")
+                || lower.contains("database is locked")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("connection")
+                || lower.contains("dns")
+                || lower.contains("broken pipe")
+                || lower.contains("reset by peer")
+                || lower.contains("temporarily unavailable")
+                || lower.contains("ratelimited")
+                || lower.contains("rate limit")
+                || lower.contains("service_unavailable")
+                || lower.contains("internal_error")
+                || lower.contains("fatal_error")
+                || lower.contains("io error")
+                || lower.contains("eof")
+            {
+                return false;
+            }
+            lower.contains("invalid json")
+                || lower.contains("malformed")
+                || lower.contains("invalid_blocks")
+                || lower.contains("msg_too_long")
+                || lower.contains("message_limit_exceeded")
+                || lower.contains("cannot_reply_to_message")
+                || lower.contains("thread_not_found")
+                || lower.contains("invalid_arguments")
+                || lower.contains("channel_not_found")
+                || lower.contains("not_in_channel")
+                || lower.contains("cant_update_message")
+        }
+        _ => false,
+    }
 }
 
 fn url_encode_query_value(s: &str) -> String {
@@ -340,6 +480,7 @@ impl ChannelTransport {
         stop: &AtomicBool,
         max_retry_wait_secs: u64,
     ) -> Result<String, BotsError> {
+        let is_post = method.eq_ignore_ascii_case("POST");
         let mut attempts = 0usize;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -374,7 +515,7 @@ impl ChannelTransport {
                     }
                 }
                 Err(ureq::Error::Status(code, resp))
-                    if is_retryable_status(code) && attempts < MAX_RATE_RETRIES =>
+                    if !is_post && is_retryable_status(code) && attempts < MAX_RATE_RETRIES =>
                 {
                     let _ = resp.into_string();
                     let delay = backoff_delay_with_jitter(attempts);
@@ -391,7 +532,12 @@ impl ChannelTransport {
                     )));
                 }
                 Err(ureq::Error::Transport(tr))
-                    if is_transient_transport_err(&tr) && attempts < MAX_RATE_RETRIES =>
+                    if attempts < MAX_RATE_RETRIES
+                        && if is_post {
+                            is_pre_send_transport_err(&tr)
+                        } else {
+                            is_transient_transport_err(&tr)
+                        } =>
                 {
                     let delay = backoff_delay_with_jitter(attempts);
                     attempts += 1;
@@ -1641,17 +1787,43 @@ impl BotOrchestrator {
     where
         F: FnMut(&ChannelListenReport, Option<&str>),
     {
-        self.channel_listen_with_transport_stop_and_sleep(
+        self.channel_listen_inner(
             name,
             opts,
             transport,
             stop,
             on_report,
-            |wait_secs, stop_flag| sleep_with_stop(Duration::from_secs(wait_secs), stop_flag),
+            |wait_secs, stop_flag, renew| {
+                sleep_with_stop_and_renew(Duration::from_secs(wait_secs), stop_flag, renew)
+            },
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn channel_listen_with_transport_stop_and_sleep<F, S>(
+        &self,
+        name: &str,
+        opts: &ChannelListenOptions,
+        transport: &ChannelTransport,
+        stop: Arc<AtomicBool>,
+        on_report: F,
+        mut sleep_wait: S,
+    ) -> Result<ChannelListenReport, BotsError>
+    where
+        F: FnMut(&ChannelListenReport, Option<&str>),
+        S: FnMut(u64, &AtomicBool) -> bool,
+    {
+        self.channel_listen_inner(
+            name,
+            opts,
+            transport,
+            stop,
+            on_report,
+            |wait_secs, stop_flag, _renew| Ok(sleep_wait(wait_secs, stop_flag)),
+        )
+    }
+
+    fn channel_listen_inner<F, S>(
         &self,
         name: &str,
         opts: &ChannelListenOptions,
@@ -1662,7 +1834,11 @@ impl BotOrchestrator {
     ) -> Result<ChannelListenReport, BotsError>
     where
         F: FnMut(&ChannelListenReport, Option<&str>),
-        S: FnMut(u64, &AtomicBool) -> bool,
+        S: FnMut(
+            u64,
+            &AtomicBool,
+            &mut dyn FnMut() -> Result<(), BotsError>,
+        ) -> Result<bool, BotsError>,
     {
         if !is_valid_channel_poll_interval(opts.interval_secs) {
             return Err(BotsError::InvalidArg(format!(
@@ -1696,8 +1872,7 @@ impl BotOrchestrator {
         let token = resolve_required_env("token_env", token_env)?;
 
         let lease_key = format!("channel-listen:{}", cfg.name);
-        let lease_ttl_ms =
-            (opts.interval_secs.saturating_mul(3).max(30)).saturating_mul(1000) as i64;
+        let lease_ttl_ms = channel_lease_ttl_ms(opts.interval_secs);
         let lease_db = self.home.open_db()?;
         if !lease_db.try_acquire_lease(&lease_key, lease_ttl_ms)? {
             return Err(BotsError::Store(StoreError::Conflict(format!(
@@ -1731,13 +1906,16 @@ impl BotOrchestrator {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let _ = _lease_guard.db.renew_lease(&lease_key, lease_ttl_ms);
+            ensure_channel_lease(&_lease_guard.db, &lease_key, &cfg.name, lease_ttl_ms)?;
             report.polls += 1;
             let poll_res = {
                 let db = self.home.open_db()?;
                 match cfg.kind {
                     ChannelKind::Discord => self.poll_discord_once(
                         &db,
+                        &_lease_guard.db,
+                        &lease_key,
+                        lease_ttl_ms,
                         &cfg,
                         channel_id,
                         &token,
@@ -1751,6 +1929,9 @@ impl BotOrchestrator {
                     ),
                     ChannelKind::Slack => self.poll_slack_once(
                         &db,
+                        &_lease_guard.db,
+                        &lease_key,
+                        lease_ttl_ms,
                         &cfg,
                         channel_id,
                         &token,
@@ -1774,6 +1955,9 @@ impl BotOrchestrator {
                 Ok(()) => {
                     consecutive_errors = 0;
                 }
+                Err(BotsError::Store(StoreError::Conflict(msg))) if msg.contains("lost lease") => {
+                    return Err(BotsError::Store(StoreError::Conflict(msg)));
+                }
                 Err(err) => {
                     if opts.once {
                         return Err(err);
@@ -1795,9 +1979,11 @@ impl BotOrchestrator {
                     break;
                 }
             }
-            let _ = _lease_guard.db.renew_lease(&lease_key, lease_ttl_ms);
+            ensure_channel_lease(&_lease_guard.db, &lease_key, &cfg.name, lease_ttl_ms)?;
             let wait_secs = next_channel_poll_backoff_secs(opts.interval_secs, consecutive_errors);
-            if !sleep_wait(wait_secs, &stop) {
+            let mut renew_cb =
+                || ensure_channel_lease(&_lease_guard.db, &lease_key, &cfg.name, lease_ttl_ms);
+            if !sleep_wait(wait_secs, &stop, &mut renew_cb)? {
                 return Ok(report);
             }
         }
@@ -1854,6 +2040,9 @@ impl BotOrchestrator {
     fn poll_discord_once(
         &self,
         db: &jeo_bot_store::StateDb,
+        lease_db: &jeo_bot_store::StateDb,
+        lease_key: &str,
+        lease_ttl_ms: i64,
         cfg: &ChannelConfig,
         channel_id: &str,
         token: &str,
@@ -1984,6 +2173,7 @@ impl BotOrchestrator {
             }
 
             let event_keys = [id.to_string()];
+            ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
             let reply = match dispatch_channel_prompt(
                 self,
                 cfg,
@@ -1993,23 +2183,11 @@ impl BotOrchestrator {
             ) {
                 Ok(r) => r,
                 Err(err) => {
-                    if is_non_retryable_poll_error(&err) {
-                        Self::record_poll_dead_letter(
-                            db,
-                            cfg,
-                            &event_keys,
-                            id,
-                            &monotonic_cursor,
-                            1,
-                            "non_retryable",
-                            &err,
-                            opts.dry_run,
-                            dry_run_seen,
-                            retry_counts,
-                        )?;
-                        *cursor = Some(monotonic_cursor);
-                        report.messages_skipped += 1;
-                        continue;
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if !is_permanent_poll_error(&err, stop) {
+                        return Err(err);
                     }
                     let attempts = {
                         let e = retry_counts.entry(id.to_string()).or_insert(0);
@@ -2037,6 +2215,7 @@ impl BotOrchestrator {
                     return Err(err);
                 }
             };
+            ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
             let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
                 match send_discord_with_progress(
@@ -2072,23 +2251,11 @@ impl BotOrchestrator {
                         return Err(err);
                     }
                     Err((_, err)) => {
-                        if is_non_retryable_poll_error(&err) {
-                            Self::record_poll_dead_letter(
-                                db,
-                                cfg,
-                                &event_keys,
-                                id,
-                                &monotonic_cursor,
-                                1,
-                                "non_retryable",
-                                &err,
-                                opts.dry_run,
-                                dry_run_seen,
-                                retry_counts,
-                            )?;
-                            *cursor = Some(monotonic_cursor);
-                            report.messages_skipped += 1;
-                            continue;
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        if !is_permanent_poll_error(&err, stop) {
+                            return Err(err);
                         }
                         let attempts = {
                             let e = retry_counts.entry(id.to_string()).or_insert(0);
@@ -2140,6 +2307,9 @@ impl BotOrchestrator {
     fn poll_slack_once(
         &self,
         db: &jeo_bot_store::StateDb,
+        lease_db: &jeo_bot_store::StateDb,
+        lease_key: &str,
+        lease_ttl_ms: i64,
         cfg: &ChannelConfig,
         channel_id: &str,
         token: &str,
@@ -2157,7 +2327,7 @@ impl BotOrchestrator {
         }
         let auth = format!("Bearer {token}");
         let base_url = format!(
-            "{}/conversations.history?channel={}&limit=20&inclusive=false",
+            "{}/conversations.history?channel={}&limit={SLACK_HISTORY_PAGE_LIMIT}&inclusive=false",
             transport.slack_api_base.trim_end_matches('/'),
             url_encode_query_value(channel_id)
         );
@@ -2234,10 +2404,129 @@ impl BotOrchestrator {
             page_cursor = Some(next_cur.to_string());
         }
         if truncated_at_cap {
-            eprintln!(
-                "warning: channel '{}' slack history hit {} page cap (has_more=true); processing oldest seen window",
-                cfg.name, MAX_SLACK_HISTORY_PAGES
-            );
+            if let Some(ref cur) = cursor {
+                eprintln!(
+                    "warning: channel '{}' slack history hit {} page cap (has_more=true); walking backward to oldest contiguous batch",
+                    cfg.name, MAX_SLACK_HISTORY_PAGES
+                );
+                let cur_key = parse_slack_ts_key(cur);
+                let mut oldest_seen_ts = items
+                    .iter()
+                    .filter_map(|m| m.get("ts").and_then(Value::as_str))
+                    .filter(|ts| {
+                        !ts.is_empty() && validate_cursor_or_ts(ChannelKind::Slack, ts).is_ok()
+                    })
+                    .min_by_key(|ts| parse_slack_ts_key(ts))
+                    .map(str::to_string);
+                let mut oldest_batch: Option<Vec<Value>> = None;
+                let mut gap_resolved = false;
+
+                for _ in 0..MAX_SLACK_BACKFILL_PAGES {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
+                    let Some(ref latest_ts) = oldest_seen_ts else {
+                        break;
+                    };
+                    let latest_key = parse_slack_ts_key(latest_ts);
+                    let url = format!(
+                        "{base_url}&oldest={}&latest={}",
+                        url_encode_query_value(cur),
+                        url_encode_query_value(latest_ts),
+                    );
+                    transport.verify_api_url(ChannelKind::Slack, &url)?;
+                    let raw = transport.get_with_retry_stop(
+                        &url,
+                        &auth,
+                        token,
+                        stop,
+                        MAX_POLL_RETRY_WAIT_SECS,
+                    )?;
+                    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                        BotsError::Channel(format!(
+                            "slack conversations.history backfill returned invalid JSON: {e}"
+                        ))
+                    })?;
+                    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                        let err_code = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown_error");
+                        return Err(BotsError::Channel(format!(
+                            "slack conversations.history backfill failed: {err_code}"
+                        )));
+                    }
+                    let mut page_msgs = Vec::<Value>::new();
+                    let mut page_seen_ts = BTreeSet::<String>::new();
+                    if let Some(arr) = val.get("messages").and_then(Value::as_array) {
+                        for msg in arr {
+                            let ts = msg.get("ts").and_then(Value::as_str).unwrap_or("");
+                            if ts.is_empty()
+                                || validate_cursor_or_ts(ChannelKind::Slack, ts).is_err()
+                            {
+                                continue;
+                            }
+                            let key = parse_slack_ts_key(ts);
+                            if key <= cur_key || key >= latest_key {
+                                continue;
+                            }
+                            if page_seen_ts.insert(ts.to_string()) {
+                                page_msgs.push(msg.clone());
+                            }
+                        }
+                    }
+                    let has_more = val
+                        .get("has_more")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if page_msgs.is_empty() {
+                        if !has_more {
+                            gap_resolved = true;
+                        }
+                        break;
+                    }
+                    page_msgs.sort_by_key(|m| {
+                        let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
+                        parse_slack_ts_key(ts)
+                    });
+                    let new_oldest_ts = page_msgs[0]
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if parse_slack_ts_key(&new_oldest_ts) >= latest_key {
+                        break;
+                    }
+                    oldest_seen_ts = Some(new_oldest_ts);
+                    oldest_batch = Some(page_msgs);
+                    if !has_more {
+                        gap_resolved = true;
+                        break;
+                    }
+                }
+                if !gap_resolved {
+                    return Err(BotsError::Channel(format!(
+                        "slack history backfill for '{}' did not reach cursor before {} page cap; cursor held",
+                        cfg.name, MAX_SLACK_BACKFILL_PAGES
+                    )));
+                }
+                if let Some(mut batch) = oldest_batch {
+                    batch.truncate(SLACK_HISTORY_PAGE_LIMIT);
+                    items = batch;
+                } else {
+                    items.sort_by_key(|m| {
+                        let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
+                        parse_slack_ts_key(ts)
+                    });
+                    items.truncate(SLACK_HISTORY_PAGE_LIMIT);
+                }
+            } else {
+                eprintln!(
+                    "warning: channel '{}' slack history hit {} page cap during initial seed (has_more=true); seeding from latest seen",
+                    cfg.name, MAX_SLACK_HISTORY_PAGES
+                );
+            }
         }
         items.sort_by_key(|m| {
             let ts = m.get("ts").and_then(Value::as_str).unwrap_or("");
@@ -2346,6 +2635,28 @@ impl BotOrchestrator {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ts);
+            if !opts.dry_run {
+                // Atomically claim both Slack dedup keys BEFORE calling the LLM so a concurrent
+                // webhook handler cannot double-reply to the same message.
+                let claimed = db.record_channel_events_if_all_new(
+                    &cfg.name,
+                    &event_keys,
+                    CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                )?;
+                if !claimed {
+                    db.set_channel_cursor(&cfg.name, &monotonic_cursor)?;
+                    retry_counts.remove(ts);
+                    *cursor = Some(monotonic_cursor);
+                    report.messages_skipped += 1;
+                    continue;
+                }
+            }
+            if let Err(err) = ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms) {
+                if !opts.dry_run {
+                    let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                }
+                return Err(err);
+            }
             let reply = match dispatch_channel_prompt(
                 self,
                 cfg,
@@ -2355,23 +2666,17 @@ impl BotOrchestrator {
             ) {
                 Ok(r) => r,
                 Err(err) => {
-                    if is_non_retryable_poll_error(&err) {
-                        Self::record_poll_dead_letter(
-                            db,
-                            cfg,
-                            &event_keys,
-                            ts,
-                            &monotonic_cursor,
-                            1,
-                            "non_retryable",
-                            &err,
-                            opts.dry_run,
-                            dry_run_seen,
-                            retry_counts,
-                        )?;
-                        *cursor = Some(monotonic_cursor);
-                        report.messages_skipped += 1;
-                        continue;
+                    if stop.load(Ordering::Relaxed) {
+                        if !opts.dry_run {
+                            let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                        }
+                        return Ok(());
+                    }
+                    if !is_permanent_poll_error(&err, stop) {
+                        if !opts.dry_run {
+                            let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                        }
+                        return Err(err);
                     }
                     let attempts = {
                         let e = retry_counts.entry(ts.to_string()).or_insert(0);
@@ -2396,9 +2701,18 @@ impl BotOrchestrator {
                         report.messages_skipped += 1;
                         continue;
                     }
+                    if !opts.dry_run {
+                        let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                    }
                     return Err(err);
                 }
             };
+            if let Err(err) = ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms) {
+                if !opts.dry_run {
+                    let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                }
+                return Err(err);
+            }
             let mut sent_chunks = 0usize;
             if !reply.trim().is_empty() && !is_quiet_reply(&reply) {
                 match send_slack_with_progress(
@@ -2436,23 +2750,17 @@ impl BotOrchestrator {
                         return Err(err);
                     }
                     Err((_, err)) => {
-                        if is_non_retryable_poll_error(&err) {
-                            Self::record_poll_dead_letter(
-                                db,
-                                cfg,
-                                &event_keys,
-                                ts,
-                                &monotonic_cursor,
-                                1,
-                                "non_retryable",
-                                &err,
-                                opts.dry_run,
-                                dry_run_seen,
-                                retry_counts,
-                            )?;
-                            *cursor = Some(monotonic_cursor);
-                            report.messages_skipped += 1;
-                            continue;
+                        if stop.load(Ordering::Relaxed) {
+                            if !opts.dry_run {
+                                let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                            }
+                            return Ok(());
+                        }
+                        if !is_permanent_poll_error(&err, stop) {
+                            if !opts.dry_run {
+                                let _ = db.delete_channel_events(&cfg.name, &event_keys);
+                            }
+                            return Err(err);
                         }
                         let attempts = {
                             let e = retry_counts.entry(ts.to_string()).or_insert(0);
@@ -2476,6 +2784,9 @@ impl BotOrchestrator {
                             *cursor = Some(monotonic_cursor);
                             report.messages_skipped += 1;
                             continue;
+                        }
+                        if !opts.dry_run {
+                            let _ = db.delete_channel_events(&cfg.name, &event_keys);
                         }
                         return Err(err);
                     }
@@ -3854,6 +4165,611 @@ mod tests {
             .has_channel_event("slack-dedup", "slack_msg:C888888:1700000016.000100")
             .unwrap());
         assert_eq!(s_rec.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn channel_listener_renews_lease_and_stops_on_lease_loss() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_LEASE_DISC_TOK", "disc-lease-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-lease".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_LEASE_DISC_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("disc-lease", "10").unwrap();
+        assert!(channel_lease_ttl_ms(5) >= ((CHANNEL_POLL_MAX_BACKOFF_SECS + 120) * 1000) as i64);
+
+        // First verify normal renewal advances lease TTL after poll #1.
+        let (d_url1, _, d_handle1) =
+            spawn_mock_server(vec![(200, vec![], "[]".into()), (200, vec![], "[]".into())]);
+        let dt1 = ChannelTransport::for_test(d_url1, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs: 5,
+            max_polls: Some(2),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let mut saw_renewed_ttl = false;
+        let orch_db_path = orch.home.db_path();
+        let report = orch
+            .channel_listen_with_transport_stop_and_sleep(
+                "disc-lease",
+                &opts,
+                &dt1,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |_, _| {
+                    let out = std::process::Command::new("/usr/bin/sqlite3")
+                        .arg(&orch_db_path)
+                        .arg("SELECT expires_at FROM bot_leases WHERE lease_key = 'channel-listen:disc-lease';")
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "sqlite3 select failed: {out:?}");
+                    let exp: i64 = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    let now_ms_val = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64;
+                    if exp >= now_ms_val + 400_000 {
+                        saw_renewed_ttl = true;
+                    }
+                    // Shrink expiry to prove next poll renews it back up.
+                    let st = std::process::Command::new("/usr/bin/sqlite3")
+                        .arg(&orch_db_path)
+                        .arg(format!(
+                            "UPDATE bot_leases SET expires_at = {} WHERE lease_key = 'channel-listen:disc-lease';",
+                            now_ms_val + 1_000
+                        ))
+                        .status()
+                        .unwrap();
+                    assert!(st.success());
+                    true
+                },
+            )
+            .unwrap();
+        d_handle1.join().unwrap();
+        assert_eq!(report.polls, 2);
+        assert!(saw_renewed_ttl, "expected lease TTL >= 420s");
+
+        // Now verify listener stops cleanly with Conflict when another live holder steals lease.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let other_pid = child.id() as i64;
+        let (d_url2, _, d_handle2) = spawn_mock_server(vec![(200, vec![], "[]".into())]);
+        let dt2 = ChannelTransport::for_test(d_url2, "http://127.0.0.1:1".into());
+        let res = orch.channel_listen_with_transport_stop_and_sleep(
+            "disc-lease",
+            &opts,
+            &dt2,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            |_, _| {
+                let future = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+                    + 600_000;
+                let st = std::process::Command::new("/usr/bin/sqlite3")
+                    .arg(&orch_db_path)
+                    .arg(format!(
+                        "UPDATE bot_leases SET owner_pid = {other_pid}, expires_at = {future} WHERE lease_key = 'channel-listen:disc-lease';"
+                    ))
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+                true
+            },
+        );
+        d_handle2.join().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(res, Err(BotsError::Store(StoreError::Conflict(_)))),
+            "expected Conflict on lease loss, got {res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slack_poll_over_cap_never_advances_cursor_past_unfetched_gap() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_GAP_SLACK_TOK", "xoxb-gap-tok");
+        orch.channel_add(AddChannelParams {
+            name: "slack-gap".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_GAP_SLACK_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C999999".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("slack-gap", "1700000000.000000")
+            .unwrap();
+
+        let mut responses = Vec::new();
+        // Forward pagination: 10 pages (hits MAX_SLACK_HISTORY_PAGES) with has_more=true.
+        for page in 0..MAX_SLACK_HISTORY_PAGES {
+            let num = 20 - page;
+            responses.push((
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": [{"ts": format!("17000000{num:02}.000100"), "user": "U1", "text": format!("msg {num}")}],
+                    "has_more": true,
+                    "response_metadata": { "next_cursor": format!("cur_{page}") }
+                })
+                .to_string(),
+            ));
+        }
+        // Backward walk step 1: older than 1700000011.000100, still has_more=true.
+        responses.push((
+            200,
+            vec![],
+            json!({
+                "ok": true,
+                "messages": [
+                    {"ts": "1700000010.000100", "user": "U1", "text": "msg 10"},
+                    {"ts": "1700000009.000100", "user": "U1", "text": "msg 9"}
+                ],
+                "has_more": true
+            })
+            .to_string(),
+        ));
+        // Backward walk step 2: contiguous right after cursor, has_more=false.
+        responses.push((
+            200,
+            vec![],
+            json!({
+                "ok": true,
+                "messages": [
+                    {"ts": "1700000008.000100", "user": "U1", "text": "msg 8"},
+                    {"ts": "1700000007.000100", "user": "U1", "text": "msg 7"}
+                ],
+                "has_more": false
+            })
+            .to_string(),
+        ));
+        // Two outbound replies for oldest contiguous batch (msg 7 then msg 8).
+        responses.push((
+            200,
+            vec![],
+            r#"{"ok":true,"ts":"1700000107.000100"}"#.into(),
+        ));
+        responses.push((
+            200,
+            vec![],
+            r#"{"ok":true,"ts":"1700000108.000100"}"#.into(),
+        ));
+
+        let (s_url, recorded, s_handle) = spawn_mock_server(responses);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport("slack-gap", &opts, &st)
+            .unwrap();
+        s_handle.join().unwrap();
+
+        assert_eq!(report.messages_processed, 2);
+        assert_eq!(report.replies_sent, 2);
+        assert_eq!(report.cursor.as_deref(), Some("1700000008.000100"));
+        assert_eq!(
+            db.get_channel_cursor("slack-gap").unwrap().as_deref(),
+            Some("1700000008.000100")
+        );
+        assert!(db
+            .has_channel_event("slack-gap", "1700000007.000100")
+            .unwrap());
+        assert!(db
+            .has_channel_event("slack-gap", "1700000008.000100")
+            .unwrap());
+        assert!(!db
+            .has_channel_event("slack-gap", "1700000009.000100")
+            .unwrap());
+        assert!(!db
+            .has_channel_event("slack-gap", "1700000020.000100")
+            .unwrap());
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0].target.contains("limit=200"),
+            "expected limit=200, got {}",
+            reqs[0].target
+        );
+        assert!(
+            reqs[MAX_SLACK_HISTORY_PAGES]
+                .target
+                .contains("latest=1700000011.000100"),
+            "expected backward walk with latest=1700000011.000100, got {}",
+            reqs[MAX_SLACK_HISTORY_PAGES].target
+        );
+        assert!(
+            reqs[MAX_SLACK_HISTORY_PAGES + 1]
+                .target
+                .contains("latest=1700000009.000100"),
+            "expected backward walk with latest=1700000009.000100, got {}",
+            reqs[MAX_SLACK_HISTORY_PAGES + 1].target
+        );
+        let first_reply: Value =
+            serde_json::from_str(&reqs[MAX_SLACK_HISTORY_PAGES + 2].body).unwrap();
+        assert_eq!(first_reply["thread_ts"], "1700000007.000100");
+        let second_reply: Value =
+            serde_json::from_str(&reqs[MAX_SLACK_HISTORY_PAGES + 3].body).unwrap();
+        assert_eq!(second_reply["thread_ts"], "1700000008.000100");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transient_outage_does_not_dead_letter_channel_message() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_TRANSIENT_DISC_TOK", "disc-trans-tok");
+        orch.channel_add(AddChannelParams {
+            name: "disc-trans".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_TRANSIENT_DISC_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("1234567890".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("disc-trans", "10").unwrap();
+
+        let msg_json =
+            r#"[{"id":"20","author":{"id":"42","bot":false},"content":"keep me"}]"#.to_string();
+        let (d_url, _, d_handle) = spawn_mock_server(vec![
+            // 3 consecutive transient 503 outages MUST NOT dead-letter msg 20!
+            (200, vec![], msg_json.clone()),
+            (503, vec![], r#"{"message":"down1"}"#.into()),
+            (200, vec![], msg_json.clone()),
+            (503, vec![], r#"{"message":"down2"}"#.into()),
+            (200, vec![], msg_json.clone()),
+            (503, vec![], r#"{"message":"down3"}"#.into()),
+            // 4th poll recovers -> msg 20 is processed and replied to!
+            (200, vec![], msg_json),
+            (200, vec![], r#"{"id":"99"}"#.into()),
+        ]);
+        let dt = ChannelTransport::for_test(d_url, "http://127.0.0.1:1".into());
+        let opts = ChannelListenOptions {
+            once: false,
+            interval_secs: 5,
+            max_polls: Some(4),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        let report = orch
+            .channel_listen_with_transport_stop_and_sleep(
+                "disc-trans",
+                &opts,
+                &dt,
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |_, _| true,
+            )
+            .unwrap();
+        d_handle.join().unwrap();
+
+        assert_eq!(report.polls, 4);
+        assert_eq!(report.poll_errors, 3);
+        assert_eq!(report.messages_processed, 1);
+        assert_eq!(report.replies_sent, 1);
+        assert_eq!(report.cursor.as_deref(), Some("20"));
+        assert!(db.has_channel_event("disc-trans", "20").unwrap());
+        let audits = db.list_audit_events(20).unwrap();
+        assert!(
+            !audits.iter().any(|e| e.action == "poll_dead_letter"),
+            "transient 5xx outage must never dead-letter valid message: {audits:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_io_timeout_is_not_retried_to_avoid_duplicates() {
+        // 1. POST encountering EOF/IO transport failure must fail after exactly 1 attempt.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let att_c = Arc::clone(&attempts);
+        let io_handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            let (mut stream, _) = listener.accept().unwrap();
+            att_c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // Drop socket immediately with no response -> ureq::ErrorKind::Io.
+            drop(stream);
+        });
+        let transport =
+            ChannelTransport::for_test(format!("http://{addr}"), "http://127.0.0.1:1".into());
+        let stop = AtomicBool::new(false);
+        let res = transport.post_json_with_retry_stop(
+            &format!("http://{addr}/messages"),
+            None,
+            None,
+            &json!({"content": "hi"}),
+            &stop,
+            5,
+        );
+        io_handle.join().unwrap();
+        assert!(res.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "POST IO/timeout failure must not be retried"
+        );
+
+        // 2. POST encountering 503 must NOT be retried.
+        let (url_503, rec_503, h_503) =
+            spawn_mock_server(vec![(503, vec![], r#"{"error":"upstream"}"#.into())]);
+        let t_503 = ChannelTransport::for_test(url_503.clone(), "http://127.0.0.1:1".into());
+        assert!(t_503
+            .post_json_with_retry_stop(
+                &format!("{url_503}/messages"),
+                None,
+                None,
+                &json!({"content": "hi"}),
+                &stop,
+                5,
+            )
+            .is_err());
+        h_503.join().unwrap();
+        assert_eq!(rec_503.lock().unwrap().len(), 1);
+
+        // 3. POST encountering 429 MUST still retry.
+        let (url_429, rec_429, h_429) = spawn_mock_server(vec![
+            (429, vec![("Retry-After", "0")], String::new()),
+            (200, vec![], r#"{"id":"1"}"#.into()),
+        ]);
+        let t_429 = ChannelTransport::for_test(url_429.clone(), "http://127.0.0.1:1".into());
+        assert!(t_429
+            .post_json_with_retry_stop(
+                &format!("{url_429}/messages"),
+                None,
+                None,
+                &json!({"content": "hi"}),
+                &stop,
+                5,
+            )
+            .is_ok());
+        h_429.join().unwrap();
+        assert_eq!(rec_429.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slack_poll_claims_event_before_llm_preventing_webhook_double_reply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-slack-claim-race-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let entered_flag = base.join("llm-entered");
+        let proceed_flag = base.join("llm-proceed");
+        let mock_claude = base.join("mock-claude");
+        std::fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'claude 1.0'; exit 0; fi\n\
+if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0; fi\n\
+echo entered > '{}'\n\
+i=0; while [ ! -f '{}' ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n\
+echo '{{\"result\":\"polled reply\"}}'\n",
+                entered_flag.display(),
+                proceed_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                jeo_bot_types::CliAgentKind::Claude,
+                mock_claude.to_string_lossy(),
+            ),
+        );
+        orch.create_bot(CreateBotParams {
+            name: "Ops".into(),
+            slug: Some("ops".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("claude-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Claude),
+            role: Some(jeo_bot_types::AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        std::env::set_var("TEST_RACE_SLACK_TOK", "xoxb-race-tok");
+        orch.channel_add(AddChannelParams {
+            name: "slack-race".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "ops".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("TEST_RACE_SLACK_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C777777".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: false,
+        })
+        .unwrap();
+        let db = home.open_db().unwrap();
+        db.set_channel_cursor("slack-race", "1700000000.000000")
+            .unwrap();
+
+        let ts = "1700000015.000100";
+        let (s_url, s_rec, s_handle) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": [{"ts": ts, "user": "U1", "text": "hello race"}]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":true,"ts":"1700000099.000100"}"#.into(),
+            ),
+        ]);
+        let st = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url);
+        let orch_bg = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                jeo_bot_types::CliAgentKind::Claude,
+                mock_claude.to_string_lossy(),
+            ),
+        );
+        let poller = std::thread::spawn(move || {
+            let opts = ChannelListenOptions {
+                once: true,
+                interval_secs: 5,
+                max_polls: Some(1),
+                dry_run: false,
+                ask_opts: AskOptions::default(),
+            };
+            orch_bg
+                .channel_listen_with_transport("slack-race", &opts, &st)
+                .unwrap()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !entered_flag.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(entered_flag.exists(), "mock LLM never started");
+
+        // At the moment LLM is running, the Slack webhook dedup key MUST already be claimed!
+        let webhook_claimed = db
+            .record_channel_events_if_all_new(
+                "slack-race",
+                &["EvWebhook1".to_string(), format!("slack_msg:C777777:{ts}")],
+                CHANNEL_EVENTS_MAX_PER_CHANNEL,
+            )
+            .unwrap();
+        assert!(
+            !webhook_claimed,
+            "concurrent webhook must be rejected because poll already claimed Slack event before LLM"
+        );
+        std::fs::write(&proceed_flag, "go").unwrap();
+        let report = poller.join().unwrap();
+        s_handle.join().unwrap();
+        assert_eq!(report.messages_processed, 1);
+        assert_eq!(report.replies_sent, 1);
+        assert_eq!(s_rec.lock().unwrap().len(), 2);
+
+        // Also verify retryable send failure releases the claim so a later poll can retry.
+        let ts2 = "1700000020.000100";
+        let (s_url2, _, s_handle2) = spawn_mock_server(vec![
+            (
+                200,
+                vec![],
+                json!({
+                    "ok": true,
+                    "messages": [{"ts": ts2, "user": "U1", "text": "retry me"}]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                vec![],
+                r#"{"ok":false,"error":"channel_temporarily_unavailable"}"#.into(),
+            ),
+        ]);
+        let st2 = ChannelTransport::for_test("http://127.0.0.1:1".into(), s_url2);
+        let opts2 = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            max_polls: Some(1),
+            dry_run: false,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        };
+        assert!(orch
+            .channel_listen_with_transport("slack-race", &opts2, &st2)
+            .is_err());
+        s_handle2.join().unwrap();
+        assert!(
+            !db.has_channel_event("slack-race", ts2).unwrap(),
+            "retryable failure before any chunk sent must release ts claim"
+        );
+        assert!(
+            !db.has_channel_event("slack-race", &format!("slack_msg:C777777:{ts2}"))
+                .unwrap(),
+            "retryable failure before any chunk sent must release slack_msg claim"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

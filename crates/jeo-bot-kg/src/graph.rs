@@ -620,16 +620,18 @@ impl KgDb {
         let ts = now_iso();
         self.with_immediate("sp_kg_merge_alias", |conn| {
             // R3-L5: Compare each entity's OWN provenance_tier (never upgraded by a cited episode).
-            let alias_row: Option<(String, String)> = conn
+            let alias_row: Option<(i64, String, String, String, String)> = conn
                 .query_row(
-                    "SELECT canonical_name, provenance_tier
+                    "SELECT rowid_id, canonical_name, aliases_text, summary, provenance_tier
                      FROM kg_entities
                      WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
                     params![alias_entity_id, bot_slug],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((alias_name, alias_tier_s)) = alias_row else {
+            let Some((alias_rowid_id, alias_name, alias_aliases_text, alias_summary, alias_tier_s)) =
+                alias_row
+            else {
                 return Ok(false);
             };
             let target_row: Option<(String, String)> = conn
@@ -659,7 +661,7 @@ impl KgDb {
             let mut aliases: Vec<String> =
                 serde_json::from_str(&target_aliases_raw).unwrap_or_default();
             if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias_name)) {
-                aliases.push(alias_name);
+                aliases.push(alias_name.clone());
             }
             let aliases_json = serde_json::to_string(&aliases)?;
             let aliases_text = aliases.join(" ");
@@ -671,6 +673,32 @@ impl KgDb {
                 "UPDATE kg_entities SET canonical_redirect_id = ?1, updated_at = ?2 WHERE id = ?3",
                 params![canonical_entity_id, ts, alias_entity_id],
             )?;
+            // 1. Delete direct edges between alias and canonical to prevent self-loops.
+            conn.execute(
+                "DELETE FROM kg_relations
+                 WHERE bot_slug = ?1
+                   AND (
+                       (src_entity_id = ?2 AND dst_entity_id = ?3)
+                       OR (src_entity_id = ?3 AND dst_entity_id = ?2)
+                   )",
+                params![bot_slug, alias_entity_id, canonical_entity_id],
+            )?;
+            // Track edges that are moved from alias -> canonical so tie-breaking favors canonical edges.
+            let moved_edge_ids: BTreeSet<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM kg_relations
+                     WHERE bot_slug = ?1
+                       AND (
+                           (src_entity_id = ?2 AND dst_entity_id != ?3 AND dst_entity_id != ?2)
+                           OR (dst_entity_id = ?2 AND src_entity_id != ?3 AND src_entity_id != ?2)
+                       )",
+                )?;
+                let rows = stmt.query_map(
+                    params![bot_slug, alias_entity_id, canonical_entity_id],
+                    |r| r.get::<_, String>(0),
+                )?;
+                rows.collect::<Result<BTreeSet<_>, _>>()?
+            };
             conn.execute(
                 "UPDATE kg_relations SET src_entity_id = ?1
                  WHERE bot_slug = ?2 AND src_entity_id = ?3
@@ -682,6 +710,164 @@ impl KgDb {
                  WHERE bot_slug = ?2 AND dst_entity_id = ?3
                    AND src_entity_id != ?1 AND src_entity_id != ?3",
                 params![canonical_entity_id, bot_slug, alias_entity_id],
+            )?;
+            // 2. Deduplicate colliding (src, predicate, dst) edges touching canonical,
+            //    keeping non-tombstoned / non-retracted / highest-confidence edge.
+            let dup_groups: Vec<(String, String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT src_entity_id, predicate_id, dst_entity_id
+                     FROM kg_relations
+                     WHERE bot_slug = ?1 AND (src_entity_id = ?2 OR dst_entity_id = ?2)
+                     GROUP BY src_entity_id, predicate_id, dst_entity_id
+                     HAVING COUNT(*) > 1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug, canonical_entity_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (src_id, pred_id, dst_id) in dup_groups {
+                let mut candidates: Vec<(String, bool, bool, f64, bool, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, tombstoned_at IS NOT NULL, retracted_at IS NOT NULL, confidence, recorded_at
+                         FROM kg_relations
+                         WHERE bot_slug = ?1 AND src_entity_id = ?2 AND predicate_id = ?3 AND dst_entity_id = ?4",
+                    )?;
+                    let rows = stmt.query_map(params![bot_slug, src_id, pred_id, dst_id], |r| {
+                        let id: String = r.get(0)?;
+                        let from_alias = moved_edge_ids.contains(&id);
+                        Ok((id, r.get(1)?, r.get(2)?, r.get(3)?, from_alias, r.get(4)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                candidates.sort_by(|a, b| {
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| b.3.total_cmp(&a.3))
+                        .then_with(|| a.4.cmp(&b.4))
+                        .then_with(|| b.5.cmp(&a.5))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                for dup in candidates.into_iter().skip(1) {
+                    conn.execute("DELETE FROM kg_relations WHERE id = ?1", params![dup.0])?;
+                }
+            }
+            // 3. Enforce functional predicate & max_cardinality constraints on moved outgoing edges
+            //    (tombstoning lower-confidence / alias edges on conflict).
+            let constrained_preds: Vec<(String, i64, Option<i64>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT p.id, p.is_functional, p.max_cardinality
+                     FROM kg_relations r
+                     JOIN ontology_predicates p ON p.id = r.predicate_id
+                     WHERE r.bot_slug = ?1
+                       AND r.src_entity_id = ?2
+                       AND r.tombstoned_at IS NULL
+                       AND r.retracted_at IS NULL
+                       AND (p.is_functional != 0 OR p.max_cardinality IS NOT NULL)",
+                )?;
+                let rows = stmt.query_map(params![bot_slug, canonical_entity_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (pred_id, is_functional, max_cardinality) in constrained_preds {
+                struct EdgeCandidate {
+                    id: String,
+                    dst: String,
+                    valid_from: Option<String>,
+                    valid_to: Option<String>,
+                    confidence: f64,
+                    from_alias: bool,
+                    recorded_at: String,
+                }
+                let mut edges: Vec<EdgeCandidate> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, dst_entity_id, valid_from, valid_to, confidence, recorded_at
+                         FROM kg_relations
+                         WHERE bot_slug = ?1 AND src_entity_id = ?2 AND predicate_id = ?3
+                           AND tombstoned_at IS NULL AND retracted_at IS NULL",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![bot_slug, canonical_entity_id, pred_id], |r| {
+                            let id: String = r.get(0)?;
+                            let from_alias = moved_edge_ids.contains(&id);
+                            Ok(EdgeCandidate {
+                                id,
+                                dst: r.get(1)?,
+                                valid_from: r.get(2)?,
+                                valid_to: r.get(3)?,
+                                confidence: r.get(4)?,
+                                from_alias,
+                                recorded_at: r.get(5)?,
+                            })
+                        })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                // Prefer highest confidence, then canonical (non-alias) edge, then newest.
+                edges.sort_by(|a, b| {
+                    b.confidence
+                        .total_cmp(&a.confidence)
+                        .then_with(|| a.from_alias.cmp(&b.from_alias))
+                        .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut kept: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                for edge in edges {
+                    let conflict = if is_functional != 0 {
+                        kept.iter().any(|(kdst, kvf, kvt)| {
+                            kdst != &edge.dst
+                                && windows_overlap(
+                                    edge.valid_from.as_deref(),
+                                    edge.valid_to.as_deref(),
+                                    kvf.as_deref(),
+                                    kvt.as_deref(),
+                                )
+                        })
+                    } else if let Some(raw_limit) = max_cardinality {
+                        match usize::try_from(raw_limit) {
+                            Ok(limit) => {
+                                let mut overlapping_dsts = BTreeSet::new();
+                                for (kdst, kvf, kvt) in &kept {
+                                    if windows_overlap(
+                                        edge.valid_from.as_deref(),
+                                        edge.valid_to.as_deref(),
+                                        kvf.as_deref(),
+                                        kvt.as_deref(),
+                                    ) {
+                                        overlapping_dsts.insert(kdst.clone());
+                                    }
+                                }
+                                overlapping_dsts.insert(edge.dst.clone());
+                                overlapping_dsts.len() > limit
+                            }
+                            Err(_) => true,
+                        }
+                    } else {
+                        false
+                    };
+                    if conflict {
+                        conn.execute(
+                            "UPDATE kg_relations SET tombstoned_at = ?1 WHERE id = ?2",
+                            params![ts, edge.id],
+                        )?;
+                    } else {
+                        kept.push((edge.dst, edge.valid_from, edge.valid_to));
+                    }
+                }
+            }
+            // 4. Clean up alias FTS5 entry (trg_kg_entities_au does not watch canonical_redirect_id)
+            //    and stale alias vectors.
+            conn.execute(
+                "INSERT INTO kg_fts(kg_fts, rowid, canonical_name, aliases_text, summary, bot_slug, id)
+                 VALUES ('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    alias_rowid_id,
+                    alias_name,
+                    alias_aliases_text,
+                    alias_summary,
+                    bot_slug,
+                    alias_entity_id,
+                ],
             )?;
             conn.execute(
                 "DELETE FROM kg_vectors
@@ -2145,15 +2331,15 @@ mod tests {
             .unwrap();
         assert_eq!((s2, d2), (peer.id.clone(), canon.id.clone()));
 
-        let (s3, d3): (String, String) = db
+        let link_exists: i64 = db
             .conn
             .query_row(
-                "SELECT src_entity_id, dst_entity_id FROM kg_relations WHERE id = ?1",
+                "SELECT COUNT(*) FROM kg_relations WHERE id = ?1",
                 params![r_link.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!((s3, d3), (alias.id.clone(), canon.id.clone()));
+        assert_eq!(link_exists, 0, "direct alias->canon edge must be deleted");
 
         let alias_vecs: i64 = db
             .conn
@@ -2173,6 +2359,366 @@ mod tests {
             .unwrap();
         assert_eq!(alias_vecs, 0);
         assert_eq!(canon_vecs, 1);
+    }
+
+    #[test]
+    fn merge_entity_alias_enforces_functional_and_dedups_colliding_edges() {
+        let db = KgDb::open_in_memory().unwrap();
+        let (_, ty, pr) = db.ensure_bootstrap_ontology("sec").unwrap();
+        let ep = db
+            .ingest_episode("sec", "turn", ProvenanceTier::UserDirect, "u", "m1", "ep")
+            .unwrap();
+        let func_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "primary_owner",
+                Some(&ty),
+                Some(&ty),
+                false,
+                false,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        let cap_pred = db
+            .add_ontology_predicate(
+                "sec",
+                "backup_peer",
+                Some(&ty),
+                Some(&ty),
+                false,
+                false,
+                false,
+                false,
+                Some(2),
+            )
+            .unwrap();
+        let canon = db
+            .upsert_entity(
+                "sec",
+                "CanonNode",
+                &ty,
+                "canonical_only_tok",
+                &[],
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let alias = db
+            .upsert_entity(
+                "sec",
+                "AliasNode",
+                &ty,
+                "alias_only_summary_tok",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let p1 = db
+            .upsert_entity(
+                "sec",
+                "PeerOne",
+                &ty,
+                "p1",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let p2 = db
+            .upsert_entity(
+                "sec",
+                "PeerTwo",
+                &ty,
+                "p2",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+        let p3 = db
+            .upsert_entity(
+                "sec",
+                "PeerThree",
+                &ty,
+                "p3",
+                &[],
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+            )
+            .unwrap();
+
+        // Direct edges between alias and canon (both directions) must be deleted.
+        let r_ac = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &pr,
+                &canon.id,
+                None,
+                None,
+                8000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "a->c",
+            )
+            .unwrap();
+        let r_ca = db
+            .upsert_relation(
+                "sec",
+                &canon.id,
+                &pr,
+                &alias.id,
+                None,
+                None,
+                8000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "c->a",
+            )
+            .unwrap();
+
+        // Colliding (src, predicate, dst) edges: alias has higher confidence, must win.
+        let r_dup_canon = db
+            .upsert_relation(
+                "sec",
+                &canon.id,
+                &pr,
+                &p1.id,
+                None,
+                None,
+                6000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "dup-low",
+            )
+            .unwrap();
+        let r_dup_alias = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &pr,
+                &p1.id,
+                None,
+                None,
+                9200,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "dup-high",
+            )
+            .unwrap();
+
+        // Functional predicate conflict: canon has higher confidence, alias edge must be tombstoned.
+        let r_func_canon = db
+            .upsert_relation(
+                "sec",
+                &canon.id,
+                &func_pred,
+                &p1.id,
+                None,
+                None,
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "func-hi",
+            )
+            .unwrap();
+        let r_func_alias = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &func_pred,
+                &p2.id,
+                None,
+                None,
+                7000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "func-lo",
+            )
+            .unwrap();
+
+        // Max cardinality 2: canon has p1 (9500) and p2 (9000), alias adds p3 (6000) -> p3 tombstoned.
+        let r_cap1 = db
+            .upsert_relation(
+                "sec",
+                &canon.id,
+                &cap_pred,
+                &p1.id,
+                None,
+                None,
+                9500,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "cap1",
+            )
+            .unwrap();
+        let r_cap2 = db
+            .upsert_relation(
+                "sec",
+                &canon.id,
+                &cap_pred,
+                &p2.id,
+                None,
+                None,
+                9000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "cap2",
+            )
+            .unwrap();
+        let r_cap3_alias = db
+            .upsert_relation(
+                "sec",
+                &alias.id,
+                &cap_pred,
+                &p3.id,
+                None,
+                None,
+                6000,
+                ProvenanceTier::UserDirect,
+                Some(&ep.id),
+                "cap3",
+            )
+            .unwrap();
+
+        db.upsert_vector(
+            "entity",
+            &alias.id,
+            "sec",
+            "hash-ngram-v1",
+            &[0.5, 0.5],
+            "ha",
+        )
+        .unwrap();
+        db.upsert_vector(
+            "entity",
+            &canon.id,
+            "sec",
+            "hash-ngram-v1",
+            &[0.6, 0.8],
+            "hc",
+        )
+        .unwrap();
+
+        assert!(db
+            .merge_entity_alias("sec", &alias.id, &canon.id, 0.96)
+            .unwrap());
+
+        // Direct edges deleted.
+        let direct_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_relations WHERE id IN (?1, ?2)",
+                params![r_ac.id, r_ca.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(direct_cnt, 0);
+
+        // Colliding edges deduped to 1 winner (highest confidence).
+        let dup_ids: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT id FROM kg_relations WHERE bot_slug = 'sec' AND src_entity_id = ?1 AND predicate_id = ?2 AND dst_entity_id = ?3")
+                .unwrap();
+            stmt.query_map(params![canon.id, pr, p1.id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(dup_ids, vec![r_dup_alias.id]);
+        let dup_low_exists: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_relations WHERE id = ?1",
+                params![r_dup_canon.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_low_exists, 0);
+
+        // Functional predicate keeps higher-confidence canon edge, tombstones alias edge.
+        let func_canon_tomb: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT tombstoned_at FROM kg_relations WHERE id = ?1",
+                params![r_func_canon.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let func_alias_tomb: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT tombstoned_at FROM kg_relations WHERE id = ?1",
+                params![r_func_alias.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(func_canon_tomb.is_none());
+        assert!(func_alias_tomb.is_some());
+
+        // max_cardinality=2 keeps p1 & p2 active, tombstones alias edge to p3.
+        let active_cap: Vec<String> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT id FROM kg_relations WHERE bot_slug = 'sec' AND src_entity_id = ?1 AND predicate_id = ?2 AND tombstoned_at IS NULL AND retracted_at IS NULL")
+                .unwrap();
+            stmt.query_map(params![canon.id, cap_pred], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(active_cap.len(), 2);
+        assert!(active_cap.contains(&r_cap1.id));
+        assert!(active_cap.contains(&r_cap2.id));
+        let cap3_tomb: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT tombstoned_at FROM kg_relations WHERE id = ?1",
+                params![r_cap3_alias.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(cap3_tomb.is_some());
+
+        // FTS5 entry for alias cleaned up; canonical entry & alias name remain searchable.
+        let alias_fts_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_fts WHERE kg_fts MATCH '\"alias_only_summary_tok\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_fts_cnt, 0);
+        let canon_fts_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_fts WHERE kg_fts MATCH '\"AliasNode\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(canon_fts_cnt, 1);
+
+        // Vectors for alias removed.
+        let alias_vecs: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_vectors WHERE target_id = ?1",
+                params![alias.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_vecs, 0);
     }
 
     #[test]

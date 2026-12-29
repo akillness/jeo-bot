@@ -1443,16 +1443,29 @@ fn run_claimed_task(
                                         None => bumped,
                                     };
                                     if capped != cur_lvl {
-                                        let mut retry_opts = ask_opts.clone();
-                                        retry_opts.thinking = Some(capped);
-                                        let _retry_guard =
-                                            shared.orch.enter_interactive_turn_guard();
-                                        if let Ok(retry_resp) = shared.orch.ask(
-                                            &task.bot_slug,
-                                            &task.prompt,
-                                            &retry_opts,
-                                        ) {
-                                            ask_result = Ok(retry_resp);
+                                        let cancelled_before_retry = shared
+                                            .state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .cancelled
+                                            .contains(&task_id)
+                                            || db
+                                                .get_task(task_id)
+                                                .ok()
+                                                .flatten()
+                                                .is_some_and(|t| t.state != TaskState::Running);
+                                        if !cancelled_before_retry {
+                                            let mut retry_opts = ask_opts.clone();
+                                            retry_opts.thinking = Some(capped);
+                                            let _retry_guard =
+                                                shared.orch.enter_interactive_turn_guard();
+                                            if let Ok(retry_resp) = shared.orch.ask(
+                                                &task.bot_slug,
+                                                &task.prompt,
+                                                &retry_opts,
+                                            ) {
+                                                ask_result = Ok(retry_resp);
+                                            }
                                         }
                                     }
                                 }
@@ -2914,6 +2927,182 @@ mod tests {
         assert!(
             saw_needs_confirm,
             "expected TaskActivityEvent::NeedsConfirm"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_during_eval_skips_escalation_retry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-tasks-cancel-eval-retry-{}",
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let calls_file = dir.join("cli-calls.log");
+        let mock_claude = dir.join("mock-claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'claude 1.0'; exit 0; fi\n\
+if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0; fi\n\
+echo CALL >> '{}'\n\
+echo '{{\"result\":\"first draft answer\"}}'\n",
+                calls_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                jeo_bot_types::CliAgentKind::Claude,
+                mock_claude.to_string_lossy(),
+            ),
+        );
+        orch.create_bot(CreateBotParams {
+            name: "EvalBot".into(),
+            slug: Some("evalbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("claude-cli".into()),
+            agent: Some(jeo_bot_types::CliAgentKind::Claude),
+            role: Some(AgentRole::Chat),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: Some(ThinkingLevel::High),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let db = home.open_db().unwrap();
+        let task = db
+            .create_task(NewTaskInput {
+                bot_slug: "evalbot".into(),
+                title: "eval cancel".into(),
+                prompt: "draft response".into(),
+                mode: "claude-cli".into(),
+                requested_thinking: ThinkingLevel::Low,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    dry_run: false,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let claimed = db
+            .claim_next_queued_task_with_lease(std::process::id(), 60_000, false)
+            .unwrap()
+            .unwrap();
+
+        let shared = Arc::new(ExecutorShared {
+            orch: BotOrchestrator::new(home.clone()).with_binary_overrides(
+                jeo_bot_ai::AgentBinaryOverrides::default().with_bin(
+                    jeo_bot_types::CliAgentKind::Claude,
+                    mock_claude.to_string_lossy(),
+                ),
+            ),
+            event_tx: Mutex::new(None),
+            claim_gate: Mutex::new(()),
+            state: Mutex::new(ExecutorState::default()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            owner_pid: std::process::id(),
+            executor_dry_run: false,
+            in_flight: AtomicUsize::new(0),
+            idle_poll_active: AtomicBool::new(false),
+            pending_wake: AtomicBool::new(false),
+            claim_attempts: AtomicUsize::new(0),
+            stale_task_secs: DEFAULT_STALE_TASK_SECS,
+            recovery_interval: Duration::from_secs(10),
+            last_recovery: Mutex::new(Instant::now()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let jev_addr = listener.local_addr().unwrap();
+        let db_jev = home.open_db().unwrap();
+        let shared_jev = Arc::clone(&shared);
+        let task_id = task.id;
+        let jev_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            // Cancel the task right inside the P2 evaluate-run call.
+            shared_jev
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancelled
+                .insert(task_id);
+            let _ = db_jev.cancel_task(task_id, Some("cancelled during eval"));
+            let body = serde_json::json!({
+                "backend": "local_qev_gateway",
+                "tier": "local_calibrated",
+                "answers": {
+                    "goal_completed": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
+                    "verification_passed": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
+                    "tool_efficiency_and_safety": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
+                    "no_regression": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85}
+                },
+                "latency_ms": 1
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let jev_cfg = jeo_bot_types::JevConfigFile {
+            mode: jeo_bot_types::JevRuntimeMode::Advisory,
+            qev_gateway_url: format!("http://{jev_addr}/v1/systemone"),
+            ..Default::default()
+        };
+        orch.save_jev_config(&jev_cfg).unwrap();
+
+        let rt = TaskRuntimeOptions {
+            ask: AskOptions {
+                dry_run: false,
+                thinking: Some(ThinkingLevel::Low),
+                ..Default::default()
+            },
+            confirmed: true,
+            confirmed_label: None,
+            require_confirm: false,
+        };
+        run_claimed_task(&shared, &db, claimed, Some(rt));
+        jev_handle.join().unwrap();
+
+        let calls = fs::read_to_string(&calls_file).unwrap_or_default();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "escalation retry ask() must be skipped when task was cancelled during P2 eval: {calls:?}"
+        );
+        assert_eq!(
+            db.get_task(task_id).unwrap().unwrap().state,
+            TaskState::Cancelled
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -499,42 +499,99 @@ impl BotOrchestrator {
             }
             _ => None,
         };
-        let accounts_snapshot = self.home.load_accounts_file()?;
-        let existing_for_agent = accounts_snapshot
-            .accounts
-            .iter()
-            .filter(|a| a.agent == params.agent)
-            .count();
-        let raw_label = params
-            .label
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{}-{}", params.agent.as_str(), existing_for_agent + 1));
-        let label = validate_managed_account_label(&raw_label)
-            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
 
-        let mut base_id = slugify_account_id(&label);
-        if validate_managed_account_id(&base_id).is_err() {
-            base_id = format!("acct-{}", random_hex(3).unwrap_or_else(|_| "01".into()));
+        // Reserve a unique managed account ID + profile dir under `with_accounts_lease`
+        // BEFORE running interactive login so concurrent `account_add` calls with the same
+        // label never collide on the same ID or profile directory.
+        let (id, label, profile_dir) = self.with_accounts_lease(|| {
+            let mut accounts = self.home.load_accounts_file()?;
+            let existing_for_agent = accounts
+                .accounts
+                .iter()
+                .filter(|a| a.agent == params.agent)
+                .count();
+            let raw_label = params
+                .label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{}-{}", params.agent.as_str(), existing_for_agent + 1));
+            let label = validate_managed_account_label(&raw_label)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+
+            let mut base_id = slugify_account_id(&label);
+            if validate_managed_account_id(&base_id).is_err() {
+                base_id = format!("acct-{}", random_hex(3).unwrap_or_else(|_| "01".into()));
+            }
+            let mut id = base_id.clone();
+            let mut suffix = 2usize;
+            while accounts
+                .accounts
+                .iter()
+                .any(|a| a.agent == params.agent && a.id == id)
+            {
+                let cand = format!("{base_id}-{suffix}");
+                id = if cand.len() <= jeo_bot_policy::MAX_MANAGED_ACCOUNT_ID_LEN {
+                    cand
+                } else {
+                    format!("acct-{}", random_hex(4).unwrap_or_else(|_| "02".into()))
+                };
+                suffix += 1;
+            }
+            let id = validate_managed_account_id(&id)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            let profile_dir = self.home.ensure_account_profile_dir(params.agent, &id)?;
+            accounts.accounts.push(ManagedAccountEntry {
+                id: id.clone(),
+                agent: params.agent,
+                label: label.clone(),
+                jeo_provider: jeo_provider.clone(),
+                active: false,
+                created_at_ms: now_ms(),
+                last_verified_at_ms: None,
+                last_logged_in: false,
+                last_model_count: 0,
+            });
+            self.home.save_accounts_file(&accounts)?;
+            Ok((id, label, profile_dir))
+        })?;
+
+        struct AccountReservationGuard<'a> {
+            orch: &'a BotOrchestrator,
+            agent: CliAgentKind,
+            id: String,
+            committed: bool,
         }
-        let mut id = base_id.clone();
-        let mut suffix = 2usize;
-        while accounts_snapshot
-            .accounts
-            .iter()
-            .any(|a| a.agent == params.agent && a.id == id)
-        {
-            let cand = format!("{base_id}-{suffix}");
-            id = if cand.len() <= jeo_bot_policy::MAX_MANAGED_ACCOUNT_ID_LEN {
-                cand
-            } else {
-                format!("acct-{}", random_hex(4).unwrap_or_else(|_| "02".into()))
-            };
-            suffix += 1;
+        impl Drop for AccountReservationGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                let _ = self.orch.with_accounts_lease(|| {
+                    let mut accounts = self.orch.home.load_accounts_file()?;
+                    let before = accounts.accounts.len();
+                    accounts.accounts.retain(|a| {
+                        !(a.agent == self.agent
+                            && a.id == self.id
+                            && a.last_verified_at_ms.is_none())
+                    });
+                    if accounts.accounts.len() != before {
+                        let _ = self
+                            .orch
+                            .home
+                            .remove_account_profile_dir(self.agent, &self.id);
+                        self.orch.home.save_accounts_file(&accounts)?;
+                    }
+                    Ok(())
+                });
+            }
         }
-        let id =
-            validate_managed_account_id(&id).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let profile_dir = self.home.ensure_account_profile_dir(params.agent, &id)?;
+        let mut reservation_guard = AccountReservationGuard {
+            orch: self,
+            agent: params.agent,
+            id: id.clone(),
+            committed: false,
+        };
+
         let mgr = AgentLoginManager::new(bins.clone());
         let exit_code = mgr.run_login_in_profile(
             params.agent,
@@ -547,6 +604,50 @@ impl BotOrchestrator {
         let model_count = status.models.iter().filter(|m| m.available).count();
         let login_verified = exit_code == 0 && status.logged_in;
         let mut warnings = Vec::new();
+        if !login_verified {
+            // Release reservation cleanly on failed/unverified login so stale entries do not accumulate.
+            drop(reservation_guard);
+            let latest_accounts = self.home.load_accounts_file().unwrap_or_default();
+            let (summaries, active_id) =
+                build_managed_summaries_for_agent(params.agent, &latest_accounts.accounts, &status);
+            status.managed_accounts = summaries;
+            status.active_managed_account = Some(active_id);
+            AgentLoginManager::invalidate_cache();
+            if let Ok(db) = self.home.open_db() {
+                let _ = db.append_audit_event(
+                    "account",
+                    "add",
+                    None,
+                    None,
+                    json!({
+                        "agent": params.agent.as_str(),
+                        "account_id": id,
+                        "label": label,
+                        "jeo_provider": jeo_provider,
+                        "active": false,
+                        "logged_in": status.logged_in,
+                        "exit_code": exit_code,
+                    }),
+                );
+            }
+            return Ok(AccountAddResult {
+                account: ManagedAccountSummary {
+                    id,
+                    agent: params.agent,
+                    label,
+                    jeo_provider,
+                    active: false,
+                    logged_in: status.logged_in,
+                    model_count,
+                    applies_to_direct_cli: true,
+                    is_system: false,
+                },
+                exit_code,
+                status: status.sanitized(),
+                synced_router: None,
+                warnings,
+            });
+        }
         // Strict lock ordering: router-config outer -> accounts inner.
         let (saved, activate) = self.with_router_config_lease(|| {
             let (saved, activate) = self.with_accounts_lease(|| {
@@ -611,6 +712,7 @@ impl BotOrchestrator {
             }
             Ok((saved, activate))
         })?;
+        reservation_guard.committed = true;
         let (summaries, active_id) =
             build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
         status.managed_accounts = summaries.clone();
@@ -4640,6 +4742,146 @@ exit 0
             "expected direct failover with reconciled openai model, got {}",
             reply.text
         );
+        AgentLoginManager::invalidate_cache();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_account_add_assigns_distinct_ids() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-concurrent-acct-{}",
+            random_hex(6).unwrap()
+        ));
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let jeo_stub = bin_dir.join("jeo");
+        let script = r#"#!/bin/sh
+CFG="${JEO_CONFIG_DIR:-SYSTEM}"
+if [ "$1" = "--version" ]; then
+  echo "jeo 1.0.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  sleep 0.25
+  if [ -f "$CFG/fail.flag" ]; then
+    exit 1
+  fi
+  echo "${3:-anthropic}" > "$CFG/prov.txt"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  if [ -f "$CFG/prov.txt" ]; then
+    PROV="$(cat "$CFG/prov.txt")"
+    echo "{\"version\":\"1.0.0\",\"defaultModel\":\"$PROV/m1\",\"providers\":[{\"name\":\"$PROV\",\"ready\":true,\"authKind\":\"oauth\"}]}"
+  else
+    echo '{"version":"1.0.0","providers":[]}'
+  fi
+  exit 0
+fi
+if [ "$1" = "provider" ] && [ "$2" = "list" ]; then
+  [ -f "$CFG/prov.txt" ] && cat "$CFG/prov.txt"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -f "$CFG/prov.txt" ]; then
+    echo "Signed in"
+    exit 0
+  fi
+  echo "Not signed in"
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&jeo_stub, script).unwrap();
+        fs::set_permissions(&jeo_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = jeo_bot_store::BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let bins = AgentBinaryOverrides::default()
+            .with_bin(CliAgentKind::Jeo, jeo_stub.to_string_lossy().into_owned())
+            .with_orca_bin("/nonexistent-orca-bin");
+        let orch1 = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
+        let orch2 = BotOrchestrator::new(home.clone()).with_binary_overrides(bins);
+
+        let h1 = std::thread::spawn(move || {
+            orch1.account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("shared".into()),
+                jeo_provider: Some("anthropic".into()),
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+        });
+        let h2 = std::thread::spawn(move || {
+            orch2.account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("shared".into()),
+                jeo_provider: Some("openai".into()),
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+        });
+
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r2.exit_code, 0);
+        assert_ne!(
+            r1.account.id, r2.account.id,
+            "concurrent account_add must reserve distinct IDs"
+        );
+        let saved = home.load_accounts_file().unwrap();
+        let ids: BTreeSet<String> = saved
+            .accounts
+            .iter()
+            .filter(|a| a.agent == CliAgentKind::Jeo)
+            .map(|a| a.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&r1.account.id));
+        assert!(ids.contains(&r2.account.id));
+
+        // Verify failed login cleans up its reservation and profile dir.
+        let bad_bin = bin_dir.join("jeo-fail");
+        fs::write(&bad_bin, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"jeo 1.0.0\"; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"login\" ]; then exit 1; fi\necho '{\"version\":\"1.0.0\",\"providers\":[]}'\nexit 0\n").unwrap();
+        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let fail_orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
+            AgentBinaryOverrides::default()
+                .with_bin(CliAgentKind::Jeo, bad_bin.to_string_lossy().into_owned())
+                .with_orca_bin("/nonexistent-orca-bin"),
+        );
+        let failed = fail_orch
+            .account_add(AccountAddParams {
+                agent: CliAgentKind::Jeo,
+                label: Some("failed-login".into()),
+                jeo_provider: Some("anthropic".into()),
+                device_auth: false,
+                select: false,
+                sync_router: false,
+                stdout_to_stderr: false,
+            })
+            .unwrap();
+        assert_eq!(failed.exit_code, 1);
+        let after_fail = home.load_accounts_file().unwrap();
+        assert!(
+            after_fail
+                .accounts
+                .iter()
+                .all(|a| a.id != failed.account.id),
+            "failed login reservation must be removed cleanly"
+        );
+        let failed_dir = home
+            .account_profile_dir(CliAgentKind::Jeo, &failed.account.id)
+            .unwrap();
+        assert!(!failed_dir.exists());
+
         AgentLoginManager::invalidate_cache();
         let _ = fs::remove_dir_all(&base);
     }

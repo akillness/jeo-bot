@@ -372,22 +372,61 @@ pub fn fold_english_plural(token: &str) -> Cow<'_, str> {
     if token.len() < 4 || !token.is_ascii() || !token.bytes().all(|b| b.is_ascii_lowercase()) {
         return Cow::Borrowed(token);
     }
+    const INVARIANT_S: &[&str] = &["series", "species"];
+    if INVARIANT_S.contains(&token) {
+        return Cow::Borrowed(token);
+    }
+    // Silent-e words ending in `-ie` + `s` (e.g. cookies -> cookie, movies -> movie).
+    const SILENT_E_IES: &[&str] = &[
+        "cookies", "movies", "zombies", "selfies", "hoodies", "calories", "rookies", "brownies",
+        "goodies", "oldies", "indies", "techies", "foodies", "genies", "prairies", "goalies",
+        "birdies", "veggies", "beanies", "pinkies", "unties",
+    ];
+    if SILENT_E_IES.contains(&token) || token.ends_with("cookies") || token.ends_with("movies") {
+        return Cow::Borrowed(&token[..token.len() - 1]);
+    }
     if token.len() >= 5 && token.ends_with("ies") {
         let mut s = token[..token.len() - 3].to_string();
         s.push('y');
         return Cow::Owned(s);
     }
+    // Silent-e words ending in `-che` + `s` (e.g. caches -> cache, niches -> niche).
+    const SILENT_E_CHES: &[&str] = &[
+        "aches",
+        "caches",
+        "niches",
+        "avalanches",
+        "psyches",
+        "brioches",
+        "quiches",
+        "mustaches",
+        "moustaches",
+        "creches",
+    ];
+    if SILENT_E_CHES.contains(&token) || token.ends_with("caches") {
+        return Cow::Borrowed(&token[..token.len() - 1]);
+    }
     if token.len() >= 5
         && (token.ends_with("ches")
             || token.ends_with("shes")
             || token.ends_with("xes")
-            || token.ends_with("zes")
             || token.ends_with("sses"))
     {
         return Cow::Borrowed(&token[..token.len() - 2]);
     }
-    if token.len() >= 4 && (token.ends_with("xes") || token.ends_with("zes")) {
+    if token.len() >= 4 && token.ends_with("xes") {
         return Cow::Borrowed(&token[..token.len() - 2]);
+    }
+    if token.len() >= 4 && token.ends_with("zes") {
+        // Double-z / -tz stems strip `-es` (buzzes -> buzz, waltzes -> waltz);
+        // silent-e `-ze` stems strip only `-s` (sizes -> size, optimizes -> optimize).
+        if token.ends_with("zzes")
+            || token.ends_with("tzes")
+            || matches!(token, "topazes" | "fezzes")
+        {
+            return Cow::Borrowed(&token[..token.len() - 2]);
+        }
+        return Cow::Borrowed(&token[..token.len() - 1]);
     }
     if token.ends_with('s')
         && !token.ends_with("ss")
@@ -830,7 +869,38 @@ mod tests {
         assert_eq!(fold_english_plural("classes"), "class");
         assert_eq!(fold_english_plural("cases"), "case");
         assert_eq!(fold_english_plural("ties"), "tie");
+    }
 
+    #[test]
+    fn fold_english_plural_preserves_caches_sizes_cookies_and_folds_ies_xes() {
+        assert_eq!(fold_english_plural("caches"), "cache");
+        assert_eq!(fold_english_plural("precaches"), "precache");
+        assert_eq!(fold_english_plural("sizes"), "size");
+        assert_eq!(fold_english_plural("resizes"), "resize");
+        assert_eq!(fold_english_plural("optimizes"), "optimize");
+        assert_eq!(fold_english_plural("changes"), "change");
+        assert_eq!(fold_english_plural("cookies"), "cookie");
+        assert_eq!(fold_english_plural("movies"), "movie");
+        assert_eq!(fold_english_plural("files"), "file");
+        assert_eq!(fold_english_plural("routes"), "route");
+        assert_eq!(fold_english_plural("leases"), "lease");
+        assert_eq!(fold_english_plural("crates"), "crate");
+        assert_eq!(fold_english_plural("nodes"), "node");
+        assert_eq!(fold_english_plural("indexes"), "index");
+        assert_eq!(fold_english_plural("batches"), "batch");
+        assert_eq!(fold_english_plural("matches"), "match");
+        assert_eq!(fold_english_plural("boxes"), "box");
+        assert_eq!(fold_english_plural("queries"), "query");
+        assert_eq!(fold_english_plural("policies"), "policy");
+        assert_eq!(fold_english_plural("proxies"), "proxy");
+        assert_eq!(fold_english_plural("entries"), "entry");
+        assert_eq!(fold_english_plural("beaches"), "beach");
+        assert_eq!(fold_english_plural("reaches"), "reach");
+        assert_eq!(fold_english_plural("series"), "series");
+    }
+
+    #[test]
+    fn strip_ko_suffix_handles_compound_particles() {
         assert_eq!(strip_ko_suffix("서버에서는"), "서버");
         assert_eq!(strip_ko_suffix("설정으로는"), "설정");
         assert_eq!(strip_ko_suffix("로컬에서도"), "로컬");

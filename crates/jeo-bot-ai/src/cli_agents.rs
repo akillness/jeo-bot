@@ -1231,24 +1231,60 @@ const AGY_CATALOG: &[(&str, &str, bool)] = &[
 
 fn has_positive_auth_evidence(clean: &str) -> bool {
     if let Some(val) = parse_first_json_object(clean) {
-        if let Some(logged_in) = val.get("loggedIn").and_then(Value::as_bool) {
-            return logged_in;
+        const JSON_BOOL_KEYS: &[&str] = &[
+            "loggedIn",
+            "authenticated",
+            "signedIn",
+            "logged_in",
+            "signed_in",
+        ];
+        let mut saw_bool = false;
+        let mut saw_true = false;
+        for key in JSON_BOOL_KEYS {
+            if let Some(flag) = val.get(*key).and_then(Value::as_bool) {
+                saw_bool = true;
+                if !flag {
+                    return false;
+                }
+                saw_true = true;
+            }
+        }
+        if saw_bool {
+            return saw_true;
         }
     }
     let lower = clean.to_ascii_lowercase();
     const NEGATIVE: &[&str] = &[
+        "not authenticated",
+        "unauthenticated",
         "not signed in",
         "not logged in",
+        "not currently logged in",
+        "not currently signed in",
         "signed out",
+        "logged out",
         "expired",
-        "unauthenticated",
         "usage:",
     ];
     if NEGATIVE.iter().any(|m| lower.contains(m)) {
         return false;
     }
     const POSITIVE: &[&str] = &["signed in", "logged in", "authenticated"];
-    POSITIVE.iter().any(|m| lower.contains(m))
+    let mut saw_positive = false;
+    for line in lower.lines() {
+        if !POSITIVE.iter().any(|m| line.contains(m)) {
+            continue;
+        }
+        // Reject negated lines such as "not ... authenticated", "not ... logged in", "not ... signed in".
+        if line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "not")
+        {
+            return false;
+        }
+        saw_positive = true;
+    }
+    saw_positive
 }
 
 impl AgyAdapter {
@@ -4973,11 +5009,7 @@ exit 1"#,
 
     #[cfg(unix)]
     #[test]
-    fn agy_gemini_pi_probes_reject_empty_or_signed_out_exit_zero() {
-        let base = make_stub_dir("pos-auth-probes");
-        let prof = base.join("profile");
-        fs::create_dir_all(&prof).unwrap();
-
+    fn has_positive_auth_evidence_core_cases() {
         // Check helper cases directly plus full adapter probes
         assert!(!has_positive_auth_evidence(""));
         assert!(!has_positive_auth_evidence("Usage: auth status [--json]"));
@@ -4991,6 +5023,62 @@ exit 1"#,
         assert!(has_positive_auth_evidence("Logged in (oauth)"));
         assert!(has_positive_auth_evidence("Authenticated via Google"));
         assert!(has_positive_auth_evidence(r#"{"loggedIn":true}"#));
+        assert!(has_positive_auth_evidence(
+            "Signed in as alice@example.com\nDo not share credentials"
+        ));
+    }
+
+    #[test]
+    fn has_positive_auth_evidence_rejects_not_authenticated_and_json_false() {
+        for neg in [
+            "Not authenticated",
+            "Status: not authenticated via OAuth",
+            "Error: unauthenticated",
+            "Not signed in",
+            "Not logged in",
+            "You are not currently logged in",
+            "You are not currently signed in",
+            "You are logged out",
+            "Status: signed out",
+            "Session expired",
+            "Usage: cli auth status",
+            "User is not yet authenticated",
+            "Account is not currently logged in to cloud",
+            "Device is not presently signed in",
+            r#"{"loggedIn":false}"#,
+            r#"{"authenticated":false}"#,
+            r#"{"signedIn":false}"#,
+            r#"{"logged_in":false}"#,
+            r#"{"signed_in":false}"#,
+            r#"{"loggedIn":true,"authenticated":false}"#,
+            r#"{"logged_in":false,"status":"authenticated"}"#,
+        ] {
+            assert!(
+                !has_positive_auth_evidence(neg),
+                "expected negative auth evidence for {neg:?}"
+            );
+        }
+        for pos in [
+            r#"{"loggedIn":true}"#,
+            r#"{"authenticated":true}"#,
+            r#"{"signedIn":true}"#,
+            r#"{"logged_in":true}"#,
+            r#"{"signed_in":true}"#,
+            "Signed in as alice@example.com (notifications enabled)",
+            "Authenticated via OAuth",
+        ] {
+            assert!(
+                has_positive_auth_evidence(pos),
+                "expected positive auth evidence for {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_gemini_pi_probes_reject_empty_or_signed_out_exit_zero() {
+        let base = make_stub_dir("pos-auth-probes-adapters");
+        let prof = base.join("profile");
+        fs::create_dir_all(&prof).unwrap();
 
         let empty_stub = write_exec(
             &base,

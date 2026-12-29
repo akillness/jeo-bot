@@ -2185,9 +2185,12 @@ textarea:focus-visible,
   min-width: 180px;
   max-width: 380px;
   flex: 1 1 auto;
-  padding: 4px 8px;
+  padding: 4px 28px 4px 8px;
   font-size: 12.5px;
   font-weight: 600;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .chat-session-right {
@@ -4089,6 +4092,11 @@ textarea:focus-visible,
     -webkit-backdrop-filter: none !important;
   }
 
+  .app-shell {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
   .main-column {
     padding-bottom: calc(var(--mob-nav-h) + env(safe-area-inset-bottom));
   }
@@ -4234,7 +4242,11 @@ textarea:focus-visible,
 
   .chat-session-select {
     min-width: 0;
-    max-width: none;
+    max-width: 100%;
+    padding-right: 28px;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    white-space: nowrap;
   }
 
   .room-status-bar {

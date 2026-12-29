@@ -81,7 +81,7 @@ pub struct OrchStatus {
     pub room_count: usize,
 }
 
-struct ActiveConnGuard(Option<Arc<Mutex<usize>>>);
+pub(crate) struct ActiveConnGuard(Option<Arc<Mutex<usize>>>);
 
 impl ActiveConnGuard {
     fn new(counter: Arc<Mutex<usize>>) -> Self {
@@ -740,18 +740,8 @@ fn serve_with_runtime(
             _ => local_addr,
         };
         let watcher_stop = Arc::new(AtomicBool::new(false));
-        let watcher_stop_c = Arc::clone(&watcher_stop);
-        let shutdown_c = Arc::clone(shutdown);
-        let watcher = thread::spawn(move || loop {
-            if watcher_stop_c.load(Ordering::Relaxed) {
-                return;
-            }
-            if shutdown_c.load(Ordering::Relaxed) {
-                let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
-        });
+        let watcher =
+            spawn_shutdown_watcher(wake_addr, Arc::clone(shutdown), Arc::clone(&watcher_stop));
 
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -879,6 +869,22 @@ pub(crate) fn read_exact_body_with_deadline<R: Read>(
         }
     }
     Ok(body)
+}
+
+fn spawn_shutdown_watcher(
+    wake_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    watcher_stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
+        if watcher_stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(25));
+    })
 }
 
 fn try_acquire_slot(counter: &Arc<Mutex<usize>>, cap: usize) -> Option<ActiveConnGuard> {
@@ -1335,7 +1341,7 @@ fn handle_connection(
             (method, path),
             ("POST", "/v1/chat/completions") | ("POST", "/v1/messages")
         );
-        let _proxy_guard = if is_proxy_completion {
+        let proxy_guard = if is_proxy_completion {
             match try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns) {
                 Some(g) => Some(g),
                 None => {
@@ -1379,7 +1385,15 @@ fn handle_connection(
                 return Err(e);
             }
         };
-        return proxy::handle_proxy_request(home, runtime, method, path, &body, &stream);
+        return proxy::handle_proxy_request(
+            home,
+            runtime,
+            method,
+            path,
+            &body,
+            &stream,
+            proxy_guard,
+        );
     }
 
     // Bearer auth verified in constant time (before charging verified bucket or reading body)
@@ -5040,5 +5054,32 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
         assert_eq!(max_overlap.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_watcher_retries_wake_until_accept_exits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(true));
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher =
+            spawn_shutdown_watcher(addr, Arc::clone(&shutdown), Arc::clone(&watcher_stop));
+
+        // Delay accepting briefly, then require at least 2 distinct wake connections
+        // before signalling watcher_stop=true (proving watcher never exits after 1 attempt).
+        thread::sleep(Duration::from_millis(80));
+        let mut accepted = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while accepted < 2 && Instant::now() < deadline {
+            if let Ok((_s, _)) = listener.accept() {
+                accepted += 1;
+            }
+        }
+        assert!(
+            accepted >= 2,
+            "expected shutdown watcher to retry wake connection >= 2 times, got {accepted}"
+        );
+        watcher_stop.store(true, Ordering::Relaxed);
+        watcher.join().unwrap();
     }
 }
