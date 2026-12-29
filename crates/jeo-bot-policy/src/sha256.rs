@@ -158,6 +158,78 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     constant_time_eq(a, b)
 }
 
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Pure-Rust RFC 4648 standard Base64 encoder (zero unsafe, zero external crates).
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(B64_TABLE[(b0 >> 2) as usize] as char);
+        out.push(B64_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64_TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(B64_TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Pure-Rust RFC 4648 standard Base64 decoder accepting padded or unpadded input.
+/// Rejects whitespace, illegal characters, and invalid trailing lengths.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let trimmed = match (bytes.last(), bytes.len().checked_sub(2).map(|i| bytes[i])) {
+        (Some(b'='), Some(b'=')) => &bytes[..bytes.len() - 2],
+        (Some(b'='), _) => &bytes[..bytes.len() - 1],
+        _ => bytes,
+    };
+    if trimmed.contains(&b'=') || trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
+    let mut i = 0usize;
+    while i < trimmed.len() {
+        let v0 = b64_val(trimmed[i])?;
+        let v1 = b64_val(*trimmed.get(i + 1)?)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if let Some(&c2) = trimmed.get(i + 2) {
+            let v2 = b64_val(c2)?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if let Some(&c3) = trimmed.get(i + 3) {
+                let v3 = b64_val(c3)?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +288,29 @@ mod tests {
         assert!(ct_eq(b"secret-token", b"secret-token"));
         assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
         assert!(!constant_time_eq(b"short", b"longer-value"));
+    }
+
+    #[test]
+    fn rfc4648_base64_vectors() {
+        for (plain, enc) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(plain), enc);
+            assert_eq!(base64_decode(enc).as_deref(), Some(plain));
+        }
+        assert_eq!(
+            base64_decode("Zm9vYmFy").as_deref(),
+            Some(b"foobar".as_slice())
+        );
+        assert_eq!(base64_decode("Zm9vYg").as_deref(), Some(b"foob".as_slice()));
+        assert_eq!(base64_decode("a"), None);
+        assert_eq!(base64_decode("Z=8="), None);
+        assert_eq!(base64_decode("****"), None);
     }
 }

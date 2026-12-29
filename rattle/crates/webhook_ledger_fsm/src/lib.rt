@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/webhook_ledger_fsm.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const WEBHOOK_MAX_BODY_BYTES: u32 = 102400;
+pub const WEBHOOK_MAX_WHERE_CLAUSES: u32 = 8;
+pub const WEBHOOK_MAX_IN_VALUES: u32 = 10;
+pub const WEBHOOK_MAX_PICK_FIELDS: u32 = 12;
+pub const WEBHOOK_MAX_PATH_LENGTH: u32 = 200;
+pub const WEBHOOK_MAX_VALUE_LENGTH: u32 = 200;
+pub const WEBHOOK_MAX_SUBJECT_LENGTH: u32 = 256;
+pub const WEBHOOK_MAX_RULE_BYTES: u32 = 2560;
+pub const WEBHOOK_MAX_JSON_DEPTH: u32 = 128;
+pub const WEBHOOK_MAX_JSON_NODES: u32 = 100000;
+pub const WEBHOOK_HOOK_HOURLY_CAP: u32 = 200;
+pub const WEBHOOK_ACCOUNT_HOURLY_CAP: u32 = 300;
+pub const WEBHOOK_DAILY_CAP: u32 = 10000;
+pub const WEBHOOK_MAX_FENCED_TEXT_CHARS: u32 = 4096;
+
+#[derive(Drop, Copy)]
+pub enum WebhookCallState {
+    Received,
+    Queued,
+    Ignored,
+    Paused,
+    Delivered,
+    Cancelled,
+    WaitingCapacity,
+    Started,
+    Folded,
+    Refused,
+    Missed,
+    Unavailable,
+    Completed,
+    Failed,
+    Unverifiable,
+}
+
+#[derive(Drop, Copy)]
+pub enum WebhookTransitionDecision {
+    Allow,
+    RejectTerminal,
+    RejectInvalidTransition,
+}
+
+#[derive(Drop, Copy)]
+pub enum WebhookStartGrantDecision {
+    Allow,
+    RejectStaleEpoch,
+    RejectInvalidState,
+    RejectCapReached,
+}
+
+#[total]
+pub fn is_terminal_webhook_call_state(state: WebhookCallState) -> bool
+    ensures {
+        result ≡ specs.is_terminal_webhook_call_state_spec state
+    }
+{
+    match state {
+        WebhookCallState::Received => false,
+        WebhookCallState::Queued => false,
+        WebhookCallState::Ignored => true,
+        WebhookCallState::Paused => false,
+        WebhookCallState::Delivered => false,
+        WebhookCallState::Cancelled => true,
+        WebhookCallState::WaitingCapacity => false,
+        WebhookCallState::Started => false,
+        WebhookCallState::Folded => true,
+        WebhookCallState::Refused => true,
+        WebhookCallState::Missed => true,
+        WebhookCallState::Unavailable => true,
+        WebhookCallState::Completed => true,
+        WebhookCallState::Failed => true,
+        WebhookCallState::Unverifiable => true,
+    }
+}
+
+#[total]
+pub fn can_transition(from: WebhookCallState, to: WebhookCallState) -> bool
+    ensures {
+        result ≡ specs.can_transition_spec from to
+    }
+{
+    match from {
+        WebhookCallState::Received => match to {
+            WebhookCallState::Queued => true,
+            WebhookCallState::Ignored => true,
+            WebhookCallState::Paused => true,
+            WebhookCallState::Refused => true,
+            WebhookCallState::Folded => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Delivered => false,
+            WebhookCallState::Cancelled => false,
+            WebhookCallState::WaitingCapacity => false,
+            WebhookCallState::Started => false,
+            WebhookCallState::Missed => false,
+            WebhookCallState::Unavailable => false,
+            WebhookCallState::Completed => false,
+            WebhookCallState::Failed => false,
+            WebhookCallState::Unverifiable => false,
+        },
+        WebhookCallState::Queued => match to {
+            WebhookCallState::Delivered => true,
+            WebhookCallState::Paused => true,
+            WebhookCallState::Cancelled => true,
+            WebhookCallState::WaitingCapacity => true,
+            WebhookCallState::Refused => true,
+            WebhookCallState::Missed => true,
+            WebhookCallState::Unavailable => true,
+            WebhookCallState::Folded => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Queued => false,
+            WebhookCallState::Ignored => false,
+            WebhookCallState::Started => false,
+            WebhookCallState::Completed => false,
+            WebhookCallState::Failed => false,
+            WebhookCallState::Unverifiable => false,
+        },
+        WebhookCallState::Paused => match to {
+            WebhookCallState::Queued => true,
+            WebhookCallState::Cancelled => true,
+            WebhookCallState::Ignored => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Paused => false,
+            WebhookCallState::Delivered => false,
+            WebhookCallState::WaitingCapacity => false,
+            WebhookCallState::Started => false,
+            WebhookCallState::Folded => false,
+            WebhookCallState::Refused => false,
+            WebhookCallState::Missed => false,
+            WebhookCallState::Unavailable => false,
+            WebhookCallState::Completed => false,
+            WebhookCallState::Failed => false,
+            WebhookCallState::Unverifiable => false,
+        },
+        WebhookCallState::Delivered => match to {
+            WebhookCallState::WaitingCapacity => true,
+            WebhookCallState::Started => true,
+            WebhookCallState::Folded => true,
+            WebhookCallState::Refused => true,
+            WebhookCallState::Missed => true,
+            WebhookCallState::Unavailable => true,
+            WebhookCallState::Cancelled => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Queued => false,
+            WebhookCallState::Ignored => false,
+            WebhookCallState::Paused => false,
+            WebhookCallState::Delivered => false,
+            WebhookCallState::Completed => false,
+            WebhookCallState::Failed => false,
+            WebhookCallState::Unverifiable => false,
+        },
+        WebhookCallState::WaitingCapacity => match to {
+            WebhookCallState::Started => true,
+            WebhookCallState::Folded => true,
+            WebhookCallState::Cancelled => true,
+            WebhookCallState::Missed => true,
+            WebhookCallState::Unavailable => true,
+            WebhookCallState::Refused => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Queued => false,
+            WebhookCallState::Ignored => false,
+            WebhookCallState::Paused => false,
+            WebhookCallState::Delivered => false,
+            WebhookCallState::WaitingCapacity => false,
+            WebhookCallState::Completed => false,
+            WebhookCallState::Failed => false,
+            WebhookCallState::Unverifiable => false,
+        },
+        WebhookCallState::Started => match to {
+            WebhookCallState::Completed => true,
+            WebhookCallState::Failed => true,
+            WebhookCallState::Unverifiable => true,
+            WebhookCallState::Received => false,
+            WebhookCallState::Queued => false,
+            WebhookCallState::Ignored => false,
+            WebhookCallState::Paused => false,
+            WebhookCallState::Delivered => false,
+            WebhookCallState::Cancelled => false,
+            WebhookCallState::WaitingCapacity => false,
+            WebhookCallState::Started => false,
+            WebhookCallState::Folded => false,
+            WebhookCallState::Refused => false,
+            WebhookCallState::Missed => false,
+            WebhookCallState::Unavailable => false,
+        },
+        WebhookCallState::Ignored => false,
+        WebhookCallState::Cancelled => false,
+        WebhookCallState::Folded => false,
+        WebhookCallState::Refused => false,
+        WebhookCallState::Missed => false,
+        WebhookCallState::Unavailable => false,
+        WebhookCallState::Completed => false,
+        WebhookCallState::Failed => false,
+        WebhookCallState::Unverifiable => false,
+    }
+}
+
+#[total]
+pub fn check_webhook_transition(
+    from: WebhookCallState,
+    to: WebhookCallState,
+) -> WebhookTransitionDecision
+    ensures {
+        result ≡ specs.check_webhook_transition_spec from to
+    }
+{
+    if is_terminal_webhook_call_state(from) {
+        return WebhookTransitionDecision::RejectTerminal;
+    }
+    if can_transition(from, to) {
+        WebhookTransitionDecision::Allow
+    } else {
+        WebhookTransitionDecision::RejectInvalidTransition
+    }
+}
+
+#[total]
+pub fn is_epoch_fresh(delivery_epoch: u64, seen_epoch: u64) -> bool
+    ensures {
+        result ≡ specs.is_epoch_fresh_spec delivery_epoch seen_epoch
+    }
+{
+    delivery_epoch >= seen_epoch
+}
+
+#[total]
+pub fn is_webhook_body_allowed(body_bytes: u32) -> bool
+    ensures {
+        result ≡ specs.is_webhook_body_allowed_spec body_bytes
+    }
+{
+    body_bytes <= WEBHOOK_MAX_BODY_BYTES
+}
+
+#[total]
+pub fn can_grant_start(
+    state: WebhookCallState,
+    delivery_epoch: u64,
+    seen_epoch: u64,
+    hook_hour_runs: u32,
+    account_hour_runs: u32,
+    daily_runs: u32,
+) -> WebhookStartGrantDecision
+    ensures {
+        result ≡ specs.can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs account_hour_runs daily_runs
+    }
+{
+    if !is_epoch_fresh(delivery_epoch, seen_epoch) {
+        return WebhookStartGrantDecision::RejectStaleEpoch;
+    }
+    if !can_transition(state, WebhookCallState::Started) {
+        return WebhookStartGrantDecision::RejectInvalidState;
+    }
+    if hook_hour_runs >= WEBHOOK_HOOK_HOURLY_CAP
+        || account_hour_runs >= WEBHOOK_ACCOUNT_HOURLY_CAP
+        || daily_runs >= WEBHOOK_DAILY_CAP
+    {
+        return WebhookStartGrantDecision::RejectCapReached;
+    }
+    WebhookStartGrantDecision::Allow
+}

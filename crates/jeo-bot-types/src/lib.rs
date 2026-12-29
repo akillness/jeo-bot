@@ -21,6 +21,8 @@ pub mod plugins;
 pub use plugins::*;
 pub mod sessions;
 pub use sessions::*;
+pub mod wave4;
+pub use wave4::*;
 pub mod worktree;
 pub use worktree::*;
 

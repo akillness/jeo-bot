@@ -6,6 +6,7 @@ mod provider;
 mod tui;
 mod wave1;
 mod wave3;
+mod wave4;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -395,8 +396,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 "rm" | "remove" => handle_bot_rm(&orch, sub_rest),
                 "tools" => wave3::handle_bot_tools(&home, sub_rest),
                 "set-provider" => wave3::handle_bot_set_provider(&orch, sub_rest),
+                "reply" => wave4::handle_bot_reply(&orch, sub_rest),
+                "leave-thread" => wave4::handle_bot_leave_thread(&orch, sub_rest),
+                "look-around" => wave4::handle_bot_look_around(&orch, sub_rest),
+                "suggestions" => wave4::handle_bot_suggestions(&orch, sub_rest),
+                "memory" => wave4::handle_bot_memory(&orch, sub_rest),
+                "new-chat" => wave4::handle_bot_new_chat(&orch, sub_rest),
+                "chats" => wave4::handle_bot_chats(&orch, sub_rest),
+                "visual" => wave4::handle_bot_visual(&orch, sub_rest),
                 other => Err(format!(
-                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm, tools, set-provider)"
+                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm, tools, set-provider, reply, leave-thread, look-around, suggestions, memory, new-chat, chats, visual)"
                 )),
             }
         }
@@ -453,6 +462,12 @@ fn run(args: &[String]) -> Result<(), String> {
         "plugin" | "plugins" => wave3::handle_plugin(&home, rest),
         "skills" | "skill" => wave3::handle_skills(&home, rest),
         "session" | "sessions" => wave3::handle_session(&orch, rest),
+        "connector" | "connectors" => wave4::handle_connector(&orch, rest),
+        "webhooks" | "webhook" => wave4::handle_webhooks(&orch, rest),
+        "slack" => wave4::handle_slack(&orch, rest),
+        "linear" => wave4::handle_linear(&orch, rest),
+        "google" => wave4::handle_google(&orch, rest),
+        "telegram" => wave4::handle_telegram(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
@@ -1338,6 +1353,11 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "forget" => {
+            if flag_value(rest, "--fact").is_some() {
+                let mut forwarded = vec!["forget".to_string()];
+                forwarded.extend(rest.iter().cloned());
+                return wave4::handle_bot_memory(orch, &forwarded);
+            }
             validate_flags(rest, &["--json"], &[])?;
             let id = first_positional(rest)
                 .ok_or_else(|| "usage: jeo-bot memory forget <id>".to_string())?;
@@ -1433,6 +1453,11 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 );
             }
             Ok(())
+        }
+        "tidy-up" | "tidy" | "history" | "undo" | "journal" => {
+            let mut forwarded = vec![sub.to_string()];
+            forwarded.extend(rest.iter().cloned());
+            wave4::handle_bot_memory(orch, &forwarded)
         }
         other => Err(format!("unknown memory subcommand '{other}'")),
     }
@@ -2078,6 +2103,19 @@ fn run_tui_session(
                 jeo_bot_kg::list_standalone_skills(&orch.home, None, None).unwrap_or_default();
             Ok(())
         }
+        tui::TuiAction::RefreshWave4 => {
+            let bot = app.active_bot.clone();
+            app.connectors = orch.connector_list(None, None).unwrap_or_default();
+            app.webhooks = orch.webhook_list(None).unwrap_or_default();
+            app.suggestions = orch
+                .suggestions_list(None, None, true)
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+            app.memory_history = orch.memory_history(&bot, 50).unwrap_or_default();
+            app.home_chats = orch.home_chat_list(None, None, true).unwrap_or_default();
+            app.inline_visuals = orch.list_inline_visuals(&bot).unwrap_or_default();
+            Ok(())
+        }
         tui::TuiAction::SetBotProviderQuick { provider, model } => {
             let slug = app.active_bot.clone();
             match orch.bot_set_provider(&slug, &provider, model.as_deref(), None) {
@@ -2165,6 +2203,7 @@ fn run_tui_session(
                 subject,
                 body,
                 payload_json: None,
+                chat: None,
             }) {
                 Ok(m) => {
                     app.agent_mail = orch
@@ -2821,6 +2860,62 @@ fn repl_ask(
     }
 }
 
+const PLAIN_REPL_COMMANDS: &[&str] = &[
+    "/model",
+    "/mode",
+    "/agents",
+    "/jev",
+    "/provider",
+    "/role",
+    "/code",
+    "/thinking",
+    "/profile",
+    "/tasks",
+    "/status",
+    "/confirm",
+    "/cancel",
+    "/followup",
+    "/new",
+    "/bot",
+    "/bots",
+    "/view",
+    "/lang",
+    "/workspace",
+    "/dry-run",
+    "/account",
+    "/skill",
+    "/ontology",
+    "/sync",
+    "/cua",
+    "/items",
+    "/item",
+    "/worktree",
+    "/workers",
+    "/mail",
+    "/auto",
+    "/watch-pr",
+    "/session",
+    "/plugin",
+    "/tools",
+    "/skills",
+    "/set-provider",
+    "/connectors",
+    "/webhooks",
+    "/suggestions",
+    "/look-around",
+    "/tidy-up",
+    "/chats",
+    "/new-chat",
+    "/visual",
+    "/room",
+    "/schedule",
+    "/memory",
+    "/policy",
+    "/doctor",
+    "/help",
+    "/quit",
+];
+
 fn run_repl(
     orch: &BotOrchestrator,
     default_bot: Option<&str>,
@@ -2862,10 +2957,332 @@ fn run_repl(
             };
             match cmd {
                 "/help" => {
-                    println!(
-                        "Slash commands: /provider /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
-                    );
+                    println!("Slash commands: {}", PLAIN_REPL_COMMANDS.join(" "));
                     println!("Route message:  @<bot> <message>");
+                }
+                "/mode" => {
+                    if arg.is_empty() {
+                        if let Some(ref slug) = active_bot {
+                            let (m, _, _) = compute_mode_and_thinking(orch, slug, &default_opts);
+                            println!("  mode: {m}");
+                        } else {
+                            println!("  usage: /mode router:<profile>|agent:<kind>[/<model>]|<provider>/<model>");
+                        }
+                    } else {
+                        match parse_execution_mode(arg) {
+                            Ok(ExecutionMode::Auto) => {
+                                default_opts.provider = None;
+                                default_opts.model = None;
+                                default_opts.router_profile = None;
+                                println!("  mode set to auto");
+                            }
+                            Ok(ExecutionMode::Router { profile }) => {
+                                default_opts.provider = Some(ProviderKind::Router);
+                                default_opts.model = None;
+                                default_opts.router_profile = Some(profile);
+                                println!("  mode set to router:{profile}");
+                            }
+                            Ok(ExecutionMode::Pinned { provider, model }) => {
+                                match ProviderKind::from_str(&provider) {
+                                    Ok(p) => {
+                                        default_opts.provider = Some(p);
+                                        default_opts.model = model.clone();
+                                        default_opts.router_profile = None;
+                                        println!(
+                                            "  mode set to {}",
+                                            ExecutionMode::pinned(p.as_str(), model)
+                                        );
+                                    }
+                                    Err(e) => println!("error: {e}"),
+                                }
+                            }
+                            Ok(ExecutionMode::Agent { agent, model }) => {
+                                default_opts.agent = Some(agent);
+                                default_opts.provider = Some(ProviderKind::from_cli_agent(agent));
+                                default_opts.model = model.clone();
+                                default_opts.router_profile = None;
+                                println!("  mode set to {}", ExecutionMode::agent(agent, model));
+                            }
+                            Err(e) => println!("error: {e}"),
+                        }
+                    }
+                }
+                "/agents" => {
+                    let parts: Vec<&str> = arg.split_whitespace().collect();
+                    let refresh = parts
+                        .first()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("refresh"));
+                    let snap = orch.auth_status(refresh, default_opts.claude_config_dir.as_deref());
+                    for st in snap.agents {
+                        println!(
+                            "  {:<12} logged_in={} model={}",
+                            st.agent.as_str(),
+                            st.logged_in,
+                            st.default_model.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                "/jev" => {
+                    let ov = orch.evolve_overview(active_bot.as_deref());
+                    match ov {
+                        Ok(o) => println!(
+                            "  jev_backend={} receipts={}",
+                            o.jev.backend, o.cua.receipt_count
+                        ),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                "/role" => match arg.to_ascii_lowercase().as_str() {
+                    "coding" | "code" => {
+                        default_opts.role = Some(AgentRole::Coding);
+                        println!("  role set to coding");
+                    }
+                    "chat" => {
+                        default_opts.role = Some(AgentRole::Chat);
+                        println!("  role set to chat");
+                    }
+                    "" => println!("  role: {:?}", default_opts.role.unwrap_or(AgentRole::Chat)),
+                    _ => println!("  usage: /role [chat|coding]"),
+                },
+                "/code" => {
+                    if arg.is_empty() {
+                        println!("  usage: /code <prompt>");
+                    } else if let Some(ref slug) = active_bot {
+                        let mut opts = default_opts.clone();
+                        opts.role = Some(AgentRole::Coding);
+                        repl_ask(orch, &mut history, slug, arg, &opts);
+                    } else {
+                        println!("error: no active bot (use /bot <slug>)");
+                    }
+                }
+                "/view" => {
+                    println!("  plain REPL mode: views are available as slash commands (/tasks /skills /ontology /agents /cua /items /worktree /auto /session /plugin /tools /connectors /webhooks /suggestions /tidy-up /chats)");
+                }
+                "/lang" => {
+                    println!(
+                        "  plain REPL language hint: {}",
+                        if arg.is_empty() { "en" } else { arg }
+                    );
+                }
+                "/workspace" => {
+                    if arg.is_empty() {
+                        println!(
+                            "  workspace: {}",
+                            default_opts
+                                .workspace_override
+                                .as_deref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "-".into())
+                        );
+                    } else {
+                        default_opts.workspace_override = Some(PathBuf::from(arg));
+                        println!("  workspace updated");
+                    }
+                }
+                "/dry-run" => {
+                    match arg.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => default_opts.dry_run = true,
+                        "off" | "false" | "0" => default_opts.dry_run = false,
+                        "" => default_opts.dry_run = !default_opts.dry_run,
+                        _ => {
+                            println!("  usage: /dry-run [on|off]");
+                            continue;
+                        }
+                    }
+                    println!("  dry_run: {}", default_opts.dry_run);
+                }
+                "/account" => {
+                    let parts: Vec<&str> = arg.split_whitespace().collect();
+                    if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("select") {
+                        default_opts.managed_account = Some(parts[2].to_string());
+                        println!("  managed account selected: {}", parts[2]);
+                    } else if let Ok(res) = orch.account_list(None, false) {
+                        for a in res.managed_accounts {
+                            println!("  {} ({}) {}", a.id, a.agent.as_str(), a.label);
+                        }
+                    }
+                }
+                "/skill" => {
+                    println!("  usage: run `jeo-bot evolve skill {arg}` or `jeo-bot skills list`");
+                }
+                "/ontology" => {
+                    println!("  ontology: run `jeo-bot evolve kg status` for full ontology controls (args: {arg})");
+                }
+                "/sync" => match orch.auth_sync_router(default_opts.claude_config_dir.as_deref()) {
+                    Ok(r) => println!("  synced router routes: {}", r.added_routes.len()),
+                    Err(e) => println!("error: {e}"),
+                },
+                "/cua" => match orch.evolve_overview(active_bot.as_deref()) {
+                    Ok(o) => println!(
+                        "  cua_enabled={} receipts={}",
+                        o.cua.enabled, o.cua.receipt_count
+                    ),
+                    Err(e) => println!("error: {e}"),
+                },
+                "/items" | "/item" => {
+                    if let Ok((items, _)) = orch.item_list(None, None, 20) {
+                        for it in items {
+                            println!("  #{} [{:?}] {}", it.id, it.status, it.title);
+                        }
+                    }
+                }
+                "/worktree" | "/workers" => {
+                    for w in orch
+                        .orch_worker_list(None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(20)
+                    {
+                        println!("  {} [{:?}] {}", w.id, w.state, w.task_id);
+                    }
+                }
+                "/mail" => {
+                    for m in orch
+                        .orch_mail_list(None, None, false, 20)
+                        .unwrap_or_default()
+                    {
+                        println!("  {} {} -> {}: {}", m.id, m.from_addr, m.to_addr, m.subject);
+                    }
+                }
+                "/auto" => {
+                    for a in orch.automation_list(None, None).unwrap_or_default() {
+                        println!("  {} [{:?}] {}", a.id, a.status, a.name);
+                    }
+                }
+                "/watch-pr" => {
+                    if arg.is_empty() {
+                        println!("  usage: /watch-pr <owner/repo#n>");
+                    } else {
+                        println!(
+                            "  run `jeo-bot automation watch-pr {arg}` to register a durable wait"
+                        );
+                    }
+                }
+                "/session" => {
+                    for s in orch.session_list(None, None, 20).unwrap_or_default() {
+                        println!("  {} @{} [{}] {}", s.id, s.bot_slug, s.state, s.provider);
+                    }
+                }
+                "/plugin" => {
+                    let host = jeo_bot_plugins::PluginHost::new(orch.home.clone());
+                    for p in host.list().unwrap_or_default() {
+                        println!("  {} v{} [{}]", p.plugin_key, p.version, p.state);
+                    }
+                }
+                "/tools" => {
+                    for t in jeo_bot_mcp::bot_tools_list(&orch.home, active_bot.as_deref())
+                        .unwrap_or_default()
+                    {
+                        println!("  {} / {} [{}]", t.bot_slug, t.server_name, t.transport);
+                    }
+                }
+                "/skills" => {
+                    for s in jeo_bot_kg::list_standalone_skills(&orch.home, None, None)
+                        .unwrap_or_default()
+                    {
+                        println!("  {} [{}] toon={}B", s.name, s.source, s.toon_bytes);
+                    }
+                }
+                "/set-provider" => {
+                    let mut parts = arg.split_whitespace();
+                    match (active_bot.as_deref(), parts.next()) {
+                        (Some(slug), Some(prov)) => {
+                            let model = parts.next();
+                            match orch.bot_set_provider(slug, prov, model, None) {
+                                Ok(_) => println!("  updated @{slug} provider -> {prov}"),
+                                Err(e) => println!("error: {e}"),
+                            }
+                        }
+                        _ => println!("  usage: /set-provider <provider> [model]"),
+                    }
+                }
+                "/connectors" => {
+                    for b in orch
+                        .connector_list(active_bot.as_deref(), None)
+                        .unwrap_or_default()
+                    {
+                        println!(
+                            "  @{} {} [{}] on={} members={}",
+                            b.bot_slug,
+                            b.kind,
+                            b.workspace_id,
+                            b.enabled,
+                            b.members.len()
+                        );
+                    }
+                }
+                "/webhooks" => {
+                    for h in orch.webhook_list(active_bot.as_deref()).unwrap_or_default() {
+                        println!(
+                            "  {} @{} {} [{}] rev={} ep={}",
+                            h.hook_id,
+                            h.bot_slug,
+                            h.adapter,
+                            h.state.as_str(),
+                            h.rev,
+                            h.epoch
+                        );
+                    }
+                }
+                "/suggestions" | "/look-around" => {
+                    if let Ok((shown, total)) =
+                        orch.suggestions_list(active_bot.as_deref(), None, false)
+                    {
+                        for s in shown {
+                            println!("  {} @{} [{:?}] {}", s.id, s.bot_slug, s.status, s.title);
+                        }
+                        if total > 3 {
+                            println!("  ({total} total suggestions)");
+                        }
+                    }
+                }
+                "/tidy-up" => {
+                    if let Some(ref slug) = active_bot {
+                        match orch.memory_tidy_up(slug, true, None) {
+                            Ok(rep) => println!(
+                                "  tidy-up dry-run @{slug}: {} -> {} lines (tool_access={})",
+                                rep.initial_lines, rep.final_lines, rep.tool_access
+                            ),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    } else {
+                        println!("  usage: select a bot first with /bot <slug>");
+                    }
+                }
+                "/chats" => {
+                    for c in orch
+                        .home_chat_list(active_bot.as_deref(), None, true)
+                        .unwrap_or_default()
+                    {
+                        println!(
+                            "  {} @{} person={} {}",
+                            c.id, c.bot_slug, c.person_id, c.title
+                        );
+                    }
+                }
+                "/new-chat" => {
+                    if let Some(ref slug) = active_bot {
+                        match orch.home_chat_new(
+                            slug,
+                            "owner",
+                            "owner",
+                            if arg.is_empty() { None } else { Some(arg) },
+                        ) {
+                            Ok(c) => println!("  created home chat {} ({})", c.id, c.title),
+                            Err(e) => println!("error: {e}"),
+                        }
+                    } else {
+                        println!("  usage: select a bot first with /bot <slug>");
+                    }
+                }
+                "/visual" => {
+                    if let Some(ref slug) = active_bot {
+                        for f in orch.list_inline_visuals(slug).unwrap_or_default() {
+                            println!("  {f}");
+                        }
+                    } else {
+                        println!("  usage: select a bot first with /bot <slug>");
+                    }
                 }
                 "/provider" | "/providers" => {
                     let parts: Vec<&str> = arg.split_whitespace().collect();
@@ -3872,6 +4289,10 @@ COMMANDS:
   bot set-provider <bot> --provider <p> [--model <m>] [--account <a>] [--json] Independent per-bot provider targeting
   skills list|get|sync|unsync [--targets ...] [--mode symlink|copy] Standalone skills registry & managed fan-out
   session list|start|send|show|resume|fork|compact|stop [--json] Persistent multi-turn provider sessions
+  connector list|add|remove|status|test|sync-skills [--json] Standalone multi-plane connectors & auto skill binding
+  webhooks list|create|update|rotate|pause|resume|delete|calls|check [--json] Signed webhooks (URL/secret never printed)
+  bot reply|leave-thread|look-around|suggestions|memory|new-chat|chats|visual Bot Wave 4 UX & guardrails
+  slack post | linear <op> | google <op> | telegram <op> Standalone connector CLIs (zero Orca runtime dependency)
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
@@ -5427,5 +5848,17 @@ exit 0"#,
             .any(|r| r["provider"] == "openai" && r["model"] == "gpt-neutral-test"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_repl_covers_all_tui_slash_commands() {
+        for spec in tui::state::SLASH_COMMANDS {
+            assert!(
+                PLAIN_REPL_COMMANDS.contains(&spec.name),
+                "Plain REPL missing TUI slash command '{}'",
+                spec.name
+            );
+        }
+        assert!(PLAIN_REPL_COMMANDS.len() >= 14);
     }
 }

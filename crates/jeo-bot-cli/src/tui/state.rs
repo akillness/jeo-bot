@@ -206,6 +206,46 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Set active bot target provider",
     },
     SlashCommandSpec {
+        name: "/connectors",
+        args: "",
+        summary: "Open standalone connectors & auto skill binding view",
+    },
+    SlashCommandSpec {
+        name: "/webhooks",
+        args: "",
+        summary: "Open signed webhooks & ledger FSM view",
+    },
+    SlashCommandSpec {
+        name: "/suggestions",
+        args: "",
+        summary: "Open Look-Around & suggestions view",
+    },
+    SlashCommandSpec {
+        name: "/look-around",
+        args: "",
+        summary: "Open read-only Look-Around & suggestions view",
+    },
+    SlashCommandSpec {
+        name: "/tidy-up",
+        args: "",
+        summary: "Open Memory Tidy-Up, undo history & home chats view",
+    },
+    SlashCommandSpec {
+        name: "/chats",
+        args: "",
+        summary: "Open per-person home chats & memory view",
+    },
+    SlashCommandSpec {
+        name: "/new-chat",
+        args: "",
+        summary: "Open per-person home chats view",
+    },
+    SlashCommandSpec {
+        name: "/visual",
+        args: "",
+        summary: "Open memory, home chats & inline HTML visuals list",
+    },
+    SlashCommandSpec {
         name: "/help",
         args: "",
         summary: "Show keybindings and slash commands",
@@ -296,10 +336,14 @@ pub enum TuiView {
     Sessions,
     Plugins,
     ToolsSkills,
+    Connectors,
+    Webhooks,
+    Suggestions,
+    MemoryChats,
 }
 
 impl TuiView {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Chat,
         Self::Tasks,
         Self::Skills,
@@ -312,6 +356,10 @@ impl TuiView {
         Self::Sessions,
         Self::Plugins,
         Self::ToolsSkills,
+        Self::Connectors,
+        Self::Webhooks,
+        Self::Suggestions,
+        Self::MemoryChats,
     ];
 
     pub const fn index(self) -> u8 {
@@ -328,6 +376,10 @@ impl TuiView {
             Self::Sessions => 10,
             Self::Plugins => 11,
             Self::ToolsSkills => 12,
+            Self::Connectors => 13,
+            Self::Webhooks => 14,
+            Self::Suggestions => 15,
+            Self::MemoryChats => 16,
         }
     }
 
@@ -345,6 +397,10 @@ impl TuiView {
             (Self::Sessions, TuiLang::En) => "Sessions",
             (Self::Plugins, TuiLang::En) => "Plugins",
             (Self::ToolsSkills, TuiLang::En) => "Tools·Skills",
+            (Self::Connectors, TuiLang::En) => "Connectors",
+            (Self::Webhooks, TuiLang::En) => "Webhooks",
+            (Self::Suggestions, TuiLang::En) => "Suggestions",
+            (Self::MemoryChats, TuiLang::En) => "Memory·Chats",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업·확인함",
             (Self::Skills, TuiLang::Ko) => "스킬 승인",
@@ -357,6 +413,10 @@ impl TuiView {
             (Self::Sessions, TuiLang::Ko) => "세션",
             (Self::Plugins, TuiLang::Ko) => "플러그인",
             (Self::ToolsSkills, TuiLang::Ko) => "도구·스킬",
+            (Self::Connectors, TuiLang::Ko) => "커넥터",
+            (Self::Webhooks, TuiLang::Ko) => "웹훅",
+            (Self::Suggestions, TuiLang::Ko) => "제안",
+            (Self::MemoryChats, TuiLang::Ko) => "기억·대화방",
         }
     }
     pub const fn short_title(self, lang: TuiLang) -> &'static str {
@@ -373,6 +433,10 @@ impl TuiView {
             (Self::Sessions, TuiLang::En) => "Sess",
             (Self::Plugins, TuiLang::En) => "Plug",
             (Self::ToolsSkills, TuiLang::En) => "Tools",
+            (Self::Connectors, TuiLang::En) => "Conn",
+            (Self::Webhooks, TuiLang::En) => "Hook",
+            (Self::Suggestions, TuiLang::En) => "Sugg",
+            (Self::MemoryChats, TuiLang::En) => "Mem",
             (Self::Chat, TuiLang::Ko) => "대화",
             (Self::Tasks, TuiLang::Ko) => "작업",
             (Self::Skills, TuiLang::Ko) => "스킬",
@@ -385,6 +449,10 @@ impl TuiView {
             (Self::Sessions, TuiLang::Ko) => "세션",
             (Self::Plugins, TuiLang::Ko) => "플러",
             (Self::ToolsSkills, TuiLang::Ko) => "도구",
+            (Self::Connectors, TuiLang::Ko) => "연결",
+            (Self::Webhooks, TuiLang::Ko) => "웹훅",
+            (Self::Suggestions, TuiLang::Ko) => "제안",
+            (Self::MemoryChats, TuiLang::Ko) => "기억",
         }
     }
 }
@@ -408,8 +476,12 @@ impl FromStr for TuiView {
             "10" | "sessions" | "session" => Ok(Self::Sessions),
             "11" | "plugins" | "plugin" => Ok(Self::Plugins),
             "12" | "tools" | "tool" | "bot-tools" => Ok(Self::ToolsSkills),
+            "13" | "connectors" | "connector" => Ok(Self::Connectors),
+            "14" | "webhooks" | "webhook" => Ok(Self::Webhooks),
+            "15" | "suggestions" | "look-around" => Ok(Self::Suggestions),
+            "16" | "memory" | "chats" | "tidy-up" => Ok(Self::MemoryChats),
             _ => Err(
-                "invalid view (expected: 1..12, chat, tasks, skills, ontology, agents, cua, items, orch, auto, sessions, plugins, tools)"
+                "invalid view (expected: 1..16, chat, tasks, skills, ontology, agents, cua, items, orch, auto, sessions, plugins, tools, connectors, webhooks, suggestions, memory)"
                     .to_string(),
             ),
         }
@@ -558,6 +630,7 @@ pub enum TuiAction {
     },
     RefreshWave1,
     RefreshWave3,
+    RefreshWave4,
     SetBotProviderQuick {
         provider: String,
         model: Option<String>,
@@ -636,6 +709,12 @@ pub struct TuiApp {
     pub plugins: Vec<jeo_bot_types::PluginRegistryRecord>,
     pub bot_tools: Vec<jeo_bot_types::BotMcpToolRecord>,
     pub standalone_skills: Vec<jeo_bot_kg::StandaloneSkillSummary>,
+    pub connectors: Vec<jeo_bot_types::ConnectorBinding>,
+    pub webhooks: Vec<jeo_bot_types::WebhookHookRecord>,
+    pub suggestions: Vec<jeo_bot_types::BotSuggestion>,
+    pub memory_history: Vec<jeo_bot_types::MemoryHistoryRecord>,
+    pub home_chats: Vec<jeo_bot_types::BotHomeChat>,
+    pub inline_visuals: Vec<String>,
 }
 
 impl TuiApp {
@@ -700,6 +779,12 @@ impl TuiApp {
             plugins: Vec::new(),
             bot_tools: Vec::new(),
             standalone_skills: Vec::new(),
+            connectors: Vec::new(),
+            webhooks: Vec::new(),
+            suggestions: Vec::new(),
+            memory_history: Vec::new(),
+            home_chats: Vec::new(),
+            inline_visuals: Vec::new(),
         }
     }
 
@@ -802,6 +887,12 @@ impl TuiApp {
             }
             TuiView::Sessions | TuiView::Plugins | TuiView::ToolsSkills => {
                 vec![TuiAction::RefreshWave3]
+            }
+            TuiView::Connectors
+            | TuiView::Webhooks
+            | TuiView::Suggestions
+            | TuiView::MemoryChats => {
+                vec![TuiAction::RefreshWave4]
             }
             TuiView::Chat => Vec::new(),
         }
@@ -1164,6 +1255,15 @@ impl TuiApp {
             TuiView::Sessions | TuiView::Plugins | TuiView::ToolsSkills => {
                 if matches!(key.code, KeyCode::Char('r' | 'R')) {
                     return vec![TuiAction::RefreshWave3];
+                }
+                return Vec::new();
+            }
+            TuiView::Connectors
+            | TuiView::Webhooks
+            | TuiView::Suggestions
+            | TuiView::MemoryChats => {
+                if matches!(key.code, KeyCode::Char('r' | 'R')) {
+                    return vec![TuiAction::RefreshWave4];
                 }
                 return Vec::new();
             }
@@ -2178,6 +2278,12 @@ impl TuiApp {
             "/session" | "/sessions" => self.switch_view(TuiView::Sessions),
             "/plugin" | "/plugins" => self.switch_view(TuiView::Plugins),
             "/tools" | "/skills" => self.switch_view(TuiView::ToolsSkills),
+            "/connectors" | "/connector" => self.switch_view(TuiView::Connectors),
+            "/webhooks" | "/webhook" => self.switch_view(TuiView::Webhooks),
+            "/suggestions" | "/look-around" => self.switch_view(TuiView::Suggestions),
+            "/tidy-up" | "/chats" | "/new-chat" | "/visual" => {
+                self.switch_view(TuiView::MemoryChats)
+            }
             "/set-provider" => {
                 let mut parts = rest_raw.split_whitespace();
                 if let Some(p) = parts.next() {

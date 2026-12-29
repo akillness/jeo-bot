@@ -2274,6 +2274,7 @@ impl SmartRouterProvider {
             .timeout_read(timeout)
             .timeout_write(timeout)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .redirects(0)
             .build();
         let ai = AiRouter::with_claude_bin(&self.claude_bin)

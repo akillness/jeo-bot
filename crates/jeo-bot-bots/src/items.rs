@@ -196,6 +196,17 @@ impl BotOrchestrator {
                 StoreError::Conflict(msg) => BotsError::Conflict(msg),
                 other => BotsError::Store(other),
             })?;
+        drop(db);
+        if matches!(updated.status, ItemState::Done | ItemState::Canceled) {
+            let _ = self.append_monthly_journal_entry(
+                &updated.bot_slug,
+                updated.id,
+                updated.status.as_str(),
+                None,
+                &updated.title,
+                req.reason.as_deref(),
+            );
+        }
         Ok(updated)
     }
 
@@ -349,6 +360,7 @@ impl BotOrchestrator {
                     item.id, item.status
                 ),
                 payload_json: None,
+                chat: None,
             })?;
             mail_emitted = true;
         }
@@ -409,6 +421,15 @@ impl BotOrchestrator {
                 StoreError::Conflict(msg) => BotsError::Conflict(msg),
                 other => BotsError::Store(other),
             })?;
+        drop(db);
+        let _ = self.append_monthly_journal_entry(
+            &updated.bot_slug,
+            updated.id,
+            updated.status.as_str(),
+            None,
+            &updated.title,
+            reason,
+        );
         Ok(updated)
     }
 
@@ -466,6 +487,7 @@ impl BotOrchestrator {
                     item.id, item.title, WAITING_CHECKBACK_SECS
                 ),
                 payload_json: None,
+                chat: None,
             });
             sent += 1;
             // Re-open db on next iteration.

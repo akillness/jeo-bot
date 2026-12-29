@@ -69,6 +69,8 @@ pub struct ProviderSessionRecord {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<String>,
+    #[serde(default)]
+    pub live_preamble_delivered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ pub struct ProviderSessionTurn {
     pub dispatch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_turn_ref: Option<String>,
+    #[serde(default)]
+    pub is_dry_run: bool,
     pub created_at: String,
 }
 

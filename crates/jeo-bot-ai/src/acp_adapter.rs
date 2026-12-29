@@ -2661,12 +2661,16 @@ for line in sys.stdin:
         );
         thread::sleep(Duration::from_millis(200));
         let gpid: String = fs::read_to_string(&pid_file).unwrap().trim().to_string();
-        let alive = Command::new("/bin/kill")
-            .args(["-0", &gpid])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let alive = {
+            let _spawn_guard = crate::spawn_lock();
+            Command::new("/bin/kill")
+                .args(["-0", &gpid])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         if alive {
+            let _spawn_guard = crate::spawn_lock();
             let _ = Command::new("/bin/kill").args(["-9", &gpid]).status();
         }
         let _ = fs::remove_dir_all(&dir);

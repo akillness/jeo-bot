@@ -390,6 +390,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     "--dispatch",
                     "--item",
                     "--thread",
+                    "--chat",
                 ],
             )?;
             let to =
@@ -428,6 +429,7 @@ pub(crate) fn handle_orch_wave1(home: &BotHome, sub: &str, rest: &[String]) -> R
                     subject,
                     body,
                     payload_json,
+                    chat: flag_value(rest, "--chat"),
                 })
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {

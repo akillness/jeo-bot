@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot webhook_ledger_fsm (mirrors crates/jeo-bot-policy/src/webhook_ledger_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from Rattle.webhook_ledger_fsm.types use Allow, Cancelled, Completed, Delivered, Failed, Folded, Ignored, Missed, Paused, Queued, Received, Refused, RejectCapReached, RejectInvalidState, RejectInvalidTransition, RejectStaleEpoch, RejectTerminal, Started, Unavailable, Unverifiable, WaitingCapacity, WebhookCallState, WebhookStartGrantDecision, WebhookTransitionDecision
+
+abbrev pub webhook_max_body_bytes : ℕ
+webhook_max_body_bytes = 102400
+
+abbrev pub webhook_max_where_clauses : ℕ
+webhook_max_where_clauses = 8
+
+abbrev pub webhook_max_in_values : ℕ
+webhook_max_in_values = 10
+
+abbrev pub webhook_max_pick_fields : ℕ
+webhook_max_pick_fields = 12
+
+abbrev pub webhook_max_path_length : ℕ
+webhook_max_path_length = 200
+
+abbrev pub webhook_max_value_length : ℕ
+webhook_max_value_length = 200
+
+abbrev pub webhook_max_subject_length : ℕ
+webhook_max_subject_length = 256
+
+abbrev pub webhook_max_rule_bytes : ℕ
+webhook_max_rule_bytes = 2560
+
+abbrev pub webhook_max_json_depth : ℕ
+webhook_max_json_depth = 128
+
+abbrev pub webhook_max_json_nodes : ℕ
+webhook_max_json_nodes = 100000
+
+abbrev pub webhook_hook_hourly_cap : ℕ
+webhook_hook_hourly_cap = 200
+
+abbrev pub webhook_account_hourly_cap : ℕ
+webhook_account_hourly_cap = 300
+
+abbrev pub webhook_daily_cap : ℕ
+webhook_daily_cap = 10000
+
+abbrev pub webhook_max_fenced_text_chars : ℕ
+webhook_max_fenced_text_chars = 4096
+
+abbrev pub is_terminal_webhook_call_state_spec : WebhookCallState → Bool
+is_terminal_webhook_call_state_spec Received = false
+is_terminal_webhook_call_state_spec Queued = false
+is_terminal_webhook_call_state_spec Ignored = true
+is_terminal_webhook_call_state_spec Paused = false
+is_terminal_webhook_call_state_spec Delivered = false
+is_terminal_webhook_call_state_spec Cancelled = true
+is_terminal_webhook_call_state_spec WaitingCapacity = false
+is_terminal_webhook_call_state_spec Started = false
+is_terminal_webhook_call_state_spec Folded = true
+is_terminal_webhook_call_state_spec Refused = true
+is_terminal_webhook_call_state_spec Missed = true
+is_terminal_webhook_call_state_spec Unavailable = true
+is_terminal_webhook_call_state_spec Completed = true
+is_terminal_webhook_call_state_spec Failed = true
+is_terminal_webhook_call_state_spec Unverifiable = true
+
+abbrev pub can_transition_spec : WebhookCallState → WebhookCallState → Bool
+can_transition_spec Received Queued = true
+can_transition_spec Received Ignored = true
+can_transition_spec Received Paused = true
+can_transition_spec Received Refused = true
+can_transition_spec Received Folded = true
+can_transition_spec Queued Delivered = true
+can_transition_spec Queued Paused = true
+can_transition_spec Queued Cancelled = true
+can_transition_spec Queued WaitingCapacity = true
+can_transition_spec Queued Refused = true
+can_transition_spec Queued Missed = true
+can_transition_spec Queued Unavailable = true
+can_transition_spec Queued Folded = true
+can_transition_spec Paused Queued = true
+can_transition_spec Paused Cancelled = true
+can_transition_spec Paused Ignored = true
+can_transition_spec Delivered WaitingCapacity = true
+can_transition_spec Delivered Started = true
+can_transition_spec Delivered Folded = true
+can_transition_spec Delivered Refused = true
+can_transition_spec Delivered Missed = true
+can_transition_spec Delivered Unavailable = true
+can_transition_spec Delivered Cancelled = true
+can_transition_spec WaitingCapacity Started = true
+can_transition_spec WaitingCapacity Folded = true
+can_transition_spec WaitingCapacity Cancelled = true
+can_transition_spec WaitingCapacity Missed = true
+can_transition_spec WaitingCapacity Unavailable = true
+can_transition_spec WaitingCapacity Refused = true
+can_transition_spec Started Completed = true
+can_transition_spec Started Failed = true
+can_transition_spec Started Unverifiable = true
+can_transition_spec _ _ = false
+
+abbrev pub check_webhook_transition_spec : WebhookCallState → WebhookCallState → WebhookTransitionDecision
+check_webhook_transition_spec from to =
+  cond (is_terminal_webhook_call_state_spec from)
+    RejectTerminal
+    (cond (can_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub is_epoch_fresh_spec : ℕ → ℕ → Bool
+is_epoch_fresh_spec delivery_epoch seen_epoch = leb seen_epoch delivery_epoch
+
+abbrev pub is_webhook_body_allowed_spec : ℕ → Bool
+is_webhook_body_allowed_spec body_bytes = leb body_bytes webhook_max_body_bytes
+
+abbrev pub can_grant_start_spec : WebhookCallState → ℕ → ℕ → ℕ → ℕ → ℕ → WebhookStartGrantDecision
+can_grant_start_spec state delivery_epoch seen_epoch hook_hour_runs account_hour_runs daily_runs =
+  cond (not (is_epoch_fresh_spec delivery_epoch seen_epoch))
+    RejectStaleEpoch
+    (cond (not (can_transition_spec state Started))
+      RejectInvalidState
+      (cond (ltb hook_hour_runs webhook_hook_hourly_cap && ltb account_hour_runs webhook_account_hourly_cap && ltb daily_runs webhook_daily_cap)
+        Allow
+        RejectCapReached))

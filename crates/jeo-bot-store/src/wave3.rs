@@ -122,6 +122,7 @@ fn map_provider_session(row: &Row<'_>) -> rusqlite::Result<ProviderSessionRecord
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
         stopped_at: row.get(14)?,
+        live_preamble_delivered: row.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -139,6 +140,7 @@ fn map_session_turn(row: &Row<'_>) -> rusqlite::Result<ProviderSessionTurn> {
         dispatch_id: row.get(7)?,
         native_turn_ref: row.get(8)?,
         created_at: row.get(9)?,
+        is_dry_run: row.get::<_, i64>(10)? != 0,
     })
 }
 
@@ -218,8 +220,8 @@ impl StateDb {
                 "INSERT INTO provider_sessions(
                     id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                     state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                    created_at, updated_at, stopped_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    created_at, updated_at, stopped_at, live_preamble_delivered
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     rec.id,
                     rec.bot_slug,
@@ -236,6 +238,7 @@ impl StateDb {
                     rec.created_at,
                     rec.updated_at,
                     rec.stopped_at,
+                    i64::from(rec.live_preamble_delivered),
                 ],
             )?;
             Ok(())
@@ -251,7 +254,7 @@ impl StateDb {
             .query_row(
                 "SELECT id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                         state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                        created_at, updated_at, stopped_at
+                        created_at, updated_at, stopped_at, live_preamble_delivered
                  FROM provider_sessions WHERE id = ?1",
                 params![session_id],
                 map_provider_session,
@@ -270,7 +273,7 @@ impl StateDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                     state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                    created_at, updated_at, stopped_at
+                    created_at, updated_at, stopped_at, live_preamble_delivered
              FROM provider_sessions
              WHERE (?1 IS NULL OR bot_slug = ?1)
                AND (?2 IS NULL OR state = ?2)
@@ -320,11 +323,6 @@ impl StateDb {
         })
     }
 
-    /// Atomically appends a `(user, assistant)` turn pair inside a single transaction/savepoint,
-    /// computing `turn_index` and unique `native_turn_ref` without races and updating
-    /// `native_session_id` only from real provider IDs (never overwriting with `native_turn_ref`).
-    /// Preserves concurrent `state = 'stopped'` and `stopped_at` (R2-M4).
-    #[allow(clippy::too_many_arguments)]
     pub fn count_compacted_provider_session_turns(
         &self,
         session_id: &str,
@@ -337,6 +335,11 @@ impl StateDb {
         Ok(count.max(0) as usize)
     }
 
+    /// Atomically appends a `(user, assistant)` turn pair inside a single transaction/savepoint,
+    /// computing `turn_index` and unique `native_turn_ref` without races and updating
+    /// `native_session_id` only from real provider IDs (never overwriting with `native_turn_ref`).
+    /// Preserves concurrent `state = 'stopped'` and `stopped_at` (R2-M4).
+    /// Tracks `is_dry_run` and sets `live_preamble_delivered = 1` only for live turns (R4-L2).
     #[allow(clippy::too_many_arguments)]
     pub fn append_provider_session_turn_pair(
         &self,
@@ -348,6 +351,7 @@ impl StateDb {
         new_native_session_id: Option<&str>,
         replace_native_session_id: bool,
         compaction_watermark: Option<&SessionCompactionWatermark>,
+        is_dry_run: bool,
     ) -> Result<(ProviderSessionTurn, ProviderSessionTurn), StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_append_sess_turn_pair", |conn| {
@@ -393,8 +397,8 @@ impl StateDb {
             conn.execute(
                 "INSERT INTO provider_session_turns(
                     session_id, turn_index, role, content, pinned, compacted,
-                    dispatch_id, native_turn_ref, created_at
-                ) VALUES (?1, ?2, 'user', ?3, ?4, 0, ?5, ?6, ?7)",
+                    dispatch_id, native_turn_ref, created_at, is_dry_run
+                ) VALUES (?1, ?2, 'user', ?3, ?4, 0, ?5, ?6, ?7, ?8)",
                 params![
                     session_id,
                     next_idx,
@@ -403,6 +407,7 @@ impl StateDb {
                     dispatch_id,
                     user_turn_ref,
                     ts,
+                    i64::from(is_dry_run),
                 ],
             )?;
             let user_id = conn.last_insert_rowid();
@@ -413,8 +418,8 @@ impl StateDb {
             conn.execute(
                 "INSERT INTO provider_session_turns(
                     session_id, turn_index, role, content, pinned, compacted,
-                    dispatch_id, native_turn_ref, created_at
-                ) VALUES (?1, ?2, 'assistant', ?3, 0, 0, ?4, ?5, ?6)",
+                    dispatch_id, native_turn_ref, created_at, is_dry_run
+                ) VALUES (?1, ?2, 'assistant', ?3, 0, 0, ?4, ?5, ?6, ?7)",
                 params![
                     session_id,
                     asst_idx,
@@ -422,9 +427,11 @@ impl StateDb {
                     dispatch_id,
                     asst_turn_ref,
                     ts,
+                    i64::from(is_dry_run),
                 ],
             )?;
             let asst_id = conn.last_insert_rowid();
+            let mark_live = i64::from(!is_dry_run);
             if compacted_during_flight {
                 conn.execute(
                     "UPDATE provider_sessions
@@ -432,9 +439,10 @@ impl StateDb {
                          native_session_id = NULL,
                          state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'compacted' END,
                          stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         live_preamble_delivered = CASE WHEN ?3 = 1 THEN 1 ELSE live_preamble_delivered END,
                          updated_at = ?1
                      WHERE id = ?2",
-                    params![ts, session_id],
+                    params![ts, session_id, mark_live],
                 )?;
             } else if replace_native_session_id {
                 conn.execute(
@@ -443,9 +451,10 @@ impl StateDb {
                          native_session_id = ?1,
                          state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'active' END,
                          stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         live_preamble_delivered = CASE WHEN ?4 = 1 THEN 1 ELSE live_preamble_delivered END,
                          updated_at = ?2
                      WHERE id = ?3",
-                    params![new_native_session_id, ts, session_id],
+                    params![new_native_session_id, ts, session_id, mark_live],
                 )?;
             } else {
                 conn.execute(
@@ -454,9 +463,10 @@ impl StateDb {
                          native_session_id = COALESCE(?1, native_session_id),
                          state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'active' END,
                          stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         live_preamble_delivered = CASE WHEN ?4 = 1 THEN 1 ELSE live_preamble_delivered END,
                          updated_at = ?2
                      WHERE id = ?3",
-                    params![new_native_session_id, ts, session_id],
+                    params![new_native_session_id, ts, session_id, mark_live],
                 )?;
             }
             let u = ProviderSessionTurn {
@@ -470,6 +480,7 @@ impl StateDb {
                 dispatch_id: dispatch_id.map(str::to_string),
                 native_turn_ref: user_turn_ref,
                 created_at: ts.clone(),
+                is_dry_run,
             };
             let a = ProviderSessionTurn {
                 id: asst_id.max(0) as u64,
@@ -482,6 +493,7 @@ impl StateDb {
                 dispatch_id: dispatch_id.map(str::to_string),
                 native_turn_ref: asst_turn_ref,
                 created_at: ts,
+                is_dry_run,
             };
             Ok((u, a))
         })
@@ -538,6 +550,7 @@ impl StateDb {
                 compacted: false,
                 dispatch_id: dispatch_id.map(str::to_string),
                 native_turn_ref: native_turn_ref.map(str::to_string),
+                is_dry_run: false,
                 created_at: ts,
             })
         })
@@ -550,13 +563,13 @@ impl StateDb {
     ) -> Result<Vec<ProviderSessionTurn>, StoreError> {
         let sql = if include_compacted {
             "SELECT id, session_id, turn_index, role, content, pinned, compacted,
-                    dispatch_id, native_turn_ref, created_at
+                    dispatch_id, native_turn_ref, created_at, is_dry_run
              FROM provider_session_turns
              WHERE session_id = ?1
              ORDER BY turn_index ASC, id ASC"
         } else {
             "SELECT id, session_id, turn_index, role, content, pinned, compacted,
-                    dispatch_id, native_turn_ref, created_at
+                    dispatch_id, native_turn_ref, created_at, is_dry_run
              FROM provider_session_turns
              WHERE session_id = ?1 AND compacted = 0
              ORDER BY turn_index ASC, id ASC"
@@ -991,7 +1004,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(ver, 7);
+        assert!(ver >= 7);
 
         let kept_title: String = db
             .conn
@@ -1015,6 +1028,7 @@ mod tests {
             native_session_id: Some("nat_1".into()),
             state: ProviderSessionState::Active,
             turn_count: 0,
+            live_preamble_delivered: false,
             parent_session_id: None,
             compacted_summary: None,
             capabilities_json: "{}".into(),

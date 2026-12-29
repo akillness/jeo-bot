@@ -4,6 +4,7 @@ mod wave1;
 pub use wave1::*;
 mod wave3;
 pub use wave3::SessionCompactionWatermark;
+mod wave4;
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -38,7 +39,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -412,6 +413,22 @@ impl BotHome {
 
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join("plugins")
+    }
+
+    pub fn memory_undo_dir(&self) -> PathBuf {
+        self.root.join("memory-undo")
+    }
+
+    pub fn webhook_secrets_path(&self) -> PathBuf {
+        self.root.join("webhook-secrets.json")
+    }
+
+    pub fn webhook_secrets_lock_path(&self) -> PathBuf {
+        self.root.join("webhook-secrets.lock")
+    }
+
+    pub fn google_oauth_vault_path(&self) -> PathBuf {
+        self.root.join("google-oauth.json")
     }
 
     pub fn skills_dir(&self) -> PathBuf {
@@ -2922,6 +2939,36 @@ impl StateDb {
                     return Ok(());
                 }
                 conn.execute_batch(wave3::SCHEMA_V7_SQL)?;
+                Ok(())
+            })?;
+        }
+        if version < 8 {
+            self.with_savepoint("sp_migrate_v8", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 8 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave4::SCHEMA_V8_SQL)?;
+                if table_exists(conn, "provider_sessions")?
+                    && !table_has_column(conn, "provider_sessions", "live_preamble_delivered")?
+                {
+                    conn.execute_batch(
+                        "ALTER TABLE provider_sessions ADD COLUMN live_preamble_delivered INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+                if table_exists(conn, "provider_session_turns")?
+                    && !table_has_column(conn, "provider_session_turns", "is_dry_run")?
+                {
+                    conn.execute_batch(
+                        "ALTER TABLE provider_session_turns ADD COLUMN is_dry_run INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+                if table_exists(conn, "agent_mail")?
+                    && !table_has_column(conn, "agent_mail", "chat_id")?
+                {
+                    conn.execute_batch("ALTER TABLE agent_mail ADD COLUMN chat_id TEXT;")?;
+                }
+                conn.execute_batch("PRAGMA user_version = 8;")?;
                 Ok(())
             })?;
         }

@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm", "plugin_lifecycle_fsm"];
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm", "plugin_lifecycle_fsm", "webhook_ledger_fsm"];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -275,6 +275,48 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn is_killlist_cache_fresh(", "is_killlist_cache_fresh"],
   ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_acquire_worker_slot(", "can_acquire_worker_slot"],
   ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_acquire_worker_slot(", "can_acquire_worker_slot"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_BODY_BYTES: u32 = 102400;", "WEBHOOK_MAX_BODY_BYTES"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_BODY_BYTES: u32 = 102400;", "WEBHOOK_MAX_BODY_BYTES"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_WHERE_CLAUSES: u32 = 8;", "WEBHOOK_MAX_WHERE_CLAUSES"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_WHERE_CLAUSES: u32 = 8;", "WEBHOOK_MAX_WHERE_CLAUSES"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_IN_VALUES: u32 = 10;", "WEBHOOK_MAX_IN_VALUES"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_IN_VALUES: u32 = 10;", "WEBHOOK_MAX_IN_VALUES"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_PICK_FIELDS: u32 = 12;", "WEBHOOK_MAX_PICK_FIELDS"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_PICK_FIELDS: u32 = 12;", "WEBHOOK_MAX_PICK_FIELDS"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_PATH_LENGTH: u32 = 200;", "WEBHOOK_MAX_PATH_LENGTH"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_PATH_LENGTH: u32 = 200;", "WEBHOOK_MAX_PATH_LENGTH"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_VALUE_LENGTH: u32 = 200;", "WEBHOOK_MAX_VALUE_LENGTH"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_VALUE_LENGTH: u32 = 200;", "WEBHOOK_MAX_VALUE_LENGTH"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_SUBJECT_LENGTH: u32 = 256;", "WEBHOOK_MAX_SUBJECT_LENGTH"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_SUBJECT_LENGTH: u32 = 256;", "WEBHOOK_MAX_SUBJECT_LENGTH"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_RULE_BYTES: u32 = 2560;", "WEBHOOK_MAX_RULE_BYTES"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_RULE_BYTES: u32 = 2560;", "WEBHOOK_MAX_RULE_BYTES"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_JSON_DEPTH: u32 = 128;", "WEBHOOK_MAX_JSON_DEPTH"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_JSON_DEPTH: u32 = 128;", "WEBHOOK_MAX_JSON_DEPTH"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_JSON_NODES: u32 = 100000;", "WEBHOOK_MAX_JSON_NODES"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_JSON_NODES: u32 = 100000;", "WEBHOOK_MAX_JSON_NODES"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_HOOK_HOURLY_CAP: u32 = 200;", "WEBHOOK_HOOK_HOURLY_CAP"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_HOOK_HOURLY_CAP: u32 = 200;", "WEBHOOK_HOOK_HOURLY_CAP"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_ACCOUNT_HOURLY_CAP: u32 = 300;", "WEBHOOK_ACCOUNT_HOURLY_CAP"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_ACCOUNT_HOURLY_CAP: u32 = 300;", "WEBHOOK_ACCOUNT_HOURLY_CAP"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_DAILY_CAP: u32 = 10000;", "WEBHOOK_DAILY_CAP"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_DAILY_CAP: u32 = 10000;", "WEBHOOK_DAILY_CAP"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "WEBHOOK_MAX_FENCED_TEXT_CHARS: u32 = 4096;", "WEBHOOK_MAX_FENCED_TEXT_CHARS"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WEBHOOK_MAX_FENCED_TEXT_CHARS: u32 = 4096;", "WEBHOOK_MAX_FENCED_TEXT_CHARS"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub enum WebhookCallState", "WebhookCallState enum"],
+  ["crates/jeo-bot-types/src/wave4.rs", "pub enum WebhookCallState", "WebhookCallState enum"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn is_terminal_webhook_call_state(", "is_terminal_webhook_call_state"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn is_terminal_webhook_call_state(", "is_terminal_webhook_call_state"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn can_transition(from: WebhookCallState, to: WebhookCallState) -> bool", "webhook_ledger_fsm can_transition"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn can_transition(from: WebhookCallState, to: WebhookCallState) -> bool", "webhook_ledger_fsm can_transition"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn check_webhook_transition(", "check_webhook_transition"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn check_webhook_transition(", "check_webhook_transition"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn is_epoch_fresh(", "is_epoch_fresh"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn is_epoch_fresh(", "is_epoch_fresh"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn is_webhook_body_allowed(", "is_webhook_body_allowed"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn is_webhook_body_allowed(", "is_webhook_body_allowed"],
+  ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn can_grant_start(", "can_grant_start"],
+  ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn can_grant_start(", "can_grant_start"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -502,6 +544,41 @@ for (const [label, sig] of pluginBodyParityChecks) {
   const rsBody = extractFnBody("crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", sig);
   if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
     errors.push(`plugin_lifecycle_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
+  }
+}
+
+// 4d. Cross-check `webhook_ledger_fsm` `.antt` spec transitions and body logic against `.rt` and `.rs`
+const webhookStates = [
+  "Received", "Queued", "Ignored", "Paused", "Delivered", "Cancelled",
+  "WaitingCapacity", "Started", "Folded", "Refused", "Missed",
+  "Unavailable", "Completed", "Failed", "Unverifiable",
+];
+const anttWebhookMap = parseItemsAnttTransitions("rattle/crates/webhook_ledger_fsm/specs/WebhookLedgerFsm.antt", webhookStates);
+const rtWebhookMap = parseCanTransitionMap("rattle/crates/webhook_ledger_fsm/src/lib.rt", "WebhookCallState", webhookStates);
+const rsWebhookMap = parseCanTransitionMap("crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "WebhookCallState", webhookStates);
+if (anttWebhookMap && rtWebhookMap && rsWebhookMap) {
+  for (const [edge, anttVal] of anttWebhookMap.entries()) {
+    const rtVal = rtWebhookMap.get(edge);
+    const rsVal = rsWebhookMap.get(edge);
+    if (anttVal !== rtVal || anttVal !== rsVal) {
+      errors.push(`webhook_ledger_fsm .antt parity mismatch on ${edge}: .antt=${anttVal} .rt=${rtVal} .rs=${rsVal}`);
+    }
+    transitionChecks += 1;
+  }
+}
+
+const webhookBodyParityChecks = [
+  ["is_terminal_webhook_call_state", "pub fn is_terminal_webhook_call_state("],
+  ["check_webhook_transition", "pub fn check_webhook_transition("],
+  ["is_epoch_fresh", "pub fn is_epoch_fresh("],
+  ["is_webhook_body_allowed", "pub fn is_webhook_body_allowed("],
+  ["can_grant_start", "pub fn can_grant_start("],
+];
+for (const [label, sig] of webhookBodyParityChecks) {
+  const rtBody = extractFnBody("rattle/crates/webhook_ledger_fsm/src/lib.rt", sig);
+  const rsBody = extractFnBody("crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", sig);
+  if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
+    errors.push(`webhook_ledger_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
   }
 }
 

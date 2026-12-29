@@ -177,6 +177,38 @@
               </span>
             </button>
           </div>
+
+          <div class="nav-group">
+            <div id="nav-group-w4-label" class="nav-group-label">Connectors &amp; UX</div>
+            <button type="button" id="nav-connectors" class="nav-item" data-view="connectors" title="Connectors">
+              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
+              <span id="nav-connectors-label" class="nav-item-label">Connectors</span>
+              <span class="nav-item-right">
+                <span id="nav-connectors-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+            <button type="button" id="nav-webhooks" class="nav-item" data-view="webhooks" title="Webhooks">
+              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
+              <span id="nav-webhooks-label" class="nav-item-label">Webhooks</span>
+              <span class="nav-item-right">
+                <span id="nav-webhooks-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+            <button type="button" id="nav-suggestions" class="nav-item" data-view="suggestions" title="Suggestions">
+              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
+              <span id="nav-suggestions-label" class="nav-item-label">Suggestions</span>
+              <span class="nav-item-right">
+                <span id="nav-suggestions-badge" class="nav-badge is-confirm" hidden>0</span>
+              </span>
+            </button>
+            <button type="button" id="nav-memory" class="nav-item" data-view="memory" title="Memory &amp; Chats">
+              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
+              <span id="nav-memory-label" class="nav-item-label">Memory &amp; Chats</span>
+              <span class="nav-item-right">
+                <span id="nav-memory-badge" class="nav-badge" hidden>0</span>
+              </span>
+            </button>
+          </div>
         </nav>
       </div>
 
@@ -501,6 +533,62 @@
               <span id="tools-total-pill" class="count-total-pill">0</span>
             </div>
             <div id="tools-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 13. Standalone Multi-Plane Connectors View -->
+        <section id="view-connectors" class="view-pane view-scroll" hidden aria-labelledby="connectors-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="connectors-view-title" class="view-title">Connectors</h2>
+                <p id="connectors-view-subtitle" class="view-subtitle">Standalone multi-plane connectors with auto skill binding, enforced Who-can-ask gate, and identity split.</p>
+              </div>
+              <span id="connectors-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="connectors-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 14. Signed Webhooks View -->
+        <section id="view-webhooks" class="view-pane view-scroll" hidden aria-labelledby="webhooks-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="webhooks-view-title" class="view-title">Webhooks</h2>
+                <p id="webhooks-view-subtitle" class="view-subtitle">Universal HMAC-SHA256 signed webhooks with monotonic epoch fencing. Secrets and URLs are never displayed.</p>
+              </div>
+              <span id="webhooks-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="webhooks-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 15. Look-Around & Suggestions View -->
+        <section id="view-suggestions" class="view-pane view-scroll" hidden aria-labelledby="suggestions-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="suggestions-view-title" class="view-title">Suggestions</h2>
+                <p id="suggestions-view-subtitle" class="view-subtitle">Code-enforced read-only Look-Around runner and actionable suggestion inbox.</p>
+              </div>
+              <span id="suggestions-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="suggestions-content" class="stack-lg"></div>
+          </div>
+        </section>
+
+        <!-- 16. Memory Tidy-Up, Per-Person Home Chats & Inline Visuals View -->
+        <section id="view-memory" class="view-pane view-scroll" hidden aria-labelledby="memory-view-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="memory-view-title" class="view-title">Memory &amp; Chats</h2>
+                <p id="memory-view-subtitle" class="view-subtitle">Tool-free nightly memory tidy-up, 90-day undo history, per-person home chats, and sandboxed inline HTML visuals.</p>
+              </div>
+              <span id="memory-total-pill" class="count-total-pill">0</span>
+            </div>
+            <div id="memory-content" class="stack-lg"></div>
           </div>
         </section>
       </main>

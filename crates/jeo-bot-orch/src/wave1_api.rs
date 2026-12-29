@@ -719,6 +719,7 @@ pub(crate) fn handle_wave1_v1_request(
                         .unwrap_or("")
                         .to_string(),
                     payload_json: v.get("payload").map(Value::to_string),
+                    chat: v.get("chat").and_then(Value::as_str).map(str::to_string),
                 };
                 match orch.orch_mail_send(&req) {
                     Ok(m) => {

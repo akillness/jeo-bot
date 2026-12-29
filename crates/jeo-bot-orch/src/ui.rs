@@ -281,6 +281,7 @@ pub fn is_ui_route(path: &str) -> bool {
     ) || path.starts_with("/api/ui/")
         || crate::wave1_api::is_wave1_v1_route(path)
         || crate::wave3_api::is_wave3_route(path)
+        || crate::wave4_api::is_wave4_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -1856,6 +1857,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || (path.starts_with("/api/ui/bots/")
             && (path.ends_with("/config") || path.ends_with("/reset-chat")))
         || crate::wave3_api::is_wave3_post_route(path)
+        || crate::wave4_api::is_wave4_post_route(path)
 }
 
 fn is_post_only_route(path: &str) -> bool {
@@ -2020,7 +2022,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 ) -> Result<(), std::io::Error> {
     let is_wave1_v1 = crate::wave1_api::is_wave1_v1_route(path);
     let is_wave3 = crate::wave3_api::is_wave3_route(path);
-    let is_api = path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1 || is_wave3;
+    let is_wave4 = crate::wave4_api::is_wave4_route(path);
+    let is_api =
+        path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1 || is_wave3 || is_wave4;
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2309,9 +2313,20 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
     }
 
-    // 11a. Wave 3 /api/ui/* and /v1/* route dispatch
+    // 11a. Wave 3 / Wave 4 /api/ui/* and /v1/* route dispatch
     if crate::wave3_api::is_wave3_route(path) {
         let (status, reason, payload) = crate::wave3_api::handle_wave3_request(
+            home,
+            method,
+            path,
+            &query_params,
+            &body,
+            ui_state.dry_run,
+        );
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
+    if crate::wave4_api::is_wave4_route(path) {
+        let (status, reason, payload) = crate::wave4_api::handle_wave4_request(
             home,
             method,
             path,

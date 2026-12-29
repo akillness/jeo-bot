@@ -78,6 +78,7 @@ pub struct MailSendRequest {
     pub subject: String,
     pub body: String,
     pub payload_json: Option<String>,
+    pub chat: Option<String>,
 }
 
 fn is_esrch_stderr(stderr: &[u8]) -> bool {
@@ -2003,6 +2004,34 @@ impl BotOrchestrator {
     }
 
     pub fn orch_mail_send(&self, req: &MailSendRequest) -> Result<AgentMail, BotsError> {
+        let mut resolved_chat_id: Option<String> = None;
+        if let Some(ref chat_spec) = req.chat {
+            let cs = chat_spec.trim();
+            if cs.eq_ignore_ascii_case("new") {
+                let target_bot = req.to_addr.strip_prefix("bot:").unwrap_or("owner");
+                if self.show_bot(target_bot).is_ok() {
+                    let hc = self.home_chat_new(
+                        target_bot,
+                        "owner",
+                        "owner",
+                        (!req.subject.trim().is_empty()).then_some(req.subject.as_str()),
+                    )?;
+                    resolved_chat_id = Some(hc.id);
+                } else {
+                    resolved_chat_id = Some(format!(
+                        "hchat_{}",
+                        random_hex(6).unwrap_or_else(|_| "000000".into())
+                    ));
+                }
+            } else if !cs.is_empty() {
+                if req.thread_id.as_deref() == Some(cs) {
+                    return Err(BotsError::InvalidArg(
+                        "refusing to send mail into the current chat".into(),
+                    ));
+                }
+                resolved_chat_id = Some(cs.to_string());
+            }
+        }
         let target =
             parse_mail_target(&req.to_addr).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let db = self.home.open_db()?;
@@ -2067,7 +2096,20 @@ impl BotOrchestrator {
             }
         };
 
+        let _ = resolved_chat_id;
         let mut payload_json = req.payload_json.clone();
+        if let Some(ref cid) = resolved_chat_id {
+            let mut obj = payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.insert(
+                "chat_id".to_string(),
+                serde_json::Value::String(cid.clone()),
+            );
+            payload_json = Some(serde_json::Value::Object(obj).to_string());
+        }
         if let Some(sid) = session_delivery_id {
             drop(db);
             let prompt_body = if req.body.trim().is_empty() {
@@ -2190,6 +2232,7 @@ impl BotOrchestrator {
             },
             body: body.to_string(),
             payload_json: None,
+            chat: None,
         })
     }
 
@@ -2550,6 +2593,7 @@ mod tests {
                     subject: format!("msg {kind}"),
                     body: "hello".into(),
                     payload_json: None,
+                    chat: None,
                 })
                 .unwrap();
             assert_eq!(m.kind, kind);

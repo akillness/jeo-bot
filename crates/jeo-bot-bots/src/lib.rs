@@ -6,10 +6,17 @@ pub mod automations;
 pub use automations::*;
 pub mod channels;
 pub use channels::*;
+pub mod connectors;
+pub use connectors::*;
 pub mod evolve;
 pub use evolve::*;
+pub mod home_chat;
 pub mod items;
 pub use items::*;
+pub mod look_around;
+pub use look_around::*;
+pub mod memory_tidy;
+pub use memory_tidy::*;
 pub mod orchestration;
 pub use orchestration::*;
 pub mod providers;
@@ -20,6 +27,9 @@ pub mod sessions;
 pub use sessions::*;
 pub mod tasks;
 pub use tasks::*;
+pub mod visuals;
+pub mod webhooks;
+pub use webhooks::*;
 
 use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
@@ -89,6 +99,8 @@ pub enum BotsError {
     Cron(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("webhook error: {0}")]
     Webhook(String),
     #[error("channel error: {0}")]

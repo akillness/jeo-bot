@@ -1779,6 +1779,7 @@ mod tests {
             native_session_id: Some("thread-99".into()),
             state: jeo_bot_types::ProviderSessionState::Active,
             turn_count: 3,
+            live_preamble_delivered: false,
             parent_session_id: None,
             compacted_summary: None,
             capabilities_json: "{}".into(),
@@ -2427,5 +2428,131 @@ mod tests {
             }],
             "c key must skip System default and target cooling managed account"
         );
+    }
+
+    #[test]
+    fn wave4_views_render_en_ko_and_fit_80x24() {
+        let mut app = state::TuiApp::new(
+            "alpha",
+            true,
+            jeo_bot_types::ExecutionMode::Auto,
+            jeo_bot_types::ThinkingLevel::Auto,
+            "default",
+        );
+        app.connectors.push(jeo_bot_types::ConnectorBinding {
+            id: "cb_1".into(),
+            bot_slug: "alpha".into(),
+            kind: jeo_bot_types::ConnectorKind::Github,
+            workspace_id: "org/repo".into(),
+            display_name: "org/repo".into(),
+            enabled: true,
+            token_env: None,
+            auth_mode: "pat".into(),
+            members: vec!["alice".into()],
+            allowed_role_ids: Vec::new(),
+            google_enabled: false,
+            mentions_known: true,
+            skill_bound: true,
+            config_json: "{}".into(),
+            created_at: "2026-12-30T00:00:00Z".into(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        });
+        app.webhooks.push(jeo_bot_types::WebhookHookRecord {
+            hook_id: "wh_demo1".into(),
+            bot_slug: "alpha".into(),
+            name: "ci-hook".into(),
+            adapter: jeo_bot_types::WebhookAdapter::Github,
+            state: jeo_bot_types::WebhookHookState::Live,
+            rev: 1,
+            epoch: 0,
+            key_generation: 1,
+            previous_key_expires_at: None,
+            rule_json: "{}".into(),
+            hourly_cap: 200,
+            refusal_burst_count: 0,
+            last_notice: None,
+            created_at: "2026-12-30T00:00:00Z".into(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        });
+        app.suggestions.push(jeo_bot_types::BotSuggestion {
+            id: "sug_1".into(),
+            bot_slug: "alpha".into(),
+            source: "git".into(),
+            title: "Check stale branch".into(),
+            why: "clean read-only scan".into(),
+            ask: "Review branch".into(),
+            status: jeo_bot_types::BotSuggestionStatus::Pending,
+            created_at: "2026-12-30T00:00:00Z".into(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        });
+        app.home_chats.push(jeo_bot_types::BotHomeChat {
+            id: "chat_1".into(),
+            bot_slug: "alpha".into(),
+            person_id: "owner".into(),
+            title: "Main".into(),
+            is_active: true,
+            created_by: "owner".into(),
+            created_at: "2026-12-30T00:00:00Z".into(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        });
+        app.inline_visuals.push("chart.html".into());
+
+        app.focus = state::FocusPane::Input;
+        for (cmd, en_needle, ko_needle, data_needle) in [
+            (
+                "/connectors",
+                "Standalone Multi-Plane Connectors",
+                "독립형 멀티플레인 커넥터",
+                "org/repo",
+            ),
+            (
+                "/webhooks",
+                "Signed Webhooks & Ledger FSM",
+                "서명 웹훅",
+                "wh_demo1",
+            ),
+            (
+                "/suggestions",
+                "Look-Around & Suggestions",
+                "둘러보기",
+                "sug_1",
+            ),
+            (
+                "/tidy-up",
+                "Memory Tidy-Up, Home Chats & Visuals",
+                "기억 정리",
+                "chat_1",
+            ),
+        ] {
+            for ch in cmd.chars() {
+                app.handle_key(key(KeyCode::Char(ch)));
+            }
+            let acts = app.handle_key(key(KeyCode::Enter));
+            assert!(acts.contains(&TuiAction::RefreshWave4), "{cmd} -> {acts:?}");
+            for (w, h) in [(120, 32), (80, 24)] {
+                app.lang = state::TuiLang::En;
+                let en_screen = render_to_string(&app, w, h);
+                assert!(
+                    en_screen.contains(en_needle),
+                    "{cmd} {w}x{h} missing EN:\n{en_screen}"
+                );
+                assert!(
+                    en_screen.contains(data_needle),
+                    "{cmd} {w}x{h} missing data:\n{en_screen}"
+                );
+                app.lang = state::TuiLang::Ko;
+                let ko_screen = render_to_string(&app, w, h);
+                assert!(
+                    ko_screen.contains(ko_needle),
+                    "{cmd} {w}x{h} missing KO:\n{ko_screen}"
+                );
+                for line in ko_screen.lines() {
+                    assert!(
+                        Span::raw(line).width() <= w as usize,
+                        "{cmd} {w}x{h} overflow: {line:?}"
+                    );
+                }
+            }
+        }
     }
 }

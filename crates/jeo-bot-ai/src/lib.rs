@@ -1019,11 +1019,19 @@ pub(crate) fn execute_raw_http_ureq_with_deadline(
             .timeout_read(timeouts.read)
             .timeout_write(timeouts.write)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .redirects(0)
             .build();
         let mut r = agent.request(req.method, &req.url);
+        let mut has_conn = false;
         for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
             r = r.set(k, v);
+        }
+        if !has_conn {
+            r = r.set("Connection", "close");
         }
         let resp_res = match req.body {
             Some(ref bytes) => r.send_bytes(bytes),
@@ -1139,8 +1147,15 @@ pub(crate) fn execute_http_request_with_deadline(
     }
     execute_http_with_deadline(provider, timeout, max_bytes, key, move |agent| {
         let mut r = agent.request(req.method, &req.url);
+        let mut has_conn = false;
         for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
             r = r.set(k, v);
+        }
+        if !has_conn {
+            r = r.set("Connection", "close");
         }
         match req.body {
             Some(ref bytes) => r.send_bytes(bytes),
@@ -1386,23 +1401,42 @@ fn is_spurious_darwin_socket_ebadf(_stream: &std::net::TcpStream, _err: &std::io
     false
 }
 
-fn write_all_with_deadline(
-    stream: &mut std::net::TcpStream,
+#[derive(Debug)]
+enum WriteAllError {
+    Ai(AiError),
+    Ebadf {
+        definitely_incomplete: bool,
+        written: usize,
+        attempted: usize,
+        err: std::io::Error,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct WriteBounds {
+    prior_written: usize,
+    total_len: usize,
+}
+
+fn write_all_with_deadline_io<W: std::io::Write>(
+    stream: &mut W,
     data: &[u8],
+    bounds: WriteBounds,
     deadline: Instant,
     provider: &'static str,
     timeout_secs_label: u64,
     map_io: &impl Fn(&str, std::io::Error) -> AiError,
-) -> Result<(), AiError> {
+) -> Result<(), WriteAllError> {
     let mut written = 0usize;
     while written < data.len() {
         if Instant::now() >= deadline {
-            return Err(AiError::Timeout {
+            return Err(WriteAllError::Ai(AiError::Timeout {
                 provider,
                 timeout_secs: timeout_secs_label,
-            });
+            }));
         }
         let end = (written + 64 * 1024).min(data.len());
+        let attempted = end - written;
         let res = {
             #[cfg(any(test, feature = "test-loopback"))]
             let _io_read = test_http_spawn_rwlock()
@@ -1412,27 +1446,26 @@ fn write_all_with_deadline(
         };
         match res {
             Ok(0) => {
-                return Err(map_io(
+                return Err(WriteAllError::Ai(map_io(
                     "write",
                     std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write HTTP body"),
-                ));
+                )));
             }
             Ok(n) => written += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(AiError::Timeout {
-                        provider,
-                        timeout_secs: timeout_secs_label,
-                    });
-                }
-                thread::sleep(
-                    deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(5)),
-                );
-                continue;
+            // Never resume writing the same slice on the same socket after EBADF;
+            // on macOS the kernel can accept part of the slice before returning EBADF,
+            // so retrying from `written` silently duplicates bytes in the HTTP body.
+            Err(e) if e.raw_os_error() == Some(9) => {
+                let total_written = bounds.prior_written.saturating_add(written);
+                let definitely_incomplete =
+                    total_written.saturating_add(attempted) < bounds.total_len;
+                return Err(WriteAllError::Ebadf {
+                    definitely_incomplete,
+                    written: total_written,
+                    attempted,
+                    err: e,
+                });
             }
             Err(e)
                 if matches!(
@@ -1445,12 +1478,12 @@ fn write_all_with_deadline(
                     thread::yield_now();
                     continue;
                 }
-                return Err(AiError::Timeout {
+                return Err(WriteAllError::Ai(AiError::Timeout {
                     provider,
                     timeout_secs: timeout_secs_label,
-                });
+                }));
             }
-            Err(e) => return Err(map_io("write", e)),
+            Err(e) => return Err(WriteAllError::Ai(map_io("write", e))),
         }
     }
     Ok(())
@@ -1480,21 +1513,6 @@ fn flush_with_deadline(
         match res {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if is_spurious_darwin_socket_ebadf(stream, &e) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(AiError::Timeout {
-                        provider,
-                        timeout_secs: timeout_secs_label,
-                    });
-                }
-                thread::sleep(
-                    deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(5)),
-                );
-                continue;
-            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1612,55 +1630,10 @@ fn execute_plain_http1_raw_with_deadline(
             let per_io = effective.min(Duration::from_millis(10));
             #[cfg(not(any(test, feature = "test-loopback")))]
             let per_io = effective.min(Duration::from_millis(500));
-            let addrs = (host.as_str(), port)
+            let resolved_addrs: Vec<_> = (host.as_str(), port)
                 .to_socket_addrs()
-                .map_err(|e| map_io("dns", e))?;
-            let mut last_err: Option<(&'static str, std::io::Error)> = None;
-            let mut connected: Option<TcpStream> = None;
-            for addr in addrs {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(AiError::Timeout {
-                        provider,
-                        timeout_secs: timeout_secs_label,
-                    });
-                }
-                #[cfg(any(test, feature = "test-loopback"))]
-                let connect_wait = rem.min(Duration::from_millis(100));
-                #[cfg(not(any(test, feature = "test-loopback")))]
-                let connect_wait = rem.min(Duration::from_secs(5));
-                let conn_res = {
-                    #[cfg(any(test, feature = "test-loopback"))]
-                    let _io_read = test_http_spawn_rwlock()
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match TcpStream::connect_timeout(&addr, connect_wait) {
-                        Ok(s) => {
-                            let _ = s.set_nodelay(true);
-                            s.set_read_timeout(Some(per_io))
-                                .and_then(|()| s.set_write_timeout(Some(per_io)))
-                                .map(|()| s)
-                                .map_err(|e| ("set_timeout", e))
-                        }
-                        Err(e) => Err(("connect", e)),
-                    }
-                };
-                match conn_res {
-                    Ok(s) => {
-                        connected = Some(s);
-                        break;
-                    }
-                    Err(pair) => last_err = Some(pair),
-                }
-            }
-            let mut stream = connected.ok_or_else(|| {
-                last_err
-                    .map(|(stage, e)| map_io(stage, e))
-                    .unwrap_or_else(|| AiError::Http {
-                        provider,
-                        message: "failed to resolve HTTP host".to_string(),
-                    })
-            })?;
+                .map_err(|e| map_io("dns", e))?
+                .collect();
 
             let mut head = format!(
                 "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: jeo-bot\r\n",
@@ -1685,50 +1658,168 @@ fn execute_plain_http1_raw_with_deadline(
                 }
             }
             head.push_str("\r\n");
-            // N7: Retry write/flush across WouldBlock/TimedOut until whole-request deadline.
-            // Coalesce headers + small (<= 64 KiB) bodies into one write so peers receive the
-            // full request together without split-write races.
-            if let Some(ref b) = req.body {
-                if b.len() <= 64 * 1024 {
-                    let mut combined = head.into_bytes();
-                    combined.extend_from_slice(b);
-                    write_all_with_deadline(
-                        &mut stream,
-                        &combined,
-                        deadline,
-                        provider,
-                        timeout_secs_label,
-                        &map_io,
-                    )?;
+            let total_request_len = head.len() + req.body.as_ref().map_or(0, Vec::len);
+
+            // If macOS returns EBADF while writing a strictly incomplete request,
+            // drop the broken socket (so the Content-Length server discards it) and retry
+            // ONCE on a brand-new TcpStream from byte 0. Never retry on the final chunk.
+            let mut out_stream: Option<TcpStream> = None;
+            for attempt in 0..2usize {
+                let mut last_err: Option<(&'static str, std::io::Error)> = None;
+                let mut connected: Option<TcpStream> = None;
+                for addr in &resolved_addrs {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    #[cfg(any(test, feature = "test-loopback"))]
+                    let connect_wait = rem.min(Duration::from_millis(100));
+                    #[cfg(not(any(test, feature = "test-loopback")))]
+                    let connect_wait = rem.min(Duration::from_secs(5));
+                    let conn_res = {
+                        #[cfg(any(test, feature = "test-loopback"))]
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match TcpStream::connect_timeout(addr, connect_wait) {
+                            Ok(s) => {
+                                let _ = s.set_nodelay(true);
+                                s.set_read_timeout(Some(per_io))
+                                    .and_then(|()| s.set_write_timeout(Some(per_io)))
+                                    .map(|()| s)
+                                    .map_err(|e| ("set_timeout", e))
+                            }
+                            Err(e) => Err(("connect", e)),
+                        }
+                    };
+                    match conn_res {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(pair) => last_err = Some(pair),
+                    }
+                }
+                let mut stream = connected.ok_or_else(|| {
+                    last_err
+                        .map(|(stage, e)| map_io(stage, e))
+                        .unwrap_or_else(|| AiError::Http {
+                            provider,
+                            message: "failed to resolve HTTP host".to_string(),
+                        })
+                })?;
+
+                let write_res = if let Some(ref b) = req.body {
+                    if b.len() <= 64 * 1024 {
+                        let mut combined = head.clone().into_bytes();
+                        combined.extend_from_slice(b);
+                        write_all_with_deadline_io(
+                            &mut stream,
+                            &combined,
+                            WriteBounds {
+                                prior_written: 0,
+                                total_len: total_request_len,
+                            },
+                            deadline,
+                            provider,
+                            timeout_secs_label,
+                            &map_io,
+                        )
+                    } else {
+                        write_all_with_deadline_io(
+                            &mut stream,
+                            head.as_bytes(),
+                            WriteBounds {
+                                prior_written: 0,
+                                total_len: total_request_len,
+                            },
+                            deadline,
+                            provider,
+                            timeout_secs_label,
+                            &map_io,
+                        )
+                        .and_then(|()| {
+                            write_all_with_deadline_io(
+                                &mut stream,
+                                b,
+                                WriteBounds {
+                                    prior_written: head.len(),
+                                    total_len: total_request_len,
+                                },
+                                deadline,
+                                provider,
+                                timeout_secs_label,
+                                &map_io,
+                            )
+                        })
+                    }
                 } else {
-                    write_all_with_deadline(
+                    write_all_with_deadline_io(
                         &mut stream,
                         head.as_bytes(),
+                        WriteBounds {
+                            prior_written: 0,
+                            total_len: total_request_len,
+                        },
                         deadline,
                         provider,
                         timeout_secs_label,
                         &map_io,
-                    )?;
-                    write_all_with_deadline(
-                        &mut stream,
-                        b,
-                        deadline,
-                        provider,
-                        timeout_secs_label,
-                        &map_io,
-                    )?;
+                    )
+                };
+                match write_res {
+                    Ok(()) => {
+                        flush_with_deadline(
+                            &mut stream,
+                            deadline,
+                            provider,
+                            timeout_secs_label,
+                            &map_io,
+                        )?;
+                        out_stream = Some(stream);
+                        break;
+                    }
+                    Err(WriteAllError::Ai(e)) => return Err(e),
+                    Err(WriteAllError::Ebadf {
+                        definitely_incomplete: true,
+                        ..
+                    }) if attempt == 0 && Instant::now() < deadline => {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        drop(stream);
+                        thread::sleep(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(5)),
+                        );
+                        continue;
+                    }
+                    Err(WriteAllError::Ebadf {
+                        written,
+                        attempted,
+                        err,
+                        ..
+                    }) => {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        drop(stream);
+                        return Err(map_io(
+                            "write",
+                            std::io::Error::new(
+                                err.kind(),
+                                format!(
+                                    "HTTP write failed with EBADF after {written}/{total_request_len} bytes (chunk {attempted}B): {err}"
+                                ),
+                            ),
+                        ));
+                    }
                 }
-            } else {
-                write_all_with_deadline(
-                    &mut stream,
-                    head.as_bytes(),
-                    deadline,
-                    provider,
-                    timeout_secs_label,
-                    &map_io,
-                )?;
             }
-            flush_with_deadline(&mut stream, deadline, provider, timeout_secs_label, &map_io)?;
+            let mut stream = out_stream.ok_or(AiError::Timeout {
+                provider,
+                timeout_secs: timeout_secs_label,
+            })?;
 
             // N12: Loop past interim 1xx responses (e.g. 100 Continue).
             let mut raw = Vec::new();
@@ -2069,6 +2160,7 @@ where
             .timeout_read(timeouts.read)
             .timeout_write(timeouts.write)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .redirects(0)
             .build();
         let outcome = match send_fn(agent) {
@@ -2268,6 +2360,7 @@ impl AiRouter {
             .timeout_read(timeout)
             .timeout_write(timeout)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .redirects(0)
             .build();
         let agent_bins = if cb == DEFAULT_CLAUDE_BIN {
@@ -5182,10 +5275,58 @@ pub fn test_http_spawn_rwlock() -> &'static std::sync::RwLock<()> {
     LOCK.get_or_init(|| std::sync::RwLock::new(()))
 }
 
+#[cfg(any(test, feature = "test-loopback"))]
+static TEST_PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+#[cfg(any(test, feature = "test-loopback"))]
+static LAST_TEST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-loopback"))]
+static ACTIVE_TEST_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-loopback"))]
+fn test_elapsed_ms_nonzero() -> u64 {
+    let start = TEST_PROCESS_START.get_or_init(Instant::now);
+    (start.elapsed().as_millis() as u64).max(1)
+}
+
+#[cfg(test)]
+fn wait_for_test_spawns_quiet(initial_settle: Duration, quiet_for: Duration, max_wait: Duration) {
+    thread::sleep(initial_settle);
+    let last = LAST_TEST_SPAWN_MS.load(std::sync::atomic::Ordering::SeqCst);
+    let active = ACTIVE_TEST_SPAWNS.load(std::sync::atomic::Ordering::SeqCst);
+    if last == 0 && active == 0 {
+        return;
+    }
+    let quiet_ms = quiet_for.as_millis() as u64;
+    let wait_deadline = Instant::now() + max_wait;
+    loop {
+        let active = ACTIVE_TEST_SPAWNS.load(std::sync::atomic::Ordering::SeqCst);
+        let last = LAST_TEST_SPAWN_MS.load(std::sync::atomic::Ordering::SeqCst);
+        let now_ms = test_elapsed_ms_nonzero();
+        if active == 0 && now_ms.saturating_sub(last) >= quiet_ms {
+            return;
+        }
+        if Instant::now() >= wait_deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub(crate) struct SpawnGuard {
     _mutex: std::sync::MutexGuard<'static, ()>,
     #[cfg(any(test, feature = "test-loopback"))]
     _io_write: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(any(test, feature = "test-loopback"))]
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        LAST_TEST_SPAWN_MS.store(
+            test_elapsed_ms_nonzero(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        ACTIVE_TEST_SPAWNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn spawn_lock() -> SpawnGuard {
@@ -5198,6 +5339,14 @@ pub(crate) fn spawn_lock() -> SpawnGuard {
     let io_write = test_http_spawn_rwlock()
         .write()
         .unwrap_or_else(|e| e.into_inner());
+    #[cfg(any(test, feature = "test-loopback"))]
+    {
+        ACTIVE_TEST_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LAST_TEST_SPAWN_MS.store(
+            test_elapsed_ms_nonzero(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
     SpawnGuard {
         _mutex: mutex,
         #[cfg(any(test, feature = "test-loopback"))]
@@ -7747,6 +7896,18 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
     fn q1_ureq_helpers_allow_6s_first_byte_and_abort_promptly_at_short_deadline() {
         use std::net::TcpListener;
 
+        // `ureq 2.12.1`'s monolithic `http://` `read_next_line` cannot release `_io_read`
+        // every 100ms like `execute_plain_http1_*`, so wait for parallel `Command::new` tests
+        // to quiesce before acquiring `_io_read` (avoids Darwin EBADF without starving spawns).
+        wait_for_test_spawns_quiet(
+            Duration::from_millis(250),
+            Duration::from_millis(1000),
+            Duration::from_secs(10),
+        );
+        let _io_read = test_http_spawn_rwlock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+
         let spawn_delayed_ok = |delay: Duration| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -7797,7 +7958,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
                 Duration::from_secs(15),
                 4096,
                 None,
-                move |agent| agent.get(&url2).call(),
+                move |agent| agent.get(&url2).set("Connection", "close").call(),
             )
         });
         let r1 = t1
@@ -7850,5 +8011,189 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         );
         let _ = done_tx.send(());
         let _ = hd.join();
+    }
+
+    #[test]
+    fn write_all_never_retries_same_stream_after_ebadf() {
+        struct FakeEbadfWriter {
+            calls: usize,
+            ebadf_on_call: usize,
+            partial_accept: usize,
+        }
+        impl std::io::Write for FakeEbadfWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == self.ebadf_on_call {
+                    return Err(std::io::Error::from_raw_os_error(9));
+                }
+                Ok(buf.len().min(self.partial_accept))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let map_io = |stage: &str, e: std::io::Error| AiError::Http {
+            provider: "ebadf-test",
+            message: format!("{stage}: {e}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        let mut w_mid = FakeEbadfWriter {
+            calls: 0,
+            ebadf_on_call: 2,
+            partial_accept: 10_000,
+        };
+        let data_mid = vec![b'a'; 128 * 1024];
+        match write_all_with_deadline_io(
+            &mut w_mid,
+            &data_mid,
+            WriteBounds {
+                prior_written: 0,
+                total_len: data_mid.len(),
+            },
+            deadline,
+            "ebadf-test",
+            2,
+            &map_io,
+        ) {
+            Err(WriteAllError::Ebadf {
+                definitely_incomplete,
+                written,
+                attempted,
+                err,
+            }) => {
+                assert!(definitely_incomplete);
+                assert_eq!(written, 10_000);
+                assert_eq!(attempted, 64 * 1024);
+                assert_eq!(err.raw_os_error(), Some(9));
+            }
+            other => panic!("expected Ebadf error, got {other:?}"),
+        }
+        assert_eq!(
+            w_mid.calls, 2,
+            "must never retry on the same stream after EBADF"
+        );
+
+        let mut w_final = FakeEbadfWriter {
+            calls: 0,
+            ebadf_on_call: 1,
+            partial_accept: 10_000,
+        };
+        let data_final = vec![b'b'; 16 * 1024];
+        match write_all_with_deadline_io(
+            &mut w_final,
+            &data_final,
+            WriteBounds {
+                prior_written: 100,
+                total_len: 100 + data_final.len(),
+            },
+            deadline,
+            "ebadf-test",
+            2,
+            &map_io,
+        ) {
+            Err(WriteAllError::Ebadf {
+                definitely_incomplete,
+                written,
+                attempted,
+                err,
+            }) => {
+                assert!(!definitely_incomplete);
+                assert_eq!(written, 100);
+                assert_eq!(attempted, 16 * 1024);
+                assert_eq!(err.raw_os_error(), Some(9));
+            }
+            other => panic!("expected Ebadf error, got {other:?}"),
+        }
+        assert_eq!(
+            w_final.calls, 1,
+            "must never retry on the same stream after final-chunk EBADF"
+        );
+    }
+
+    #[test]
+    fn q1_large_body_over_256kib_never_reuses_pooled_socket() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let seen_clone = Arc::clone(&seen_ports);
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, peer) = listener.accept().unwrap();
+                seen_clone.lock().unwrap().push(peer.port());
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut hdr_buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    hdr_buf.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(end) = find_header_end(&hdr_buf) {
+                            let htxt = String::from_utf8_lossy(&hdr_buf[..end]);
+                            for line in htxt.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            hdr_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = hdr_end {
+                        if hdr_buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body = b"{\"ok\":true}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+                let _ = s.flush();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = s.read(&mut tmp);
+            }
+        });
+
+        let payload = vec![b'x'; 320 * 1024];
+        for _ in 0..2 {
+            let res = execute_raw_http_ureq_with_deadline(
+                "q1-large",
+                Duration::from_secs(10),
+                4096,
+                None,
+                HttpRequestSpec {
+                    method: "POST",
+                    url: format!("http://{addr}/large"),
+                    headers: vec![(
+                        "content-type".to_string(),
+                        "application/octet-stream".to_string(),
+                    )],
+                    body: Some(payload.clone()),
+                },
+            )
+            .expect("large >256KiB request must succeed without pooled socket reuse");
+            assert_eq!(res.status, 200);
+        }
+        let _ = handle.join();
+        let ports = seen_ports.lock().unwrap().clone();
+        assert_eq!(ports.len(), 2);
+        assert_ne!(
+            ports[0], ports[1],
+            "large body requests must not reuse the same socket"
+        );
     }
 }

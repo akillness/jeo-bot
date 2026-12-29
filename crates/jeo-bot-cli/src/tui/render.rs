@@ -75,6 +75,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         TuiView::Sessions => draw_sessions_view(frame, middle, app),
         TuiView::Plugins => draw_plugins_view(frame, middle, app),
         TuiView::ToolsSkills => draw_tools_skills_view(frame, middle, app),
+        TuiView::Connectors => draw_connectors_view(frame, middle, app),
+        TuiView::Webhooks => draw_webhooks_view(frame, middle, app),
+        TuiView::Suggestions => draw_suggestions_view(frame, middle, app),
+        TuiView::MemoryChats => draw_memory_chats_view(frame, middle, app),
     }
 
     let input_area = if !slash_matches.is_empty() {
@@ -2079,6 +2083,184 @@ fn draw_tools_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "  {} [{}] toon={}B",
             s.name, s.source, s.toon_bytes
         )));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_connectors_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Standalone Multi-Plane Connectors ",
+        TuiLang::Ko => " 독립형 멀티플레인 커넥터 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        match app.lang {
+            TuiLang::En => {
+                "Enforced: Who-can-ask gate, caps (8/conn, 7 Discord), leave-thread journal"
+            }
+            TuiLang::Ko => {
+                "강제: 질문 권한 게이트, 한도(8개/커넥터, Discord 7), 스레드 나가기 저널"
+            }
+        },
+        Style::default().fg(Color::Green),
+    )));
+    if app.connectors.is_empty() {
+        lines.push(Line::from(match app.lang {
+            TuiLang::En => "No connectors configured. Run `jeo-bot connector add`.",
+            TuiLang::Ko => "설정된 커넥터가 없습니다. `jeo-bot connector add`를 실행하세요.",
+        }));
+    } else {
+        for b in app.connectors.iter().take(16) {
+            lines.push(Line::from(format!(
+                "  @{} {} [{}] on={} members={}",
+                b.bot_slug,
+                b.kind,
+                b.workspace_id,
+                b.enabled,
+                b.members.len()
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_webhooks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Signed Webhooks & Ledger FSM ",
+        TuiLang::Ko => " 서명 웹훅 · 원장 FSM ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        match app.lang {
+            TuiLang::En => "HMAC-SHA256 | 100 KiB cap | Secrets and URLs withheld",
+            TuiLang::Ko => "HMAC-SHA256 | 100 KiB 한도 | 시크릿·URL 비표시",
+        },
+        Style::default().fg(Color::Yellow),
+    )));
+    if app.webhooks.is_empty() {
+        lines.push(Line::from(match app.lang {
+            TuiLang::En => "No webhooks registered. Run `jeo-bot webhooks create`.",
+            TuiLang::Ko => "등록된 웹훅이 없습니다. `jeo-bot webhooks create`를 실행하세요.",
+        }));
+    } else {
+        for h in app.webhooks.iter().take(16) {
+            lines.push(Line::from(format!(
+                "  {} @{} {} [{}] rev={} ep={} gen={}",
+                h.hook_id,
+                h.bot_slug,
+                h.adapter,
+                h.state.as_str(),
+                h.rev,
+                h.epoch,
+                h.key_generation
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_suggestions_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Look-Around & Suggestions ",
+        TuiLang::Ko => " 둘러보기 · 제안 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        match app.lang {
+            TuiLang::En => {
+                "Enforced read-only allowlist (no shell syntax, gh/git write flags blocked)"
+            }
+            TuiLang::Ko => "강제 읽기 전용 허용목록 (셸 문법 및 gh/git 쓰기 플래그 차단)",
+        },
+        Style::default().fg(Color::Cyan),
+    )));
+    if app.suggestions.is_empty() {
+        lines.push(Line::from(match app.lang {
+            TuiLang::En => "No suggestions yet. Run `jeo-bot bot look-around run`.",
+            TuiLang::Ko => "아직 제안이 없습니다. `jeo-bot bot look-around run`을 실행하세요.",
+        }));
+    } else {
+        for s in app.suggestions.iter().take(14) {
+            lines.push(Line::from(format!(
+                "  {} @{} [{:?}] {}",
+                s.id, s.bot_slug, s.status, s.title
+            )));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(app.focus == FocusPane::Main))
+        .title(title);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_memory_chats_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let title = match app.lang {
+        TuiLang::En => " Memory Tidy-Up, Home Chats & Visuals ",
+        TuiLang::Ko => " 기억 정리 · 개인 대화방 · 시각화 ",
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Home Chats: {} | History(90d): {} | Visuals: {}",
+            app.home_chats.len(),
+            app.memory_history.len(),
+            app.inline_visuals.len()
+        ),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for c in app.home_chats.iter().take(6) {
+        lines.push(Line::from(format!(
+            "  chat {} @{} person={} {}",
+            c.id, c.bot_slug, c.person_id, c.title
+        )));
+    }
+    for h in app.memory_history.iter().take(6) {
+        lines.push(Line::from(format!(
+            "  mem {} [{}] undo={} {}",
+            h.id, h.op, h.undoable, h.fact_text
+        )));
+    }
+    for v in app.inline_visuals.iter().take(4) {
+        lines.push(Line::from(format!("  visual {v}")));
     }
     let block = Block::default()
         .borders(Borders::ALL)

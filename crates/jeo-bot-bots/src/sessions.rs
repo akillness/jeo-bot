@@ -364,6 +364,7 @@ impl BotOrchestrator {
             native_session_id: native_sid,
             state: ProviderSessionState::Active,
             turn_count: 0,
+            live_preamble_delivered: false,
             parent_session_id: None,
             compacted_summary: None,
             capabilities_json: build_session_capabilities_json(&provider),
@@ -506,13 +507,14 @@ impl BotOrchestrator {
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
 
-        // R3-M2: When attaching to an external native session ID with zero prior dialogue turns,
-        // deliver pinned rules and any existing summary inside the user prompt preamble on Turn 1
-        // so resumed providers (e.g. Claude Code ignoring updated --system-prompt-file) receive them.
+        // R3-M2 + R4-L2: When attaching to an external native session ID with zero prior LIVE
+        // dialogue turns (ignoring dry-run turns), deliver pinned rules and any existing summary
+        // inside the user prompt preamble on the first live turn.
         let has_prior_dialogue = existing_turns
             .iter()
-            .any(|t| t.role == "user" || t.role == "assistant");
-        let is_first_attached_native_turn = !has_prior_dialogue
+            .any(|t| !t.is_dry_run && (t.role == "user" || t.role == "assistant"));
+        let is_first_attached_native_turn = !session.live_preamble_delivered
+            && !has_prior_dialogue
             && session
                 .native_session_id
                 .as_deref()
@@ -625,6 +627,7 @@ impl BotOrchestrator {
             captured_native_id.as_deref(),
             replaced_native_id,
             Some(&pre_compaction_watermark),
+            req.dry_run,
         )?;
         let updated = db.get_provider_session(&session.id)?.unwrap_or(session);
         drop(db);
@@ -762,6 +765,7 @@ impl BotOrchestrator {
             native_session_id: None,
             state: ProviderSessionState::Active,
             turn_count: 0,
+            live_preamble_delivered: false,
             parent_session_id: Some(parent.id.clone()),
             compacted_summary: parent.compacted_summary.clone(),
             capabilities_json: parent.capabilities_json.clone(),
@@ -1083,6 +1087,7 @@ mod tests {
                 Some("new-tid"),
                 false,
                 None,
+                false,
             )
             .unwrap();
         let after_race = db_race
@@ -1190,6 +1195,7 @@ mod tests {
                 subject: "Blocked".into(),
                 body: "should fail".into(),
                 payload_json: Some(r#"{"dry_run":true}"#.into()),
+                chat: None,
             })
             .is_err());
         let resumed = orch.session_resume(&sid).unwrap();
@@ -1251,6 +1257,7 @@ mod tests {
                 subject: "Continue".into(),
                 body: "orchestrated follow-up".into(),
                 payload_json: Some(r#"{"dry_run":true}"#.into()),
+                chat: None,
             })
             .unwrap();
         assert_eq!(mail.resolved_targets, vec![format!("session:{sid}")]);
@@ -1294,6 +1301,7 @@ mod tests {
                 Some("old-native-tid"),
                 false,
                 Some(&wm),
+                false,
             )
             .unwrap();
         let after_cmp_race = cmp_db
@@ -1303,6 +1311,142 @@ mod tests {
         assert_eq!(after_cmp_race.native_session_id, None);
         assert_eq!(after_cmp_race.state, ProviderSessionState::Compacted);
         drop(cmp_db);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r4_l2_dry_run_turn1_does_not_suppress_pinned_rule_on_first_live_turn() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-r4l2-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        let bin_dir = base.join("bin");
+        let cap_file = base.join("captures.log");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stub = bin_dir.join("claude");
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.354"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then printf '{{"loggedIn":true,"authMethod":"claude.ai"}}\n'; exit 0; fi
+INPUT=$(cat)
+printf '%s\n---TURN---\n' "$INPUT" >> "{}"
+printf '{{"is_error":false,"result":"OK","session_id":"ext-sess-1"}}\n'
+"#,
+                cap_file.display()
+            );
+            fs::write(&stub, script).unwrap();
+            let mut perms = fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub, perms).unwrap();
+
+            let bins = jeo_bot_ai::AgentBinaryOverrides::default()
+                .with_bin(CliAgentKind::Claude, stub.to_string_lossy().to_string());
+            let orch =
+                BotOrchestrator::new(BotHome::new(base.join("home"))).with_binary_overrides(bins);
+            orch.create_bot(crate::CreateBotParams {
+                name: "r4bot".into(),
+                slug: Some("r4bot".into()),
+                description: Some("r4".into()),
+                access_mode: jeo_bot_types::AccessMode::Readonly,
+                workspace: ws.clone(),
+                model: None,
+                provider: Some("claude-cli".into()),
+                agent: Some(CliAgentKind::Claude),
+                role: Some(jeo_bot_types::AgentRole::Chat),
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+                template_id: None,
+                soul: None,
+            })
+            .unwrap();
+
+            let started = orch
+                .session_start(&SessionStartRequest {
+                    bot_slug: "r4bot".into(),
+                    provider: Some("claude".into()),
+                    model: None,
+                    account_id: None,
+                    worktree_path: Some(ws.to_string_lossy().to_string()),
+                    native_session_id: Some("ext-sess-1".into()),
+                    initial_prompt: None,
+                    pinned_rule: Some("PINNED_R4L2_SENTINEL".into()),
+                    confirm_owner: false,
+                    dry_run: true,
+                })
+                .unwrap();
+
+            // Dry-run Turn 1 must NOT mark live_preamble_delivered.
+            let dr = orch
+                .session_send(&SessionSendRequest {
+                    session_id: started.session.id.clone(),
+                    prompt: "dry check".into(),
+                    pinned: false,
+                    dispatch_id: None,
+                    confirm_owner: false,
+                    dry_run: true,
+                })
+                .unwrap();
+            assert!(!dr.session.live_preamble_delivered);
+            assert!(dr.user_turn.is_dry_run);
+
+            // First LIVE turn MUST still carry PINNED_R4L2_SENTINEL!
+            let live1 = orch
+                .session_send(&SessionSendRequest {
+                    session_id: started.session.id.clone(),
+                    prompt: "first live".into(),
+                    pinned: false,
+                    dispatch_id: None,
+                    confirm_owner: false,
+                    dry_run: false,
+                })
+                .unwrap();
+            assert!(live1.session.live_preamble_delivered);
+
+            // Second LIVE turn must NOT duplicate PINNED_R4L2_SENTINEL!
+            let _live2 = orch
+                .session_send(&SessionSendRequest {
+                    session_id: started.session.id.clone(),
+                    prompt: "second live".into(),
+                    pinned: false,
+                    dispatch_id: None,
+                    confirm_owner: false,
+                    dry_run: false,
+                })
+                .unwrap();
+
+            let captured = fs::read_to_string(&cap_file).unwrap_or_default();
+            let turns: Vec<&str> = captured
+                .split("---TURN---")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            assert_eq!(
+                turns.len(),
+                2,
+                "expected exactly 2 live turns after dry-run: {captured}"
+            );
+            assert!(
+                turns[0].contains("PINNED_R4L2_SENTINEL") && turns[0].contains("first live"),
+                "first live turn missed pinned rule after dry-run: {captured}"
+            );
+            assert!(
+                turns[1].contains("second live") && !turns[1].contains("PINNED_R4L2_SENTINEL"),
+                "second live turn duplicated pinned rule: {captured}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

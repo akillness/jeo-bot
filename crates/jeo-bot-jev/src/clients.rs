@@ -2037,13 +2037,21 @@ fn execute_jev_ureq_with_deadline(
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .timeout_connect(connect_t)
             .timeout_read(read_t)
             .timeout_write(write_t)
             .build();
         let mut req = agent.request(&method_owned, &url_owned);
+        let mut has_conn = false;
         for (k, v) in &headers_owned {
+            if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
             req = req.set(k, v);
+        }
+        if !has_conn {
+            req = req.set("Connection", "close");
         }
         let call_res = match body_owned {
             Some(ref b) => req.send_bytes(b),

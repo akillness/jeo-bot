@@ -71,10 +71,16 @@ use crate::task_fsm::{
     is_terminal_state, is_valid_confirm_choice, TransitionDecision, MAX_CONCURRENT_TASKS,
     MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, MAX_TASK_TITLE_CHARS,
 };
+use crate::webhook_ledger_fsm::{
+    can_grant_start, can_transition as can_transition_webhook_call, check_webhook_transition,
+    is_epoch_fresh, is_terminal_webhook_call_state, is_webhook_body_allowed,
+    WebhookStartGrantDecision, WebhookTransitionDecision, WEBHOOK_ACCOUNT_HOURLY_CAP,
+    WEBHOOK_DAILY_CAP, WEBHOOK_HOOK_HOURLY_CAP, WEBHOOK_MAX_BODY_BYTES,
+};
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
     AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict,
-    PluginLifecycleState, ScheduleKind, TaskKind, TaskState,
+    PluginLifecycleState, ScheduleKind, TaskKind, TaskState, WebhookCallState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -529,6 +535,35 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         detail:
             "7-state Plugins v2 FSM, 15 capabilities, 128 KiB UI cap, 2s hook timeout, 6h kill-list TTL, 5 worker slots"
                 .to_string(),
+    });
+
+    // 15. webhook_ledger_fsm
+    let webhook_fsm_ok = WEBHOOK_MAX_BODY_BYTES == 102_400
+        && WEBHOOK_HOOK_HOURLY_CAP == 200
+        && WEBHOOK_ACCOUNT_HOURLY_CAP == 300
+        && WEBHOOK_DAILY_CAP == 10_000
+        && is_terminal_webhook_call_state(WebhookCallState::Completed)
+        && !is_terminal_webhook_call_state(WebhookCallState::Delivered)
+        && can_transition_webhook_call(WebhookCallState::Delivered, WebhookCallState::Started)
+        && !can_transition_webhook_call(WebhookCallState::Started, WebhookCallState::Started)
+        && check_webhook_transition(WebhookCallState::Completed, WebhookCallState::Started)
+            == WebhookTransitionDecision::RejectTerminal
+        && is_epoch_fresh(3, 3)
+        && !is_epoch_fresh(2, 3)
+        && can_grant_start(WebhookCallState::Delivered, 2, 2, 0, 0, 0)
+            == WebhookStartGrantDecision::Allow
+        && can_grant_start(WebhookCallState::Delivered, 1, 2, 0, 0, 0)
+            == WebhookStartGrantDecision::RejectStaleEpoch
+        && can_grant_start(WebhookCallState::Started, 2, 2, 0, 0, 0)
+            == WebhookStartGrantDecision::RejectInvalidState
+        && can_grant_start(WebhookCallState::Delivered, 2, 2, 200, 0, 0)
+            == WebhookStartGrantDecision::RejectCapReached
+        && is_webhook_body_allowed(102_400)
+        && !is_webhook_body_allowed(102_401);
+    checks.push(PolicyCheckResult {
+        crate_name: "webhook_ledger_fsm".to_string(),
+        passed: webhook_fsm_ok,
+        detail: "15-state webhook ledger FSM, monotonic epoch fencing, 100 KiB cap, exactly-once start grant".to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

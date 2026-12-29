@@ -5,6 +5,7 @@ mod proxy;
 mod ui;
 mod wave1_api;
 mod wave3_api;
+mod wave4_api;
 pub mod worktree;
 
 pub use daemon_scheduler::{DaemonScheduler, DEFAULT_SCHEDULER_TICK_SECS};
@@ -1283,6 +1284,82 @@ fn handle_connection(
     // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
+    if method == "POST" && path.starts_with("/v1/webhooks/ingress/") {
+        let hook_id = path.trim_start_matches("/v1/webhooks/ingress/").trim();
+        let content_len = match parse_content_length(&headers) {
+            Ok(n) => n,
+            Err(()) => {
+                return write_http_json_and_close(
+                    &stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid_content_length" }),
+                    None,
+                    false,
+                );
+            }
+        };
+        if content_len > jeo_bot_policy::WEBHOOK_MAX_BODY_BYTES as usize {
+            return write_http_json_reject_and_drain(
+                &stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "webhook_body_too_large_100kib" }),
+                None,
+                &mut conn_guard,
+                runtime.drain_deadline,
+            );
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+                if is_timeout_error(&e) {
+                    return write_http_json_and_close(
+                        &stream,
+                        408,
+                        "Request Timeout",
+                        &json!({ "error": "request_timeout" }),
+                        None,
+                        false,
+                    );
+                }
+                return Err(e);
+            }
+        }
+        let orch = BotOrchestrator::new(home.clone());
+        return match orch.webhook_ingest(hook_id, &headers, &body, unix_now_secs(), None) {
+            Ok(res) => {
+                let reason_text = match res.status_code {
+                    200 => "OK",
+                    202 => "Accepted",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    410 => "Gone",
+                    413 => "Payload Too Large",
+                    429 => "Too Many Requests",
+                    _ => "OK",
+                };
+                write_http_json_and_close(
+                    &stream,
+                    res.status_code,
+                    reason_text,
+                    &serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    None,
+                    false,
+                )
+            }
+            Err(e) => write_http_json_and_close(
+                &stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": e.to_string() }),
+                None,
+                false,
+            ),
+        };
+    }
     if is_slack_ingress || is_discord_ingress {
         let has_sig_headers = if is_slack_ingress {
             headers.contains_key("x-slack-request-timestamp")
@@ -1623,6 +1700,12 @@ fn handle_connection(
         let qmap = ui::parse_query_params(query).unwrap_or_default();
         let (status, reason, payload) =
             wave3_api::handle_wave3_request(home, method, path, &qmap, &body, runtime.dry_run);
+        return write_http_json(&stream, status, reason, &payload, None);
+    }
+    if wave4_api::is_wave4_route(path) {
+        let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let (status, reason, payload) =
+            wave4_api::handle_wave4_request(home, method, path, &qmap, &body, runtime.dry_run);
         return write_http_json(&stream, status, reason, &payload, None);
     }
     match (method, path) {

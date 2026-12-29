@@ -19,7 +19,7 @@
   const SSE_BASE_BACKOFF_MS = 1000;
   const SSE_MAX_BACKOFF_MS = 15000;
   const TOAST_TTL_MS = 4200;
-  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua", "items", "orch", "automations", "sessions", "plugins", "tools"];
+  const VIEWS = ["chat", "tasks", "skills", "ontology", "jev", "cua", "items", "orch", "automations", "sessions", "plugins", "tools", "connectors", "webhooks", "suggestions", "memory"];
 
   const I18N = {
     en: {
@@ -481,7 +481,55 @@
       w3ExtensionsTitle: "Active Plugin Extensions",
       w3RefreshKilllist: "Refresh Kill-list",
       w3Reverify: "Re-verify",
-      w3NoExtensions: "No active plugin extensions."
+      w3NoExtensions: "No active plugin extensions.",
+      groupW4: "Connectors & UX",
+      navConnectors: "Connectors",
+      navWebhooks: "Webhooks",
+      navSuggestions: "Suggestions",
+      navMemory: "Memory & Chats",
+      viewConnectorsSubtitle: "Standalone multi-plane connectors with auto skill binding, enforced Who-can-ask gate, and identity split.",
+      viewWebhooksSubtitle: "Universal HMAC-SHA256 signed webhooks with monotonic epoch fencing. Secrets and URLs are never displayed.",
+      viewSuggestionsSubtitle: "Code-enforced read-only Look-Around runner and actionable suggestion inbox.",
+      viewMemorySubtitle: "Tool-free nightly memory tidy-up, 90-day undo history, per-person home chats, and sandboxed inline HTML visuals.",
+      w4SecurityEnforced: "Enforced guardrails",
+      w4SecurityPrompt: "Prompt-instructed guidelines",
+      w4AddConnector: "Bind Connector",
+      w4NoConnectors: "No standalone connectors configured.",
+      w4SyncSkills: "Sync Skills",
+      w4Remove: "Remove",
+      w4Test: "Dry-run Test",
+      w4SkillBound: "skill",
+      w4CreateWebhook: "Create Webhook",
+      w4NoWebhooks: "No webhooks registered.",
+      w4WebhookNotice: "Webhook URLs and HMAC secret keys are withheld from CLI and Web UI.",
+      w4Pause: "Pause",
+      w4Resume: "Resume",
+      w4Rotate: "Rotate Key",
+      w4Delete: "Delete",
+      w4CallsTitle: "Recent Webhook Calls",
+      w4NoCalls: "No webhook calls recorded.",
+      w4LookAroundTitle: "Read-Only Look-Around",
+      w4RunLookAround: "Run Dry-Run Scan",
+      w4SuggestionsTitle: "Suggestions Inbox",
+      w4NoSuggestions: "No suggestions yet.",
+      w4Accept: "Accept",
+      w4Dismiss: "Dismiss",
+      w4FocusLabel: "Focus",
+      w4ChatsTitle: "Per-Person Home Chats",
+      w4NewChat: "New Chat",
+      w4NoChats: "No home chats yet.",
+      w4TidyUpTitle: "Nightly Memory Tidy-Up (reply-only)",
+      w4TidyUpDryRun: "Preview Tidy-Up",
+      w4HistoryTitle: "90-Day Undo History",
+      w4NoHistory: "No memory history entries.",
+      w4Undo: "Undo",
+      w4RedactedNoUndo: "Secret-redacted (undo disabled)",
+      w4JournalTitle: "Monthly Journal",
+      w4VisualsTitle: "Inline HTML Visuals",
+      w4NoVisuals: "No inline visuals saved for this bot.",
+      w4Preview: "Preview",
+      w4InlineVisualLabel: "Sandboxed visual",
+      w4Saved: "Saved."
     },
     ko: {
       title: "jeo-bot — 제어 대시보드",
@@ -942,7 +990,55 @@
       w3ExtensionsTitle: "활성 플러그인 확장 포인트",
       w3RefreshKilllist: "킬리스트 갱신",
       w3Reverify: "재검증",
-      w3NoExtensions: "활성 플러그인 확장 포인트가 없습니다."
+      w3NoExtensions: "활성 플러그인 확장 포인트가 없습니다.",
+      groupW4: "커넥터·UX",
+      navConnectors: "커넥터",
+      navWebhooks: "웹훅",
+      navSuggestions: "제안",
+      navMemory: "기억·대화방",
+      viewConnectorsSubtitle: "자동 스킬 바인딩, 강제 질문 권한 게이트, 정체성 분리를 지원하는 독립형 커넥터.",
+      viewWebhooksSubtitle: "단조 증가 에포크 펜싱을 적용한 범용 HMAC-SHA256 서명 웹훅. 시크릿·URL은 표시되지 않습니다.",
+      viewSuggestionsSubtitle: "코드 강제 읽기 전용 둘러보기 실행기 및 제안 수신함.",
+      viewMemorySubtitle: "도구 없는 야간 기억 정리, 90일 되돌리기 이력, 개인별 홈 대화방 및 샌드박스 인라인 시각화.",
+      w4SecurityEnforced: "강제 가드레일",
+      w4SecurityPrompt: "프롬프트 지침",
+      w4AddConnector: "커넥터 연결",
+      w4NoConnectors: "설정된 독립형 커넥터가 없습니다.",
+      w4SyncSkills: "스킬 동기화",
+      w4Remove: "제거",
+      w4Test: "드라이런 테스트",
+      w4SkillBound: "스킬",
+      w4CreateWebhook: "웹훅 생성",
+      w4NoWebhooks: "등록된 웹훅이 없습니다.",
+      w4WebhookNotice: "웹훅 URL과 HMAC 시크릿 키는 CLI·Web UI에서 비공개로 유지됩니다.",
+      w4Pause: "일시중지",
+      w4Resume: "재개",
+      w4Rotate: "키 순환",
+      w4Delete: "삭제",
+      w4CallsTitle: "최근 웹훅 호출",
+      w4NoCalls: "기록된 웹훅 호출이 없습니다.",
+      w4LookAroundTitle: "읽기 전용 둘러보기",
+      w4RunLookAround: "드라이런 스캔",
+      w4SuggestionsTitle: "제안 수신함",
+      w4NoSuggestions: "아직 제안이 없습니다.",
+      w4Accept: "수락",
+      w4Dismiss: "닫기",
+      w4FocusLabel: "집중 대상",
+      w4ChatsTitle: "개인별 홈 대화방",
+      w4NewChat: "새 대화방",
+      w4NoChats: "홈 대화방이 없습니다.",
+      w4TidyUpTitle: "야간 기억 정리 (응답 전용)",
+      w4TidyUpDryRun: "정리 미리보기",
+      w4HistoryTitle: "90일 되돌리기 이력",
+      w4NoHistory: "기억 변경 이력이 없습니다.",
+      w4Undo: "되돌리기",
+      w4RedactedNoUndo: "시크릿 마스킹됨 (되돌리기 불가)",
+      w4JournalTitle: "월별 저널",
+      w4VisualsTitle: "인라인 HTML 시각화",
+      w4NoVisuals: "저장된 인라인 시각화가 없습니다.",
+      w4Preview: "미리보기",
+      w4InlineVisualLabel: "샌드박스 시각화",
+      w4Saved: "저장되었습니다."
     }
   };
 
@@ -995,6 +1091,18 @@
     botTools: [],
     standaloneSkills: [],
     w3ConfirmKey: null,
+    connectors: [],
+    connectorStatus: null,
+    webhooks: [],
+    webhookCalls: [],
+    lookAround: null,
+    suggestions: [],
+    memoryHistory: [],
+    memoryJournal: "",
+    homeChats: [],
+    inlineVisuals: [],
+    inlineVisualPreview: null,
+    inlineVisualCache: new Map(),
     activeView: "chat",
     filter: "all",
     searchQuery: "",
@@ -1096,6 +1204,39 @@
     toolsViewSubtitle: document.getElementById("tools-view-subtitle"),
     toolsTotalPill: document.getElementById("tools-total-pill"),
     toolsContent: document.getElementById("tools-content"),
+    navGroupW4Label: document.getElementById("nav-group-w4-label"),
+    navConnectors: document.getElementById("nav-connectors"),
+    navConnectorsLabel: document.getElementById("nav-connectors-label"),
+    navConnectorsBadge: document.getElementById("nav-connectors-badge"),
+    navWebhooks: document.getElementById("nav-webhooks"),
+    navWebhooksLabel: document.getElementById("nav-webhooks-label"),
+    navWebhooksBadge: document.getElementById("nav-webhooks-badge"),
+    navSuggestions: document.getElementById("nav-suggestions"),
+    navSuggestionsLabel: document.getElementById("nav-suggestions-label"),
+    navSuggestionsBadge: document.getElementById("nav-suggestions-badge"),
+    navMemory: document.getElementById("nav-memory"),
+    navMemoryLabel: document.getElementById("nav-memory-label"),
+    navMemoryBadge: document.getElementById("nav-memory-badge"),
+    viewConnectors: document.getElementById("view-connectors"),
+    connectorsViewTitle: document.getElementById("connectors-view-title"),
+    connectorsViewSubtitle: document.getElementById("connectors-view-subtitle"),
+    connectorsTotalPill: document.getElementById("connectors-total-pill"),
+    connectorsContent: document.getElementById("connectors-content"),
+    viewWebhooks: document.getElementById("view-webhooks"),
+    webhooksViewTitle: document.getElementById("webhooks-view-title"),
+    webhooksViewSubtitle: document.getElementById("webhooks-view-subtitle"),
+    webhooksTotalPill: document.getElementById("webhooks-total-pill"),
+    webhooksContent: document.getElementById("webhooks-content"),
+    viewSuggestions: document.getElementById("view-suggestions"),
+    suggestionsViewTitle: document.getElementById("suggestions-view-title"),
+    suggestionsViewSubtitle: document.getElementById("suggestions-view-subtitle"),
+    suggestionsTotalPill: document.getElementById("suggestions-total-pill"),
+    suggestionsContent: document.getElementById("suggestions-content"),
+    viewMemory: document.getElementById("view-memory"),
+    memoryViewTitle: document.getElementById("memory-view-title"),
+    memoryViewSubtitle: document.getElementById("memory-view-subtitle"),
+    memoryTotalPill: document.getElementById("memory-total-pill"),
+    memoryContent: document.getElementById("memory-content"),
     viewItems: document.getElementById("view-items"),
     itemsViewTitle: document.getElementById("items-view-title"),
     itemsViewSubtitle: document.getElementById("items-view-subtitle"),
@@ -1575,6 +1716,10 @@
     if (view === "sessions") return "navSessions";
     if (view === "plugins") return "navPlugins";
     if (view === "tools") return "navTools";
+    if (view === "connectors") return "navConnectors";
+    if (view === "webhooks") return "navWebhooks";
+    if (view === "suggestions") return "navSuggestions";
+    if (view === "memory") return "navMemory";
     return "navChat";
   }
 
@@ -1615,6 +1760,19 @@
     if (dom.pluginsViewSubtitle) dom.pluginsViewSubtitle.textContent = t("viewPluginsSubtitle");
     if (dom.toolsViewTitle) dom.toolsViewTitle.textContent = t("navTools");
     if (dom.toolsViewSubtitle) dom.toolsViewSubtitle.textContent = t("viewToolsSubtitle");
+    if (dom.navGroupW4Label) dom.navGroupW4Label.textContent = t("groupW4");
+    if (dom.navConnectorsLabel) dom.navConnectorsLabel.textContent = t("navConnectors");
+    if (dom.navWebhooksLabel) dom.navWebhooksLabel.textContent = t("navWebhooks");
+    if (dom.navSuggestionsLabel) dom.navSuggestionsLabel.textContent = t("navSuggestions");
+    if (dom.navMemoryLabel) dom.navMemoryLabel.textContent = t("navMemory");
+    if (dom.connectorsViewTitle) dom.connectorsViewTitle.textContent = t("navConnectors");
+    if (dom.connectorsViewSubtitle) dom.connectorsViewSubtitle.textContent = t("viewConnectorsSubtitle");
+    if (dom.webhooksViewTitle) dom.webhooksViewTitle.textContent = t("navWebhooks");
+    if (dom.webhooksViewSubtitle) dom.webhooksViewSubtitle.textContent = t("viewWebhooksSubtitle");
+    if (dom.suggestionsViewTitle) dom.suggestionsViewTitle.textContent = t("navSuggestions");
+    if (dom.suggestionsViewSubtitle) dom.suggestionsViewSubtitle.textContent = t("viewSuggestionsSubtitle");
+    if (dom.memoryViewTitle) dom.memoryViewTitle.textContent = t("navMemory");
+    if (dom.memoryViewSubtitle) dom.memoryViewSubtitle.textContent = t("viewMemorySubtitle");
     dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
     dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
     dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
@@ -2324,7 +2482,11 @@
       automations: dom.viewAutomations,
       sessions: dom.viewSessions,
       plugins: dom.viewPlugins,
-      tools: dom.viewTools
+      tools: dom.viewTools,
+      connectors: dom.viewConnectors,
+      webhooks: dom.viewWebhooks,
+      suggestions: dom.viewSuggestions,
+      memory: dom.viewMemory
     };
     const navMap = {
       chat: dom.navChat,
@@ -2338,7 +2500,11 @@
       automations: dom.navAutomations,
       sessions: dom.navSessions,
       plugins: dom.navPlugins,
-      tools: dom.navTools
+      tools: dom.navTools,
+      connectors: dom.navConnectors,
+      webhooks: dom.navWebhooks,
+      suggestions: dom.navSuggestions,
+      memory: dom.navMemory
     };
 
     for (let i = 0; i < VIEWS.length; i += 1) {
@@ -2380,6 +2546,18 @@
     }
     if (next === "tools" && state.authenticated) {
       loadToolsSkillsView();
+    }
+    if (next === "connectors" && state.authenticated) {
+      loadConnectorsView();
+    }
+    if (next === "webhooks" && state.authenticated) {
+      loadWebhooksView();
+    }
+    if (next === "suggestions" && state.authenticated) {
+      loadSuggestionsView();
+    }
+    if (next === "memory" && state.authenticated) {
+      loadMemoryChatsView();
     }
   }
 
@@ -2798,6 +2976,9 @@
 
       if (task.result_text) {
         botBubble.appendChild(el("div", "msg-body", safeStr(task.result_text)));
+        if (safeStr(task.result_text).indexOf("::jeo-visual{") >= 0) {
+          mountInlineVisualsForBubble(botBubble, task);
+        }
       } else if (task.state === "queued") {
         botBubble.appendChild(el("div", "msg-body is-muted", t("waitingQueued")));
       } else if (task.state === "running") {
@@ -6039,7 +6220,11 @@
       dom.navAutomations,
       dom.navSessions,
       dom.navPlugins,
-      dom.navTools
+      dom.navTools,
+      dom.navConnectors,
+      dom.navWebhooks,
+      dom.navSuggestions,
+      dom.navMemory
     ];
     for (let i = 0; i < navButtons.length; i += 1) {
       const btn = navButtons[i];
@@ -7350,6 +7535,460 @@
       }
     }
     dom.toolsContent.appendChild(skPanel);
+  }
+
+  // ---- Wave 4: Inline Visuals, Connectors, Webhooks, Suggestions & Memory/Chats ----
+  function buildThemedVisualSrcdoc(sanitizedHtml) {
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue("--bg").trim() || (state.theme === "light" ? "#f8fafc" : "#0b0f19");
+    const text = cs.getPropertyValue("--text").trim() || (state.theme === "light" ? "#0f172a" : "#e2e8f0");
+    const border = cs.getPropertyValue("--border").trim() || (state.theme === "light" ? "#cbd5e1" : "#334155");
+    const accent = cs.getPropertyValue("--accent").trim() || "#6366f1";
+    const themeCss = "<style>:root{--jeo-bg:" + bg + ";--jeo-text:" + text + ";--jeo-border:" + border + ";--jeo-accent:" + accent + ";}body{margin:0;padding:12px;background:var(--jeo-bg);color:var(--jeo-text);font-family:system-ui,sans-serif;}</style>";
+    return themeCss + safeStr(sanitizedHtml || "");
+  }
+
+  function createSandboxedVisualCard(vis) {
+    const card = el("div", "w4-visual-card");
+    const head = el("div", "w4-visual-head");
+    head.appendChild(el("strong", "", safeStr(vis.title || vis.file)));
+    head.appendChild(el("span", "w4-badge-enforced", t("w4InlineVisualLabel") + " · sandbox=\"\""));
+    card.appendChild(head);
+    const frame = document.createElement("iframe");
+    frame.className = "w4-visual-frame";
+    frame.setAttribute("sandbox", "");
+    frame.setAttribute("title", safeStr(vis.title || vis.file || "visual"));
+    frame.setAttribute("srcdoc", buildThemedVisualSrcdoc(vis.srcdoc));
+    card.appendChild(frame);
+    return card;
+  }
+
+  function mountInlineVisualsForBubble(container, task) {
+    const raw = safeStr(task.result_text || "");
+    const key = String(task.id) + ":" + String(raw.length);
+    const cached = state.inlineVisualCache.get(key);
+    if (Array.isArray(cached)) {
+      for (let i = 0; i < cached.length && i < 8; i += 1) {
+        container.appendChild(createSandboxedVisualCard(cached[i]));
+      }
+      return;
+    }
+    const slot = el("div", "w4-visual-slot");
+    container.appendChild(slot);
+    apiFetch("/api/ui/visuals/render", {
+      method: "POST",
+      body: { bot_slug: task.bot_slug || state.selectedBot || "secretary", text: raw }
+    }).then(function (r) {
+      if (!r.ok || !r.data || !Array.isArray(r.data.visuals)) return;
+      state.inlineVisualCache.set(key, r.data.visuals);
+      clearNode(slot);
+      for (let i = 0; i < r.data.visuals.length && i < 8; i += 1) {
+        slot.appendChild(createSandboxedVisualCard(r.data.visuals[i]));
+      }
+    });
+  }
+
+  async function loadConnectorsView() {
+    const r = await apiFetch("/api/ui/connectors");
+    state.connectors = (r.ok && r.data && Array.isArray(r.data.bindings)) ? r.data.bindings : [];
+    state.connectorStatus = (r.ok && r.data) ? r.data.status : null;
+    if (dom.connectorsTotalPill) dom.connectorsTotalPill.textContent = String(state.connectors.length);
+    if (dom.navConnectorsBadge) {
+      dom.navConnectorsBadge.hidden = state.connectors.length === 0;
+      dom.navConnectorsBadge.textContent = String(state.connectors.length);
+    }
+    renderConnectorsView();
+  }
+
+  function renderConnectorsView() {
+    if (!dom.connectorsContent) return;
+    clearNode(dom.connectorsContent);
+    if (state.connectorStatus && state.connectorStatus.security_model) {
+      const sec = state.connectorStatus.security_model;
+      const banner = el("div", "w4-security-banner");
+      const enf = el("div", "");
+      enf.appendChild(el("span", "w4-badge-enforced", t("w4SecurityEnforced")));
+      for (let i = 0; i < (sec.enforced || []).length; i += 1) {
+        enf.appendChild(el("div", "w1-meta-row", "• " + sec.enforced[i]));
+      }
+      const prm = el("div", "");
+      prm.appendChild(el("span", "w4-badge-prompt", t("w4SecurityPrompt")));
+      for (let i = 0; i < (sec.prompt_instructed || []).length; i += 1) {
+        prm.appendChild(el("div", "w1-meta-row", "• " + sec.prompt_instructed[i]));
+      }
+      banner.appendChild(enf);
+      banner.appendChild(prm);
+      dom.connectorsContent.appendChild(banner);
+    }
+
+    const panel = el("div", "w1-panel");
+    const head = el("div", "w1-panel-head");
+    head.appendChild(el("h3", "w1-panel-title", t("navConnectors")));
+    const syncBtn = el("button", "btn btn-ghost btn-xs", t("w4SyncSkills"));
+    syncBtn.type = "button";
+    syncBtn.addEventListener("click", async function () {
+      const r = await apiFetch("/api/ui/connectors/sync-skills", { method: "POST", body: {} });
+      showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+      await loadConnectorsView();
+    });
+    head.appendChild(syncBtn);
+    panel.appendChild(head);
+
+    const form = el("div", "w4-form-grid");
+    const kindSel = el("select", "select-input");
+    ["github", "slack", "discord", "telegram", "linear", "google", "webhook"].forEach(function (k) {
+      const o = document.createElement("option");
+      o.value = k;
+      o.textContent = k;
+      kindSel.appendChild(o);
+    });
+    const wsIn = el("input", "text-input");
+    wsIn.type = "text";
+    wsIn.placeholder = "org/repo or workspace-id";
+    const addBtn = el("button", "btn btn-primary btn-xs", t("w4AddConnector"));
+    addBtn.type = "button";
+    addBtn.addEventListener("click", async function () {
+      const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+      const ws = wsIn.value.trim();
+      if (!ws) return;
+      const r = await apiFetch("/api/ui/connectors/add", {
+        method: "POST",
+        body: { bot_slug: slug, kind: kindSel.value, workspace_id: ws }
+      });
+      showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+      if (r.ok) wsIn.value = "";
+      await loadConnectorsView();
+    });
+    form.appendChild(kindSel);
+    form.appendChild(wsIn);
+    form.appendChild(addBtn);
+    panel.appendChild(form);
+
+    if (state.connectors.length === 0) {
+      panel.appendChild(el("div", "w1-meta-row", t("w4NoConnectors")));
+    } else {
+      for (let i = 0; i < state.connectors.length; i += 1) {
+        const b = state.connectors[i];
+        const card = el("div", "w1-card");
+        const row = el("div", "w1-meta-row");
+        row.appendChild(el("span", "w1-badge is-live", b.kind));
+        row.appendChild(el("strong", "", "@" + b.bot_slug + " / " + b.workspace_id));
+        row.appendChild(el("span", "w1-mono", t("w4SkillBound") + ": " + b.kind + "-connector"));
+        const testBtn = el("button", "btn btn-ghost btn-xs", t("w4Test"));
+        testBtn.type = "button";
+        testBtn.addEventListener("click", async function () {
+          const r = await apiFetch("/api/ui/connectors/test", {
+            method: "POST",
+            body: { bot_slug: b.bot_slug, kind: b.kind, workspace_id: b.workspace_id, dry_run: true }
+          });
+          showToast(r.ok ? "OK (dry-run)" : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+        });
+        const rmBtn = el("button", "btn btn-ghost btn-xs is-danger", t("w4Remove"));
+        rmBtn.type = "button";
+        rmBtn.addEventListener("click", async function () {
+          const r = await apiFetch("/api/ui/connectors/remove", {
+            method: "POST",
+            body: { bot_slug: b.bot_slug, kind: b.kind, workspace_id: b.workspace_id }
+          });
+          showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+          await loadConnectorsView();
+        });
+        row.appendChild(testBtn);
+        row.appendChild(rmBtn);
+        card.appendChild(row);
+        panel.appendChild(card);
+      }
+    }
+    dom.connectorsContent.appendChild(panel);
+  }
+
+  async function loadWebhooksView() {
+    const hRes = await apiFetch("/api/ui/webhooks");
+    const cRes = await apiFetch("/api/ui/webhooks/calls");
+    state.webhooks = (hRes.ok && hRes.data && Array.isArray(hRes.data.hooks)) ? hRes.data.hooks : [];
+    state.webhookCalls = (cRes.ok && cRes.data && Array.isArray(cRes.data.calls)) ? cRes.data.calls : [];
+    if (dom.webhooksTotalPill) dom.webhooksTotalPill.textContent = String(state.webhooks.length);
+    if (dom.navWebhooksBadge) {
+      dom.navWebhooksBadge.hidden = state.webhooks.length === 0;
+      dom.navWebhooksBadge.textContent = String(state.webhooks.length);
+    }
+    renderWebhooksView();
+  }
+
+  function renderWebhooksView() {
+    if (!dom.webhooksContent) return;
+    clearNode(dom.webhooksContent);
+    const panel = el("div", "w1-panel");
+    const head = el("div", "w1-panel-head");
+    head.appendChild(el("h3", "w1-panel-title", t("navWebhooks")));
+    head.appendChild(el("span", "w4-badge-enforced", t("w4WebhookNotice")));
+    panel.appendChild(head);
+
+    const form = el("div", "w4-form-grid");
+    const nameIn = el("input", "text-input");
+    nameIn.type = "text";
+    nameIn.placeholder = "ci-hook";
+    const adapterSel = el("select", "select-input");
+    ["standard", "github", "sentry", "linear", "pagerduty", "stripe"].forEach(function (a) {
+      const o = document.createElement("option");
+      o.value = a;
+      o.textContent = a;
+      adapterSel.appendChild(o);
+    });
+    const addBtn = el("button", "btn btn-primary btn-xs", t("w4CreateWebhook"));
+    addBtn.type = "button";
+    addBtn.addEventListener("click", async function () {
+      const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+      const nm = nameIn.value.trim();
+      if (!nm) return;
+      const r = await apiFetch("/api/ui/webhooks/create", {
+        method: "POST",
+        body: { bot_slug: slug, name: nm, adapter: adapterSel.value }
+      });
+      showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+      if (r.ok) nameIn.value = "";
+      await loadWebhooksView();
+    });
+    form.appendChild(nameIn);
+    form.appendChild(adapterSel);
+    form.appendChild(addBtn);
+    panel.appendChild(form);
+
+    if (state.webhooks.length === 0) {
+      panel.appendChild(el("div", "w1-meta-row", t("w4NoWebhooks")));
+    } else {
+      for (let i = 0; i < state.webhooks.length; i += 1) {
+        const h = state.webhooks[i];
+        const card = el("div", "w1-card");
+        const row = el("div", "w1-meta-row");
+        row.appendChild(el("span", "w1-badge is-live", h.adapter));
+        row.appendChild(el("strong", "", h.hook_id + " (" + h.name + ")"));
+        row.appendChild(el("span", "w1-mono", "state=" + h.state + " rev=" + h.rev + " epoch=" + h.epoch + " gen=" + h.key_generation));
+        const toggleBtn = el("button", "btn btn-ghost btn-xs", h.state === "paused" ? t("w4Resume") : t("w4Pause"));
+        toggleBtn.type = "button";
+        toggleBtn.addEventListener("click", async function () {
+          const ep = h.state === "paused" ? "/api/ui/webhooks/resume" : "/api/ui/webhooks/pause";
+          await apiFetch(ep, { method: "POST", body: { hook_id: h.hook_id } });
+          await loadWebhooksView();
+        });
+        const rotBtn = el("button", "btn btn-ghost btn-xs", t("w4Rotate"));
+        rotBtn.type = "button";
+        rotBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/webhooks/rotate", { method: "POST", body: { hook_id: h.hook_id, grace_secs: 3600 } });
+          await loadWebhooksView();
+        });
+        const delBtn = el("button", "btn btn-ghost btn-xs is-danger", t("w4Delete"));
+        delBtn.type = "button";
+        delBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/webhooks/delete", { method: "POST", body: { hook_id: h.hook_id } });
+          await loadWebhooksView();
+        });
+        row.appendChild(toggleBtn);
+        row.appendChild(rotBtn);
+        row.appendChild(delBtn);
+        card.appendChild(row);
+        panel.appendChild(card);
+      }
+    }
+    dom.webhooksContent.appendChild(panel);
+
+    const callsPanel = el("div", "w1-panel");
+    callsPanel.appendChild(el("h3", "w1-panel-title", t("w4CallsTitle")));
+    if (state.webhookCalls.length === 0) {
+      callsPanel.appendChild(el("div", "w1-meta-row", t("w4NoCalls")));
+    } else {
+      for (let i = 0; i < state.webhookCalls.length; i += 1) {
+        const c = state.webhookCalls[i];
+        const card = el("div", "w1-card");
+        card.appendChild(el("div", "w1-meta-row", c.call_id + " · " + c.hook_id + " · " + c.state + " · epoch=" + c.epoch));
+        callsPanel.appendChild(card);
+      }
+    }
+    dom.webhooksContent.appendChild(callsPanel);
+  }
+
+  async function loadSuggestionsView() {
+    const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+    const laRes = await apiFetch("/api/ui/look-around?bot=" + encodeURIComponent(slug));
+    const sRes = await apiFetch("/api/ui/suggestions?all=1");
+    state.lookAround = (laRes.ok && laRes.data) ? laRes.data.config : null;
+    state.suggestions = (sRes.ok && sRes.data && Array.isArray(sRes.data.suggestions)) ? sRes.data.suggestions : [];
+    if (dom.suggestionsTotalPill) dom.suggestionsTotalPill.textContent = String(state.suggestions.length);
+    if (dom.navSuggestionsBadge) {
+      dom.navSuggestionsBadge.hidden = state.suggestions.length === 0;
+      dom.navSuggestionsBadge.textContent = String(state.suggestions.length);
+    }
+    renderSuggestionsView();
+  }
+
+  function renderSuggestionsView() {
+    if (!dom.suggestionsContent) return;
+    clearNode(dom.suggestionsContent);
+    const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+    const laPanel = el("div", "w1-panel");
+    const lHead = el("div", "w1-panel-head");
+    lHead.appendChild(el("h3", "w1-panel-title", t("w4LookAroundTitle")));
+    const runBtn = el("button", "btn btn-primary btn-xs", t("w4RunLookAround"));
+    runBtn.type = "button";
+    runBtn.addEventListener("click", async function () {
+      const r = await apiFetch("/api/ui/look-around/run", { method: "POST", body: { bot_slug: slug, dry_run: true } });
+      showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+      await loadSuggestionsView();
+    });
+    lHead.appendChild(runBtn);
+    laPanel.appendChild(lHead);
+    if (state.lookAround) {
+      laPanel.appendChild(el("div", "w1-meta-row", "every=" + state.lookAround.every + " weekdays_only=" + String(state.lookAround.weekdays_only) + " · " + t("w4FocusLabel") + ": " + safeStr(state.lookAround.focus || "-")));
+    }
+    dom.suggestionsContent.appendChild(laPanel);
+
+    const sPanel = el("div", "w1-panel");
+    sPanel.appendChild(el("h3", "w1-panel-title", t("w4SuggestionsTitle")));
+    if (state.suggestions.length === 0) {
+      sPanel.appendChild(el("div", "w1-meta-row", t("w4NoSuggestions")));
+    } else {
+      for (let i = 0; i < state.suggestions.length; i += 1) {
+        const s = state.suggestions[i];
+        const card = el("div", "w1-card");
+        const row = el("div", "w1-meta-row");
+        row.appendChild(el("span", "w1-badge is-live", s.status));
+        row.appendChild(el("strong", "", safeStr(s.title)));
+        const accBtn = el("button", "btn btn-ghost btn-xs", t("w4Accept"));
+        accBtn.type = "button";
+        accBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/suggestions/accept", { method: "POST", body: { id: s.id } });
+          await loadSuggestionsView();
+        });
+        const disBtn = el("button", "btn btn-ghost btn-xs", t("w4Dismiss"));
+        disBtn.type = "button";
+        disBtn.addEventListener("click", async function () {
+          await apiFetch("/api/ui/suggestions/dismiss", { method: "POST", body: { id: s.id } });
+          await loadSuggestionsView();
+        });
+        row.appendChild(accBtn);
+        row.appendChild(disBtn);
+        card.appendChild(row);
+        card.appendChild(el("div", "w1-meta-row", safeStr(s.why)));
+        sPanel.appendChild(card);
+      }
+    }
+    dom.suggestionsContent.appendChild(sPanel);
+  }
+
+  async function loadMemoryChatsView() {
+    const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+    const [hRes, jRes, cRes, vRes] = await Promise.all([
+      apiFetch("/api/ui/memory/history?bot=" + encodeURIComponent(slug)),
+      apiFetch("/api/ui/memory/journal?bot=" + encodeURIComponent(slug)),
+      apiFetch("/api/ui/chats?all=1"),
+      apiFetch("/api/ui/visuals?bot=" + encodeURIComponent(slug))
+    ]);
+    state.memoryHistory = (hRes.ok && hRes.data && Array.isArray(hRes.data.history)) ? hRes.data.history : [];
+    state.memoryJournal = (jRes.ok && jRes.data) ? safeStr(jRes.data.journal || "") : "";
+    state.homeChats = (cRes.ok && cRes.data && Array.isArray(cRes.data.chats)) ? cRes.data.chats : [];
+    state.inlineVisuals = (vRes.ok && vRes.data && Array.isArray(vRes.data.files)) ? vRes.data.files : [];
+    const total = state.homeChats.length + state.memoryHistory.length;
+    if (dom.memoryTotalPill) dom.memoryTotalPill.textContent = String(total);
+    if (dom.navMemoryBadge) {
+      dom.navMemoryBadge.hidden = total === 0;
+      dom.navMemoryBadge.textContent = String(total);
+    }
+    renderMemoryChatsView();
+  }
+
+  function renderMemoryChatsView() {
+    if (!dom.memoryContent) return;
+    clearNode(dom.memoryContent);
+    const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
+
+    const cPanel = el("div", "w1-panel");
+    const cHead = el("div", "w1-panel-head");
+    cHead.appendChild(el("h3", "w1-panel-title", t("w4ChatsTitle")));
+    const newBtn = el("button", "btn btn-primary btn-xs", t("w4NewChat"));
+    newBtn.type = "button";
+    newBtn.addEventListener("click", async function () {
+      const r = await apiFetch("/api/ui/chats/new", { method: "POST", body: { bot_slug: slug, person: "owner", actor: "owner" } });
+      showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+      await loadMemoryChatsView();
+    });
+    cHead.appendChild(newBtn);
+    cPanel.appendChild(cHead);
+    if (state.homeChats.length === 0) {
+      cPanel.appendChild(el("div", "w1-meta-row", t("w4NoChats")));
+    } else {
+      for (let i = 0; i < state.homeChats.length; i += 1) {
+        const ch = state.homeChats[i];
+        const card = el("div", "w1-card");
+        card.appendChild(el("div", "w1-meta-row", ch.id + " · @" + ch.bot_slug + " · person=" + ch.person_id + " · " + safeStr(ch.title)));
+        cPanel.appendChild(card);
+      }
+    }
+    dom.memoryContent.appendChild(cPanel);
+
+    const tPanel = el("div", "w1-panel");
+    const tHead = el("div", "w1-panel-head");
+    tHead.appendChild(el("h3", "w1-panel-title", t("w4TidyUpTitle")));
+    const tidyBtn = el("button", "btn btn-ghost btn-xs", t("w4TidyUpDryRun"));
+    tidyBtn.type = "button";
+    tidyBtn.addEventListener("click", async function () {
+      const r = await apiFetch("/api/ui/memory/tidy-up", { method: "POST", body: { bot_slug: slug, dry_run: true } });
+      showToast(r.ok ? ("reply-only: " + String(r.data.initial_lines) + " -> " + String(r.data.final_lines)) : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+    });
+    tHead.appendChild(tidyBtn);
+    tPanel.appendChild(tHead);
+    tPanel.appendChild(el("h4", "w1-panel-title", t("w4HistoryTitle")));
+    if (state.memoryHistory.length === 0) {
+      tPanel.appendChild(el("div", "w1-meta-row", t("w4NoHistory")));
+    } else {
+      for (let i = 0; i < state.memoryHistory.length; i += 1) {
+        const mh = state.memoryHistory[i];
+        const card = el("div", "w1-card");
+        const row = el("div", "w1-meta-row");
+        row.appendChild(el("span", "w1-badge is-live", mh.op));
+        row.appendChild(el("span", "", safeStr(mh.fact_text)));
+        const uBtn = el("button", "btn btn-ghost btn-xs", mh.undoable ? t("w4Undo") : t("w4RedactedNoUndo"));
+        uBtn.type = "button";
+        uBtn.disabled = !mh.undoable || Boolean(mh.undone_at);
+        uBtn.addEventListener("click", async function () {
+          const r = await apiFetch("/api/ui/memory/undo", { method: "POST", body: { bot_slug: slug, id: mh.id } });
+          showToast(r.ok ? t("w4Saved") : extractErrMsg(r.data, r.status), r.ok ? "ok" : "error");
+          await loadMemoryChatsView();
+        });
+        row.appendChild(uBtn);
+        card.appendChild(row);
+        tPanel.appendChild(card);
+      }
+    }
+    tPanel.appendChild(el("h4", "w1-panel-title", t("w4JournalTitle")));
+    tPanel.appendChild(el("pre", "w4-journal-pre", state.memoryJournal || "-"));
+    dom.memoryContent.appendChild(tPanel);
+
+    const vPanel = el("div", "w1-panel");
+    vPanel.appendChild(el("h3", "w1-panel-title", t("w4VisualsTitle")));
+    if (state.inlineVisuals.length === 0) {
+      vPanel.appendChild(el("div", "w1-meta-row", t("w4NoVisuals")));
+    } else {
+      for (let i = 0; i < state.inlineVisuals.length; i += 1) {
+        const file = state.inlineVisuals[i];
+        const row = el("div", "w1-meta-row");
+        row.appendChild(el("span", "w1-mono", file));
+        const pBtn = el("button", "btn btn-ghost btn-xs", t("w4Preview"));
+        pBtn.type = "button";
+        pBtn.addEventListener("click", async function () {
+          const r = await apiFetch("/api/ui/visuals/render", { method: "POST", body: { bot_slug: slug, file: file } });
+          if (r.ok && r.data && Array.isArray(r.data.visuals) && r.data.visuals[0]) {
+            state.inlineVisualPreview = r.data.visuals[0];
+            renderMemoryChatsView();
+          }
+        });
+        row.appendChild(pBtn);
+        vPanel.appendChild(row);
+      }
+    }
+    if (state.inlineVisualPreview) {
+      vPanel.appendChild(createSandboxedVisualCard(state.inlineVisualPreview));
+    }
+    dom.memoryContent.appendChild(vPanel);
   }
 
   mountStaticIcons();

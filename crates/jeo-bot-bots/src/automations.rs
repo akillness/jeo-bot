@@ -632,6 +632,7 @@ impl BotOrchestrator {
                 subject: format!("Wait ended ({ending}): {}", rule.name),
                 body: rule.prompt.clone(),
                 payload_json: None,
+                chat: None,
             });
         }
     }

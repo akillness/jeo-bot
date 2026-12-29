@@ -1750,13 +1750,21 @@ fn post_mcp_ureq_with_deadline(
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .timeout_connect(connect_t)
             .timeout_read(read_t)
             .timeout_write(write_t)
             .build();
         let mut req = agent.post(&url_owned);
+        let mut has_conn = false;
         for (k, v) in &headers {
+            if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
             req = req.set(k, v);
+        }
+        if !has_conn {
+            req = req.set("Connection", "close");
         }
         let resp = match req.send_bytes(&body_bytes) {
             Ok(r) => r,

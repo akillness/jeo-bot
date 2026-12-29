@@ -3,11 +3,15 @@
 pub mod agent_login;
 pub mod automation;
 pub mod channels;
+pub mod connectors;
 pub mod cua_risk;
 pub mod env_filter;
+pub mod html_visual;
 pub mod items_fsm;
 pub mod jev_policy;
 pub mod kg_policy;
+pub mod look_around;
+pub mod memory_tidy;
 pub mod orchestration;
 pub mod output_compress;
 pub mod plugin_lifecycle_fsm;
@@ -17,15 +21,20 @@ pub mod router;
 pub mod scheduler_fsm;
 pub mod sha256;
 pub mod skill_lifecycle_fsm;
+pub mod slack_cards;
 pub mod task_fsm;
 pub mod verify;
+pub mod webhook_ledger_fsm;
+pub mod webhooks;
 pub mod worktree;
 
 pub use agent_login::*;
 pub use automation::*;
 pub use channels::*;
+pub use connectors::*;
 pub use cua_risk::*;
 pub use env_filter::*;
+pub use html_visual::*;
 pub use items_fsm::{
     can_close_item, can_transition as can_transition_item, check_item_transition, clamp_item_title,
     is_terminal_item_state, is_valid_option_count, is_valid_recommended_option,
@@ -36,6 +45,8 @@ pub use items_fsm::{
 };
 pub use jev_policy::*;
 pub use kg_policy::*;
+pub use look_around::*;
+pub use memory_tidy::*;
 pub use orchestration::*;
 pub use output_compress::*;
 pub use plugin_lifecycle_fsm::{
@@ -51,8 +62,20 @@ pub use router::*;
 pub use scheduler_fsm::*;
 pub use sha256::*;
 pub use skill_lifecycle_fsm::*;
+pub use slack_cards::*;
 pub use task_fsm::*;
 pub use verify::*;
+pub use webhook_ledger_fsm::{
+    can_grant_start, can_transition as can_transition_webhook_call, check_webhook_transition,
+    is_epoch_fresh, is_terminal_webhook_call_state, is_webhook_body_allowed,
+    WebhookStartGrantDecision, WebhookTransitionDecision, WEBHOOK_ACCOUNT_HOURLY_CAP,
+    WEBHOOK_DAILY_CAP, WEBHOOK_HOOK_HOURLY_CAP, WEBHOOK_MAX_BODY_BYTES,
+    WEBHOOK_MAX_FENCED_TEXT_CHARS, WEBHOOK_MAX_IN_VALUES, WEBHOOK_MAX_JSON_DEPTH,
+    WEBHOOK_MAX_JSON_NODES, WEBHOOK_MAX_PATH_LENGTH, WEBHOOK_MAX_PICK_FIELDS,
+    WEBHOOK_MAX_RULE_BYTES, WEBHOOK_MAX_SUBJECT_LENGTH, WEBHOOK_MAX_VALUE_LENGTH,
+    WEBHOOK_MAX_WHERE_CLAUSES,
+};
+pub use webhooks::*;
 pub use worktree::*;
 
 pub const RATTLE_UPSTREAM_COMMIT: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
