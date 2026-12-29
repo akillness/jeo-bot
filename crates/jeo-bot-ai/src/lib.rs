@@ -412,6 +412,10 @@ pub struct ChatRequest {
     pub persistent_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_rules_preamble: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_recalled_context: Option<String>,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
 }
@@ -3306,7 +3310,21 @@ impl AiRouter {
         let mut use_setting_sources = true;
         let mut use_prompt_file = true;
 
-        let stdin_prompt = build_claude_cli_stdin_prompt(req);
+        let base_stdin_prompt = build_claude_cli_stdin_prompt(req);
+        let stdin_prompt = if req.persistent_session
+            && req
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            prepend_resume_user_context(
+                req.resume_rules_preamble.as_deref(),
+                req.resume_recalled_context.as_deref(),
+                &base_stdin_prompt,
+            )
+        } else {
+            base_stdin_prompt
+        };
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let first_args = build_claude_args(
             use_safe_mode,
@@ -4607,6 +4625,27 @@ pub(crate) fn build_history_stdin_prompt(
         }
     }
     out
+}
+
+pub(crate) fn prepend_resume_user_context(
+    rules: Option<&str>,
+    recalled: Option<&str>,
+    user_body: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(r) = rules.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(r.to_string());
+    }
+    if let Some(rec) = recalled.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("[Recalled Context]\n{rec}"));
+    }
+    if parts.is_empty() {
+        return user_body.to_string();
+    }
+    if !user_body.trim().is_empty() {
+        parts.push(user_body.to_string());
+    }
+    parts.join("\n\n")
 }
 
 pub(crate) fn build_claude_cli_stdin_prompt(req: &ChatRequest) -> String {

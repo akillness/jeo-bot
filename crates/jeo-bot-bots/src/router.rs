@@ -650,6 +650,8 @@ impl BotOrchestrator {
                 progress_tx: None,
                 persistent_session: false,
                 resume_session_id: None,
+                resume_rules_preamble: None,
+                resume_recalled_context: None,
             },
         )?;
         Ok(RouterTestResult {

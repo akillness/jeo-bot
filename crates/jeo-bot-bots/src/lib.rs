@@ -182,6 +182,9 @@ pub struct AskOptions {
     pub history: Vec<ChatMessage>,
     pub persistent_session: bool,
     pub resume_session_id: Option<String>,
+    /// Rules/summary preamble delivered in the user message on the first turn after attaching
+    /// an external native session ID (R3-M2).
+    pub resume_rules_preamble: Option<String>,
     /// Internal guard so `session_send` does not double-fire plugin `before_turn`/`after_turn`.
     pub skip_plugin_turn_hooks: bool,
     pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
@@ -1271,6 +1274,17 @@ impl BotOrchestrator {
                 }),
             );
         }
+        let is_resuming = opts.persistent_session
+            && opts
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let resume_rules_preamble = is_resuming
+            .then(|| opts.resume_rules_preamble.clone())
+            .flatten();
+        let resume_recalled_context = (is_resuming
+            && !assembled.recalled_context.trim().is_empty())
+        .then(|| assembled.recalled_context.clone());
         let effective_role = opts.role.or(bot.role);
         let explicit_agent = opts.agent.or(bot.agent);
         if effective_role == Some(AgentRole::Coding) {
@@ -1315,6 +1329,8 @@ impl BotOrchestrator {
                     history: opts.history.clone(),
                     persistent_session: opts.persistent_session,
                     resume_session_id: opts.resume_session_id.clone(),
+                    resume_rules_preamble: resume_rules_preamble.clone(),
+                    resume_recalled_context: resume_recalled_context.clone(),
                     skip_plugin_turn_hooks: true,
                 },
             )?;
@@ -1451,6 +1467,8 @@ impl BotOrchestrator {
             progress_tx: opts.progress_tx.clone(),
             persistent_session: opts.persistent_session,
             resume_session_id: opts.resume_session_id.clone(),
+            resume_rules_preamble,
+            resume_recalled_context,
         };
         let turn_start = std::time::Instant::now();
         // S-M1 / S-M2: On unpinned auto-switch CLI/ACP agents, skip an already-cooling active
@@ -2098,6 +2116,8 @@ impl BotOrchestrator {
                                                     progress_tx: opts.progress_tx.clone(),
                                                     persistent_session: false,
                                                     resume_session_id: None,
+                                                    resume_rules_preamble: None,
+                                                    resume_recalled_context: None,
                                                 };
                                                 let room_trigger_copy = req.user_prompt.clone();
                                                 self.complete_chat(&req)

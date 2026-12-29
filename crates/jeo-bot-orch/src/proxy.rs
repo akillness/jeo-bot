@@ -1182,6 +1182,8 @@ fn execute_proxy_target(
                 progress_tx: None,
                 persistent_session: false,
                 resume_session_id: None,
+                resume_rules_preamble: None,
+                resume_recalled_context: None,
             };
             let res = router.complete(&req);
             if let Some(ref jev) = attached_jev {
@@ -1325,6 +1327,8 @@ fn execute_proxy_target(
                 progress_tx: None,
                 persistent_session: false,
                 resume_session_id: None,
+                resume_rules_preamble: None,
+                resume_recalled_context: None,
             };
             let mut resp = if use_router {
                 let res = router.complete(&req);
@@ -1439,6 +1443,8 @@ fn execute_proxy_target(
                 progress_tx: None,
                 persistent_session: false,
                 resume_session_id: None,
+                resume_rules_preamble: None,
+                resume_recalled_context: None,
             };
             router
                 .complete_explicit_route(&route, &req)

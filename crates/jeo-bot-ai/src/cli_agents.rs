@@ -286,6 +286,8 @@ pub struct CliCodingRequest {
     pub messages: Option<Vec<ChatMessage>>,
     pub persistent_session: bool,
     pub resume_session_id: Option<String>,
+    pub resume_rules_preamble: Option<String>,
+    pub resume_recalled_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1775,8 +1777,22 @@ impl CliAgentAdapter for ClaudeAdapter {
         })?;
         let merged_system =
             crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
-        let stdin_prompt =
+        let base_stdin_prompt =
             crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        let stdin_prompt = if req.persistent_session
+            && req
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            crate::prepend_resume_user_context(
+                req.resume_rules_preamble.as_deref(),
+                req.resume_recalled_context.as_deref(),
+                &base_stdin_prompt,
+            )
+        } else {
+            base_stdin_prompt
+        };
         let prompt_guard = if !merged_system.trim().is_empty() {
             Some(PrivatePromptFile::create(&merged_system)?)
         } else {
@@ -2129,7 +2145,24 @@ impl CliAgentAdapter for CodexAdapter {
         let requested_thinking = req.thinking.unwrap_or(ThinkingLevel::Auto);
         let merged_system =
             crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
-        let stdin_prompt = compose_cli_prompt(&merged_system, &build_claude_cli_stdin_prompt(req));
+        let base_user_prompt = build_claude_cli_stdin_prompt(req);
+        // R3-M2 + R3-M3: Codex chat already includes assembled.system_prompt (including recall)
+        // in merged_system, so only prepend attached-ID rules/summary here (never duplicate recall).
+        let user_prompt = if req.persistent_session
+            && req
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            crate::prepend_resume_user_context(
+                req.resume_rules_preamble.as_deref(),
+                None,
+                &base_user_prompt,
+            )
+        } else {
+            base_user_prompt
+        };
+        let stdin_prompt = compose_cli_prompt(&merged_system, &user_prompt);
         let cwd = req
             .workspace
             .as_deref()
@@ -2313,8 +2346,24 @@ impl CliAgentAdapter for CodexAdapter {
         let _ = &mut args;
         let merged_system =
             crate::merge_system_prompt_and_messages(&req.system_prompt, req.messages.as_deref());
-        let rendered_user =
+        let base_rendered_user =
             crate::build_history_stdin_prompt(req.messages.as_deref(), &req.user_prompt);
+        // R3-M2 + R3-M3: Codex coding only carries soul in system_prompt, so prepend both
+        // attached-ID rules/summary and recalled context to the user section on resumed turns.
+        let rendered_user = if req.persistent_session
+            && req
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            crate::prepend_resume_user_context(
+                req.resume_rules_preamble.as_deref(),
+                req.resume_recalled_context.as_deref(),
+                &base_rendered_user,
+            )
+        } else {
+            base_rendered_user
+        };
         let stdin_prompt = compose_cli_prompt(&merged_system, &rendered_user);
         let start = Instant::now();
         let out = run_cli_bounded(
@@ -4723,6 +4772,8 @@ exit 1"#,
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap();
@@ -4744,6 +4795,8 @@ exit 1"#,
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap();
@@ -4765,6 +4818,8 @@ exit 1"#,
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap();
@@ -4806,6 +4861,8 @@ exit 1"#,
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap_err();
@@ -5011,6 +5068,8 @@ esac"#,
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap_err();

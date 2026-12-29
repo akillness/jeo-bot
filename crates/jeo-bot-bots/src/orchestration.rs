@@ -943,6 +943,35 @@ impl BotOrchestrator {
                     "session '{sid}' is stopped; resume it before starting a worker"
                 )));
             }
+            if let Some(ref rid) = req.run_id {
+                if db.get_orch_run(rid)?.is_none() {
+                    return Err(BotsError::InvalidArg(format!("orch run '{rid}' not found")));
+                }
+            }
+            drop(db);
+
+            // R2-H3 + R3-L1: Enforce on_worker_event hook BEFORE inserting orch_runs, orch_tasks,
+            // or worker_dispatches rows so a plugin deny leaves zero orphan rows in SQLite.
+            let dispatch_id = format!("wrk_{}", &random_hex(6)?);
+            let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
+            let hk = phost
+                .dispatch_hook(
+                    jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                    serde_json::json!({ "action": "start", "dispatch_id": dispatch_id, "session_id": sid, "bot": sess.bot_slug }),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            if !hk.allowed {
+                let reason = hk
+                    .outcomes
+                    .iter()
+                    .find_map(|o| o.reason.clone())
+                    .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
+                return Err(BotsError::InvalidArg(format!(
+                    "worker start blocked: {reason}"
+                )));
+            }
+
+            let db = self.home.open_db()?;
             let run_id = if let Some(ref rid) = req.run_id {
                 rid.clone()
             } else if let Some(rid) = inherited_run_id {
@@ -983,25 +1012,6 @@ impl BotOrchestrator {
                 })?;
                 tid
             };
-            let dispatch_id = format!("wrk_{}", &random_hex(6)?);
-            // R2-H3: Enforce on_worker_event hook BEFORE inserting worker dispatch or running session turn.
-            let phost = jeo_bot_plugins::PluginHost::new(self.home.clone());
-            let hk = phost
-                .dispatch_hook(
-                    jeo_bot_types::PluginHookEvent::OnWorkerEvent,
-                    serde_json::json!({ "action": "start", "dispatch_id": dispatch_id, "session_id": sid, "bot": sess.bot_slug }),
-                )
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            if !hk.allowed {
-                let reason = hk
-                    .outcomes
-                    .iter()
-                    .find_map(|o| o.reason.clone())
-                    .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
-                return Err(BotsError::InvalidArg(format!(
-                    "worker start blocked: {reason}"
-                )));
-            }
             let ts = now_iso();
             let mut dispatch = WorkerDispatch {
                 id: dispatch_id.clone(),
@@ -1178,11 +1188,43 @@ impl BotOrchestrator {
             None
         };
 
-        // Ensure run exists (explicit --run > parent dispatch > existing task > new run).
-        let run_id = if let Some(ref rid) = req.run_id {
+        // Validate explicit --run BEFORE dispatching hook or inserting any rows.
+        if let Some(ref rid) = req.run_id {
             if db.get_orch_run(rid)?.is_none() {
                 return Err(BotsError::InvalidArg(format!("orch run '{rid}' not found")));
             }
+        }
+        drop(db);
+
+        let dispatch_id = format!("wrk_{}", &random_hex(6)?);
+        // R2-H3 + R3-L1: Enforce on_worker_event hook BEFORE inserting orch_runs, orch_tasks,
+        // reserving worker_dispatches, or spawning /bin/sh -c (zero orphan DB rows on deny).
+        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
+        let hk_w = phost_w
+            .dispatch_hook(
+                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
+                serde_json::json!({
+                    "action": "start",
+                    "dispatch_id": dispatch_id,
+                    "task_id": existing_task.as_ref().map(|t| t.id.as_str()),
+                    "bot": req.bot_slug,
+                }),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !hk_w.allowed {
+            let reason = hk_w
+                .outcomes
+                .iter()
+                .find_map(|o| o.reason.clone())
+                .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
+            return Err(BotsError::InvalidArg(format!(
+                "worker start blocked: {reason}"
+            )));
+        }
+
+        let db = self.home.open_db()?;
+        // Ensure run exists (explicit --run > parent dispatch > existing task > new run).
+        let run_id = if let Some(ref rid) = req.run_id {
             rid.clone()
         } else if let Some(rid) = inherited_run_id {
             rid
@@ -1237,7 +1279,6 @@ impl BotOrchestrator {
             created
         };
 
-        let dispatch_id = format!("wrk_{}", &random_hex(6)?);
         let workers_dir = self.home.workers_dir();
         ensure_private_dir(&workers_dir)?;
         let (out_path, err_path, exit_path) = worker_log_paths(&self.home, &dispatch_id);
@@ -1271,24 +1312,6 @@ impl BotOrchestrator {
             updated_at: reserve_ts,
             finished_at: None,
         };
-        // R2-H3: Enforce on_worker_event hook BEFORE reserving dispatch or spawning /bin/sh -c.
-        let phost_w = jeo_bot_plugins::PluginHost::new(self.home.clone());
-        let hk_w = phost_w
-            .dispatch_hook(
-                jeo_bot_types::PluginHookEvent::OnWorkerEvent,
-                serde_json::json!({ "action": "start", "dispatch_id": dispatch.id, "task_id": task.id, "bot": dispatch.bot_slug }),
-            )
-            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        if !hk_w.allowed {
-            let reason = hk_w
-                .outcomes
-                .iter()
-                .find_map(|o| o.reason.clone())
-                .unwrap_or_else(|| "denied by plugin on_worker_event hook".to_string());
-            return Err(BotsError::InvalidArg(format!(
-                "worker start blocked: {reason}"
-            )));
-        }
         if let Err(active_ids) =
             db.insert_worker_dispatch_exclusive(&dispatch, req.force_supersede)?
         {
@@ -2927,6 +2950,121 @@ mod tests {
             1,
             "expected strictly 1 failure increment"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_l1_denied_worker_start_leaves_no_orphan_runs_or_tasks() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, orch, wt) = temp_orch();
+        let plug_dir = base.join("deny-worker-plug");
+        fs::create_dir_all(&plug_dir).unwrap();
+        let worker_py = plug_dir.join("deny.py");
+        fs::write(
+            &worker_py,
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'allow':False,'reason':'blocked'}}), flush=True)\n",
+        )
+        .unwrap();
+        fs::set_permissions(&worker_py, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            plug_dir.join("jeo-plugin.json"),
+            serde_json::json!({
+                "manifestVersion": 2,
+                "pluginApi": "1.0",
+                "publisher": "acme",
+                "id": "denyworker",
+                "name": "DenyWorker",
+                "version": "1.0.0",
+                "execution": "trusted-worker",
+                "worker": { "command": "deny.py", "env_allow": ["PATH"] },
+                "hooks": [{ "event": "on_worker_event", "onError": "deny", "timeout_ms": 2000 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let phost = jeo_bot_plugins::PluginHost::new(orch.home.clone());
+        let rec = phost.install(&plug_dir).unwrap();
+        phost.enable(&rec.plugin_key).unwrap();
+
+        orch.create_bot(crate::CreateBotParams {
+            name: "Alpha".into(),
+            slug: Some("alpha".into()),
+            description: Some("test".into()),
+            access_mode: crate::AccessMode::Readonly,
+            workspace: wt.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let sess = orch
+            .session_start(&crate::sessions::SessionStartRequest {
+                bot_slug: "alpha".into(),
+                provider: Some("codex".into()),
+                model: None,
+                account_id: None,
+                worktree_path: Some(wt.to_string_lossy().to_string()),
+                native_session_id: None,
+                initial_prompt: None,
+                pinned_rule: None,
+                confirm_owner: false,
+                dry_run: true,
+            })
+            .unwrap();
+        let db = orch.home.open_db().unwrap();
+        let runs_before = db.list_orch_runs(50).unwrap().len();
+        let tasks_before = db.list_orch_tasks(None).unwrap().len();
+        drop(db);
+
+        let e_cmd = orch
+            .orch_worker_start(&WorkerStartRequest {
+                bot_slug: "alpha".into(),
+                command: "echo should-not-run".into(),
+                worktree_path: wt.to_string_lossy().to_string(),
+                prompt: Some("cmd denied".into()),
+                dry_run: false,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            e_cmd.to_string().contains("worker start blocked"),
+            "{e_cmd}"
+        );
+        let e_sess = orch
+            .orch_worker_start(&WorkerStartRequest {
+                bot_slug: "alpha".into(),
+                command: "echo unused".into(),
+                worktree_path: wt.to_string_lossy().to_string(),
+                prompt: Some("sess denied".into()),
+                session_id: Some(sess.session.id),
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            e_sess.to_string().contains("worker start blocked"),
+            "{e_sess}"
+        );
+
+        let db = orch.home.open_db().unwrap();
+        let runs_after = db.list_orch_runs(50).unwrap().len();
+        let tasks_after = db.list_orch_tasks(None).unwrap().len();
+        assert_eq!(runs_after, runs_before);
+        assert_eq!(tasks_after, tasks_before);
 
         let _ = fs::remove_dir_all(&base);
     }

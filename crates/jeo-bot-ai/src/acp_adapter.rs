@@ -2077,8 +2077,14 @@ impl CliAgentAdapter for GenericAcpAdapter {
         let fallback_model = model.as_deref().unwrap_or(self.spec.default_model);
         let (text, served_model, native_session_id) = match self.spec.transport {
             AcpTransport::JsonRpcStdio => {
-                // R2-M9: send only the latest user turn when session/load succeeded;
+                // R2-M9 + R3-M2 + R3-M3: send latest user turn (plus attached rules/summary on
+                // first resumed turn and current-turn recalled context) when session/load succeeded;
                 // replay full history/rules/summary only on session/new.
+                let resume_prompt = crate::prepend_resume_user_context(
+                    req.resume_rules_preamble.as_deref(),
+                    req.resume_recalled_context.as_deref(),
+                    &req.user_prompt,
+                );
                 let (t, m, _, nsid) = run_acp_jsonrpc_session(
                     provider,
                     self.spec.kind,
@@ -2088,7 +2094,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                     cwd,
                     model.as_deref(),
                     &prompt,
-                    &req.user_prompt,
+                    &resume_prompt,
                     fallback_model,
                     timeout_secs,
                     false,
@@ -2208,6 +2214,11 @@ impl CliAgentAdapter for GenericAcpAdapter {
         let fallback_model = model.as_deref().unwrap_or(self.spec.default_model);
         let timeout_secs = req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS);
         let (output, served_model, exit_code, native_session_id) = if uses_stdin {
+            let resume_prompt = crate::prepend_resume_user_context(
+                req.resume_rules_preamble.as_deref(),
+                req.resume_recalled_context.as_deref(),
+                &req.user_prompt,
+            );
             run_acp_jsonrpc_session(
                 provider,
                 self.spec.kind,
@@ -2217,7 +2228,7 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 Some(&req.workspace),
                 model.as_deref(),
                 &prompt,
-                &req.user_prompt,
+                &resume_prompt,
                 fallback_model,
                 timeout_secs,
                 true,
@@ -2940,6 +2951,8 @@ for line in sys.stdin:
                     messages: None,
                     persistent_session: false,
                     resume_session_id: None,
+                    resume_rules_preamble: None,
+                    resume_recalled_context: None,
                 },
             )
             .unwrap_err();

@@ -3374,6 +3374,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         http_origin: false,
         persistent_session: false,
         resume_session_id: None,
+        resume_rules_preamble: None,
         skip_plugin_turn_hooks: false,
     })
 }

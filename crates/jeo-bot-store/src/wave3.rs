@@ -199,6 +199,14 @@ fn map_secret_relay_grant(row: &Row<'_>) -> rusqlite::Result<SecretRelayGrantRec
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCompactionWatermark {
+    pub compacted_turn_count: usize,
+    pub compacted_summary: Option<String>,
+    pub was_compacted_state: bool,
+    pub had_native_session_id: bool,
+}
+
 impl StateDb {
     // ------------------------------------------------------------------
     // Provider Sessions & Turns
@@ -317,6 +325,19 @@ impl StateDb {
     /// `native_session_id` only from real provider IDs (never overwriting with `native_turn_ref`).
     /// Preserves concurrent `state = 'stopped'` and `stopped_at` (R2-M4).
     #[allow(clippy::too_many_arguments)]
+    pub fn count_compacted_provider_session_turns(
+        &self,
+        session_id: &str,
+    ) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM provider_session_turns WHERE session_id = ?1 AND compacted = 1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn append_provider_session_turn_pair(
         &self,
         session_id: &str,
@@ -326,21 +347,41 @@ impl StateDb {
         dispatch_id: Option<&str>,
         new_native_session_id: Option<&str>,
         replace_native_session_id: bool,
+        compaction_watermark: Option<&SessionCompactionWatermark>,
     ) -> Result<(ProviderSessionTurn, ProviderSessionTurn), StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_append_sess_turn_pair", |conn| {
-            let existing_native: Option<String> = conn
-                .query_row(
-                    "SELECT native_session_id FROM provider_sessions WHERE id = ?1",
+            let (cur_state, existing_native, cur_summary): (String, Option<String>, Option<String>) =
+                conn.query_row(
+                    "SELECT state, native_session_id, compacted_summary FROM provider_sessions WHERE id = ?1",
                     params![session_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
-                .flatten();
-            let effective_native = new_native_session_id
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .or(existing_native);
+                .unwrap_or_else(|| ("active".to_string(), None, None));
+            let cur_compacted_count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_session_turns WHERE session_id = ?1 AND compacted = 1",
+                    params![session_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|c| c.max(0) as usize)?;
+            // R3-L2: If compaction occurred while this turn was in flight, never write back
+            // the stale pre-compaction native_session_id or overwrite 'compacted' state.
+            let compacted_during_flight = compaction_watermark.is_some_and(|wm| {
+                cur_compacted_count > wm.compacted_turn_count
+                    || cur_summary.as_deref() != wm.compacted_summary.as_deref()
+                    || (!wm.was_compacted_state && cur_state == "compacted")
+                    || (wm.had_native_session_id && existing_native.is_none())
+            });
+            let effective_native = if compacted_during_flight {
+                None
+            } else {
+                new_native_session_id
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .or(existing_native)
+            };
             let next_idx: i64 = conn.query_row(
                 "SELECT COALESCE(MAX(turn_index) + 1, 0) FROM provider_session_turns WHERE session_id = ?1",
                 params![session_id],
@@ -384,7 +425,18 @@ impl StateDb {
                 ],
             )?;
             let asst_id = conn.last_insert_rowid();
-            if replace_native_session_id {
+            if compacted_during_flight {
+                conn.execute(
+                    "UPDATE provider_sessions
+                     SET turn_count = turn_count + 2,
+                         native_session_id = NULL,
+                         state = CASE WHEN state = 'stopped' THEN 'stopped' ELSE 'compacted' END,
+                         stopped_at = CASE WHEN state = 'stopped' THEN stopped_at ELSE NULL END,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![ts, session_id],
+                )?;
+            } else if replace_native_session_id {
                 conn.execute(
                     "UPDATE provider_sessions
                      SET turn_count = turn_count + 2,

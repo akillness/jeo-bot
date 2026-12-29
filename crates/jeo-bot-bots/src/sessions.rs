@@ -148,17 +148,75 @@ fn deterministic_compaction_summary(turns: &[&ProviderSessionTurn]) -> String {
     redact_secrets_and_pii(&lines.join("\n")).text
 }
 
-fn is_stale_native_session_error(err: &BotsError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
+/// Replaces UUID tokens (`8-4-4-4-12` ASCII hex bounded by non-hex chars) with `<uuid>` so
+/// numeric HTTP status checks never match hex digits inside a session/thread UUID (R3-M1).
+fn strip_uuid_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 36 <= bytes.len() {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_hexdigit();
+            let after_ok = i + 36 == bytes.len() || !bytes[i + 36].is_ascii_hexdigit();
+            let chunk = &bytes[i..i + 36];
+            let is_uuid = before_ok
+                && after_ok
+                && chunk[8] == b'-'
+                && chunk[13] == b'-'
+                && chunk[18] == b'-'
+                && chunk[23] == b'-'
+                && chunk
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &b)| matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+            if is_uuid {
+                out.push_str("<uuid>");
+                i += 36;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_whole_token(haystack: &str, token: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || hb.len() < tb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let pos = start + rel;
+        let end = pos + tb.len();
+        let before_ok = pos == 0 || !hb[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn is_stale_native_session_error(err: &BotsError, session_id: Option<&str>) -> bool {
+    let mut msg = err.to_string().to_ascii_lowercase();
+    // R3-M1: Strip the known session/thread ID and all UUIDs before matching HTTP status codes.
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        msg = msg.replace(&sid.to_ascii_lowercase(), "<uuid>");
+    }
+    let msg = strip_uuid_tokens(&msg);
     // Never fall back on auth, quota, rate-limit, user confirmation, cancel, or timeout errors.
     for never in [
         "not authenticated",
         "unauthorized",
-        "401",
-        "403",
+        "forbidden",
         "quota",
         "rate limit",
-        "429",
+        "too many requests",
         "credit balance",
         "confirm",
         "cancelled",
@@ -172,7 +230,13 @@ fn is_stale_native_session_error(err: &BotsError) -> bool {
             return false;
         }
     }
+    for code in ["401", "403", "429"] {
+        if contains_whole_token(&msg, code) {
+            return false;
+        }
+    }
     [
+        "no rollout found",
         "no conversation found",
         "conversation not found",
         "session not found",
@@ -361,6 +425,15 @@ impl BotOrchestrator {
             )));
         }
         let existing_turns = db.list_provider_session_turns(&session.id, false)?;
+        let pre_compaction_watermark = jeo_bot_store::SessionCompactionWatermark {
+            compacted_turn_count: db.count_compacted_provider_session_turns(&session.id)?,
+            compacted_summary: session.compacted_summary.clone(),
+            was_compacted_state: session.state == ProviderSessionState::Compacted,
+            had_native_session_id: session
+                .native_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        };
         drop(db);
 
         // Plugin v2 before_turn hook (fail-closed if plugin denies or onError: deny)
@@ -433,6 +506,39 @@ impl BotOrchestrator {
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
 
+        // R3-M2: When attaching to an external native session ID with zero prior dialogue turns,
+        // deliver pinned rules and any existing summary inside the user prompt preamble on Turn 1
+        // so resumed providers (e.g. Claude Code ignoring updated --system-prompt-file) receive them.
+        let has_prior_dialogue = existing_turns
+            .iter()
+            .any(|t| t.role == "user" || t.role == "assistant");
+        let is_first_attached_native_turn = !has_prior_dialogue
+            && session
+                .native_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let attached_rules_preamble = if is_first_attached_native_turn {
+            let mut sections: Vec<String> = Vec::new();
+            if let Some(ref summary) = session.compacted_summary {
+                let s = summary.trim();
+                if !s.is_empty() {
+                    sections.push(format!("[Session Summary]\n{s}"));
+                }
+            }
+            let pinned_lines: Vec<String> = existing_turns
+                .iter()
+                .filter(|t| t.pinned || t.role == "system")
+                .map(|t| format!("- {}", t.content.trim()))
+                .filter(|l| l.len() > 2)
+                .collect();
+            if !pinned_lines.is_empty() {
+                sections.push(format!("[Pinned Rules]\n{}", pinned_lines.join("\n")));
+            }
+            (!sections.is_empty()).then(|| sections.join("\n\n"))
+        } else {
+            None
+        };
+
         // R2-M9: Do NOT replay full prior history when resuming a live native CLI session.
         // ACP adapters receive both `fresh_prompt` and `resume_prompt` and pick automatically.
         let mut ask_opts = AskOptions {
@@ -450,6 +556,7 @@ impl BotOrchestrator {
             },
             persistent_session: true,
             resume_session_id: session.native_session_id.clone(),
+            resume_rules_preamble: attached_rules_preamble,
             skip_plugin_turn_hooks: true,
             ..Default::default()
         };
@@ -477,11 +584,18 @@ impl BotOrchestrator {
         } else {
             let resp = match self.ask(&session.bot_slug, &prompt_for_provider, &ask_opts) {
                 Ok(r) => r,
-                Err(err) if is_cli_native_resume && is_stale_native_session_error(&err) => {
-                    // R2-M3: Expired/missing Claude or Codex native session -> fall back ONCE
+                Err(err)
+                    if is_cli_native_resume
+                        && is_stale_native_session_error(
+                            &err,
+                            session.native_session_id.as_deref(),
+                        ) =>
+                {
+                    // R2-M3 + R3-M1: Expired/missing Claude or Codex native session -> fall back ONCE
                     // to a fresh session seeded with pinned rules, summary, and full history.
                     let mut fallback_opts = ask_opts.clone();
                     fallback_opts.resume_session_id = None;
+                    fallback_opts.resume_rules_preamble = None;
                     fallback_opts.history = full_history;
                     replaced_native_id = true;
                     self.ask(&session.bot_slug, &prompt_for_provider, &fallback_opts)?
@@ -510,6 +624,7 @@ impl BotOrchestrator {
             req.dispatch_id.as_deref(),
             captured_native_id.as_deref(),
             replaced_native_id,
+            Some(&pre_compaction_watermark),
         )?;
         let updated = db.get_provider_session(&session.id)?.unwrap_or(session);
         drop(db);
@@ -967,6 +1082,7 @@ mod tests {
                 None,
                 Some("new-tid"),
                 false,
+                None,
             )
             .unwrap();
         let after_race = db_race
@@ -1140,6 +1256,90 @@ mod tests {
         assert_eq!(mail.resolved_targets, vec![format!("session:{sid}")]);
         assert_eq!(orch.session_show(&sid).unwrap().session.turn_count, 11);
 
+        // R3-L2: Compacting a session while a turn is in flight preserves native_session_id = None
+        // and state = Compacted even when the slow turn returns the old native ID.
+        let cmp_race = orch
+            .session_start(&SessionStartRequest {
+                bot_slug: "alpha".into(),
+                provider: Some("codex".into()),
+                model: None,
+                account_id: None,
+                worktree_path: Some(ws.to_string_lossy().to_string()),
+                native_session_id: Some("old-native-tid".into()),
+                initial_prompt: Some("seed turn".into()),
+                pinned_rule: Some("KEEP_ME".into()),
+                confirm_owner: false,
+                dry_run: true,
+            })
+            .unwrap();
+        let cmp_db = orch.home.open_db().unwrap();
+        let wm = jeo_bot_store::SessionCompactionWatermark {
+            compacted_turn_count: cmp_db
+                .count_compacted_provider_session_turns(&cmp_race.session.id)
+                .unwrap(),
+            compacted_summary: cmp_race.session.compacted_summary.clone(),
+            was_compacted_state: cmp_race.session.state == ProviderSessionState::Compacted,
+            had_native_session_id: true,
+        };
+        drop(cmp_db);
+        let _ = orch.session_compact(&cmp_race.session.id, 0).unwrap();
+        let cmp_db = orch.home.open_db().unwrap();
+        let _ = cmp_db
+            .append_provider_session_turn_pair(
+                &cmp_race.session.id,
+                "slow u",
+                false,
+                "slow a",
+                None,
+                Some("old-native-tid"),
+                false,
+                Some(&wm),
+            )
+            .unwrap();
+        let after_cmp_race = cmp_db
+            .get_provider_session(&cmp_race.session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_cmp_race.native_session_id, None);
+        assert_eq!(after_cmp_race.state, ProviderSessionState::Compacted);
+        drop(cmp_db);
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_m1_stale_session_matching_handles_real_codex_and_uuid_status_digits() {
+        let codex_err = BotsError::InvalidArg(
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id 0199a401-1234-4567-89ab-cdef01234567 (code -32600)".into(),
+        );
+        assert!(is_stale_native_session_error(
+            &codex_err,
+            Some("0199a401-1234-4567-89ab-cdef01234567")
+        ));
+        let claude_401 = BotsError::InvalidArg(
+            "No conversation found with session ID: 0199a401-1234-4567-89ab-cdef01234567".into(),
+        );
+        assert!(is_stale_native_session_error(
+            &claude_401,
+            Some("0199a401-1234-4567-89ab-cdef01234567")
+        ));
+        for hex_code in ["403", "429"] {
+            let sid = format!("0199a{hex_code}-1234-4567-89ab-cdef01234567");
+            let e = BotsError::InvalidArg(format!("No conversation found with session ID: {sid}"));
+            assert!(is_stale_native_session_error(&e, Some(&sid)), "{sid}");
+        }
+        for fatal in [
+            "HTTP 401 Unauthorized",
+            "403 Forbidden: no session found",
+            "429 Too Many Requests: thread not found",
+            "insufficient quota for model",
+            "request cancelled by user",
+        ] {
+            let e = BotsError::InvalidArg(fatal.into());
+            assert!(
+                !is_stale_native_session_error(&e, Some("0199a401-1234-4567-89ab-cdef01234567")),
+                "must not fall back on: {fatal}"
+            );
+        }
     }
 }

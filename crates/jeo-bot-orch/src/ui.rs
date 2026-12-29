@@ -4449,6 +4449,8 @@ fn handle_ui_code(
             history: Vec::new(),
             persistent_session: false,
             resume_session_id: None,
+            resume_rules_preamble: None,
+            resume_recalled_context: None,
             skip_plugin_turn_hooks: false,
         },
     ) {

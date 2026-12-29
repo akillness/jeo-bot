@@ -96,6 +96,7 @@ pub struct PromptAssemblyContext<'a> {
 #[derive(Debug, Clone)]
 pub struct AssembledPrompt {
     pub system_prompt: String,
+    pub recalled_context: String,
     pub stats: PromptBudgetStats,
     pub selected_skill_names: Vec<String>,
     pub manual_only_tail: Vec<String>,
@@ -759,8 +760,15 @@ pub fn assemble_secretary_prompt_with_kg_and_blocked_skills(
         ((estimated_tokens_saved.saturating_mul(100)) / estimated_full_tokens).min(100) as u8
     };
 
+    let recalled_context = [core_block.trim(), kg_block.trim(), recall_block.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     Ok(AssembledPrompt {
         system_prompt: prompt,
+        recalled_context,
         selected_skill_names,
         manual_only_tail,
         jev_traces,

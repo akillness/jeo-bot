@@ -3,6 +3,7 @@
 mod wave1;
 pub use wave1::*;
 mod wave3;
+pub use wave3::SessionCompactionWatermark;
 
 use chrono::Utc;
 use jeo_bot_policy::{
