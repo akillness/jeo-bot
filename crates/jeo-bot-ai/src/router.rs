@@ -3,10 +3,11 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, origin_bound_stored_key,
-    probe_claude_cli_with_bin, scrub_key, verify_runtime_dns_not_private, AgentBinaryOverrides,
-    AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind,
-    DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
+    classify_cooldown_trigger_error, emit_progress, env_key_origin_matches,
+    execute_http_request_with_deadline, is_context_overflow_raw, is_retryable_cli_error_raw,
+    origin_bound_stored_key, probe_claude_cli_with_bin, scrub_key, verify_runtime_dns_not_private,
+    AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse,
+    HttpRequestSpec, ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
@@ -21,7 +22,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, AccountRotationTrace, CliAgentKind, CostTier,
+    api_provider_default_base_url, api_provider_spec, AccountRotationTrace, CliAgentKind, CostTier,
     ManagedAccountEntry, ManagedAccountsFile, ProviderRouteEntry, RouteCandidateInfo,
     RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace, RouterHealthRow,
     RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
@@ -377,7 +378,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             provider: "lmstudio".to_string(),
             model: "default".to_string(),
             api_key_env: Some("LM_STUDIO_API_KEY".to_string()),
-            base_url: Some("http://127.0.0.1:1234/v1".to_string()),
+            base_url: None,
             cost_tier: CostTier::Free,
             max_context_tokens: 32_768,
             priority: 62,
@@ -399,7 +400,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             provider: "llama-cpp".to_string(),
             model: "default".to_string(),
             api_key_env: Some("LLAMA_CPP_API_KEY".to_string()),
-            base_url: Some("http://127.0.0.1:8080/v1".to_string()),
+            base_url: None,
             cost_tier: CostTier::Free,
             max_context_tokens: 32_768,
             priority: 64,
@@ -421,7 +422,7 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             provider: "vllm".to_string(),
             model: "default".to_string(),
             api_key_env: Some("VLLM_API_KEY".to_string()),
-            base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+            base_url: None,
             cost_tier: CostTier::Free,
             max_context_tokens: 65_536,
             priority: 66,
@@ -510,15 +511,20 @@ pub fn probe_ollama_reachable(base_url: &str, timeout_ms: u64) -> bool {
         return false;
     }
     let timeout = Duration::from_millis(timeout_ms.max(50));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .max_idle_connections(0)
-        .redirects(0)
-        .build();
     let url = format!("{}/api/tags", normalized.trim_end_matches('/'));
-    agent.get(&url).call().is_ok_and(|resp| resp.status() < 500)
+    execute_http_request_with_deadline(
+        "ollama",
+        timeout,
+        512 * 1024,
+        None,
+        HttpRequestSpec {
+            method: "GET",
+            url,
+            headers: Vec::new(),
+            body: None,
+        },
+    )
+    .is_ok()
 }
 
 #[derive(Clone)]
@@ -840,30 +846,44 @@ impl SmartRouterProvider {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
-        if let Some(entry) = file.providers.get(provider).filter(|e| e.enabled) {
+        let entry_opt = file.providers.get(provider).filter(|e| e.enabled);
+        let env_base_opt = api_provider_spec(provider)
+            .and_then(|s| s.base_url_env)
+            .and_then(|k| self.read_env(k));
+        let env_origin_ok = env_key_origin_matches(
+            provider,
+            entry_opt,
+            &effective_base,
+            env_base_opt.as_deref(),
+        );
+        if let Some(entry) = entry_opt {
             if let Some(k) = origin_bound_stored_key(provider, entry, &effective_base) {
                 return Ok(Some((k, "stored key in credentials.json".to_string())));
             }
-            if let Some(env_name) = entry
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(val) = self.read_env(env_name) {
-                    return Ok(Some((val, format!("api key env {env_name} set"))));
+            if env_origin_ok {
+                if let Some(env_name) = entry
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(val) = self.read_env(env_name) {
+                        return Ok(Some((val, format!("api key env {env_name} set"))));
+                    }
                 }
             }
         }
-        // 3. Standard default env var
-        if let Some(default_env) = default_api_key_env_for_provider(provider) {
-            if let Some(val) = self.read_env(default_env) {
-                return Ok(Some((val, format!("api key env {default_env} set"))));
+        // 3. Standard default env var (strictly origin-bound, S-L3)
+        if env_origin_ok {
+            if let Some(default_env) = default_api_key_env_for_provider(provider) {
+                if let Some(val) = self.read_env(default_env) {
+                    return Ok(Some((val, format!("api key env {default_env} set"))));
+                }
             }
-        }
-        if provider == "gemini" {
-            if let Some(val) = self.read_env("GOOGLE_API_KEY") {
-                return Ok(Some((val, "api key env GOOGLE_API_KEY set".to_string())));
+            if provider == "gemini" {
+                if let Some(val) = self.read_env("GOOGLE_API_KEY") {
+                    return Ok(Some((val, "api key env GOOGLE_API_KEY set".to_string())));
+                }
             }
         }
         Ok(None)
@@ -1685,17 +1705,7 @@ impl SmartRouterProvider {
         )?;
         if req.requires_tools_or_images() {
             candidates.retain(|r| {
-                matches!(
-                    r.provider.as_str(),
-                    "openai"
-                        | "anthropic"
-                        | "openrouter"
-                        | "deepseek"
-                        | "lmstudio"
-                        | "llama-cpp"
-                        | "vllm"
-                        | "openai-compat"
-                )
+                api_provider_spec(&r.provider).is_some_and(|s| s.supports_tools_and_images)
             });
             if candidates.is_empty() {
                 return Err(AiError::UnsupportedCapability {
@@ -1788,6 +1798,8 @@ impl SmartRouterProvider {
                     tool_calls: Vec::new(),
                     stop_reason: None,
                     account_rotation: None,
+                    usage: None,
+                    review_status: None,
                 },
                 decision,
             ));
@@ -1812,12 +1824,24 @@ impl SmartRouterProvider {
         let mut hop_count = 0usize;
         let mut idx = 0usize;
         let accounts_snapshot = self.home.load_accounts_file().ok();
+        let req_acct_override = req
+            .managed_account_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let force_system_acct = req_acct_override.is_some_and(|s| s.eq_ignore_ascii_case("system"));
         let pinned_accounts: BTreeMap<CliAgentKind, bool> = cfg
             .routes
             .iter()
             .filter_map(|r| {
-                CliAgentKind::from_provider_name(&r.provider)
-                    .map(|k| (k, r.managed_account.is_some() || req.profile_dir.is_some()))
+                CliAgentKind::from_provider_name(&r.provider).map(|k| {
+                    (
+                        k,
+                        r.managed_account.is_some()
+                            || req.profile_dir.is_some()
+                            || req_acct_override.is_some(),
+                    )
+                })
             })
             .collect();
 
@@ -1856,16 +1880,22 @@ impl SmartRouterProvider {
                     let fallback_used = fallback_attempts > 0;
                     let final_thinking = resp.thinking_level.unwrap_or(effective_thinking);
                     resp.thinking_level = Some(final_thinking);
-                    if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
-                        if let Some(acct_id) = resolve_attempt_account_id(
-                            kind,
-                            route.managed_account.as_deref(),
-                            accounts_snapshot.as_ref(),
-                        ) {
-                            let _ = self.home.record_account_success(kind, &acct_id);
-                            if let Some(ref mut rot) = pending_rotation {
-                                if rot.agent == kind && rot.to_account.is_empty() {
-                                    rot.to_account = acct_id;
+                    // S-M2 / S-M3: Credit success strictly to the actual executed managed account
+                    // (never when --account system forced system credentials).
+                    if !force_system_acct {
+                        if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                            let effective_sel =
+                                req_acct_override.or(route.managed_account.as_deref());
+                            if let Some(acct_id) = resolve_attempt_account_id(
+                                kind,
+                                effective_sel,
+                                accounts_snapshot.as_ref(),
+                            ) {
+                                let _ = self.home.record_account_success(kind, &acct_id);
+                                if let Some(ref mut rot) = pending_rotation {
+                                    if rot.agent == kind && rot.to_account.is_empty() {
+                                        rot.to_account = acct_id;
+                                    }
                                 }
                             }
                         }
@@ -1917,47 +1947,54 @@ impl SmartRouterProvider {
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
                     let action = classify_failure(&err);
                     let err_code = failure_code(&err);
-                    if is_rotation_trigger_error(&err) {
-                        if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
-                            let is_pinned = pinned_accounts.get(&kind).copied().unwrap_or(false);
-                            if !is_pinned && kind.supports_auto_switch() {
-                                if let Some(acct_id) = resolve_attempt_account_id(
-                                    kind,
-                                    route.managed_account.as_deref(),
-                                    accounts_snapshot.as_ref(),
-                                ) {
-                                    let prev_failures = accounts_snapshot
-                                        .as_ref()
-                                        .and_then(|f| {
-                                            f.accounts
-                                                .iter()
-                                                .find(|a| a.agent == kind && a.id == acct_id)
-                                        })
-                                        .map(|a| a.consecutive_failures)
-                                        .unwrap_or(0);
-                                    let (cd_secs, cd_until) = match self.home.mark_account_cooldown(
+                    if let Some(rot_reason) = is_rotation_trigger_error(&err) {
+                        if !force_system_acct {
+                            if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+                                let is_pinned =
+                                    pinned_accounts.get(&kind).copied().unwrap_or(false);
+                                if !is_pinned && kind.supports_auto_switch() {
+                                    let effective_sel =
+                                        req_acct_override.or(route.managed_account.as_deref());
+                                    if let Some(acct_id) = resolve_attempt_account_id(
                                         kind,
-                                        &acct_id,
-                                        &err_code,
-                                        Some(route.cooldown_secs),
+                                        effective_sel,
+                                        accounts_snapshot.as_ref(),
                                     ) {
-                                        Ok(Some((_failures, secs, until))) => (secs, Some(until)),
-                                        _ => (
-                                            compute_account_cooldown_secs(
-                                                prev_failures.saturating_add(1),
-                                                Some(route.cooldown_secs),
+                                        let prev_failures = accounts_snapshot
+                                            .as_ref()
+                                            .and_then(|f| {
+                                                f.accounts
+                                                    .iter()
+                                                    .find(|a| a.agent == kind && a.id == acct_id)
+                                            })
+                                            .map(|a| a.consecutive_failures)
+                                            .unwrap_or(0);
+                                        // S-L1: Pass None (never route.cooldown_secs) as Retry-After
+                                        // hint so exponential backoff progresses 60->120->240s.
+                                        let (cd_secs, cd_until) = match self
+                                            .home
+                                            .mark_account_cooldown(kind, &acct_id, rot_reason, None)
+                                        {
+                                            Ok(Some((_failures, secs, until))) => {
+                                                (secs, Some(until))
+                                            }
+                                            _ => (
+                                                compute_account_cooldown_secs(
+                                                    prev_failures.saturating_add(1),
+                                                    None,
+                                                ),
+                                                None,
                                             ),
-                                            None,
-                                        ),
-                                    };
-                                    pending_rotation = Some(AccountRotationTrace {
-                                        agent: kind,
-                                        from_account: acct_id,
-                                        to_account: String::new(),
-                                        reason: err_code.clone(),
-                                        cooldown_secs: cd_secs,
-                                        cooldown_until: cd_until.unwrap_or_default(),
-                                    });
+                                        };
+                                        pending_rotation = Some(AccountRotationTrace {
+                                            agent: kind,
+                                            from_account: acct_id,
+                                            to_account: String::new(),
+                                            reason: rot_reason.to_string(),
+                                            cooldown_secs: cd_secs,
+                                            cooldown_until: cd_until.unwrap_or_default(),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2217,17 +2254,7 @@ impl SmartRouterProvider {
         remaining: Duration,
     ) -> Result<ChatResponse, AiError> {
         if base_req.requires_tools_or_images()
-            && !matches!(
-                route.provider.as_str(),
-                "openai"
-                    | "anthropic"
-                    | "openrouter"
-                    | "deepseek"
-                    | "lmstudio"
-                    | "llama-cpp"
-                    | "vllm"
-                    | "openai-compat"
-            )
+            && !api_provider_spec(&route.provider).is_some_and(|s| s.supports_tools_and_images)
         {
             return Err(AiError::UnsupportedCapability {
                 provider: "router",
@@ -2237,6 +2264,13 @@ impl SmartRouterProvider {
                 ),
             });
         }
+        let effective_acct_override = base_req
+            .managed_account_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let force_system_acct =
+            effective_acct_override.is_some_and(|s| s.eq_ignore_ascii_case("system"));
         let mut req = base_req.clone();
         req.model = Some(route.model.clone());
         req.timeout_secs = Some(remaining.as_secs().max(1));
@@ -2260,16 +2294,20 @@ impl SmartRouterProvider {
                 ai.complete(&req)
             }
             "claude-cli" => {
-                let accounts = self
-                    .home
-                    .load_accounts_file()
-                    .map_err(|e| AiError::Router(format!("failed to load accounts.json: {e}")))?;
-                req.profile_dir = self.resolve_profile_dir_for_route(
-                    CliAgentKind::Claude,
-                    route.managed_account.as_deref(),
-                    base_req.profile_dir.as_deref(),
-                    &accounts,
-                )?;
+                if force_system_acct {
+                    req.profile_dir = None;
+                } else {
+                    let accounts = self.home.load_accounts_file().map_err(|e| {
+                        AiError::Router(format!("failed to load accounts.json: {e}"))
+                    })?;
+                    let acct_sel = effective_acct_override.or(route.managed_account.as_deref());
+                    req.profile_dir = self.resolve_profile_dir_for_route(
+                        CliAgentKind::Claude,
+                        acct_sel,
+                        base_req.profile_dir.as_deref(),
+                        &accounts,
+                    )?;
+                }
                 req.provider = Some(ProviderKind::ClaudeCli);
                 ai.complete(&req)
             }
@@ -2278,16 +2316,20 @@ impl SmartRouterProvider {
             | "hermes-acp" | "qwen-code-acp" | "cline-acp" | "droid-acp" | "devin-acp" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
                     .expect("known cli/acp agent provider");
-                let accounts = self
-                    .home
-                    .load_accounts_file()
-                    .map_err(|e| AiError::Router(format!("failed to load accounts.json: {e}")))?;
-                req.profile_dir = self.resolve_profile_dir_for_route(
-                    kind,
-                    route.managed_account.as_deref(),
-                    base_req.profile_dir.as_deref(),
-                    &accounts,
-                )?;
+                if force_system_acct {
+                    req.profile_dir = None;
+                } else {
+                    let accounts = self.home.load_accounts_file().map_err(|e| {
+                        AiError::Router(format!("failed to load accounts.json: {e}"))
+                    })?;
+                    let acct_sel = effective_acct_override.or(route.managed_account.as_deref());
+                    req.profile_dir = self.resolve_profile_dir_for_route(
+                        kind,
+                        acct_sel,
+                        base_req.profile_dir.as_deref(),
+                        &accounts,
+                    )?;
+                }
                 req.provider = Some(ProviderKind::from_cli_agent(kind));
                 req.orca_account = route.orca_account.clone();
                 req.agent_role = route.role;
@@ -2461,23 +2503,8 @@ fn resolve_attempt_account_id(
     })
 }
 
-fn is_rotation_trigger_error(err: &AiError) -> bool {
-    match err {
-        AiError::HttpStatus { status: 429, .. } | AiError::NotAuthenticated { .. } => true,
-        AiError::Cli { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("429")
-                || lower.contains("rate limit")
-                || lower.contains("rate_limit")
-                || lower.contains("quota")
-                || lower.contains("hit your limit")
-                || lower.contains("limit reached")
-                || lower.contains("not authenticated")
-                || lower.contains("not logged in")
-                || lower.contains("unauthorized")
-        }
-        _ => false,
-    }
+fn is_rotation_trigger_error(err: &AiError) -> Option<&'static str> {
+    classify_cooldown_trigger_error(err)
 }
 
 fn is_local_route(route: &ProviderRouteEntry) -> bool {
@@ -4263,21 +4290,32 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (dir, _home) = make_temp_home("wave2-acp");
         let shim = dir.join("mock-grok");
-        let script = r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "grok-mock 1.0.0"
-  exit 0
-fi
-if [ "$1" = "models" ]; then
-  echo '{"data":[{"id":"grok-4-custom","name":"Grok 4 Custom"}]}'
-  exit 0
-fi
-if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENAI_API_KEY:-}" ]; then
-  echo "LEAKED_SECRET_ENV"
-  exit 2
-fi
-cat >/dev/null
-echo '{"result":"acp-reply-ok","model":"grok-4-custom"}'
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("grok-mock 1.0.0")
+    sys.exit(0)
+if sys.argv[1:] == ["models"]:
+    print('{"data":[{"id":"grok-4-custom","name":"Grok 4 Custom"}]}')
+    sys.exit(0)
+if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+    print("LEAKED_SECRET_ENV")
+    sys.exit(2)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-wave2-acp","model":"grok-4-custom"}}), flush=True)
+    elif method == "session/prompt":
+        assert msg.get("params", {}).get("sessionId") == "s-wave2-acp"
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"text":"acp-reply-ok","model":"grok-4-custom"}}), flush=True)
+        sys.exit(0)
 "#;
         fs::write(&shim, script).unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();

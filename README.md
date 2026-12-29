@@ -417,8 +417,9 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 
 | Command | Purpose |
 |---|---|
-| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | Sanctioned-only CLI agent login router (`agy`/`claude`/`codex`/`jeo`) & Orca account bridge |
-| `jeo-bot account add\|list\|select\|rm` | Isolated `0700` multi-provider/multi-account managed CLI profiles (incl. `jeo --provider`) |
+| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router\|capabilities` | 18 CLI/ACP agents (7 core + 11 ACP: `grok`, `cursor`, `copilot`, `kimi`, `kiro`, `goose`, `hermes`, `qwen-code`, `cline`, `droid`, `devin`) & Orca account bridge |
+| `jeo-bot provider list\|set\|unset\|select\|models` | Unified OAuth + cloud/local API providers (`openai`, `anthropic`, `gemini`, `openrouter`, `deepseek`, `ollama`, `lmstudio`, `llama-cpp`, `vllm`, `openai-compat`) with origin-bound `0600` vault |
+| `jeo-bot account add\|list\|select\|rm\|clear-cooldown` | Isolated `0700` multi-provider/multi-account CLI profiles (incl. `jeo --provider`), auto-switch cooldown rotation, and cooldown reset |
 | `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | Workspace-scoped coding agent run gated by protected-root checks, `ToolGate`, and `Receipt v2` |
 | `jeo-bot setup` | Guided wizard (or `--non-interactive --yes`) for Smart Router, zero-API-key CLI agent auto-detection, default `ThinkingLevel`, & default bot |
 | `jeo-bot doctor [--json]` | Inspect binary home, DB, router routes, CLI agent logins (`agy`/`claude`/`codex`/`jeo` + Orca), orch backend, policy mirror |
@@ -435,7 +436,7 @@ Every command works with either `jeo-bot` or the short alias `jb`.
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |
 | `jeo-bot schedule add\|list\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery) |
 | `jeo-bot mcp list\|check\|call` | Per-bot MCP `tools.json` validation, allowlist check, and policy-gated stdio invocation |
-| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | Self-evolving overview, CUA gate status/eval, KG/ontology snapshots, skill HITL ledger, JEV status, and code index |
+| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev [status\|set-backend\|trace]\|code` | Self-evolving overview, CUA gate status/eval, KG/ontology snapshots, skill HITL ledger, JEV multi-backend config/traces (`RouteSkills`/`PruneContext`/`Review`), and code index |
 | `jeo-bot orch status\|backends [--json]` | Standalone native orchestration backends (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | Portable secret-redacted bot directory import (`SOUL.md`, `MEMORY.md`, `bot.json`) |
 | `jeo-bot policy verify [--json]` | Run pure-Rust policy mirror self-checks |

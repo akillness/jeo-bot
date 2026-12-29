@@ -896,6 +896,8 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "--url",
                     "--model",
                     "--api-key-env",
+                    "--embed-url",
+                    "--reranker-url",
                     "--review-on-error",
                     "--fallback",
                     "--mode",
@@ -905,7 +907,7 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .get("--backend")
                 .or_else(|| p.positionals.first().map(String::as_str))
                 .ok_or_else(|| {
-                    "usage: jeo-bot evolve jev set-backend --backend <kind> [--url <url>] [--model <m>] [--api-key-env <ENV>] [--review-on-error pass|deny] [--fallback <k1,k2>] [--mode off|shadow|advisory|enforce] [--json]"
+                    "usage: jeo-bot evolve jev set-backend --backend <kind> [--url <url>] [--model <m>] [--api-key-env <ENV>] [--embed-url <url>] [--reranker-url <url>] [--review-on-error pass|deny] [--fallback <k1,k2>] [--mode off|shadow|advisory|enforce] [--json]"
                         .to_string()
                 })?;
             let backend = raw_backend.parse::<jeo_bot_types::JevBackendKind>()?;
@@ -932,15 +934,17 @@ fn handle_jev(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 .map(|raw| raw.parse::<jeo_bot_types::JevRuntimeMode>())
                 .transpose()?;
             let cfg = orch
-                .set_jev_backend(
+                .set_jev_backend(jeo_bot_bots::SetJevBackendOptions {
                     backend,
-                    p.get("--url"),
-                    p.get("--model"),
-                    p.get("--api-key-env"),
+                    backend_url: p.get("--url"),
+                    backend_model: p.get("--model"),
+                    api_key_env: p.get("--api-key-env"),
+                    embed_url: p.get("--embed-url"),
+                    reranker_url: p.get("--reranker-url"),
                     review_on_error,
                     fallback_backends,
                     mode,
-                )
+                })
                 .map_err(|e| e.to_string())?;
             let out = json!({
                 "ok": true,

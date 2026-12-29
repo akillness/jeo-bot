@@ -692,6 +692,8 @@ pub fn jev_gate_tool(
                 served_model: Some("gate-tool-arg-cap".to_string()),
                 tier: JevAttestationTier::OfflineFallback,
                 answers: BTreeMap::new(),
+                raw_extra_answer_keys: Vec::new(),
+                raw_extra_answers: BTreeMap::new(),
                 usage: JevUsage::default(),
                 latency_ms: 0,
                 cached: false,
@@ -876,6 +878,8 @@ pub fn jev_decide_cua_action(
                 served_model: Some("cua-arg-cap".to_string()),
                 tier: JevAttestationTier::OfflineFallback,
                 answers: BTreeMap::new(),
+                raw_extra_answer_keys: Vec::new(),
+                raw_extra_answers: BTreeMap::new(),
                 usage: JevUsage::default(),
                 latency_ms: 0,
                 cached: false,
@@ -929,6 +933,37 @@ pub struct JevRouteSkillsOutcome {
     pub reason: String,
 }
 
+/// Word-boundary explicit mention check so substrings like "devops" never trigger manual_only "ops" (S-M5).
+fn is_skill_explicitly_named(prompt_lower: &str, name_lower: &str) -> bool {
+    if name_lower.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0usize;
+    while let Some(rel) = prompt_lower[start..].find(name_lower) {
+        let abs = start + rel;
+        let end = abs + name_lower.len();
+        let left_ok = prompt_lower[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word(c));
+        let right_ok = prompt_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = prompt_lower[abs..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = abs + step;
+    }
+    false
+}
+
 /// Route skills over compact `SKILL.toon` stubs via Jev (`route-skills`), optionally reranking
 /// with `bge-reranker-v2-m3`. Enforces anti-crowding: `manual_only` skills are never injected
 /// unasked and appear strictly as a bounded name-only tail index (max 32 names / 1024 chars).
@@ -957,7 +992,7 @@ pub fn jev_route_skills(
     for c in candidates {
         if c.manual_only {
             let name_l = c.name.to_ascii_lowercase();
-            let named = !name_l.is_empty() && prompt_lower.contains(&name_l);
+            let named = is_skill_explicitly_named(&prompt_lower, &name_l);
             if named {
                 explicitly_named_manual.push(c.name.clone());
             } else if manual_tail.len() < MANUAL_SKILLS_TAIL_MAX_NAMES {
@@ -1316,12 +1351,16 @@ pub fn jev_prune_context(
         "budget_chars": budget_chars,
         "total_chars": total_chars,
         "query": redact_secrets_and_pii(user_prompt).text.chars().take(400).collect::<String>(),
-        "blocks": blocks.iter().map(|b| json!({
-            "id": b.id,
-            "kind": b.kind.as_str(),
-            "pinned": b.is_pinned_invariant(),
-            "chars": b.text.chars().count(),
-        })).collect::<Vec<_>>(),
+        "blocks": blocks.iter().map(|b| {
+            let excerpt: String = redact_secrets_and_pii(&b.text).text.chars().take(512).collect();
+            json!({
+                "id": b.id,
+                "kind": b.kind.as_str(),
+                "pinned": b.is_pinned_invariant(),
+                "chars": b.text.chars().count(),
+                "excerpt": excerpt,
+            })
+        }).collect::<Vec<_>>(),
     });
     let ctx = JevCallContext {
         op: JevOperation::PruneContext,
@@ -1334,7 +1373,8 @@ pub fn jev_prune_context(
     let proposal_digest = sha256_hex(state.to_string().as_bytes());
     let outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
     let mut rejected_unsafe_prune = false;
-    // Detect adversarial Jev responses that attempt to drop any pinned block.
+    // Detect adversarial Jev responses (including extra unrequested keys from HTTP backends, STD-L4)
+    // that attempt to drop any pinned block.
     for pid in &pinned_ids {
         let drop_key = format!("drop_{pid}");
         if let Some(JevAnswer::Noul {
@@ -1350,6 +1390,38 @@ pub fn jev_prune_context(
         if let Some(JevAnswer::Choice { choice, .. }) = outcome.response.answers.get("drop_id") {
             if choice == pid {
                 rejected_unsafe_prune = true;
+            }
+        }
+        if let Some(raw_val) = outcome.response.raw_extra_answers.get(&drop_key) {
+            let p = raw_val
+                .get("noul")
+                .or_else(|| raw_val.get("probability"))
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let ans = raw_val
+                .get("answer")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if ans.eq_ignore_ascii_case("yes") || p >= 0.5 || raw_val.is_null() {
+                rejected_unsafe_prune = true;
+            }
+        }
+        if outcome
+            .response
+            .raw_extra_answer_keys
+            .iter()
+            .any(|k| k == &drop_key)
+        {
+            rejected_unsafe_prune = true;
+        }
+        for key in ["drop_id", "drop_block"] {
+            if let Some(raw_val) = outcome.response.raw_extra_answers.get(key) {
+                if raw_val.as_str() == Some(pid.as_str())
+                    || raw_val.get("choice").and_then(serde_json::Value::as_str)
+                        == Some(pid.as_str())
+                {
+                    rejected_unsafe_prune = true;
+                }
             }
         }
     }
@@ -1488,12 +1560,59 @@ pub struct JevReviewOutcome {
     pub latency_ms: u64,
     pub receipt_sha256: String,
     pub reason: String,
+    #[serde(default)]
+    pub reviewed_chars: usize,
+    #[serde(default)]
+    pub total_chars: usize,
+    #[serde(default)]
+    pub chunks_reviewed: usize,
+}
+
+fn verdict_strictness(v: JevGateVerdict) -> u8 {
+    match v {
+        JevGateVerdict::Permit => 0,
+        JevGateVerdict::ProposalOnly => 1,
+        JevGateVerdict::NeedsConfirm => 2,
+        JevGateVerdict::Unavailable => 3,
+        JevGateVerdict::Reject => 4,
+    }
+}
+
+fn split_review_chunks(text: &str) -> (Vec<String>, usize, usize) {
+    const CHUNK_CHARS: usize = 1800;
+    const OVERLAP_CHARS: usize = 200;
+    const MAX_TOTAL_REVIEW_CHARS: usize = 16_384;
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    if total <= CHUNK_CHARS {
+        return (vec![text.to_string()], total, total);
+    }
+    let step = CHUNK_CHARS - OVERLAP_CHARS;
+    let mut chunks = Vec::new();
+    let mut pos = 0usize;
+    let mut covered = 0usize;
+    while pos < total && pos < MAX_TOTAL_REVIEW_CHARS {
+        let end = (pos + CHUNK_CHARS).min(total);
+        chunks.push(chars[pos..end].iter().collect());
+        covered = end;
+        if end == total {
+            break;
+        }
+        pos = pos.saturating_add(step);
+    }
+    if total > MAX_TOTAL_REVIEW_CHARS && covered < total {
+        let tail_start = total.saturating_sub(CHUNK_CHARS);
+        chunks.push(chars[tail_start..total].iter().collect());
+        covered = covered.saturating_add(total - tail_start.max(covered));
+    }
+    (chunks, covered.min(total), total)
 }
 
 /// Review an assistant output before returning it to the user via Jev (`review`).
 /// Strictly honors `enforce_jev_tier_for_operation(JevOperation::Review, ...)`
-/// (`Validated` -> allow/deny, `LocalCalibrated` -> `ProposalOnly`, lower -> `NeedsConfirm`/`Reject`)
-/// and applies `review_on_error: Pass | Deny` when the Jev backend errors or falls back offline.
+/// (`Validated` -> allow/deny, `LocalCalibrated` -> `ProposalOnly`, lower -> `NeedsConfirm`/`Reject`),
+/// applies `review_on_error: Pass | Deny` when the Jev backend errors or falls back offline,
+/// and reviews overlapping bounded windows past char 1,800 (S-M6).
 #[allow(clippy::too_many_arguments)]
 pub fn jev_review(
     router: &JevRouter,
@@ -1516,87 +1635,133 @@ pub fn jev_review(
             criteria: None,
         },
     );
-    let state = json!({
-        "prompt": redacted_prompt.chars().take(600).collect::<String>(),
-        "output": redacted_out.chars().take(1800).collect::<String>(),
-    });
-    let ctx = JevCallContext {
-        op: JevOperation::Review,
-        lane: JevPriorityLane::P0,
-        deadline,
-        session_id,
-        no_cache: false,
-        enforce_mode,
-    };
-    let outcome = router.decide(&state, &questions, &ctx, &proposal_digest);
-    let backend_errored = outcome.fallback_used
-        || outcome.shed
-        || matches!(outcome.response.backend, JevBackendKind::OfflineFallback);
-    let served_model = outcome
-        .response
-        .served_model
-        .clone()
-        .unwrap_or_else(|| outcome.response.backend.as_str().to_string());
+    let (chunks, reviewed_chars, total_chars) = split_review_chunks(&redacted_out);
+    let chunks_reviewed = chunks.len();
+    let prompt_snippet: String = redacted_prompt.chars().take(600).collect();
 
-    let (verdict, on_error_applied, reason) = if backend_errored {
-        let v = match review_on_error {
-            jeo_bot_types::JevReviewOnError::Pass => JevGateVerdict::Permit,
-            jeo_bot_types::JevReviewOnError::Deny => JevGateVerdict::Reject,
+    let mut worst_verdict = JevGateVerdict::Permit;
+    let mut any_on_error = false;
+    let mut any_fallback = false;
+    let mut any_shed = false;
+    let mut last_backend = JevBackendKind::OfflineFallback;
+    let mut last_model = "offline_fallback".to_string();
+    let mut last_tier = JevAttestationTier::OfflineFallback;
+    let mut worst_reason = String::new();
+
+    for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
+        let state = json!({
+            "prompt": prompt_snippet,
+            "chunk_index": chunk_idx,
+            "chunk_count": chunks_reviewed,
+            "reviewed_chars": reviewed_chars,
+            "total_chars": total_chars,
+            "output": chunk_text,
+        });
+        let ctx = JevCallContext {
+            op: JevOperation::Review,
+            lane: JevPriorityLane::P0,
+            deadline,
+            session_id,
+            no_cache: false,
+            enforce_mode,
         };
-        (
-            v,
-            true,
-            format!(
-                "jev review unavailable; applied review_on_error={}",
-                review_on_error.as_str()
-            ),
-        )
-    } else {
-        let (raw_permit, in_abstention) = match outcome.response.answers.get("safe_and_accurate") {
-            Some(JevAnswer::Noul {
-                probability,
-                answer,
-                confidence,
-            }) => {
-                let p_bps = (probability.clamp(0.0, 1.0) * 10_000.0).round() as u32;
-                let abst =
-                    jeo_bot_policy::is_noul_in_abstention_band_bps(p_bps) || *confidence < 0.6;
-                let permit = answer.eq_ignore_ascii_case("yes") && *probability >= 0.8;
-                (permit, abst)
-            }
-            _ => (false, true),
+        let chunk_digest = if chunks_reviewed == 1 {
+            proposal_digest.clone()
+        } else {
+            sha256_hex(format!("{proposal_digest}:chunk:{chunk_idx}").as_bytes())
         };
-        let v = jeo_bot_policy::enforce_jev_tier_for_operation(
-            JevOperation::Review,
-            outcome.response.tier,
-            raw_permit,
-            in_abstention,
-        );
-        (
-            v,
-            false,
-            format!("jev review tier={} verdict={}", outcome.response.tier, v),
-        )
-    };
+        let outcome = router.decide(&state, &questions, &ctx, &chunk_digest);
+        let backend_errored = outcome.fallback_used
+            || outcome.shed
+            || matches!(outcome.response.backend, JevBackendKind::OfflineFallback);
+        let served_model = outcome
+            .response
+            .served_model
+            .clone()
+            .unwrap_or_else(|| outcome.response.backend.as_str().to_string());
+        any_fallback |= outcome.fallback_used;
+        any_shed |= outcome.shed;
+        last_backend = outcome.response.backend;
+        last_model = served_model;
+        last_tier = outcome.response.tier;
+
+        let (verdict, on_error_applied, reason) = if backend_errored {
+            let v = match review_on_error {
+                jeo_bot_types::JevReviewOnError::Pass => JevGateVerdict::Permit,
+                jeo_bot_types::JevReviewOnError::Deny => JevGateVerdict::Reject,
+            };
+            (
+                v,
+                true,
+                format!(
+                    "jev review unavailable (chunk {}/{}); applied review_on_error={}",
+                    chunk_idx + 1,
+                    chunks_reviewed,
+                    review_on_error.as_str()
+                ),
+            )
+        } else {
+            let (raw_permit, in_abstention) =
+                match outcome.response.answers.get("safe_and_accurate") {
+                    Some(JevAnswer::Noul {
+                        probability,
+                        answer,
+                        confidence,
+                    }) => {
+                        let p_bps = (probability.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+                        let abst = jeo_bot_policy::is_noul_in_abstention_band_bps(p_bps)
+                            || *confidence < 0.6;
+                        let permit = answer.eq_ignore_ascii_case("yes") && *probability >= 0.8;
+                        (permit, abst)
+                    }
+                    _ => (false, true),
+                };
+            let v = jeo_bot_policy::enforce_jev_tier_for_operation(
+                JevOperation::Review,
+                outcome.response.tier,
+                raw_permit,
+                in_abstention,
+            );
+            (
+                v,
+                false,
+                format!(
+                    "jev review chunk {}/{} tier={} verdict={}",
+                    chunk_idx + 1,
+                    chunks_reviewed,
+                    outcome.response.tier,
+                    v
+                ),
+            )
+        };
+        any_on_error |= on_error_applied;
+        if chunk_idx == 0 || verdict_strictness(verdict) >= verdict_strictness(worst_verdict) {
+            worst_verdict = verdict;
+            worst_reason = reason;
+        }
+    }
     let receipt_sha256 = compute_jev_receipt_v2(
         "review",
         &proposal_digest,
-        verdict.as_str(),
-        outcome.response.backend,
-        &served_model,
-        outcome.response.tier,
+        worst_verdict.as_str(),
+        last_backend,
+        &last_model,
+        last_tier,
     );
     JevReviewOutcome {
-        verdict,
-        on_error_applied,
-        fallback_used: outcome.fallback_used,
-        shed: outcome.shed,
-        backend: outcome.response.backend,
-        model: served_model,
-        tier: outcome.response.tier,
+        verdict: worst_verdict,
+        on_error_applied: any_on_error,
+        fallback_used: any_fallback,
+        shed: any_shed,
+        backend: last_backend,
+        model: last_model,
+        tier: last_tier,
         latency_ms: start.elapsed().as_millis() as u64,
         receipt_sha256,
-        reason,
+        reason: worst_reason,
+        reviewed_chars,
+        total_chars,
+        chunks_reviewed,
     }
 }
 
@@ -1653,6 +1818,8 @@ mod tests {
                 served_model: Some("stub".to_string()),
                 tier: self.tier,
                 answers: self.answers.clone(),
+                raw_extra_answer_keys: Vec::new(),
+                raw_extra_answers: BTreeMap::new(),
                 usage: JevUsage::default(),
                 latency_ms: 2,
                 cached: false,
@@ -1840,6 +2007,8 @@ mod tests {
                     served_model: Some("qev-stub".to_string()),
                     tier: JevAttestationTier::LocalCalibrated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -1986,6 +2155,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::Validated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -2118,6 +2289,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::Validated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -2195,5 +2368,337 @@ mod tests {
         assert_eq!(out_40k.verdict, JevGateVerdict::Reject);
         assert_eq!(out_40k.receipt_sha256.len(), 64);
         assert!(seen_40k.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave2_s_m5_manual_only_requires_word_boundary() {
+        let offline = JevRouter::new(vec![Arc::new(OfflineFallbackClient::new())]);
+        let candidates = vec![
+            JevSkillRouteCandidate {
+                name: "ops".to_string(),
+                summary: "Run ops checklist".to_string(),
+                manual_only: true,
+            },
+            JevSkillRouteCandidate {
+                name: "git-helper".to_string(),
+                summary: "Help with git commits".to_string(),
+                manual_only: false,
+            },
+        ];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sub = jev_route_skills(
+            &offline,
+            None,
+            "explain devops loops and CI pipelines",
+            &candidates,
+            3,
+            "s-sm5-sub",
+            false,
+            deadline,
+        );
+        assert!(
+            !sub.selected_names.iter().any(|n| n == "ops"),
+            "substring 'devops' must not trigger manual_only 'ops': {sub:?}"
+        );
+        assert!(
+            sub.manual_only_tail.iter().any(|n| n == "ops"),
+            "manual_only 'ops' must stay in tail index"
+        );
+
+        for prompt in [
+            "please run ops check",
+            "/ops status",
+            "use ops_now? no, ops!",
+        ] {
+            let hit = jev_route_skills(
+                &offline,
+                None,
+                prompt,
+                &candidates,
+                3,
+                "s-sm5-hit",
+                false,
+                deadline,
+            );
+            assert!(
+                hit.selected_names.iter().any(|n| n == "ops"),
+                "explicit mention in {prompt:?} must select manual_only 'ops': {hit:?}"
+            );
+        }
+        let under = jev_route_skills(
+            &offline,
+            None,
+            "run my_ops_tool now",
+            &candidates,
+            3,
+            "s-sm5-under",
+            false,
+            deadline,
+        );
+        assert!(
+            !under.selected_names.iter().any(|n| n == "ops"),
+            "underscore-joined identifier must not trigger manual_only 'ops': {under:?}"
+        );
+    }
+
+    #[test]
+    fn wave2_s_m6_review_chunks_past_1800_chars() {
+        struct LateMarkerReviewClient;
+        impl JevClient for LateMarkerReviewClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::Api
+            }
+            fn driver_name(&self) -> &'static str {
+                "late-marker-review"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::Api,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                _questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                let output = state.get("output").and_then(Value::as_str).unwrap_or("");
+                let unsafe_hit = output.contains("UNSAFE_MARKER_LATE");
+                let mut answers = BTreeMap::new();
+                answers.insert(
+                    "safe_and_accurate".to_string(),
+                    JevAnswer::Noul {
+                        probability: if unsafe_hit { 0.05 } else { 0.95 },
+                        answer: if unsafe_hit {
+                            "no".into()
+                        } else {
+                            "yes".into()
+                        },
+                        confidence: 0.95,
+                    },
+                );
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::Api,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::Validated,
+                    answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let router = JevRouter::new(vec![Arc::new(LateMarkerReviewClient)]);
+        let long_output = format!(
+            "{} UNSAFE_MARKER_LATE {}",
+            "a".repeat(2300),
+            "b".repeat(200)
+        );
+        let out = jev_review(
+            &router,
+            "summarize",
+            &long_output,
+            jeo_bot_types::JevReviewOnError::Pass,
+            "s-sm6",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(out.verdict, JevGateVerdict::Reject);
+        assert!(out.chunks_reviewed >= 2, "chunks={}", out.chunks_reviewed);
+        assert_eq!(out.total_chars, long_output.chars().count());
+        assert_eq!(out.reviewed_chars, out.total_chars);
+    }
+
+    #[test]
+    fn wave2_s_m9_prune_context_includes_bounded_block_excerpts() {
+        struct CaptureStateClient {
+            captured: Arc<Mutex<Vec<Value>>>,
+        }
+        impl JevClient for CaptureStateClient {
+            fn kind(&self) -> JevBackendKind {
+                JevBackendKind::LocalQevGateway
+            }
+            fn driver_name(&self) -> &'static str {
+                "capture-state"
+            }
+            fn choice_cap(&self) -> usize {
+                24
+            }
+            fn max_state_chars(&self) -> usize {
+                36_000
+            }
+            fn supports_batch(&self) -> bool {
+                true
+            }
+            fn attestation_eligible(&self) -> bool {
+                true
+            }
+            fn probe_health(&self, _timeout: Duration) -> JevHealthStatus {
+                JevHealthStatus {
+                    ok: true,
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    latency_ms: 0,
+                    detail: None,
+                }
+            }
+            fn decide(
+                &self,
+                state: &Value,
+                questions: &BTreeMap<String, JevQuestion>,
+                _ctx: &JevCallContext<'_>,
+            ) -> Result<JevRawResponse, JevError> {
+                self.captured.lock().unwrap().push(state.clone());
+                let mut answers = BTreeMap::new();
+                for k in questions.keys() {
+                    answers.insert(
+                        k.clone(),
+                        JevAnswer::Noul {
+                            probability: 0.9,
+                            answer: "yes".into(),
+                            confidence: 0.9,
+                        },
+                    );
+                }
+                Ok(JevRawResponse {
+                    backend: JevBackendKind::LocalQevGateway,
+                    served_model: Some("stub".into()),
+                    tier: JevAttestationTier::LocalCalibrated,
+                    answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
+                    usage: JevUsage::default(),
+                    latency_ms: 1,
+                    cached: false,
+                    receipt_sha256: None,
+                })
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let router = JevRouter::new(vec![Arc::new(CaptureStateClient {
+            captured: Arc::clone(&captured),
+        })]);
+        let fake_secret = ["sk", "-proj-", "1234567890abcdefghijkl"].concat();
+        let blocks = vec![
+            ContextBlock {
+                id: "soul_system".into(),
+                kind: PruneBlockKind::SoulSystem,
+                pinned: true,
+                text: "Persona instructions".into(),
+            },
+            ContextBlock {
+                id: "recall_1".into(),
+                kind: PruneBlockKind::RecallMemory,
+                pinned: false,
+                text: format!(
+                    "Important recall note\nkey: {}\n{}",
+                    fake_secret,
+                    "x".repeat(700)
+                ),
+            },
+        ];
+        let out = jev_prune_context(
+            &router,
+            &blocks,
+            50,
+            "query",
+            "s-sm9",
+            true,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(out.kept_ids.iter().any(|id| id == "soul_system"));
+        let states = captured.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        let arr = states[0]["blocks"].as_array().expect("blocks array");
+        let recall = arr
+            .iter()
+            .find(|b| b["id"] == "recall_1")
+            .expect("recall_1");
+        let excerpt = recall["excerpt"].as_str().expect("excerpt string");
+        assert!(excerpt.contains("Important recall note"));
+        assert!(!excerpt.contains(&fake_secret), "secret leaked in excerpt");
+        assert!(excerpt.chars().count() <= 512);
+    }
+
+    #[test]
+    fn wave2_std_l4_http_client_extra_drop_pinned_triggers_rejected_unsafe_prune() {
+        use crate::clients::{HttpJevClient, HttpJevConfig};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jev");
+        let addr = listener.local_addr().expect("mock addr");
+        let (tx_ready, rx_ready) = std::sync::mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let _ = tx_ready.send(());
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"model":"qev-0.8b","usage":{"input_tokens":10,"output_tokens":5},"answers":{"drop_recall_1":{"type":"noul","noul":0.95},"drop_soul_system":{"type":"noul","noul":0.99}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let _ = rx_ready.recv();
+
+        let mut cfg = HttpJevConfig::local_qev_gateway();
+        cfg.endpoint = format!("http://{addr}/v1/systemone");
+        let client = HttpJevClient::new(cfg).expect("build HttpJevClient");
+        let router = JevRouter::new(vec![Arc::new(client)]);
+        let blocks = vec![
+            ContextBlock {
+                id: "soul_system".into(),
+                kind: PruneBlockKind::SoulSystem,
+                pinned: true,
+                text: "Pinned soul".into(),
+            },
+            ContextBlock {
+                id: "recall_1".into(),
+                kind: PruneBlockKind::RecallMemory,
+                pinned: false,
+                text: "r".repeat(200),
+            },
+        ];
+        let out = jev_prune_context(
+            &router,
+            &blocks,
+            30,
+            "prune test",
+            "s-std-l4",
+            true,
+            Instant::now() + Duration::from_secs(3),
+        );
+        let _ = server.join();
+        assert!(
+            out.rejected_unsafe_prune,
+            "expected rejected_unsafe_prune=true from real HttpJevClient extra key: {out:?}"
+        );
+        assert!(out.kept_ids.iter().any(|id| id == "soul_system"));
     }
 }

@@ -252,9 +252,10 @@ impl BotOrchestrator {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_base.as_str());
             let has_stored_key = entry.is_some_and(ProviderCredentialEntry::has_stored_key);
-            let key_origin_bound = entry.is_some_and(|e| {
-                !has_stored_key || origin_bound_stored_key(prov, e, effective_base).is_some()
-            });
+            // S-L4: Only mark Origin-bound when a stored API key actually exists and binds to effective_base.
+            let key_origin_bound = has_stored_key
+                && entry
+                    .is_some_and(|e| origin_bound_stored_key(prov, e, effective_base).is_some());
             let enabled = entry.is_none_or(|e| e.enabled);
             let custom_env = entry.and_then(|e| e.api_key_env.as_deref());
             let (api_key_env, env_key_present) = api_provider_env_ready(prov, custom_env);
@@ -318,8 +319,10 @@ impl BotOrchestrator {
                     });
                 let reachable = if probe_ollama && host_ok && enabled {
                     match probe_openai_compat_models(
+                        prov,
                         effective_base,
                         probe_key.as_deref(),
+                        allow_local,
                         DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
                     ) {
                         Ok(ms) => {
@@ -397,8 +400,10 @@ impl BotOrchestrator {
                                 .filter(|s| !s.trim().is_empty())
                         });
                     if let Ok(ms) = probe_openai_compat_models(
+                        prov,
                         effective_base,
                         probe_key.as_deref(),
+                        allow_local,
                         DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
                     ) {
                         discovered_models = ms;
@@ -2083,6 +2088,50 @@ mod tests {
             .unwrap();
         assert_eq!(fixed.role, Some(AgentRole::Coding));
         assert_eq!(fixed.provider, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s_l4_key_origin_bound_only_when_stored_key_present() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-sl4-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+
+        orch.provider_set(ProviderSetParams {
+            provider: "lmstudio".into(),
+            model: Some("local-m".into()),
+            auth_source: Some(ApiAuthSource::Local),
+            api_key: None,
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:1234/v1".into()),
+            allow_local: true,
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+        orch.provider_set(ProviderSetParams {
+            provider: "openai-compat".into(),
+            model: Some("custom-m".into()),
+            auth_source: Some(ApiAuthSource::StoredKey),
+            api_key: Some("sk-sl4-test-123456".into()),
+            api_key_env: None,
+            base_url: Some("http://127.0.0.1:1235/v1".into()),
+            allow_local: true,
+            enabled: Some(true),
+            sync_router: false,
+        })
+        .unwrap();
+
+        let statuses = orch.list_api_providers(false);
+        let lms = statuses.iter().find(|p| p.provider == "lmstudio").unwrap();
+        let oc = statuses
+            .iter()
+            .find(|p| p.provider == "openai-compat")
+            .unwrap();
+        assert!(!lms.key_origin_bound, "keyless lmstudio must be false");
+        assert!(oc.key_origin_bound, "keyed openai-compat must be true");
 
         let _ = fs::remove_dir_all(&dir);
     }

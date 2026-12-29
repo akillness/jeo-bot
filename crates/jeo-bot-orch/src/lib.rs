@@ -19,7 +19,8 @@ use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
 use jeo_bot_policy::{
     constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
     validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
-    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
+    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_MULTIMODAL_BODY_BYTES,
+    MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
@@ -1284,17 +1285,16 @@ fn handle_connection(
                 );
             }
         };
-        const MAX_MULTIMODAL_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
         let is_proxy_completion = matches!(
             (method, path),
             ("POST", "/v1/chat/completions") | ("POST", "/v1/messages")
         );
-        let allow_multimodal_body = is_proxy_completion
-            && headers
-                .get("x-jeo-multimodal")
-                .is_some_and(|v| v.trim() == "1");
-        let max_proxy_body = if allow_multimodal_body {
-            MAX_MULTIMODAL_PROXY_BODY_BYTES
+        // S-M12 / STD-M1: Allow standard OpenAI/Anthropic multimodal clients up to
+        // MAX_PROXY_MULTIMODAL_BODY_BYTES (48 MiB) without requiring a custom header.
+        // Non-multimodal text requests remain strictly capped at MAX_PROXY_REQUEST_BODY_BYTES (1 MiB)
+        // both on header-only probes and after image-block verification in proxy.rs.
+        let max_proxy_body = if is_proxy_completion {
+            MAX_PROXY_MULTIMODAL_BODY_BYTES as usize
         } else {
             MAX_PROXY_REQUEST_BODY_BYTES as usize
         };
@@ -1316,6 +1316,7 @@ fn handle_connection(
         }
         // Bound concurrent LLM completion slots below MAX_CONNS so slow proxy completions never
         // starve /healthz, read-only GET /v1/models & /v1/router/status, or signed webhooks.
+        // Acquired BEFORE allocating/reading large bodies.
         let _proxy_guard = if is_proxy_completion {
             match try_acquire_proxy_slot(active_proxy, runtime.max_proxy_conns) {
                 Some(g) => Some(g),
@@ -1339,9 +1340,56 @@ fn handle_connection(
         } else {
             None
         };
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 {
-            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+        let mut body: Vec<u8> = if is_proxy_completion
+            && content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize
+        {
+            // Bounded first-byte peek (250ms) so header-only >1 MiB probes return 413 immediately
+            // without allocating 48 MiB.
+            let mut first = [0u8; 1];
+            let peek_wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250))
+                .max(Duration::from_millis(1));
+            let saved_deadline = reader.get_ref().deadline;
+            reader.get_mut().deadline = (Instant::now() + peek_wait).min(saved_deadline);
+            let peek_res = reader.read_exact(&mut first);
+            reader.get_mut().deadline = saved_deadline;
+            let restore_wait = saved_deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let _ = reader.get_ref().stream.set_read_timeout(Some(restore_wait));
+            match peek_res {
+                Ok(()) => {
+                    let mut buf = vec![0u8; content_len];
+                    buf[0] = first[0];
+                    buf
+                }
+                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return write_http_json_reject_and_drain(
+                        &stream,
+                        413,
+                        "Payload Too Large",
+                        &proxy::proxy_error_payload(
+                            path,
+                            "invalid_request_error",
+                            "proxy_request_body_too_large",
+                            "proxy_request_body_too_large",
+                        ),
+                        None,
+                        &mut conn_guard,
+                        runtime.drain_deadline,
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            vec![0u8; content_len]
+        };
+        let read_start =
+            usize::from(is_proxy_completion && content_len > MAX_PROXY_REQUEST_BODY_BYTES as usize);
+        if content_len > read_start {
+            if let Err(e) = read_exact_with_deadline(&mut reader, &mut body[read_start..], deadline)
+            {
                 if is_timeout_error(&e) {
                     return write_http_json_and_close(
                         &stream,

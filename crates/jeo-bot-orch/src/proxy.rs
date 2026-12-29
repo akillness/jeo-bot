@@ -15,20 +15,62 @@ use jeo_bot_ai::{
     ChatResponse, ContentPart, ImageSource, SmartRouterProvider, ToolCall, ToolChoice,
     ToolDefinition,
 };
-use jeo_bot_bots::{
-    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, BotOrchestrator,
-    PromptAssemblyContext,
-};
+use jeo_bot_bots::{estimate_tokens, BotOrchestrator};
 use jeo_bot_policy::{
     redact_secrets, validate_bot_slug, validate_public_https_url_ssrf, validate_router_model_name,
-    validate_router_provider_name, MAX_PROXY_MESSAGES,
+    validate_router_provider_name, MAX_PROXY_IMAGES_PER_REQUEST as POLICY_MAX_PROXY_IMAGES,
+    MAX_PROXY_IMAGE_DECODED_BYTES as POLICY_MAX_PROXY_IMAGE_BYTES, MAX_PROXY_MESSAGES,
+    MAX_PROXY_REQUEST_BODY_BYTES, MAX_PROXY_TOOLS as POLICY_MAX_PROXY_TOOLS,
+    MAX_PROXY_TOOL_DESCRIPTION_CHARS,
+    MAX_PROXY_TOOL_SCHEMA_BYTES as POLICY_MAX_PROXY_TOOL_SCHEMA_BYTES,
+    MAX_PROXY_TOTAL_TOOLS_BYTES as POLICY_MAX_PROXY_TOTAL_TOOLS_BYTES,
 };
 
-pub const MAX_PROXY_TOOLS: usize = 64;
-pub const MAX_PROXY_TOOL_SCHEMA_BYTES: usize = 32_768;
-pub const MAX_PROXY_TOTAL_TOOLS_BYTES: usize = 262_144;
-pub const MAX_PROXY_IMAGE_DECODED_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_PROXY_IMAGES_PER_REQUEST: usize = 8;
+pub const MAX_PROXY_TOOLS: usize = POLICY_MAX_PROXY_TOOLS as usize;
+pub const MAX_PROXY_TOOL_SCHEMA_BYTES: usize = POLICY_MAX_PROXY_TOOL_SCHEMA_BYTES as usize;
+pub const MAX_PROXY_TOTAL_TOOLS_BYTES: usize = POLICY_MAX_PROXY_TOTAL_TOOLS_BYTES as usize;
+pub const MAX_PROXY_IMAGE_DECODED_BYTES: usize = POLICY_MAX_PROXY_IMAGE_BYTES as usize;
+pub const MAX_PROXY_IMAGES_PER_REQUEST: usize = POLICY_MAX_PROXY_IMAGES as usize;
+
+fn body_contains_image_hint(body: &[u8]) -> bool {
+    let hay = String::from_utf8_lossy(body);
+    hay.contains("\"image_url\"") || hay.contains("\"image\"") || hay.contains("data:image/")
+}
+
+fn messages_have_images(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|m| {
+        m.parts.iter().any(|p| match p {
+            ContentPart::Image { .. } => true,
+            ContentPart::ToolResult { images, .. } => !images.is_empty(),
+            _ => false,
+        })
+    })
+}
+
+fn is_known_non_vision_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        short,
+        "deepseek-chat" | "deepseek-reasoner" | "gpt-3.5-turbo" | "o1-mini"
+    ) || short.starts_with("gpt-3.5-turbo-")
+}
+
+fn extract_tool_description_checked(
+    val: Option<&Value>,
+    tool_name: &str,
+) -> Result<Option<String>, ProxyInputError> {
+    let Some(raw) = val.and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let len = raw.chars().count();
+    if len > MAX_PROXY_TOOL_DESCRIPTION_CHARS as usize {
+        return Err(ProxyInputError::invalid(format!(
+            "tool '{tool_name}' description exceeds limit of {MAX_PROXY_TOOL_DESCRIPTION_CHARS} characters"
+        )));
+    }
+    Ok(Some(raw.to_string()))
+}
 use jeo_bot_store::{random_hex, BotHome};
 use jeo_bot_types::{CostTier, ProviderRouteEntry, RouterConfig, RouterProfile, ThinkingLevel};
 use serde_json::{json, Value};
@@ -324,10 +366,7 @@ fn parse_openai_tools(
                     })?;
                 let name =
                     sanitize_tool_name(func.get("name").and_then(Value::as_str).unwrap_or(""))?;
-                let description = func
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().take(1024).collect());
+                let description = extract_tool_description_checked(func.get("description"), &name)?;
                 let schema = func
                     .get("parameters")
                     .cloned()
@@ -407,12 +446,18 @@ fn parse_anthropic_tools(
                 let obj = item
                     .as_object()
                     .ok_or_else(|| ProxyInputError::invalid("each tool must be an object"))?;
+                // S-L7: Reject Anthropic server tools instead of silently flattening into custom functions.
+                if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+                    if !kind.eq_ignore_ascii_case("custom") {
+                        let safe_kind = sanitize_block_type_label(kind);
+                        return Err(ProxyInputError::unsupported(format!(
+                            "unsupported_feature: Anthropic server tool type '{safe_kind}' is not supported"
+                        )));
+                    }
+                }
                 let name =
                     sanitize_tool_name(obj.get("name").and_then(Value::as_str).unwrap_or(""))?;
-                let description = obj
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().take(1024).collect());
+                let description = extract_tool_description_checked(obj.get("description"), &name)?;
                 let schema = obj
                     .get("input_schema")
                     .cloned()
@@ -651,10 +696,109 @@ fn extract_message_content_parts(
                                     "tool_result block missing string 'tool_use_id'",
                                 )
                             })?;
-                        let content = match obj.get("content") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => extract_content_text(other)?,
-                            None => String::new(),
+                        // S-H6: Parse tool_result array content preserving text AND validated images
+                        // (NEVER calling extract_content_text which blamed "system prompts"!).
+                        let (content, tr_images) = match obj.get("content") {
+                            Some(Value::String(s)) => (s.clone(), Vec::new()),
+                            Some(Value::Null) | None => (String::new(), Vec::new()),
+                            Some(Value::Array(blocks)) => {
+                                let mut texts = Vec::new();
+                                let mut imgs = Vec::new();
+                                for blk in blocks {
+                                    let Some(bobj) = blk.as_object() else {
+                                        return Err(ProxyInputError::invalid(
+                                            "tool_result content block must be an object",
+                                        ));
+                                    };
+                                    let bt = bobj.get("type").and_then(Value::as_str).unwrap_or("");
+                                    match bt {
+                                        "text" => {
+                                            let t = bobj
+                                                .get("text")
+                                                .and_then(Value::as_str)
+                                                .ok_or_else(|| {
+                                                    ProxyInputError::invalid(
+                                                        "tool_result text block missing string 'text'",
+                                                    )
+                                                })?;
+                                            texts.push(t.to_string());
+                                        }
+                                        "image" => {
+                                            *image_count += 1;
+                                            if *image_count > MAX_PROXY_IMAGES_PER_REQUEST {
+                                                return Err(ProxyInputError::invalid(format!(
+                                                    "exceeded max images per request ({MAX_PROXY_IMAGES_PER_REQUEST})"
+                                                )));
+                                            }
+                                            let src = bobj
+                                                .get("source")
+                                                .and_then(Value::as_object)
+                                                .ok_or_else(|| {
+                                                    ProxyInputError::invalid(
+                                                        "tool_result image block missing 'source' object",
+                                                    )
+                                                })?;
+                                            match src
+                                                .get("type")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                            {
+                                                "base64" => {
+                                                    let mt = is_allowed_image_media_type(
+                                                        src.get("media_type")
+                                                            .and_then(Value::as_str)
+                                                            .unwrap_or(""),
+                                                    )
+                                                    .ok_or_else(|| {
+                                                        ProxyInputError::unsupported(
+                                                            "unsupported tool_result image media_type (allowed: png, jpeg, webp, gif)",
+                                                        )
+                                                    })?;
+                                                    let raw_data = src
+                                                        .get("data")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let clean_b64: String = raw_data
+                                                        .chars()
+                                                        .filter(|c| !c.is_ascii_whitespace())
+                                                        .collect();
+                                                    validate_base64_decoded_len(&clean_b64)?;
+                                                    imgs.push(ImageSource::Base64 {
+                                                        media_type: mt.to_string(),
+                                                        data: clean_b64,
+                                                    });
+                                                }
+                                                "url" => {
+                                                    let url_raw = src
+                                                        .get("url")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let safe_url =
+                                                        validate_proxy_image_url(url_raw)?;
+                                                    imgs.push(ImageSource::Url { url: safe_url });
+                                                }
+                                                _ => {
+                                                    return Err(ProxyInputError::unsupported(
+                                                        "tool_result image source.type must be 'base64' or 'url'",
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            let label = sanitize_block_type_label(other);
+                                            return Err(ProxyInputError::unsupported(format!(
+                                                "unsupported_feature: tool_result block type '{label}' is not supported"
+                                            )));
+                                        }
+                                    }
+                                }
+                                (texts.join("\n"), imgs)
+                            }
+                            Some(_) => {
+                                return Err(ProxyInputError::invalid(
+                                    "tool_result 'content' must be a string or array of text/image blocks",
+                                ));
+                            }
                         };
                         let is_error = obj
                             .get("is_error")
@@ -663,6 +807,7 @@ fn extract_message_content_parts(
                         out_parts.push(ContentPart::ToolResult {
                             tool_use_id: tool_use_id.to_string(),
                             content,
+                            images: tr_images,
                             is_error,
                         });
                     }
@@ -905,6 +1050,7 @@ struct ProxyExecutionInput<'a> {
     thinking: Option<ThinkingLevel>,
     tools: Vec<ToolDefinition>,
     tool_choice: Option<ToolChoice>,
+    parallel_tool_calls: Option<bool>,
 }
 
 fn map_ai_err_to_proxy(e: AiError) -> (u16, &'static str, &'static str, &'static str, String) {
@@ -955,6 +1101,7 @@ fn execute_proxy_target(
         thinking,
         tools,
         tool_choice,
+        parallel_tool_calls,
     } = input;
     let last_user_prompt = messages
         .iter()
@@ -984,7 +1131,7 @@ fn execute_proxy_target(
             let req = ChatRequest {
                 bot_slug: "proxy".to_string(),
                 system_prompt,
-                user_prompt: last_user_prompt,
+                user_prompt: last_user_prompt.clone(),
                 model: None,
                 provider: Some(jeo_bot_ai::ProviderKind::Router),
                 dry_run: false,
@@ -1004,6 +1151,8 @@ fn execute_proxy_target(
                 require_agent_login_even_in_dry_run: false,
                 tools,
                 tool_choice,
+                parallel_tool_calls,
+                managed_account_override: None,
                 progress_tx: None,
             };
             let res = router.complete(&req);
@@ -1043,40 +1192,36 @@ fn execute_proxy_target(
                         .ok()
                 })
                 .unwrap_or_default();
-            let blocked_skills = BotOrchestrator::new(home.clone())
-                .blocked_skills_for_prompt(&bot.slug)
-                .map_err(|e| {
-                    (
-                        503,
-                        "Service Unavailable",
-                        "api_error",
-                        "skill_registry_unavailable",
-                        redact_secrets(&e.to_string()).text,
-                    )
-                })?;
-            let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
-                home,
-                &bot,
-                PromptAssemblyContext {
-                    user_prompt: &last_user_prompt,
-                    extra_skills_dirs: &[],
-                    recall_hits: &recall_hits,
-                    room_context: None,
-                    room_total_messages: None,
-                    jev: None,
-                },
-                None,
-                Some(&blocked_skills),
-            )
-            .map_err(|e| {
-                (
-                    500,
-                    "Internal Server Error",
-                    "api_error",
-                    "internal_error",
-                    redact_secrets(&e.to_string()).text,
+            let assembled = orch
+                .assemble_prompt_with_jev_for_surface(
+                    &bot,
+                    &last_user_prompt,
+                    &[],
+                    &recall_hits,
+                    None,
+                    None,
+                    &format!("proxy:bot:{slug}"),
                 )
-            })?;
+                .map_err(|e| {
+                    let msg = redact_secrets(&e.to_string()).text;
+                    if msg.contains("kg.db") || msg.contains("skill") {
+                        (
+                            503,
+                            "Service Unavailable",
+                            "api_error",
+                            "skill_registry_unavailable",
+                            msg,
+                        )
+                    } else {
+                        (
+                            500,
+                            "Internal Server Error",
+                            "api_error",
+                            "internal_error",
+                            msg,
+                        )
+                    }
+                })?;
             let combined_sys = if system_prompt.trim().is_empty() {
                 assembled.system_prompt
             } else {
@@ -1121,7 +1266,7 @@ fn execute_proxy_target(
             let req = ChatRequest {
                 bot_slug: bot.slug.clone(),
                 system_prompt: combined_sys,
-                user_prompt: last_user_prompt,
+                user_prompt: last_user_prompt.clone(),
                 model: if use_router { None } else { bot.model.clone() },
                 provider: bot_provider,
                 dry_run: false,
@@ -1147,9 +1292,11 @@ fn execute_proxy_target(
                 require_agent_login_even_in_dry_run: false,
                 tools,
                 tool_choice,
+                parallel_tool_calls,
+                managed_account_override: bot.managed_account.clone(),
                 progress_tx: None,
             };
-            if use_router {
+            let mut resp = if use_router {
                 let res = router.complete(&req);
                 if let Some(ref jev) = attached_jev {
                     orch.record_router_snapshot(jev);
@@ -1169,7 +1316,31 @@ fn execute_proxy_target(
                     a
                 };
                 ai.complete(&req).map_err(map_ai_err_to_proxy)?
+            };
+            // S-M7: Run JEV Review on proxy bot: outputs too.
+            match orch.jev_review_output_and_audit(
+                &bot.slug,
+                &format!("proxy:bot:{slug}"),
+                &last_user_prompt,
+                &resp.text,
+            ) {
+                Ok((txt, rev_status)) => {
+                    resp.text = txt;
+                    if rev_status.is_some() {
+                        resp.review_status = rev_status;
+                    }
+                }
+                Err(e) => {
+                    return Err((
+                        422,
+                        "Unprocessable Entity",
+                        "invalid_request_error",
+                        "jev_review_rejected",
+                        redact_secrets(&e.to_string()).text,
+                    ));
+                }
             }
+            resp
         }
         ProxyTarget::Explicit { provider, model } => {
             let route = router_cfg
@@ -1201,10 +1372,19 @@ fn execute_proxy_target(
                     base.model = model.clone();
                     base
                 });
+            if messages_have_images(&messages) && is_known_non_vision_model(model) {
+                return Err((
+                    422,
+                    "Unprocessable Entity",
+                    "invalid_request_error",
+                    "unsupported_capability",
+                    format!("model '{model}' is text-only and does not support image inputs"),
+                ));
+            }
             let req = ChatRequest {
                 bot_slug: "proxy".to_string(),
                 system_prompt,
-                user_prompt: last_user_prompt,
+                user_prompt: last_user_prompt.clone(),
                 model: Some(model.clone()),
                 provider: None,
                 dry_run: false,
@@ -1224,6 +1404,8 @@ fn execute_proxy_target(
                 require_agent_login_even_in_dry_run: false,
                 tools,
                 tool_choice,
+                parallel_tool_calls,
+                managed_account_override: None,
                 progress_tx: None,
             };
             router
@@ -1260,6 +1442,20 @@ fn handle_openai_chat(
     stream: &TcpStream,
 ) -> Result<(), std::io::Error> {
     const PATH: &str = "/v1/chat/completions";
+    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !body_contains_image_hint(body) {
+        return write_proxy_json(
+            stream,
+            413,
+            "Payload Too Large",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+            &[],
+        );
+    }
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -1330,6 +1526,21 @@ fn handle_openai_chat(
             );
         }
     };
+    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages) {
+        return write_proxy_json(
+            stream,
+            413,
+            "Payload Too Large",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+            &[],
+        );
+    }
+    let parallel_tool_calls = parsed.get("parallel_tool_calls").and_then(Value::as_bool);
     let max_completion_tokens = match parse_optional_max_tokens(parsed.get("max_completion_tokens"))
     {
         Ok(v) => v,
@@ -1425,6 +1636,7 @@ fn handle_openai_chat(
             thinking,
             tools,
             tool_choice,
+            parallel_tool_calls,
         },
     ) {
         Ok(r) => r,
@@ -1524,7 +1736,22 @@ fn handle_openai_chat(
         return Ok(());
     }
 
-    let completion_tokens = estimate_tokens(&resp.text);
+    let (final_prompt_tokens, final_completion_tokens, final_total_tokens) =
+        if let Some(ref u) = resp.usage {
+            (u.input_tokens, u.output_tokens, u.total_tokens)
+        } else {
+            let tc_tokens: usize = resp
+                .tool_calls
+                .iter()
+                .map(|tc| estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments.to_string()))
+                .sum();
+            let comp = estimate_tokens(&resp.text).saturating_add(tc_tokens);
+            (
+                prompt_tokens as u64,
+                comp as u64,
+                prompt_tokens.saturating_add(comp) as u64,
+            )
+        };
     let mut msg_obj = json!({
         "role": "assistant",
         "content": if resp.text.is_empty() && !openai_tool_calls.is_empty() {
@@ -1547,9 +1774,9 @@ fn handle_openai_chat(
             "finish_reason": finish_reason,
         }],
         "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            "prompt_tokens": final_prompt_tokens,
+            "completion_tokens": final_completion_tokens,
+            "total_tokens": final_total_tokens,
         },
     });
     write_proxy_json(stream, 200, "OK", &payload, &jeo_headers)
@@ -1562,6 +1789,20 @@ fn handle_anthropic_messages(
     stream: &TcpStream,
 ) -> Result<(), std::io::Error> {
     const PATH: &str = "/v1/messages";
+    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !body_contains_image_hint(body) {
+        return write_proxy_json(
+            stream,
+            413,
+            "Payload Too Large",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+            &[],
+        );
+    }
     let parsed = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -1632,6 +1873,25 @@ fn handle_anthropic_messages(
             );
         }
     };
+    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages) {
+        return write_proxy_json(
+            stream,
+            413,
+            "Payload Too Large",
+            &proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+            &[],
+        );
+    }
+    let parallel_tool_calls = parsed
+        .get("tool_choice")
+        .and_then(|tc| tc.get("disable_parallel_tool_use"))
+        .and_then(Value::as_bool)
+        .map(|disabled| !disabled);
     if let Some(sys_val) = parsed.get("system") {
         if !sys_val.is_null() {
             match extract_content_text(sys_val) {
@@ -1733,6 +1993,7 @@ fn handle_anthropic_messages(
             thinking,
             tools,
             tool_choice,
+            parallel_tool_calls,
         },
     ) {
         Ok(r) => r,
@@ -1779,7 +2040,19 @@ fn handle_anthropic_messages(
         "end_turn"
     };
 
-    let output_tokens = estimate_tokens(&resp.text);
+    let (final_input_tokens, final_output_tokens) = if let Some(ref u) = resp.usage {
+        (u.input_tokens, u.output_tokens)
+    } else {
+        let tc_tokens: usize = resp
+            .tool_calls
+            .iter()
+            .map(|tc| estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments.to_string()))
+            .sum();
+        (
+            input_tokens as u64,
+            estimate_tokens(&resp.text).saturating_add(tc_tokens) as u64,
+        )
+    };
     if want_stream {
         let mut s = stream;
         write_sse_head(s, &jeo_headers)?;
@@ -1796,7 +2069,7 @@ fn handle_anthropic_messages(
                     "content": [],
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
-                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
+                    "usage": { "input_tokens": final_input_tokens, "output_tokens": 0 },
                 }
             }),
         )?;
@@ -1861,7 +2134,7 @@ fn handle_anthropic_messages(
             &json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
-                "usage": { "output_tokens": output_tokens },
+                "usage": { "output_tokens": final_output_tokens },
             }),
         )?;
         write_sse_event(s, "message_stop", &json!({ "type": "message_stop" }))?;
@@ -1879,8 +2152,8 @@ fn handle_anthropic_messages(
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+            "input_tokens": final_input_tokens,
+            "output_tokens": final_output_tokens,
         },
     });
     write_proxy_json(stream, 200, "OK", &payload, &jeo_headers)

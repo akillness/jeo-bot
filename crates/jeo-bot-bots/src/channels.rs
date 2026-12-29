@@ -74,8 +74,11 @@ pub struct ChannelTransport {
 
 impl ChannelTransport {
     pub(crate) fn production() -> Self {
+        let d = Duration::from_secs(15);
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(15))
+            .timeout_connect(d)
+            .timeout_read(d)
+            .timeout_write(d)
             .redirects(0)
             .build();
         Self {
@@ -89,8 +92,11 @@ impl ChannelTransport {
 
     #[cfg(any(test, feature = "test-loopback"))]
     pub fn for_test(discord_api_base: String, slack_api_base: String) -> Self {
+        let d = Duration::from_secs(15);
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(15))
+            .timeout_connect(d)
+            .timeout_read(d)
+            .timeout_write(d)
             .max_idle_connections(0)
             .redirects(0)
             .build();

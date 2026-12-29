@@ -127,6 +127,35 @@ pub struct RtkCompressionSummary {
     pub recent_recalls: Vec<ToolRecallSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SetJevBackendOptions<'a> {
+    pub backend: jeo_bot_types::JevBackendKind,
+    pub backend_url: Option<&'a str>,
+    pub backend_model: Option<&'a str>,
+    pub api_key_env: Option<&'a str>,
+    pub embed_url: Option<&'a str>,
+    pub reranker_url: Option<&'a str>,
+    pub review_on_error: Option<jeo_bot_types::JevReviewOnError>,
+    pub fallback_backends: Option<Vec<jeo_bot_types::JevBackendKind>>,
+    pub mode: Option<JevRuntimeMode>,
+}
+
+impl Default for SetJevBackendOptions<'_> {
+    fn default() -> Self {
+        Self {
+            backend: jeo_bot_types::JevBackendKind::LocalQevGateway,
+            backend_url: None,
+            backend_model: None,
+            api_key_env: None,
+            embed_url: None,
+            reranker_url: None,
+            review_on_error: None,
+            fallback_backends: None,
+            mode: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JevOverviewView {
     pub mode: String,
@@ -138,6 +167,8 @@ pub struct JevOverviewView {
     pub backend_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub backend_configs: BTreeMap<String, jeo_bot_types::JevBackendEndpointConfig>,
     pub review_on_error: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_backends: Vec<String>,
@@ -313,7 +344,7 @@ impl BotOrchestrator {
             return None;
         }
         let fp = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
             cfg.backend,
             cfg.backend_url.as_deref().unwrap_or(""),
             cfg.backend_model.as_deref().unwrap_or(""),
@@ -325,7 +356,8 @@ impl BotOrchestrator {
             cfg.bge_reranker_url,
             cfg.attested_model.as_deref().unwrap_or(""),
             cfg.calibrated_tpr_bps,
-            cfg.calibrated_tnr_bps
+            cfg.calibrated_tnr_bps,
+            cfg.backend_configs
         );
         let hub = self.runtime_hub();
         let mut guard = hub.shared_router.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,17 +376,22 @@ impl BotOrchestrator {
         kind: jeo_bot_types::JevBackendKind,
     ) -> Option<Arc<dyn jeo_bot_types::JevClient>> {
         use jeo_bot_types::JevBackendKind;
-        let model_override = cfg
-            .backend_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let url_override = cfg
-            .backend_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let api_key_env = cfg
+        // S-H5: Never silently reroute embed/reranker backends to local_qev_gateway!
+        if matches!(
+            kind,
+            JevBackendKind::LocalBgeEmbed
+                | JevBackendKind::LocalBgeReranker
+                | JevBackendKind::HarnessSubprocess
+        ) {
+            return None;
+        }
+        if kind == JevBackendKind::OfflineFallback {
+            return Some(Arc::new(OfflineFallbackClient::new()));
+        }
+        let ep = cfg.endpoint_config_for(kind);
+        let model_override = ep.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let url_override = ep.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let api_key_env = ep
             .api_key_env
             .as_deref()
             .map(str::trim)
@@ -376,7 +413,7 @@ impl BotOrchestrator {
             }
             JevBackendKind::Api => {
                 let mut c = HttpJevConfig::typesafe_api(
-                    model_override.unwrap_or("jev-1"),
+                    model_override.unwrap_or(kind.default_model()),
                     api_key_env.unwrap_or("TYPESAFE_API_KEY"),
                 );
                 if let Some(u) = url_override {
@@ -386,7 +423,7 @@ impl BotOrchestrator {
             }
             JevBackendKind::GeminiDecision => {
                 let mut c = HttpJevConfig::gemini_decision(
-                    model_override.unwrap_or("gemini-2.5-flash"),
+                    model_override.unwrap_or(kind.default_model()),
                     api_key_env.unwrap_or("GEMINI_API_KEY"),
                 );
                 if let Some(u) = url_override {
@@ -395,35 +432,27 @@ impl BotOrchestrator {
                 c
             }
             JevBackendKind::Ollama => {
-                let mut c = HttpJevConfig::ollama(model_override.unwrap_or("llama3.2"));
+                let mut c = HttpJevConfig::ollama(model_override.unwrap_or(kind.default_model()));
                 if let Some(u) = url_override {
                     c.endpoint = u.to_string();
                 }
                 c
             }
             JevBackendKind::LmStudio => {
-                let mut c = HttpJevConfig::lm_studio(model_override.unwrap_or("default"));
+                let mut c =
+                    HttpJevConfig::lm_studio(model_override.unwrap_or(kind.default_model()));
                 if let Some(u) = url_override {
                     c.endpoint = u.to_string();
                 }
                 c
             }
-            JevBackendKind::LocalBgeEmbed | JevBackendKind::LocalBgeReranker => {
-                let mut c = HttpJevConfig::local_qev_gateway();
-                c.endpoint = cfg.qev_gateway_url.clone();
-                c
-            }
-            JevBackendKind::HarnessSubprocess | JevBackendKind::OfflineFallback => {
-                return Some(Arc::new(OfflineFallbackClient::new()));
-            }
+            JevBackendKind::LocalBgeEmbed
+            | JevBackendKind::LocalBgeReranker
+            | JevBackendKind::HarnessSubprocess
+            | JevBackendKind::OfflineFallback => return None,
         };
         if let Some(m) = model_override {
-            if !matches!(
-                kind,
-                JevBackendKind::LocalBgeEmbed | JevBackendKind::LocalBgeReranker
-            ) {
-                http_cfg.model = m.to_string();
-            }
+            http_cfg.model = m.to_string();
         }
         http_cfg.attested_model = cfg.attested_model.clone();
         http_cfg.calibrated_tpr_bps = cfg.calibrated_tpr_bps;
@@ -463,61 +492,113 @@ impl BotOrchestrator {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Update JEV decision backend settings with per-backend endpoint isolation (S-H5, S-M8, STD-L3).
     pub fn set_jev_backend(
         &self,
-        backend: jeo_bot_types::JevBackendKind,
-        backend_url: Option<&str>,
-        backend_model: Option<&str>,
-        api_key_env: Option<&str>,
-        review_on_error: Option<jeo_bot_types::JevReviewOnError>,
-        fallback_backends: Option<Vec<jeo_bot_types::JevBackendKind>>,
-        mode: Option<JevRuntimeMode>,
+        opts: SetJevBackendOptions<'_>,
     ) -> Result<JevConfigFile, BotsError> {
-        let mut cfg = self.load_jev_config()?;
-        if let Some(url) = backend_url.map(str::trim).filter(|s| !s.is_empty()) {
-            jeo_bot_policy::validate_jev_backend_url(backend, url)
-                .map_err(BotsError::InvalidArg)?;
-            match backend {
-                jeo_bot_types::JevBackendKind::LocalBgeEmbed => {
-                    cfg.bge_embed_url = url.to_string();
-                }
-                jeo_bot_types::JevBackendKind::LocalBgeReranker => {
-                    cfg.bge_reranker_url = url.to_string();
-                }
-                jeo_bot_types::JevBackendKind::LocalQevGateway => {
-                    cfg.qev_gateway_url = url.to_string();
-                    cfg.backend_url = Some(url.to_string());
-                }
-                _ => {
-                    cfg.backend_url = Some(url.to_string());
+        use jeo_bot_types::JevBackendKind;
+        let backend = opts.backend;
+        if !backend.is_decision_backend() {
+            return Err(BotsError::InvalidArg(format!(
+                "backend '{}' is not a generative decision backend; configure it via --embed-url or --reranker-url instead",
+                backend.as_str()
+            )));
+        }
+        if let Some(ref fbs) = opts.fallback_backends {
+            for fb in fbs {
+                if !fb.is_decision_backend() {
+                    return Err(BotsError::InvalidArg(format!(
+                        "fallback backend '{}' is not a generative decision backend",
+                        fb.as_str()
+                    )));
                 }
             }
-        } else if backend_url.is_some() {
-            cfg.backend_url = None;
         }
-        if let Some(model) = backend_model.map(str::trim).filter(|s| !s.is_empty()) {
-            jeo_bot_policy::validate_router_model_name(model)
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            cfg.backend_model = Some(model.to_string());
-        } else if backend_model.is_some() {
-            cfg.backend_model = None;
+
+        let mut cfg = self.load_jev_config()?;
+        if let Some(eu) = opts.embed_url.map(str::trim).filter(|s| !s.is_empty()) {
+            jeo_bot_policy::validate_jev_backend_url(JevBackendKind::LocalBgeEmbed, eu)
+                .map_err(BotsError::InvalidArg)?;
+            cfg.bge_embed_url = eu.to_string();
         }
-        if let Some(env_name) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
-            jeo_bot_policy::validate_env_var_name("api_key_env", env_name)
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            cfg.api_key_env = Some(env_name.to_string());
-        } else if api_key_env.is_some() {
-            cfg.api_key_env = None;
+        if let Some(ru) = opts.reranker_url.map(str::trim).filter(|s| !s.is_empty()) {
+            jeo_bot_policy::validate_jev_backend_url(JevBackendKind::LocalBgeReranker, ru)
+                .map_err(BotsError::InvalidArg)?;
+            cfg.bge_reranker_url = ru.to_string();
         }
+
+        // Preserve any prior per-backend endpoint config without leaking across backends.
+        let mut entry = cfg
+            .backend_configs
+            .get(&backend)
+            .cloned()
+            .or_else(|| {
+                (cfg.backend == Some(backend)).then(|| jeo_bot_types::JevBackendEndpointConfig {
+                    url: cfg.backend_url.clone(),
+                    model: cfg.backend_model.clone(),
+                    api_key_env: cfg.api_key_env.clone(),
+                })
+            })
+            .unwrap_or_default();
+        if let Some(raw_url) = opts.backend_url {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                entry.url = None;
+            } else {
+                jeo_bot_policy::validate_jev_backend_url(backend, trimmed)
+                    .map_err(BotsError::InvalidArg)?;
+                entry.url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw_model) = opts.backend_model {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() {
+                entry.model = None;
+            } else {
+                jeo_bot_policy::validate_router_model_name(trimmed)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                entry.model = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw_env) = opts.api_key_env {
+            let trimmed = raw_env.trim();
+            if trimmed.is_empty() {
+                entry.api_key_env = None;
+            } else {
+                jeo_bot_policy::validate_env_var_name("api_key_env", trimmed)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                entry.api_key_env = Some(trimmed.to_string());
+            }
+        }
+        if entry.url.is_some() || entry.model.is_some() || entry.api_key_env.is_some() {
+            cfg.backend_configs.insert(backend, entry);
+        } else {
+            cfg.backend_configs.remove(&backend);
+        }
+
+        // Clear legacy top-level fields before resolving the newly selected backend so switching
+        // qev -> ollama never leaks `/v1/systemone` into Ollama or the UI!
+        cfg.backend_url = None;
+        cfg.backend_model = None;
+        cfg.api_key_env = None;
         cfg.backend = Some(backend);
-        if let Some(oe) = review_on_error {
+        let resolved = cfg.endpoint_config_for(backend);
+        cfg.backend_url = resolved.url;
+        cfg.backend_model = resolved.model;
+        cfg.api_key_env = resolved.api_key_env;
+        if backend == JevBackendKind::LocalQevGateway {
+            if let Some(ref u) = cfg.backend_url {
+                cfg.qev_gateway_url = u.clone();
+            }
+        }
+        if let Some(oe) = opts.review_on_error {
             cfg.review_on_error = oe;
         }
-        if let Some(fbs) = fallback_backends {
+        if let Some(fbs) = opts.fallback_backends {
             cfg.fallback_backends = fbs;
         }
-        if let Some(m) = mode {
+        if let Some(m) = opts.mode {
             cfg.mode = m;
         }
         self.save_jev_config(&cfg)?;
@@ -1481,22 +1562,38 @@ impl BotOrchestrator {
             None => (0, Vec::new(), Vec::new()),
         };
 
+        let mut backend_configs = BTreeMap::new();
+        for kind in [
+            jeo_bot_types::JevBackendKind::LocalQevGateway,
+            jeo_bot_types::JevBackendKind::LocalDirectLlama,
+            jeo_bot_types::JevBackendKind::Ollama,
+            jeo_bot_types::JevBackendKind::LmStudio,
+            jeo_bot_types::JevBackendKind::Api,
+            jeo_bot_types::JevBackendKind::GeminiDecision,
+            jeo_bot_types::JevBackendKind::OfflineFallback,
+        ] {
+            let mut ep = jev_cfg.endpoint_config_for(kind);
+            ep.url = ep.url.as_deref().map(strip_url_credentials_and_query);
+            backend_configs.insert(kind.as_str().to_string(), ep);
+        }
+        let active_backend = jev_cfg
+            .backend
+            .unwrap_or(jeo_bot_types::JevBackendKind::LocalQevGateway);
+        let active_ep = jev_cfg.endpoint_config_for(active_backend);
+
         Ok(EvolveOverview {
             bot: effective_bot.clone(),
             jev: JevOverviewView {
                 mode: jev_cfg.mode.as_str().to_string(),
                 op_modes: jev_cfg.op_modes,
-                backend: jev_cfg
-                    .backend
-                    .unwrap_or(jeo_bot_types::JevBackendKind::LocalQevGateway)
-                    .as_str()
-                    .to_string(),
-                backend_url: jev_cfg
-                    .backend_url
+                backend: active_backend.as_str().to_string(),
+                backend_url: active_ep
+                    .url
                     .as_deref()
                     .map(strip_url_credentials_and_query),
-                backend_model: jev_cfg.backend_model.clone(),
-                api_key_env: jev_cfg.api_key_env.clone(),
+                backend_model: active_ep.model,
+                api_key_env: active_ep.api_key_env,
+                backend_configs,
                 review_on_error: jev_cfg.review_on_error.as_str().to_string(),
                 fallback_backends: jev_cfg
                     .fallback_backends
@@ -1854,6 +1951,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::LocalCalibrated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -1982,6 +2081,8 @@ mod tests {
                             served_model: Some("cua-p0-stub".into()),
                             tier: *tier,
                             answers,
+                            raw_extra_answer_keys: Vec::new(),
+                            raw_extra_answers: BTreeMap::new(),
                             usage: JevUsage::default(),
                             latency_ms: 1,
                             cached: false,
@@ -2603,6 +2704,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::Validated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -2748,6 +2851,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::Validated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -2961,6 +3066,8 @@ mod tests {
                     served_model: Some("stub".into()),
                     tier: JevAttestationTier::Validated,
                     answers,
+                    raw_extra_answer_keys: Vec::new(),
+                    raw_extra_answers: BTreeMap::new(),
                     usage: JevUsage::default(),
                     latency_ms: 1,
                     cached: false,
@@ -3152,6 +3259,66 @@ mod tests {
                 "secret leaked to state.db audit: {needle}"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s_h5_s_m8_rejects_bge_and_isolates_per_backend_endpoints() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-sh5-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+
+        for bad in [
+            JevBackendKind::LocalBgeEmbed,
+            JevBackendKind::LocalBgeReranker,
+        ] {
+            let err = orch
+                .set_jev_backend(SetJevBackendOptions {
+                    backend: bad,
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("decision backend"),
+                "expected decision backend error for {bad:?}, got {err}"
+            );
+        }
+
+        orch.set_jev_backend(SetJevBackendOptions {
+            backend: JevBackendKind::LocalQevGateway,
+            backend_url: Some("http://127.0.0.1:9017/v1/systemone"),
+            backend_model: Some("qev-0.8b-custom"),
+            embed_url: Some("http://127.0.0.1:18028"),
+            reranker_url: Some("http://127.0.0.1:18029"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ol = orch
+            .set_jev_backend(SetJevBackendOptions {
+                backend: JevBackendKind::Ollama,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ol.backend, Some(JevBackendKind::Ollama));
+        assert_eq!(
+            ol.backend_url.as_deref(),
+            Some("http://127.0.0.1:11434/api/chat"),
+            "ollama leaked or missed default URL: {:?}",
+            ol.backend_url
+        );
+        assert_eq!(ol.backend_model.as_deref(), Some("llama3.2"));
+        assert_eq!(ol.bge_embed_url, "http://127.0.0.1:18028");
+        assert_eq!(ol.bge_reranker_url, "http://127.0.0.1:18029");
+        let qev_ep = ol.endpoint_config_for(JevBackendKind::LocalQevGateway);
+        assert_eq!(
+            qev_ep.url.as_deref(),
+            Some("http://127.0.0.1:9017/v1/systemone")
+        );
+        assert_eq!(qev_ep.model.as_deref(), Some("qev-0.8b-custom"));
 
         let _ = fs::remove_dir_all(&base);
     }

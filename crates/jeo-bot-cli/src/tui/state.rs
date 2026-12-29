@@ -1504,10 +1504,18 @@ impl TuiApp {
             KeyCode::Char('c' | 'C') => {
                 if self.agent_cursor < oauth_len {
                     if let Some(ag) = agents.get(self.agent_cursor) {
+                        // S-L6: Never dead-end on "System default" when clearing cooldown via `c`.
                         let account = ag
                             .managed_accounts
                             .get(self.account_cursor)
-                            .map(|m| m.id.clone());
+                            .filter(|m| m.id != "system")
+                            .map(|m| m.id.clone())
+                            .or_else(|| {
+                                ag.managed_accounts
+                                    .iter()
+                                    .find(|m| m.id != "system" && m.in_cooldown)
+                                    .map(|m| m.id.clone())
+                            });
                         return vec![TuiAction::ClearAccountCooldown {
                             agent: ag.agent,
                             account,

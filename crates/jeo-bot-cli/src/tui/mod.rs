@@ -901,6 +901,7 @@ mod tests {
                 backend_url: Some("http://127.0.0.1:8017".into()),
                 backend_model: None,
                 api_key_env: None,
+                backend_configs: std::collections::BTreeMap::new(),
                 review_on_error: "pass".into(),
                 fallback_backends: Vec::new(),
                 qev_gateway_url: "http://127.0.0.1:8017".into(),
@@ -1240,6 +1241,7 @@ mod tests {
                 backend_url: None,
                 backend_model: None,
                 api_key_env: None,
+                backend_configs: std::collections::BTreeMap::new(),
                 review_on_error: "pass".into(),
                 fallback_backends: Vec::new(),
                 qev_gateway_url: "http://127.0.0.1:8017".into(),
@@ -1955,6 +1957,7 @@ mod tests {
                 backend_url: Some("http://127.0.0.1:1234".into()),
                 backend_model: Some("qev-0.8b".into()),
                 api_key_env: None,
+                backend_configs: std::collections::BTreeMap::new(),
                 review_on_error: "deny".into(),
                 fallback_backends: vec!["offline_fallback".into()],
                 qev_gateway_url: "http://127.0.0.1:8017".into(),
@@ -2068,5 +2071,247 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn s_l6_all_18_agents_80x24_caps_receipts_and_c_key() {
+        let mut app = TuiApp::new(
+            "sec",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "global",
+        );
+
+        let agents: Vec<jeo_bot_types::AgentAuthStatus> = jeo_bot_types::CliAgentKind::ALL
+            .iter()
+            .copied()
+            .map(|kind| {
+                let is_claude = kind == jeo_bot_types::CliAgentKind::Claude;
+                let managed_accounts = if is_claude {
+                    vec![
+                        jeo_bot_types::ManagedAccountSummary {
+                            id: "system".into(),
+                            agent: kind,
+                            label: "System default".into(),
+                            jeo_provider: None,
+                            active: false,
+                            logged_in: true,
+                            model_count: 1,
+                            applies_to_direct_cli: true,
+                            is_system: true,
+                            cooldown_until: None,
+                            last_error_kind: None,
+                            consecutive_failures: 0,
+                            auto_switch_eligible: true,
+                            in_cooldown: false,
+                        },
+                        jeo_bot_types::ManagedAccountSummary {
+                            id: "acct-cool".into(),
+                            agent: kind,
+                            label: "work-cool".into(),
+                            jeo_provider: None,
+                            active: true,
+                            logged_in: true,
+                            model_count: 1,
+                            applies_to_direct_cli: true,
+                            is_system: false,
+                            cooldown_until: Some("2026-12-29T02:00:00Z".into()),
+                            last_error_kind: Some("rate_limit".into()),
+                            consecutive_failures: 1,
+                            auto_switch_eligible: true,
+                            in_cooldown: true,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                jeo_bot_types::AgentAuthStatus {
+                    agent: kind,
+                    display_name: kind.as_str().to_string(),
+                    installed: true,
+                    version: Some("1.0.0".into()),
+                    logged_in: true,
+                    cli_session_logged_in: true,
+                    auth_source: jeo_bot_types::AuthSource::CliSession,
+                    auth_method: Some("cli".into()),
+                    account_label: None,
+                    default_model: Some("m".into()),
+                    models: Vec::new(),
+                    orca_accounts: Vec::new(),
+                    orca_active_account: None,
+                    orca_selection_applies_to_direct_cli: false,
+                    managed_accounts,
+                    active_managed_account: is_claude.then(|| "acct-cool".into()),
+                    auth_note: None,
+                    remediation: None,
+                    supports_chat: true,
+                    supports_coding: true,
+                    supports_model_discovery: true,
+                    is_acp: kind.is_acp(),
+                    auto_switch_eligible: is_claude,
+                    capabilities: kind.session_capabilities(),
+                }
+            })
+            .collect();
+        assert_eq!(agents.len(), 18);
+
+        let snap = jeo_bot_types::LoginRouterSnapshot {
+            checked_at: "2026-12-29T00:00:00Z".into(),
+            orca_available: false,
+            orca_error: None,
+            agents,
+            logged_in_agents: jeo_bot_types::CliAgentKind::ALL.to_vec(),
+            total_available_models: 18,
+        };
+        app.apply_providers_snapshot(snap, Vec::new(), None);
+        app.evolve_overview = Some(jeo_bot_bots::EvolveOverview {
+            bot: Some("sec".into()),
+            jev: jeo_bot_bots::JevOverviewView {
+                mode: "advisory".into(),
+                op_modes: std::collections::BTreeMap::new(),
+                backend: "ollama".into(),
+                backend_url: Some("http://127.0.0.1:11434".into()),
+                backend_model: Some("qwen3:0.6b".into()),
+                api_key_env: None,
+                backend_configs: std::collections::BTreeMap::new(),
+                review_on_error: "deny".into(),
+                fallback_backends: vec!["offline_fallback".into()],
+                qev_gateway_url: "http://127.0.0.1:8017".into(),
+                bge_embed_url: "http://127.0.0.1:18018".into(),
+                bge_reranker_url: "http://127.0.0.1:18019".into(),
+                config_error: None,
+                bulkhead_in_flight: false,
+                bulkhead_high_waiters: 0,
+                bulkhead_wait_cap_ms: 500,
+                cache_entries: 0,
+                breakers: Vec::new(),
+                recent_decisions: Vec::new(),
+                receipt_entries: Vec::new(),
+                shadow_report: jeo_bot_kg::JevShadowReport {
+                    total_rows: 0,
+                    agreements: 0,
+                    agreement_rate: 0.0,
+                    avg_baseline_latency_ms: 0.0,
+                    avg_jev_latency_ms: 0.0,
+                    avg_confidence: 0.0,
+                    by_op: std::collections::BTreeMap::new(),
+                },
+                recent_shadow: Vec::new(),
+                rtk: jeo_bot_bots::RtkCompressionSummary {
+                    total_runs: 0,
+                    total_original_bytes: 0,
+                    total_compressed_bytes: 0,
+                    total_omitted_bytes: 0,
+                    estimated_tokens_saved: 0,
+                    savings_percent: 0,
+                    recent_recalls: Vec::new(),
+                },
+                p2_eval: jeo_bot_jev::IdleP2EvalSnapshot {
+                    active_interactive_turns: 0,
+                    bulkhead_in_flight: false,
+                    bulkhead_high_waiters: 0,
+                    completed: 0,
+                    yielded_busy: 0,
+                    deferred: 0,
+                },
+            },
+            ontology: jeo_bot_bots::OntologyOverviewView {
+                kg_storage: jeo_bot_bots::KgStorageSummary {
+                    exists: true,
+                    schema_version: 1,
+                    db_bytes: 4096,
+                    wal_bytes: 0,
+                    total_bytes: 4096,
+                    max_bytes: 1024 * 1024,
+                    page_size: 4096,
+                    page_count: 1,
+                    max_page_count: 256,
+                    usage_percent: 0.4,
+                    pending_wal_scrub: false,
+                },
+                bot_slug: Some("sec".into()),
+                drift: jeo_bot_kg::OntologyDriftOverview {
+                    bot_slug: "sec".into(),
+                    active_types: 0,
+                    candidate_types: 0,
+                    active_predicates: 0,
+                    entities: 0,
+                    relations: 0,
+                    latest_version: None,
+                    latest_schema_hash: None,
+                    drift_score: 0.0,
+                    reclassified_ratio: 0.0,
+                    drift_threshold: 0.35,
+                    drift_halted: false,
+                    violations: Vec::new(),
+                    snapshots: Vec::new(),
+                },
+            },
+            skills: jeo_bot_bots::SkillsOverviewView {
+                pending_confirm: Vec::new(),
+                quarantined: Vec::new(),
+                all_skills: Vec::new(),
+            },
+            cua: jeo_bot_bots::CuaStatusView {
+                enabled: false,
+                allowed_actions: Vec::new(),
+                max_actions_per_min: 10,
+                max_steps: 20,
+                max_repeats: 3,
+                require_jev_p0_enforce: true,
+                require_hitl_for_sensitive: true,
+                config_error: None,
+                evaluated_count: 0,
+                receipt_count: 0,
+                receipt_coverage_pct: None,
+                allowed_count: 0,
+                denied_count: 0,
+                needs_confirm_count: 0,
+                recent_receipts: Vec::new(),
+                recent_denials: Vec::new(),
+            },
+            rattle_compiler_executed: false,
+        });
+
+        app.switch_view(state::TuiView::AgentsJev);
+        app.agent_cursor = 1; // Claude (index 1 after Agy)
+        if let Some(idx) = app.agents_snapshot.as_ref().and_then(|s| {
+            s.agents
+                .iter()
+                .position(|a| a.agent == jeo_bot_types::CliAgentKind::Claude)
+        }) {
+            app.agent_cursor = idx;
+        }
+        app.account_cursor = 0; // "System default"
+
+        for (lang, cap_needle) in [(state::TuiLang::En, "Caps:"), (state::TuiLang::Ko, "기능:")] {
+            app.lang = lang;
+            let screen = render_to_string(&app, 80, 24);
+            assert!(
+                screen.contains(cap_needle),
+                "{lang:?} missing {cap_needle}:\n{screen}"
+            );
+            assert!(
+                screen.contains("receipts:0"),
+                "{lang:?} clipped receipts count:\n{screen}"
+            );
+            for line in screen.lines() {
+                assert!(
+                    Span::raw(line).width() <= 80,
+                    "{lang:?} 80-col overflow: {line:?}"
+                );
+            }
+        }
+
+        let actions = app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(
+            actions,
+            vec![TuiAction::ClearAccountCooldown {
+                agent: jeo_bot_types::CliAgentKind::Claude,
+                account: Some("acct-cool".into()),
+            }],
+            "c key must skip System default and target cooling managed account"
+        );
     }
 }

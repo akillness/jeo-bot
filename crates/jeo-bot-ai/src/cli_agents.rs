@@ -23,8 +23,8 @@ use jeo_bot_policy::{
     build_bot_child_env, redact_secrets, strip_ansi_bidi_and_controls, validate_agent_model_id,
 };
 use jeo_bot_types::{
-    AgentAuthStatus, AgentModelInfo, AgentRole, AuthSource, CliAgentKind, CodingExecutionPlan,
-    LoginRouterSnapshot, ModelSource, TaskProgressSignal, ThinkingLevel,
+    AgentAuthStatus, AgentModelInfo, AgentRole, AgentSessionCapabilities, AuthSource, CliAgentKind,
+    CodingExecutionPlan, LoginRouterSnapshot, ModelSource, TaskProgressSignal, ThinkingLevel,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -293,6 +293,7 @@ pub struct AgentProbeResult {
     pub supports_coding: bool,
     pub supports_model_discovery: bool,
     pub auth_note: Option<String>,
+    pub capabilities_override: Option<AgentSessionCapabilities>,
 }
 
 pub trait CliAgentAdapter: Send + Sync {
@@ -835,6 +836,8 @@ fn parse_ndjson_cli_output(
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage: None,
+            review_status: None,
         });
     }
     if is_coding {
@@ -1355,6 +1358,7 @@ impl CliAgentAdapter for AgyAdapter {
             supports_coding: true,
             supports_model_discovery: true,
             auth_note: None,
+            capabilities_override: None,
         }
     }
 
@@ -1555,32 +1559,40 @@ impl CliAgentAdapter for ClaudeAdapter {
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| claude_config_dir.map(str::to_string));
         let st = probe_claude_cli_with_bin(bin, effective_cfg.as_deref());
-        let discovered = if st.logged_in {
-            if let Ok(env) = build_cli_agent_env_with_profile(
-                CliAgentKind::Claude,
-                effective_cfg.as_deref(),
-                profile_dir,
-            ) {
-                probe_agent_models(
-                    CliAgentKind::Claude,
-                    bin,
-                    &["models"],
-                    &env,
-                    true,
-                    vec![AgentRole::Chat, AgentRole::Coding],
-                )
-            } else {
-                Vec::new()
+        // S-H3: Never spawn `claude models` (which can spend inference quota or trigger /login);
+        // discover only non-spending local settings.json model + static catalog.
+        let mut models =
+            build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None);
+        let mut has_discovered = false;
+        if let Some(cfg_model) = discover_claude_local_model(effective_cfg.as_deref()) {
+            has_discovered = true;
+            if !models.iter().any(|m| m.id == cfg_model) {
+                models.insert(
+                    0,
+                    AgentModelInfo {
+                        agent: CliAgentKind::Claude,
+                        id: cfg_model.clone(),
+                        display_name: cfg_model,
+                        source: ModelSource::Discovered,
+                        available: st.logged_in,
+                        is_default: true,
+                        roles: vec![AgentRole::Chat, AgentRole::Coding],
+                        supports_thinking: true,
+                        locked_reason: if st.logged_in {
+                            None
+                        } else {
+                            Some(format!(
+                                "Run `{}` to unlock",
+                                CliAgentKind::Claude.login_hint()
+                            ))
+                        },
+                    },
+                );
+                for m in models.iter_mut().skip(1) {
+                    m.is_default = false;
+                }
             }
-        } else {
-            Vec::new()
-        };
-        let has_discovered = !discovered.is_empty();
-        let models = if has_discovered {
-            discovered
-        } else {
-            build_catalog_models(CliAgentKind::Claude, CLAUDE_CATALOG, st.logged_in, None)
-        };
+        }
         let default_model = models.first().map(|m| m.id.clone());
         AgentProbeResult {
             installed: st.available,
@@ -1599,6 +1611,7 @@ impl CliAgentAdapter for ClaudeAdapter {
             supports_coding: true,
             supports_model_discovery: has_discovered,
             auth_note: None,
+            capabilities_override: None,
         }
     }
 
@@ -1882,24 +1895,42 @@ impl CliAgentAdapter for CodexAdapter {
             }
             Err(_) => (false, None),
         };
-        let discovered = if logged_in {
-            probe_agent_models(
-                CliAgentKind::Codex,
-                bin,
-                &["models"],
-                &env,
-                true,
-                vec![AgentRole::Chat, AgentRole::Coding],
-            )
-        } else {
-            Vec::new()
-        };
-        let has_discovered = !discovered.is_empty();
-        let models = if has_discovered {
-            discovered
-        } else {
-            build_catalog_models(CliAgentKind::Codex, CODEX_CATALOG, logged_in, None)
-        };
+        // S-H3: Never spawn `codex models` (which can spend inference quota or trigger prompt path);
+        // discover only non-spending local config.toml model + static catalog.
+        let mut models = build_catalog_models(CliAgentKind::Codex, CODEX_CATALOG, logged_in, None);
+        let mut has_discovered = false;
+        let codex_home = profile_dir
+            .map(PathBuf::from)
+            .or_else(|| env.get("CODEX_HOME").map(PathBuf::from));
+        if let Some(cfg_model) = discover_codex_local_model(codex_home.as_deref()) {
+            has_discovered = true;
+            if !models.iter().any(|m| m.id == cfg_model) {
+                models.insert(
+                    0,
+                    AgentModelInfo {
+                        agent: CliAgentKind::Codex,
+                        id: cfg_model.clone(),
+                        display_name: cfg_model,
+                        source: ModelSource::Discovered,
+                        available: logged_in,
+                        is_default: true,
+                        roles: vec![AgentRole::Chat, AgentRole::Coding],
+                        supports_thinking: true,
+                        locked_reason: if logged_in {
+                            None
+                        } else {
+                            Some(format!(
+                                "Run `{}` to unlock",
+                                CliAgentKind::Codex.login_hint()
+                            ))
+                        },
+                    },
+                );
+                for m in models.iter_mut().skip(1) {
+                    m.is_default = false;
+                }
+            }
+        }
         let default_model = models.first().map(|m| m.id.clone());
         AgentProbeResult {
             installed: true,
@@ -1918,6 +1949,7 @@ impl CliAgentAdapter for CodexAdapter {
             supports_coding: true,
             supports_model_discovery: has_discovered,
             auth_note: None,
+            capabilities_override: None,
         }
     }
 
@@ -2055,6 +2087,8 @@ impl CliAgentAdapter for CodexAdapter {
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage: None,
+            review_status: None,
         })
     }
 
@@ -2358,6 +2392,7 @@ impl CliAgentAdapter for JeoAdapter {
             supports_coding: true,
             supports_model_discovery: true,
             auth_note: note,
+            capabilities_override: None,
         }
     }
 
@@ -2609,6 +2644,7 @@ impl CliAgentAdapter for GeminiAdapter {
             supports_coding: true,
             supports_model_discovery: false,
             auth_note: Some("gemini CLI has no non-interactive auth status command; sign in interactively with `gemini`".to_string()),
+            capabilities_override: None,
         }
     }
 
@@ -2896,6 +2932,7 @@ impl CliAgentAdapter for OpenCodeAdapter {
                 "Coding-only: opencode CLI lacks verified read-only/no-shell chat flags"
                     .to_string(),
             ),
+            capabilities_override: None,
         }
     }
 
@@ -3080,6 +3117,7 @@ impl CliAgentAdapter for PiAdapter {
                 "pi CLI has no non-interactive auth status command; configure credentials via `pi`"
                     .to_string(),
             ),
+            capabilities_override: None,
         }
     }
 
@@ -3224,6 +3262,87 @@ impl CliAgentAdapter for PiAdapter {
     }
 }
 
+fn discover_claude_local_model(claude_config_dir: Option<&str>) -> Option<String> {
+    let dir = claude_config_dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+    let raw = fs::read_to_string(dir.join("settings.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let model = val.get("model").and_then(Value::as_str)?.trim();
+    validate_agent_model_id(model).ok()
+}
+
+fn discover_codex_local_model(codex_home: Option<&Path>) -> Option<String> {
+    let dir = codex_home
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+    let raw = fs::read_to_string(dir.join("config.toml")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == "model" {
+                let candidate = v
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if let Ok(ok) = validate_agent_model_id(candidate) {
+                    return Some(ok);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_prose_model_token(id_raw: &str) -> bool {
+    const PROSE_TOKENS: &[&str] = &[
+        "well-known",
+        "built-in",
+        "up-to-date",
+        "real-time",
+        "sign-in",
+        "log-in",
+        "opt-in",
+        "re-run",
+        "non-empty",
+        "read-only",
+        "open-source",
+        "auto-detect",
+        "pre-release",
+        "command-line",
+        "multi-line",
+        "not-found",
+        "logged-in",
+        "logged-out",
+        "api-key",
+        "auth-status",
+    ];
+    let lower = id_raw.to_ascii_lowercase();
+    if PROSE_TOKENS.contains(&lower.as_str()) {
+        return true;
+    }
+    // Reject pure-alpha hyphenated words without digits, slash, or known model prefixes.
+    let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
+    let has_slash = lower.contains('/');
+    let known_prefix = [
+        "claude-", "gpt-", "gemini-", "grok-", "kimi-", "qwen", "llama", "deepseek", "mistral",
+        "o1-", "o3-", "o4-", "codex-", "devin-", "sonnet", "opus", "haiku", "auto", "default",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    if !has_digit && !has_slash && !known_prefix {
+        return true;
+    }
+    false
+}
+
 pub fn parse_discovered_models_output(
     agent: CliAgentKind,
     raw: &str,
@@ -3298,10 +3417,18 @@ pub fn parse_discovered_models_output(
         }
         let lower = clean.to_ascii_lowercase();
         if lower.contains("fetching available models")
+            || lower.contains("not logged in")
+            || lower.contains("sign in")
+            || lower.contains("please login")
+            || lower.contains("well-known")
             || lower.starts_with("usage:")
             || lower.starts_with("available models")
             || lower.starts_with("error:")
             || lower.starts_with("unknown ")
+            || lower.starts_with("note:")
+            || lower.starts_with("warning:")
+            || lower.contains("http://")
+            || lower.contains("https://")
         {
             continue;
         }
@@ -3315,7 +3442,16 @@ pub fn parse_discovered_models_output(
         {
             continue;
         }
-        if id_raw.ends_with('.') || id_raw.ends_with('-') || id_raw.ends_with('/') {
+        if id_raw.ends_with('.')
+            || id_raw.ends_with('-')
+            || id_raw.ends_with('/')
+            || id_raw.ends_with(':')
+            || id_raw.ends_with(',')
+            || id_raw.ends_with(';')
+        {
+            continue;
+        }
+        if is_prose_model_token(id_raw) {
             continue;
         }
         push_model(&mut out, &mut seen, id_raw, parts.next());
@@ -3374,6 +3510,7 @@ pub(crate) fn unavailable_probe(
         supports_coding,
         supports_model_discovery,
         auth_note: None,
+        capabilities_override: None,
     }
 }
 
@@ -3497,6 +3634,8 @@ fn parse_generic_cli_output_inner(
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage: None,
+            review_status: None,
         });
     }
 
@@ -3513,6 +3652,8 @@ fn parse_generic_cli_output_inner(
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage: None,
+            review_status: None,
         });
     }
 
@@ -4031,7 +4172,9 @@ fn merge_probe_and_orca(
         supports_model_discovery: probe.supports_model_discovery,
         is_acp: kind.is_acp(),
         auto_switch_eligible: kind.supports_auto_switch(),
-        capabilities: kind.session_capabilities(),
+        capabilities: probe
+            .capabilities_override
+            .unwrap_or_else(|| kind.session_capabilities()),
     }
 }
 
@@ -4176,20 +4319,19 @@ esac"#,
             r#"echo '{"ok":true,"result":{"claude":{"accounts":[{"id":"c1","email":"bob@example.test"}],"activeAccountId":"c1"},"codex":{"accounts":[],"activeAccountId":null},"antigravity":{"accounts":[],"activeAccountId":null}}}'"#,
         );
 
-        let overrides = AgentBinaryOverrides::default()
+        let mut overrides = AgentBinaryOverrides::default();
+        for kind in CliAgentKind::ALL {
+            overrides = overrides.with_bin(
+                kind,
+                dir.join(format!("missing-{}", kind.as_str()))
+                    .to_string_lossy(),
+            );
+        }
+        let overrides = overrides
             .with_bin(CliAgentKind::Agy, &agy_bin)
             .with_bin(CliAgentKind::Claude, &claude_bin)
             .with_bin(CliAgentKind::Codex, &codex_bin)
             .with_bin(CliAgentKind::Jeo, &jeo_bin)
-            .with_bin(
-                CliAgentKind::Gemini,
-                dir.join("missing-gemini").to_string_lossy(),
-            )
-            .with_bin(
-                CliAgentKind::OpenCode,
-                dir.join("missing-oc").to_string_lossy(),
-            )
-            .with_bin(CliAgentKind::Pi, dir.join("missing-pi").to_string_lossy())
             .with_orca_bin(&orca_bin);
 
         let snap = AgentLoginManager::new(overrides.clone()).discover(true, None);
@@ -4229,8 +4371,10 @@ esac"#,
             .find(|a| a.agent == CliAgentKind::Codex)
             .unwrap();
         assert!(codex.logged_in);
-        assert_eq!(codex.models[0].source, ModelSource::Catalog);
-        assert!(codex.models[0].available);
+        assert!(codex
+            .models
+            .iter()
+            .any(|m| m.source == ModelSource::Catalog && m.available));
 
         let jeo = snap
             .agents
@@ -5009,5 +5153,60 @@ esac"#,
         assert!(String::from_utf8_lossy(&out.stdout).contains("codex-cli 0.99.0"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_s_h3_claude_codex_never_run_bare_models_and_reject_prose_tokens() {
+        let dir = make_stub_dir("s-h3-no-models");
+        let claude_log = dir.join("claude.log");
+        let claude_bin = write_exec(
+            &dir,
+            "claude",
+            &format!(
+                "echo \"$*\" >> '{}'\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0; fi\nexit 0",
+                claude_log.display()
+            ),
+        );
+        let codex_log = dir.join("codex.log");
+        let codex_bin = write_exec(
+            &dir,
+            "codex",
+            &format!(
+                "echo \"$*\" >> '{}'\nif [ \"$1\" = \"--version\" ]; then echo '0.9.0'; exit 0; fi\nif [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\nexit 0",
+                codex_log.display()
+            ),
+        );
+        let prof = dir.join("profile");
+        fs::create_dir_all(&prof).unwrap();
+        fs::write(prof.join("settings.json"), r#"{"model":"claude-opus-5-6"}"#).unwrap();
+        fs::write(prof.join("config.toml"), "model = \"gpt-5.3-codex\"\n").unwrap();
+
+        let cp = ClaudeAdapter.probe_with_profile(&claude_bin, None, Some(&prof));
+        assert!(cp.cli_session_logged_in);
+        assert!(cp.models.iter().any(|m| m.id == "claude-opus-5-6"));
+        let c_args = fs::read_to_string(&claude_log).unwrap_or_default();
+        assert!(
+            !c_args.lines().any(|l| l.trim() == "models"),
+            "claude probe executed bare models prompt: {c_args}"
+        );
+
+        let xp = CodexAdapter.probe_with_profile(&codex_bin, None, Some(&prof));
+        assert!(xp.cli_session_logged_in);
+        assert!(xp.models.iter().any(|m| m.id == "gpt-5.3-codex"));
+        let x_args = fs::read_to_string(&codex_log).unwrap_or_default();
+        assert!(
+            !x_args.lines().any(|l| l.trim() == "models"),
+            "codex probe executed bare models prompt: {x_args}"
+        );
+
+        let parsed = parse_discovered_models_output(
+            CliAgentKind::Grok,
+            "well-known configuration error\nNot logged in\nPlease sign-in first\ngrok-4 Grok 4\nclaude-opus-5-6\n",
+            true,
+            vec![AgentRole::Chat],
+        );
+        let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["grok-4", "claude-opus-5-6"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

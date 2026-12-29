@@ -221,6 +221,8 @@ mod tests {
             served_model: Some("qev-0.8b".to_string()),
             tier,
             answers,
+            raw_extra_answer_keys: Vec::new(),
+            raw_extra_answers: BTreeMap::new(),
             usage: JevUsage {
                 input_tokens: 10,
                 output_tokens: 2,

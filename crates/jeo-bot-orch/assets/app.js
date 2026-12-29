@@ -428,6 +428,8 @@
       w2JevBackendUrlLabel: "Backend URL",
       w2JevBackendModelLabel: "Model ID",
       w2JevApiKeyEnvLabel: "API key env var",
+      w2JevEmbedUrlLabel: "Embed URL (bge-m3)",
+      w2JevRerankerUrlLabel: "Reranker URL (bge-reranker)",
       w2JevReviewOnErrorLabel: "Review on error",
       w2JevReviewPass: "pass",
       w2JevReviewDeny: "deny",
@@ -772,7 +774,7 @@
       codingPlanRoute: "에이전트 / 모델",
       codingPlanThinking: "사고",
       codingPlanCmd: "명령 미리보기",
-      codingPlanReceipt: "영수증 v2",
+      codingPlanReceipt: "Receipt v2",
       codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
       codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
       codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
@@ -826,17 +828,17 @@
       w1Clean: "깨끗함",
       w1Depth: "깊이",
       w2AcpBadge: "ACP",
-      w2AutoSwitchBadge: "자동전환",
+      w2AutoSwitchBadge: "자동 전환",
       w2CapsLabel: "지원 기능",
       w2CapFork: "분기",
       w2CapRewind: "되감기",
       w2CapCompact: "압축",
       w2CapResume: "재개",
-      w2CapSteering: "조향",
+      w2CapSteering: "실행 중 지시",
       w2CooldownBadge: "쿨다운",
       w2ClearCooldownBtn: "쿨다운 해제",
       w2CooldownCleared: "계정 쿨다운이 해제되었습니다.",
-      w2OriginBoundBadge: "출원고정",
+      w2OriginBoundBadge: "오리진 고정",
       w2AllowLocalLabel: "로컬 루프백 엔드포인트 허용",
       w2AllowLocalHint: "로컬/커스텀 서버에서 127.0.0.1 / localhost / ::1 허용",
       w2JevBackendTitle: "JEV 백엔드 및 안전 정책",
@@ -845,12 +847,14 @@
       w2JevBackendUrlLabel: "백엔드 URL",
       w2JevBackendModelLabel: "모델 ID",
       w2JevApiKeyEnvLabel: "API 키 환경 변수",
-      w2JevReviewOnErrorLabel: "오류 시 검토 정책",
+      w2JevEmbedUrlLabel: "임베딩 URL (bge-m3)",
+      w2JevRerankerUrlLabel: "리랭커 URL (bge-reranker)",
+      w2JevReviewOnErrorLabel: "검토 오류 시 처리",
       w2JevReviewPass: "통과(pass)",
       w2JevReviewDeny: "차단(deny)",
       w2JevSaveBackendBtn: "백엔드 저장",
       w2JevBackendSaved: "JEV 백엔드 설정이 저장되었습니다.",
-      w2JevOpsTitle: "JEV 작업 추적 (영수증 v2)",
+      w2JevOpsTitle: "JEV 작업 추적 (Receipt v2)",
       w2JevOpRouteSkills: "RouteSkills",
       w2JevOpPruneContext: "PruneContext",
       w2JevOpReview: "Review",
@@ -3507,6 +3511,15 @@
     const beSel = el("select", "select-input");
     beSel.setAttribute("aria-label", t("w2JevBackendLabel"));
     const curBackend = safeStr(jev.backend || "offline_fallback");
+    const backendConfigs = (jev.backend_configs && typeof jev.backend_configs === "object") ? jev.backend_configs : {};
+    const cfgForKind = function (kind) {
+      const saved = backendConfigs[kind];
+      return {
+        url: safeStr((saved && typeof saved.url === "string") ? saved.url : ""),
+        model: safeStr((saved && typeof saved.model === "string") ? saved.model : ""),
+        api_key_env: safeStr((saved && typeof saved.api_key_env === "string") ? saved.api_key_env : "")
+      };
+    };
     [
       "local_qev_gateway",
       "api",
@@ -3514,9 +3527,6 @@
       "gemini_decision",
       "ollama",
       "lm_studio",
-      "local_bge_embed",
-      "local_bge_reranker",
-      "harness_subprocess",
       "offline_fallback"
     ].forEach(function (kind) {
       const opt = el("option", "", kind);
@@ -3550,11 +3560,12 @@
     });
     beForm.appendChild(mkField(t("w2JevReviewOnErrorLabel"), revSel));
 
+    const initEp = cfgForKind(curBackend);
     const urlInp = el("input", "text-input");
     urlInp.type = "text";
     urlInp.autocomplete = "off";
     urlInp.spellcheck = false;
-    urlInp.value = safeStr(jev.backend_url || jev.qev_gateway_url || "");
+    urlInp.value = initEp.url;
     urlInp.setAttribute("aria-label", t("w2JevBackendUrlLabel"));
     beForm.appendChild(mkField(t("w2JevBackendUrlLabel"), urlInp));
 
@@ -3562,7 +3573,7 @@
     beModelInp.type = "text";
     beModelInp.autocomplete = "off";
     beModelInp.spellcheck = false;
-    beModelInp.value = safeStr(jev.backend_model || "");
+    beModelInp.value = initEp.model;
     beModelInp.setAttribute("aria-label", t("w2JevBackendModelLabel"));
     beForm.appendChild(mkField(t("w2JevBackendModelLabel"), beModelInp));
 
@@ -3570,9 +3581,33 @@
     beEnvInp.type = "text";
     beEnvInp.autocomplete = "off";
     beEnvInp.spellcheck = false;
-    beEnvInp.value = safeStr(jev.api_key_env || "");
+    beEnvInp.value = initEp.api_key_env;
     beEnvInp.setAttribute("aria-label", t("w2JevApiKeyEnvLabel"));
     beForm.appendChild(mkField(t("w2JevApiKeyEnvLabel"), beEnvInp));
+
+    const beEmbedInp = el("input", "text-input");
+    beEmbedInp.type = "text";
+    beEmbedInp.autocomplete = "off";
+    beEmbedInp.spellcheck = false;
+    beEmbedInp.value = safeStr(jev.bge_embed_url || "");
+    beEmbedInp.setAttribute("aria-label", t("w2JevEmbedUrlLabel"));
+    beForm.appendChild(mkField(t("w2JevEmbedUrlLabel"), beEmbedInp));
+
+    const beRerankInp = el("input", "text-input");
+    beRerankInp.type = "text";
+    beRerankInp.autocomplete = "off";
+    beRerankInp.spellcheck = false;
+    beRerankInp.value = safeStr(jev.bge_reranker_url || "");
+    beRerankInp.setAttribute("aria-label", t("w2JevRerankerUrlLabel"));
+    beForm.appendChild(mkField(t("w2JevRerankerUrlLabel"), beRerankInp));
+
+    // S-M8: Prefill each decision backend's own URL, model, and env var on selector change.
+    beSel.addEventListener("change", function () {
+      const ep = cfgForKind(beSel.value);
+      urlInp.value = ep.url;
+      beModelInp.value = ep.model;
+      beEnvInp.value = ep.api_key_env;
+    });
 
     beCard.appendChild(beForm);
     const beActions = el("div", "provider-actions-row");
@@ -3585,7 +3620,9 @@
         review_on_error: revSel.value,
         url: urlInp.value.trim(),
         model: beModelInp.value.trim(),
-        api_key_env: beEnvInp.value.trim()
+        api_key_env: beEnvInp.value.trim(),
+        embed_url: beEmbedInp.value.trim(),
+        reranker_url: beRerankInp.value.trim()
       });
     });
     beActions.appendChild(beSaveBtn);
@@ -4318,8 +4355,9 @@
 
   function buildApiProviderCard(ap) {
     const provKey = safeStr(ap.provider);
-    const isLocal = ap.kind === "local";
-    const supportsLocalOpt = isLocal || provKey === "llama-cpp" || provKey === "vllm" || provKey === "openai-compat";
+    const isOllamaOnly = provKey === "ollama";
+    const isLocalBadge = ap.kind === "local";
+    const supportsLocalOpt = provKey === "lmstudio" || provKey === "llama-cpp" || provKey === "vllm" || provKey === "openai-compat";
     const draft = state.providerDrafts[provKey] || {};
     const effectiveModel = typeof draft.model === "string" ? draft.model : safeStr(ap.default_model);
     const effectiveBase = typeof draft.base_url === "string" ? draft.base_url : safeStr(ap.base_url || "");
@@ -4327,7 +4365,7 @@
     const effectiveAllowLocal = typeof draft.allow_local === "boolean" ? draft.allow_local : Boolean(ap.allow_local);
     const effectiveAuth = typeof draft.auth_source === "string"
       ? draft.auth_source
-      : (supportsLocalOpt && ap.auth_source === "local"
+      : (supportsLocalOpt && (ap.auth_source === "local" || (ap.auth_source === "none" && isLocalBadge))
         ? "local"
         : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var"));
 
@@ -4337,10 +4375,10 @@
 
     const cHead = el("div", "agent-card-head");
     const nameWrap = el("div", "agent-title-wrap");
-    nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
+    nameWrap.appendChild(el("span", "badge " + (isLocalBadge ? "badge-neutral" : "badge-bot"), isLocalBadge ? t("providersLocalBadge") : t("providersApiBadge")));
     nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
     nameWrap.appendChild(el("span", "mono-cell agent-slug", provKey));
-    if (ap.key_origin_bound) {
+    if (ap.has_stored_key && ap.key_origin_bound) {
       nameWrap.appendChild(el("span", "badge badge-live", t("w2OriginBoundBadge")));
     }
     cHead.appendChild(nameWrap);
@@ -4350,7 +4388,7 @@
     if (ap.has_stored_key) {
       statusCls = "badge-live";
       statusTxt = t("providersStoredKeyBadge");
-    } else if (ap.available && !isLocal) {
+    } else if (ap.available && !isLocalBadge) {
       statusCls = "badge-live";
       statusTxt = t("providersEnvReadyBadge");
     } else if (ap.available) {
@@ -4406,7 +4444,7 @@
     let envInput = null;
     let localChk = null;
 
-    if (!isLocal) {
+    if (!isOllamaOnly) {
       const authField = el("div", "provider-field");
       authField.appendChild(el("label", "compact-label", t("providersAuthSourceLabel")));
       authSel = el("select", "select-input");
@@ -4469,7 +4507,8 @@
       form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
     }
 
-    if (supportsLocalOpt && !isLocal) {
+    // S-M13: Keep allow_local checkbox visible and reversible even after saving openai-compat/vllm/llama-cpp.
+    if (supportsLocalOpt) {
       const localWrap = el("label", "w2-checkbox-row");
       localChk = el("input", "");
       localChk.type = "checkbox";
@@ -4549,7 +4588,7 @@
         saveProviderDraft(provId, draftPatch);
         configureApiProvider(body, kInp);
       };
-    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, localChk, ap.has_stored_key === true, isLocal));
+    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, localChk, ap.has_stored_key === true, isOllamaOnly));
     actions.appendChild(saveBtn);
 
     const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));

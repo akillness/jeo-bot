@@ -2421,7 +2421,10 @@ fn run_tui_session(
             Ok(())
         }
         tui::TuiAction::SetJevBackend { backend } => {
-            match orch.set_jev_backend(backend, None, None, None, None, None, None) {
+            match orch.set_jev_backend(jeo_bot_bots::SetJevBackendOptions {
+                backend,
+                ..Default::default()
+            }) {
                 Ok(cfg) => {
                     if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
                         app.evolve_overview = Some(ov);
@@ -3800,9 +3803,9 @@ COMMANDS:
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
-  auth status|login|logout|models|select|sync-router Manage OAuth CLI agents (agy|claude|codex|jeo|gemini|opencode|pi), Orca accounts & models (alias: agents)
-  provider list|set|unset|select|models      Manage unified OAuth + API/local providers & 0600 credentials vault (alias: providers)
-  account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
+  auth status|login|logout|models|select|sync-router|capabilities Manage 18 CLI/ACP agents (7 core + 11 ACP), Orca accounts & capabilities (alias: agents)
+  provider list|set|unset|select|models      Manage OAuth + API/local providers (incl. lmstudio|deepseek|llama-cpp|vllm|openai-compat) & 0600 vault
+  account add|list|select|rm|clear-cooldown  Manage isolated multi-provider/multi-account CLI profiles (incl. jeo) & cooldowns
   code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
@@ -3811,7 +3814,7 @@ COMMANDS:
   show <slug>                                Show bot config JSON
   edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume
   rm <slug>                                  Remove a bot
-  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|router)
+  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|deepseek|ollama|lmstudio|llama-cpp|vllm|openai-compat|router)
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
                                              [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
@@ -3819,7 +3822,7 @@ COMMANDS:
   schedule add|list|tick|remove              Cron / interval / once scheduler
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
-  evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
+  evolve status|cua-status|cua-eval|kg|skill|jev [status|set-backend|trace]|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
   orch run|worker-start|worker-list|worker-status|worker-stop|send|reply|mail [--json] Structured orchestrator & Agent Mail
   worktree create|list|ps|rm|prune [--json]  Managed git worktrees & fail-closed jeo.yaml/orca.yaml hooks
@@ -3846,7 +3849,7 @@ OPTIONS:
   --dry-run                  Simulate replies without live provider calls
   --plain, --no-tui          Fall back to the plain interactive REPL
   --provider <provider>      Override provider (mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, router, ...)
-  --agent <kind>             Override CLI agent (agy, claude, codex, jeo, gemini, opencode, pi)
+  --agent <kind>             Override CLI/ACP agent (18 agents: agy, claude, codex, jeo, gemini, opencode, pi, grok, cursor, copilot, kimi, kiro, goose, hermes, qwen-code, cline, droid, devin)
   --role <chat|coding>       Initial prompt execution role
   --account <label|id>       Managed account selector for CLI agents
   --workspace <dir>          Workspace directory for chat/coding context

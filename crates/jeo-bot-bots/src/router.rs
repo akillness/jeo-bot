@@ -623,6 +623,8 @@ impl BotOrchestrator {
                 require_agent_login_even_in_dry_run: false,
                 tools: Vec::new(),
                 tool_choice: None,
+                parallel_tool_calls: None,
+                managed_account_override: None,
                 progress_tx: None,
             },
         )?;

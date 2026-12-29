@@ -417,8 +417,9 @@ jeo-bot evolve jev shadow-report
 
 | 명령어 | 역할 |
 |---|---|
-| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router` | 공식 CLI 전용 에이전트 로그인 라우터(`agy`/`claude`/`codex`/`jeo`) 및 Orca 계정 브릿지 |
-| `jeo-bot account add\|list\|select\|rm` | 격리 `0700` 멀티 프로바이더·멀티 계정 CLI 프로필 관리(`jeo --provider` 포함) |
+| `jeo-bot auth\|agents status\|login\|logout\|models\|select\|sync-router\|capabilities` | 18개 CLI/ACP 에이전트(핵심 7종 + ACP 11종: `grok`, `cursor`, `copilot`, `kimi`, `kiro`, `goose`, `hermes`, `qwen-code`, `cline`, `droid`, `devin`) 및 Orca 계정 브릿지 |
+| `jeo-bot provider list\|set\|unset\|select\|models` | 통합 OAuth + 클라우드/로컬 API 프로바이더(`openai`, `anthropic`, `gemini`, `openrouter`, `deepseek`, `ollama`, `lmstudio`, `llama-cpp`, `vllm`, `openai-compat`) 및 오리진 고정 `0600` 볼트 |
+| `jeo-bot account add\|list\|select\|rm\|clear-cooldown` | 격리 `0700` 멀티 프로바이더·멀티 계정 CLI 프로필(`jeo --provider` 포함), 자동 전환 쿨다운 및 쿨다운 해제 |
 | `jeo-bot code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | 보호 경로 검사, `ToolGate`, `Receipt v2` 적용 워크스페이스 코딩 에이전트 실행 |
 | `jeo-bot setup` | 스마트 라우터, API 키 없는 CLI 에이전트 자동 감지, 기본 `ThinkingLevel`, 기본 봇 가이드 마법사 (`--non-interactive --yes`) |
 | `jeo-bot doctor [--json]` | 홈/DB, 라우터 가용 라우트, CLI 에이전트 로그인(`agy`/`claude`/`codex`/`jeo` + Orca), 오케스트레이션, 정책 미러 점검 |
@@ -435,7 +436,7 @@ jeo-bot evolve jev shadow-report
 | `jeo-bot channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
 | `jeo-bot schedule add\|list\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원) |
 | `jeo-bot mcp list\|check\|call` | 봇별 MCP `tools.json` 검증, 허용 목록 확인 및 정책 게이트 기반 stdio 호출 |
-| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | 자가 진화 현황, CUA 게이트 상태/평가, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 상태, 코드 인덱스 |
+| `jeo-bot evolve status\|cua-status\|cua-eval\|kg\|skill\|jev [status\|set-backend\|trace]\|code` | 자가 진화 현황, CUA 게이트 상태/평가, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 멀티 백엔드 설정/추적(`RouteSkills`/`PruneContext`/`Review`), 코드 인덱스 |
 | `jeo-bot orch status\|backends [--json]` | 독립 실행 네이티브 오케스트레이션 백엔드 (`tmux` → `headless`) |
 | `jeo-bot import [--source <dir>] [--dry-run]` | 시크릿 마스킹 이식형 봇 디렉터리 가져오기 (`SOUL.md`, `MEMORY.md`, `bot.json`) |
 | `jeo-bot policy verify [--json]` | 순수 Rust 정책 미러 자체 검증 실행 |

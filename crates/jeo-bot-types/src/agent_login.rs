@@ -218,6 +218,7 @@ pub enum CliAgentKind {
     Codex,
     Jeo,
     Gemini,
+    #[serde(rename = "opencode", alias = "open-code")]
     OpenCode,
     Pi,
     // Orca ACP coding/chat agents (Wave 2)
@@ -1412,5 +1413,38 @@ mod tests {
         assert!(!json_s.contains("alice@example.test"), "{json_s}");
         assert!(!json_s.contains("/Users/someone"), "{json_s}");
         assert!(json_s.contains("a***@example.test"), "{json_s}");
+    }
+
+    #[test]
+    fn wave2_s_h1_opencode_wave1_serde_backward_compat() {
+        for raw in ["\"opencode\"", "\"open-code\""] {
+            let parsed: CliAgentKind = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, CliAgentKind::OpenCode);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"opencode\"");
+        }
+        // Wave 1 core 7 serialize identically.
+        let core_wire: Vec<String> = CliAgentKind::CORE_SEVEN
+            .iter()
+            .map(|k| serde_json::to_string(k).unwrap())
+            .collect();
+        assert_eq!(
+            core_wire,
+            vec![
+                "\"agy\"",
+                "\"claude\"",
+                "\"codex\"",
+                "\"jeo\"",
+                "\"gemini\"",
+                "\"opencode\"",
+                "\"pi\"",
+            ]
+        );
+        // Wave 1 accounts.json with "opencode" loads cleanly and re-emits "opencode".
+        let accts_raw = r#"{"version":1,"accounts":[{"id":"oc1","agent":"opencode","label":"oc","active":true,"created_at_ms":1}],"updated_at":""}"#;
+        let accts: ManagedAccountsFile = serde_json::from_str(accts_raw).unwrap();
+        assert_eq!(accts.accounts[0].agent, CliAgentKind::OpenCode);
+        assert!(serde_json::to_string(&accts)
+            .unwrap()
+            .contains("\"agent\":\"opencode\""));
     }
 }

@@ -344,27 +344,7 @@ fn is_retryable_coding_error(err: &AiError) -> bool {
 }
 
 fn is_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
-    match err {
-        AiError::NotAuthenticated { .. } => Some("not_authenticated"),
-        AiError::HttpStatus { status: 429, .. } => Some("http_429"),
-        AiError::Cli { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("429") || lower.contains("rate limit") || lower.contains("rate_limit")
-            {
-                Some("rate_limit")
-            } else if lower.contains("quota")
-                || lower.contains("hit your limit")
-                || lower.contains("limit reached")
-            {
-                Some("quota_exceeded")
-            } else if lower.contains("not authenticated") || lower.contains("not logged in") {
-                Some("not_authenticated")
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    jeo_bot_ai::classify_cooldown_trigger_error(err)
 }
 
 fn reconcile_route_model_for_status(
@@ -609,8 +589,15 @@ impl BotOrchestrator {
             consecutive_failures: 0,
             auto_switch_eligible: None,
         };
-        accounts.accounts.push(entry);
-        let saved = self.home.save_accounts_file(&accounts)?;
+        let saved = self.home.mutate_accounts_file(|af| {
+            if activate {
+                for a in af.accounts.iter_mut().filter(|a| a.agent == params.agent) {
+                    a.active = false;
+                }
+            }
+            af.accounts.push(entry);
+            Ok((true, af.clone()))
+        })?;
         let (summaries, active_id) =
             build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
         status.managed_accounts = summaries.clone();
@@ -789,13 +776,26 @@ impl BotOrchestrator {
             profile_dir.as_deref(),
         );
         let model_count = status.models.iter().filter(|m| m.available).count();
-        if let Some(idx) = matched_idx {
-            let entry = &mut accounts.accounts[idx];
-            entry.last_verified_at_ms = Some(now_ms());
-            entry.last_logged_in = status.logged_in;
-            entry.last_model_count = model_count;
-        }
-        let saved = self.home.save_accounts_file(&accounts)?;
+        let selected_id = (matched_idx.is_some()).then(|| selected_account.clone());
+        let logged_in_now = status.logged_in;
+        let saved = self.home.mutate_accounts_file(|af| {
+            for a in af.accounts.iter_mut().filter(|a| a.agent == params.agent) {
+                a.active = false;
+            }
+            if let Some(ref sid) = selected_id {
+                if let Some(entry) = af
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.agent == params.agent && a.id == *sid)
+                {
+                    entry.active = true;
+                    entry.last_verified_at_ms = Some(now_ms());
+                    entry.last_logged_in = logged_in_now;
+                    entry.last_model_count = model_count;
+                }
+            }
+            Ok((true, af.clone()))
+        })?;
         let (summaries, active_id) =
             build_managed_summaries_for_agent(params.agent, &saved.accounts, &status);
         status.managed_accounts = summaries;
@@ -945,7 +945,12 @@ impl BotOrchestrator {
             })?;
         let removed = accounts.accounts.remove(pos);
         let profile_dir_deleted = self.home.remove_account_profile_dir(agent, &removed.id)?;
-        self.home.save_accounts_file(&accounts)?;
+        self.home.mutate_accounts_file(|af| {
+            let before = af.accounts.len();
+            af.accounts
+                .retain(|a| !(a.agent == agent && a.id == removed.id));
+            Ok((af.accounts.len() != before, ()))
+        })?;
         // M1: Clear matching managed_account pins from both router.json routes and bot.json bots.
         // R4-L1: Reconcile incompatible jeo route models against the newly active account / system login.
         let mut warnings = Vec::new();
@@ -1070,7 +1075,7 @@ impl BotOrchestrator {
             claude_config_dir,
             &active_profiles,
         );
-        let mut dirty = false;
+        let mut updates: Vec<(CliAgentKind, String, bool, usize)> = Vec::new();
         for st in &mut snap.agents {
             let (summaries, active_id) =
                 build_managed_summaries_for_agent(st.agent, &accounts.accounts, st);
@@ -1086,15 +1091,30 @@ impl BotOrchestrator {
                         entry.last_logged_in = st.logged_in;
                         entry.last_model_count = avail_count;
                         entry.last_verified_at_ms = Some(now_ms());
-                        dirty = true;
+                        updates.push((st.agent, active_id.clone(), st.logged_in, avail_count));
                     }
                 }
             }
             st.managed_accounts = summaries;
             st.active_managed_account = Some(active_id);
         }
-        if dirty {
-            let _ = self.home.save_accounts_file(&accounts);
+        if !updates.is_empty() {
+            let _ = self.home.mutate_accounts_file(|af| {
+                let mut changed = false;
+                for (ag, aid, ok, count) in &updates {
+                    if let Some(entry) = af
+                        .accounts
+                        .iter_mut()
+                        .find(|e| e.agent == *ag && e.id == *aid)
+                    {
+                        entry.last_logged_in = *ok;
+                        entry.last_model_count = *count;
+                        entry.last_verified_at_ms = Some(now_ms());
+                        changed = true;
+                    }
+                }
+                Ok((changed, ()))
+            });
         }
         snap
     }
@@ -1935,7 +1955,22 @@ impl BotOrchestrator {
                             }
                         }
                         let latency_ms = overall_start.elapsed().as_millis() as u64;
-                        let safe_output = sanitize_line(&out.output);
+                        let mut safe_output = sanitize_line(&out.output);
+                        if let Some(ref b) = bot {
+                            match self.jev_review_output_and_audit(
+                                &b.slug,
+                                "code",
+                                trimmed_prompt,
+                                &safe_output,
+                            ) {
+                                Ok((reviewed_text, _status)) => {
+                                    safe_output = reviewed_text;
+                                }
+                                Err(rev_err) => {
+                                    return Err(rev_err);
+                                }
+                            }
+                        }
                         if let Ok(db) = self.home.open_db() {
                             let _ = db.record_router_success(
                                 cand_agent.provider_name(),
@@ -4224,15 +4259,14 @@ case "$MODEL" in
   *) echo "provider mismatch: requested $MODEL on $PROV account" >&2 ; exit 1 ;;
 esac"#,
         );
-        let bins = AgentBinaryOverrides::default()
-            .with_bin(CliAgentKind::Agy, no_cli.clone())
-            .with_bin(CliAgentKind::Claude, mock_claude)
-            .with_bin(CliAgentKind::Codex, no_cli.clone())
-            .with_bin(CliAgentKind::Gemini, no_cli.clone())
-            .with_bin(CliAgentKind::OpenCode, no_cli.clone())
-            .with_bin(CliAgentKind::Pi, no_cli)
-            .with_bin(CliAgentKind::Jeo, mock_jeo)
+        let mut bins = AgentBinaryOverrides::default()
             .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string());
+        for kind in CliAgentKind::ALL {
+            bins = bins.with_bin(kind, no_cli.clone());
+        }
+        bins = bins
+            .with_bin(CliAgentKind::Claude, mock_claude)
+            .with_bin(CliAgentKind::Jeo, mock_jeo);
         let orch = BotOrchestrator::new(orch.home.clone()).with_binary_overrides(bins);
 
         // --- R4-M1 (non-jeo): custom model claude-opus-5-6 is preserved across select, chat, coding, sync, and account switches ---

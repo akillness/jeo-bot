@@ -3194,6 +3194,8 @@ fn handle_ui_evolve_jev_backend(
     let url = parsed.get("url").and_then(Value::as_str);
     let model = parsed.get("model").and_then(Value::as_str);
     let api_key_env = parsed.get("api_key_env").and_then(Value::as_str);
+    let embed_url = parsed.get("embed_url").and_then(Value::as_str);
+    let reranker_url = parsed.get("reranker_url").and_then(Value::as_str);
     let review_on_error = match parsed.get("review_on_error").and_then(Value::as_str) {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
             "pass" => Some(jeo_bot_types::JevReviewOnError::Pass),
@@ -3252,7 +3254,7 @@ fn handle_ui_evolve_jev_backend(
         }
         None => None,
     };
-    if [url, model, api_key_env]
+    if [url, model, api_key_env, embed_url, reranker_url]
         .into_iter()
         .flatten()
         .any(|v| contains_active_token(v, server_token))
@@ -3267,15 +3269,17 @@ fn handle_ui_evolve_jev_backend(
         );
     }
     let orch = make_orch(home, ui_state);
-    match orch.set_jev_backend(
+    match orch.set_jev_backend(jeo_bot_bots::SetJevBackendOptions {
         backend,
-        url,
-        model,
+        backend_url: url,
+        backend_model: model,
         api_key_env,
+        embed_url,
+        reranker_url,
         review_on_error,
         fallback_backends,
         mode,
-    ) {
+    }) {
         Ok(cfg) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
             let overview = orch

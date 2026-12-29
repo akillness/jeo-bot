@@ -252,11 +252,11 @@ impl HttpJevClient {
         }
     }
 
-    fn decode_backend_payload(
+    fn decode_backend_payload_with_extras(
         &self,
         raw_payload: &Value,
         questions: &BTreeMap<String, JevQuestion>,
-    ) -> Result<DecodedJevPayload, JevError> {
+    ) -> Result<DecodedJevPayloadWithExtras, JevError> {
         match self.config.kind {
             JevBackendKind::Ollama => {
                 let content = raw_payload
@@ -271,7 +271,7 @@ impl HttpJevClient {
                 let inner: Value = serde_json::from_str(content).map_err(|e| {
                     JevError::MalformedResponse(format!("invalid ollama JSON content: {e}"))
                 })?;
-                parse_systemone_response(&inner, questions)
+                parse_systemone_response_capturing_drop_extras(&inner, questions)
             }
             JevBackendKind::LmStudio => {
                 let content = raw_payload
@@ -289,9 +289,9 @@ impl HttpJevClient {
                 let inner: Value = serde_json::from_str(content).map_err(|e| {
                     JevError::MalformedResponse(format!("invalid lm_studio JSON content: {e}"))
                 })?;
-                parse_systemone_response(&inner, questions)
+                parse_systemone_response_capturing_drop_extras(&inner, questions)
             }
-            _ => parse_systemone_response(raw_payload, questions),
+            _ => parse_systemone_response_capturing_drop_extras(raw_payload, questions),
         }
     }
 }
@@ -537,7 +537,8 @@ impl JevClient for HttpJevClient {
         let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|e| JevError::MalformedResponse(format!("invalid JSON response: {e}")))?;
-        let (served_model, answers, usage) = self.decode_backend_payload(&payload, questions)?;
+        let (served_model, answers, usage, raw_extra_answer_keys, raw_extra_answers) =
+            self.decode_backend_payload_with_extras(&payload, questions)?;
         let tier = self.resolve_tier(served_model.as_deref());
 
         Ok(JevRawResponse {
@@ -545,6 +546,8 @@ impl JevClient for HttpJevClient {
             served_model,
             tier,
             answers,
+            raw_extra_answer_keys,
+            raw_extra_answers,
             usage,
             latency_ms: start.elapsed().as_millis() as u64,
             cached: false,
@@ -554,6 +557,44 @@ impl JevClient for HttpJevClient {
 }
 
 pub type DecodedJevPayload = (Option<String>, BTreeMap<String, JevAnswer>, JevUsage);
+pub type DecodedJevPayloadWithExtras = (
+    Option<String>,
+    BTreeMap<String, JevAnswer>,
+    JevUsage,
+    Vec<String>,
+    BTreeMap<String, Value>,
+);
+
+/// Decode `/v1/systemone` response strictly for requested questions while capturing
+/// unrequested `drop_*` answer keys so `jev_prune_context` can detect adversarial HTTP
+/// backends trying to drop pinned blocks (STD-L4).
+fn parse_systemone_response_capturing_drop_extras(
+    payload: &Value,
+    questions: &BTreeMap<String, JevQuestion>,
+) -> Result<DecodedJevPayloadWithExtras, JevError> {
+    let mut raw_extra_keys = Vec::new();
+    let mut raw_extra_answers = BTreeMap::new();
+    let mut filtered_payload = payload.clone();
+    if let Some(answers_obj) = filtered_payload
+        .as_object_mut()
+        .and_then(|o| o.get_mut("answers"))
+        .and_then(Value::as_object_mut)
+    {
+        let extra_drop_keys: Vec<String> = answers_obj
+            .keys()
+            .filter(|k| !questions.contains_key(*k) && k.starts_with("drop_"))
+            .cloned()
+            .collect();
+        for k in extra_drop_keys {
+            if let Some(v) = answers_obj.remove(&k) {
+                raw_extra_keys.push(k.clone());
+                raw_extra_answers.insert(k, v);
+            }
+        }
+    }
+    let (model, answers, usage) = parse_systemone_response(&filtered_payload, questions)?;
+    Ok((model, answers, usage, raw_extra_keys, raw_extra_answers))
+}
 
 /// Strict decoder for `/v1/systemone` decision payloads.
 /// Rejects missing/extra question IDs, malformed types, non-finite/out-of-range values,
@@ -948,6 +989,8 @@ impl JevClient for OfflineFallbackClient {
             served_model: Some("rust-offline-fallback".to_string()),
             tier: JevAttestationTier::OfflineFallback,
             answers,
+            raw_extra_answer_keys: Vec::new(),
+            raw_extra_answers: BTreeMap::new(),
             usage: JevUsage::default(),
             latency_ms: start.elapsed().as_millis() as u64,
             cached: false,

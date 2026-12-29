@@ -173,78 +173,196 @@ pub struct ApiProviderStatus {
     pub key_origin_bound: bool,
 }
 
-pub fn api_provider_display_name(provider: &str) -> &'static str {
-    match provider {
-        "openai" => "OpenAI API",
-        "anthropic" => "Anthropic API",
-        "gemini" => "Google Gemini API",
-        "openrouter" => "OpenRouter API",
-        "deepseek" => "DeepSeek API",
-        "ollama" => "Ollama (Local)",
-        "lmstudio" => "LM Studio (Local)",
-        "llama-cpp" => "llama.cpp Server",
-        "vllm" => "vLLM Server",
-        "openai-compat" => "OpenAI-Compatible",
-        _ => "API Provider",
-    }
+/// Declarative single source of truth for all supported API and local providers (STD-L2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiProviderSpec {
+    pub name: &'static str,
+    pub display_name: &'static str,
+    pub default_base_url: &'static str,
+    pub default_model: &'static str,
+    pub default_api_key_env: Option<&'static str>,
+    pub base_url_env: Option<&'static str>,
+    pub supports_local: bool,
+    pub keyless_local_default: bool,
+    pub strict_pinned_origin: bool,
+    pub supports_tools_and_images: bool,
+    pub curated_models: &'static [&'static str],
 }
 
-pub fn api_provider_default_base_url(provider: &str) -> &'static str {
-    match provider {
-        "openai" => "https://api.openai.com/v1",
-        "anthropic" => "https://api.anthropic.com",
-        "gemini" => "https://generativelanguage.googleapis.com",
-        "openrouter" => "https://openrouter.ai/api/v1",
-        "deepseek" => "https://api.deepseek.com",
-        "ollama" => "http://127.0.0.1:11434",
-        "lmstudio" => "http://127.0.0.1:1234/v1",
-        "llama-cpp" => "http://127.0.0.1:8080/v1",
-        "vllm" => "http://127.0.0.1:8000/v1",
-        "openai-compat" => "",
-        _ => "",
-    }
-}
-
-pub fn api_provider_default_model(provider: &str) -> &'static str {
-    match provider {
-        "openai" => "gpt-4o-mini",
-        "anthropic" => "claude-sonnet-4-6",
-        "gemini" => "gemini-2.5-flash",
-        "openrouter" => "anthropic/claude-3.5-sonnet",
-        "deepseek" => "deepseek-chat",
-        "ollama" => "llama3.2",
-        "lmstudio" => "local-model",
-        "llama-cpp" => "default",
-        "vllm" => "default",
-        "openai-compat" => "default",
-        _ => "default",
-    }
-}
-
-pub fn curated_models_for_api_provider(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "openai" => &["gpt-4o-mini", "gpt-4.1", "gpt-5", "o3-mini", "gpt-4o"],
-        "anthropic" => &[
+pub const API_PROVIDER_CATALOG: &[ApiProviderSpec] = &[
+    ApiProviderSpec {
+        name: "openai",
+        display_name: "OpenAI API",
+        default_base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        default_api_key_env: Some("OPENAI_API_KEY"),
+        base_url_env: Some("OPENAI_BASE_URL"),
+        supports_local: false,
+        keyless_local_default: false,
+        strict_pinned_origin: true,
+        supports_tools_and_images: true,
+        curated_models: &["gpt-4o-mini", "gpt-4.1", "gpt-5", "o3-mini", "gpt-4o"],
+    },
+    ApiProviderSpec {
+        name: "anthropic",
+        display_name: "Anthropic API",
+        default_base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-6",
+        default_api_key_env: Some("ANTHROPIC_API_KEY"),
+        base_url_env: Some("ANTHROPIC_BASE_URL"),
+        supports_local: false,
+        keyless_local_default: false,
+        strict_pinned_origin: true,
+        supports_tools_and_images: true,
+        curated_models: &[
             "claude-sonnet-4-6",
             "claude-opus-4-6",
             "claude-sonnet-4-5",
             "claude-haiku-4-5",
         ],
-        "gemini" => &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
-        "openrouter" => &[
+    },
+    ApiProviderSpec {
+        name: "gemini",
+        display_name: "Google Gemini API",
+        default_base_url: "https://generativelanguage.googleapis.com",
+        default_model: "gemini-2.5-flash",
+        default_api_key_env: Some("GEMINI_API_KEY"),
+        base_url_env: None,
+        supports_local: false,
+        keyless_local_default: false,
+        strict_pinned_origin: true,
+        supports_tools_and_images: false,
+        curated_models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+    },
+    ApiProviderSpec {
+        name: "openrouter",
+        display_name: "OpenRouter API",
+        default_base_url: "https://openrouter.ai/api/v1",
+        default_model: "anthropic/claude-3.5-sonnet",
+        default_api_key_env: Some("OPENROUTER_API_KEY"),
+        base_url_env: None,
+        supports_local: false,
+        keyless_local_default: false,
+        strict_pinned_origin: true,
+        supports_tools_and_images: true,
+        curated_models: &[
             "anthropic/claude-3.5-sonnet",
             "openai/gpt-4o-mini",
             "google/gemini-2.5-flash",
             "deepseek/deepseek-chat",
         ],
-        "deepseek" => &["deepseek-chat", "deepseek-reasoner"],
-        "ollama" => &["llama3.2", "llama3.3", "qwen2.5-coder", "mistral"],
-        "lmstudio" => &["local-model"],
-        "llama-cpp" => &["default"],
-        "vllm" => &["default"],
-        "openai-compat" => &["default"],
-        _ => &[],
-    }
+    },
+    ApiProviderSpec {
+        name: "deepseek",
+        display_name: "DeepSeek API",
+        default_base_url: "https://api.deepseek.com",
+        default_model: "deepseek-chat",
+        default_api_key_env: Some("DEEPSEEK_API_KEY"),
+        base_url_env: Some("DEEPSEEK_BASE_URL"),
+        supports_local: false,
+        keyless_local_default: false,
+        strict_pinned_origin: true,
+        supports_tools_and_images: true,
+        curated_models: &["deepseek-chat", "deepseek-reasoner"],
+    },
+    ApiProviderSpec {
+        name: "ollama",
+        display_name: "Ollama (Local)",
+        default_base_url: "http://127.0.0.1:11434",
+        default_model: "llama3.2",
+        default_api_key_env: None,
+        base_url_env: Some("OLLAMA_HOST"),
+        supports_local: true,
+        keyless_local_default: true,
+        strict_pinned_origin: false,
+        supports_tools_and_images: false,
+        curated_models: &["llama3.2", "llama3.3", "qwen2.5-coder", "mistral"],
+    },
+    ApiProviderSpec {
+        name: "lmstudio",
+        display_name: "LM Studio (Local)",
+        default_base_url: "http://127.0.0.1:1234/v1",
+        default_model: "local-model",
+        default_api_key_env: Some("LM_STUDIO_API_KEY"),
+        base_url_env: Some("LM_STUDIO_BASE_URL"),
+        supports_local: true,
+        keyless_local_default: true,
+        strict_pinned_origin: false,
+        supports_tools_and_images: true,
+        curated_models: &["local-model"],
+    },
+    ApiProviderSpec {
+        name: "llama-cpp",
+        display_name: "llama.cpp Server",
+        default_base_url: "http://127.0.0.1:8080/v1",
+        default_model: "default",
+        default_api_key_env: Some("LLAMA_CPP_API_KEY"),
+        base_url_env: Some("LLAMA_CPP_BASE_URL"),
+        supports_local: true,
+        keyless_local_default: false,
+        strict_pinned_origin: false,
+        supports_tools_and_images: true,
+        curated_models: &["default"],
+    },
+    ApiProviderSpec {
+        name: "vllm",
+        display_name: "vLLM Server",
+        default_base_url: "http://127.0.0.1:8000/v1",
+        default_model: "default",
+        default_api_key_env: Some("VLLM_API_KEY"),
+        base_url_env: Some("VLLM_BASE_URL"),
+        supports_local: true,
+        keyless_local_default: false,
+        strict_pinned_origin: false,
+        supports_tools_and_images: true,
+        curated_models: &["default"],
+    },
+    ApiProviderSpec {
+        name: "openai-compat",
+        display_name: "OpenAI-Compatible",
+        default_base_url: "",
+        default_model: "default",
+        default_api_key_env: Some("OPENAI_COMPAT_API_KEY"),
+        base_url_env: Some("OPENAI_COMPAT_BASE_URL"),
+        supports_local: true,
+        keyless_local_default: false,
+        strict_pinned_origin: false,
+        supports_tools_and_images: true,
+        curated_models: &["default"],
+    },
+];
+
+pub fn api_provider_spec(provider: &str) -> Option<&'static ApiProviderSpec> {
+    let norm = match provider.trim().to_ascii_lowercase().as_str() {
+        "llama-server" | "llamacpp" => "llama-cpp".to_string(),
+        "lm-studio" | "lm_studio" => "lmstudio".to_string(),
+        other => other.to_string(),
+    };
+    API_PROVIDER_CATALOG.iter().find(|s| s.name == norm)
+}
+
+pub fn api_provider_display_name(provider: &str) -> &'static str {
+    api_provider_spec(provider)
+        .map(|s| s.display_name)
+        .unwrap_or("API Provider")
+}
+
+pub fn api_provider_default_base_url(provider: &str) -> &'static str {
+    api_provider_spec(provider)
+        .map(|s| s.default_base_url)
+        .unwrap_or("")
+}
+
+pub fn api_provider_default_model(provider: &str) -> &'static str {
+    api_provider_spec(provider)
+        .map(|s| s.default_model)
+        .unwrap_or("default")
+}
+
+pub fn curated_models_for_api_provider(provider: &str) -> &'static [&'static str] {
+    api_provider_spec(provider)
+        .map(|s| s.curated_models)
+        .unwrap_or(&[])
 }
 
 #[cfg(test)]

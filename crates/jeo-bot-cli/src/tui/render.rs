@@ -1086,6 +1086,22 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             chunks[0].width.saturating_sub(2) as usize,
         ));
 
+    let top_inner_h = chunks[0].height.saturating_sub(2);
+    let show_pinned_footer = top_inner_h >= 4;
+    let footer_h = if show_pinned_footer { 2 } else { 0 };
+    let list_area = Rect {
+        x: chunks[0].x + 1,
+        y: chunks[0].y + 1,
+        width: chunks[0].width.saturating_sub(2),
+        height: top_inner_h.saturating_sub(footer_h),
+    };
+    let footer_area = Rect {
+        x: chunks[0].x + 1,
+        y: chunks[0].y + 1 + list_area.height,
+        width: chunks[0].width.saturating_sub(2),
+        height: footer_h,
+    };
+    let mut footer_lines: Vec<Line<'_>> = Vec::new();
     let mut top_lines: Vec<Line<'_>> = Vec::new();
     let mut selected_agent_line = 0usize;
     if let Some(snap) = app.agents_snapshot.as_ref() {
@@ -1242,7 +1258,7 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     caps.steering.as_str()
                 )
             };
-            top_lines.push(Line::from(Span::styled(
+            footer_lines.push(Line::from(Span::styled(
                 truncate_width(&cap_line, max_w),
                 Style::default().fg(Color::DarkGray),
             )));
@@ -1254,7 +1270,7 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     sel_ag.agent.as_str()
                 )
             };
-            top_lines.push(Line::from(Span::styled(
+            footer_lines.push(Line::from(Span::styled(
                 truncate_width(&add_hint, max_w),
                 Style::default().fg(Color::Cyan),
             )));
@@ -1271,33 +1287,29 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     sel_ap.provider
                 )
             };
-            top_lines.push(Line::from(Span::styled(
+            footer_lines.push(Line::from(Span::styled(
                 truncate_width(&set_hint, max_w),
                 Style::default().fg(Color::Cyan),
             )));
-            if app.agent_cursor + 1 == snap.agents.len() + app.api_providers.len() {
-                selected_agent_line = top_lines.len().saturating_sub(1);
-            }
         }
     } else {
         top_lines.push(Line::from(
             "Loading agents snapshot... (press r to refresh)",
         ));
     }
-    let agents_scroll_y = scroll_offset_for_row(
-        selected_agent_line,
-        chunks[0].height.saturating_sub(2),
-        top_lines.len(),
-    );
+    let agents_scroll_y =
+        scroll_offset_for_row(selected_agent_line, list_area.height, top_lines.len());
+    frame.render_widget(top_block, chunks[0]);
     frame.render_widget(
-        Paragraph::new(top_lines)
-            .scroll((agents_scroll_y, 0))
-            .block(top_block),
-        chunks[0],
+        Paragraph::new(top_lines).scroll((agents_scroll_y, 0)),
+        list_area,
     );
+    if show_pinned_footer && !footer_lines.is_empty() {
+        frame.render_widget(Paragraph::new(footer_lines), footer_area);
+    }
 
     let bot_title = if app.lang == TuiLang::Ko {
-        " JEV 라우팅 · RTK 압축 · 영수증 v2 "
+        " JEV 라우팅 · RTK 압축 · Receipt v2 "
     } else {
         " JEV Routing · RTK Compression · Receipt v2 "
     };
@@ -1314,12 +1326,22 @@ fn draw_agents_jev_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         bot_lines.push(Line::from(Span::styled(
             truncate_width(
                 &format!(
-                    "mode:{}  backend:{}  review_on_error:{}  breakers:{}  receipts:{}",
+                    "mode:{}  backend:{}  review_on_error:{}",
                     sanitize_tui_text(&j.mode),
                     sanitize_tui_text(&j.backend),
                     sanitize_tui_text(&j.review_on_error),
+                ),
+                max_w,
+            ),
+            Style::default(),
+        )));
+        bot_lines.push(Line::from(Span::styled(
+            truncate_width(
+                &format!(
+                    "breakers:{}  receipts:{}  decisions:{}",
                     j.breakers.len(),
-                    j.receipt_entries.len()
+                    j.receipt_entries.len(),
+                    j.recent_decisions.len(),
                 ),
                 max_w,
             ),

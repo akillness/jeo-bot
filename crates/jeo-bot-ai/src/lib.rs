@@ -16,9 +16,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, api_provider_default_model, AccountRotationTrace, AgentRole,
-    CliAgentKind, PromptBudgetStats, ProviderCredentialEntry, RouterExecutionTrace, RouterProfile,
-    TaskProgressSignal, ThinkingLevel,
+    api_provider_default_base_url, api_provider_default_model, api_provider_spec,
+    AccountRotationTrace, AgentRole, CliAgentKind, PromptBudgetStats, ProviderCredentialEntry,
+    RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -329,6 +329,8 @@ pub enum ContentPart {
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageSource>,
         #[serde(default)]
         is_error: bool,
     },
@@ -401,6 +403,10 @@ pub struct ChatRequest {
     pub tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_account_override: Option<String>,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
 }
@@ -431,6 +437,13 @@ impl ChatRequest {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub provider: ProviderKind,
@@ -451,6 +464,10 @@ pub struct ChatResponse {
     pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_rotation: Option<AccountRotationTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_status: Option<String>,
 }
 
 pub fn is_openai_reasoning_model(model: &str) -> bool {
@@ -864,13 +881,852 @@ pub fn verify_runtime_dns_not_private(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Probe an OpenAI-compatible endpoint's `/v1/models` with bounded timeout.
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const HTTP_READ_CHUNK_BYTES: usize = 8192;
+
+pub(crate) fn env_key_origin_matches(
+    provider: &str,
+    entry: Option<&ProviderCredentialEntry>,
+    target_base_url: &str,
+    env_base_url: Option<&str>,
+) -> bool {
+    let Some(target_origin) = canonical_url_origin(target_base_url) else {
+        return false;
+    };
+    let expected_origin = entry
+        .and_then(|e| {
+            e.key_origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    e.base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(canonical_url_origin)
+                })
+        })
+        .or_else(|| {
+            env_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(canonical_url_origin)
+        })
+        .or_else(|| {
+            let def = api_provider_default_base_url(provider);
+            (!def.is_empty())
+                .then(|| canonical_url_origin(def))
+                .flatten()
+        });
+    expected_origin.is_some_and(|exp| exp == target_origin)
+}
+
+pub(crate) struct HttpRequestSpec {
+    pub method: &'static str,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// Strictly enforce whole-request wall-clock deadlines for HTTP(S) requests.
+/// Plain `http://` uses a compact dependency-free `TcpStream` HTTP/1.1 client that sets
+/// `SO_RCVTIMEO`/`SO_SNDTIMEO` once before sending (avoiding `ureq 2.12.1`'s macOS
+/// `response.rs:364` `ErrorReader(EINVAL)` race on fast `Connection: close` loopback servers).
+/// `https://` delegates to `ureq` + `rustls` inside `execute_http_with_deadline`.
+pub(crate) fn execute_http_request_with_deadline(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    req: HttpRequestSpec,
+) -> Result<Vec<u8>, AiError> {
+    if req.url.len() >= 7 && req.url[..7].eq_ignore_ascii_case("http://") {
+        return execute_plain_http1_with_deadline(provider, timeout, max_bytes, key, req);
+    }
+    execute_http_with_deadline(provider, timeout, max_bytes, key, move |agent| {
+        let mut r = agent.request(req.method, &req.url);
+        for (k, v) in &req.headers {
+            r = r.set(k, v);
+        }
+        match req.body {
+            Some(ref bytes) => r.send_bytes(bytes),
+            None => r.call(),
+        }
+    })
+}
+
+fn parse_plain_http_url(url: &str) -> Result<(String, u16, String, String), String> {
+    if url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("URL contains invalid control bytes".to_string());
+    }
+    let rest = url
+        .get(7..)
+        .ok_or_else(|| "invalid http:// URL".to_string())?;
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match no_frag.find(['/', '?']) {
+        Some(idx) if no_frag.as_bytes()[idx] == b'?' => {
+            (&no_frag[..idx], format!("/{}", &no_frag[idx..]))
+        }
+        Some(idx) => (&no_frag[..idx], no_frag[idx..].to_string()),
+        None => (no_frag, "/".to_string()),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err("invalid HTTP URL authority".to_string());
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| "unclosed IPv6 literal in HTTP URL".to_string())?;
+        if addr.is_empty() {
+            return Err("empty IPv6 literal in HTTP URL".to_string());
+        }
+        let port = if tail.is_empty() {
+            80u16
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| "invalid port in HTTP URL".to_string())?
+        } else {
+            return Err("invalid IPv6 authority suffix".to_string());
+        };
+        (addr.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "invalid port in HTTP URL".to_string())?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 80u16)
+    };
+    if host.is_empty() {
+        return Err("empty host in HTTP URL".to_string());
+    }
+    Ok((host, port, authority.to_string(), path_and_query))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn decode_chunked_body<R: Read>(
+    stream: &mut R,
+    initial: &[u8],
+    max_bytes: usize,
+    deadline: Instant,
+    provider: &'static str,
+    timeout_secs_label: u64,
+    key_owned: Option<&str>,
+) -> Result<Vec<u8>, AiError> {
+    let mut raw = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; HTTP_READ_CHUNK_BYTES];
+    let max_raw_overhead = max_bytes.saturating_add(64 * 1024);
+
+    let read_more = |raw: &mut Vec<u8>, stream: &mut R, tmp: &mut [u8]| -> Result<usize, AiError> {
+        if Instant::now() >= deadline {
+            return Err(AiError::Timeout {
+                provider,
+                timeout_secs: timeout_secs_label,
+            });
+        }
+        if raw.len() >= max_raw_overhead {
+            return Err(AiError::BadResponse {
+                provider,
+                message: format!("HTTP response exceeded {max_bytes} byte safety limit"),
+            });
+        }
+        loop {
+            if Instant::now() >= deadline {
+                return Err(AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                });
+            }
+            let read_res = {
+                #[cfg(test)]
+                let _io_read = test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                stream.read(tmp)
+            };
+            match read_res {
+                Ok(n) => {
+                    if Instant::now() >= deadline {
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if Instant::now() < deadline {
+                        #[cfg(test)]
+                        thread::yield_now();
+                        continue;
+                    }
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs: timeout_secs_label,
+                    });
+                }
+                Err(e) => {
+                    let raw_msg = e.to_string();
+                    let lower = raw_msg.to_ascii_lowercase();
+                    if lower.contains("timed out")
+                        || lower.contains("timeout")
+                        || Instant::now() >= deadline
+                    {
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    let scrubbed = match key_owned {
+                        Some(k) => scrub_key(&raw_msg, k),
+                        None => raw_msg,
+                    };
+                    return Err(AiError::Http {
+                        provider,
+                        message: redact_secrets(&scrubbed).text,
+                    });
+                }
+            }
+        }
+    };
+
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if read_more(&mut raw, stream, &mut tmp)? == 0 {
+                return Err(AiError::BadResponse {
+                    provider,
+                    message: "truncated chunked HTTP response".to_string(),
+                });
+            }
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..line_end]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| AiError::BadResponse {
+            provider,
+            message: "invalid chunk size in HTTP response".to_string(),
+        })?;
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(AiError::BadResponse {
+                provider,
+                message: format!("HTTP response exceeded {max_bytes} byte safety limit"),
+            });
+        }
+        let needed = pos.saturating_add(chunk_len).saturating_add(2);
+        while raw.len() < needed {
+            if read_more(&mut raw, stream, &mut tmp)? == 0 {
+                return Err(AiError::BadResponse {
+                    provider,
+                    message: "truncated chunked HTTP body".to_string(),
+                });
+            }
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err(AiError::BadResponse {
+                provider,
+                message: "malformed chunk terminator in HTTP response".to_string(),
+            });
+        }
+        pos += 2;
+        if pos > 65_536 {
+            raw.drain(..pos);
+            pos = 0;
+        }
+    }
+    Ok(out)
+}
+
+fn execute_plain_http1_with_deadline(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    req: HttpRequestSpec,
+) -> Result<Vec<u8>, AiError> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    let effective = timeout.max(Duration::from_millis(100));
+    let timeout_secs_label = effective.as_secs().max(1);
+    let deadline = Instant::now() + effective;
+    let key_owned = key.map(str::to_string);
+
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, AiError>>(1);
+    thread::spawn(move || {
+        let map_io = |stage: &str, e: std::io::Error| -> AiError {
+            let raw = e.to_string();
+            let lower = raw.to_ascii_lowercase();
+            if e.kind() == std::io::ErrorKind::TimedOut
+                || e.kind() == std::io::ErrorKind::WouldBlock
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || Instant::now() >= deadline
+            {
+                AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                }
+            } else {
+                let scrubbed = match key_owned.as_deref() {
+                    Some(k) => scrub_key(&raw, k),
+                    None => raw,
+                };
+                AiError::Http {
+                    provider,
+                    message: format!("{stage}: {}", redact_secrets(&scrubbed).text),
+                }
+            }
+        };
+
+        let outcome = (|| -> Result<Vec<u8>, AiError> {
+            let (host, port, authority, path_and_query) =
+                parse_plain_http_url(&req.url).map_err(|m| AiError::Http {
+                    provider,
+                    message: m,
+                })?;
+            for (k, v) in &req.headers {
+                if k.is_empty()
+                    || k.bytes()
+                        .any(|b| b <= 0x20 || b == b':' || b == 0x7f || b == b'\r' || b == b'\n')
+                    || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(AiError::Http {
+                        provider,
+                        message: "invalid HTTP request header".to_string(),
+                    });
+                }
+            }
+
+            #[cfg(test)]
+            let per_io = effective.min(Duration::from_millis(10));
+            #[cfg(not(test))]
+            let per_io = effective.min(Duration::from_millis(500));
+            let addrs = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| map_io("dns", e))?;
+            let mut last_err: Option<(&'static str, std::io::Error)> = None;
+            let mut connected: Option<TcpStream> = None;
+            for addr in addrs {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs: timeout_secs_label,
+                    });
+                }
+                #[cfg(test)]
+                let connect_wait = rem.min(Duration::from_millis(100));
+                #[cfg(not(test))]
+                let connect_wait = rem.min(Duration::from_secs(5));
+                let conn_res = {
+                    #[cfg(test)]
+                    let _io_read = test_http_spawn_rwlock()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match TcpStream::connect_timeout(&addr, connect_wait) {
+                        Ok(s) => {
+                            let _ = s.set_nodelay(true);
+                            s.set_read_timeout(Some(per_io))
+                                .and_then(|()| s.set_write_timeout(Some(per_io)))
+                                .map(|()| s)
+                                .map_err(|e| ("set_timeout", e))
+                        }
+                        Err(e) => Err(("connect", e)),
+                    }
+                };
+                match conn_res {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(pair) => last_err = Some(pair),
+                }
+            }
+            let mut stream = connected.ok_or_else(|| {
+                last_err
+                    .map(|(stage, e)| map_io(stage, e))
+                    .unwrap_or_else(|| AiError::Http {
+                        provider,
+                        message: "failed to resolve HTTP host".to_string(),
+                    })
+            })?;
+
+            let mut head = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: jeo-bot\r\n",
+                req.method, path_and_query, authority
+            );
+            let mut has_content_len = false;
+            for (k, v) in &req.headers {
+                if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("content-length") {
+                    has_content_len = true;
+                }
+                head.push_str(k);
+                head.push_str(": ");
+                head.push_str(v);
+                head.push_str("\r\n");
+            }
+            if let Some(ref b) = req.body {
+                if !has_content_len {
+                    head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+                }
+            }
+            head.push_str("\r\n");
+            {
+                #[cfg(test)]
+                let _io_read = test_http_spawn_rwlock()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                stream
+                    .write_all(head.as_bytes())
+                    .map_err(|e| map_io("write", e))?;
+                if let Some(ref b) = req.body {
+                    stream.write_all(b).map_err(|e| map_io("write", e))?;
+                }
+                stream.flush().map_err(|e| map_io("write", e))?;
+            }
+
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
+            let hdr_end = loop {
+                if Instant::now() >= deadline {
+                    return Err(AiError::Timeout {
+                        provider,
+                        timeout_secs: timeout_secs_label,
+                    });
+                }
+                let read_res = {
+                    #[cfg(test)]
+                    let _io_read = test_http_spawn_rwlock()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    stream.read(&mut chunk)
+                };
+                match read_res {
+                    Ok(0) => {
+                        return Err(AiError::BadResponse {
+                            provider,
+                            message: "EOF before HTTP response headers".to_string(),
+                        });
+                    }
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = find_header_end(&raw) {
+                            break end;
+                        }
+                        if raw.len() > MAX_HEADER_BYTES {
+                            return Err(AiError::BadResponse {
+                                provider,
+                                message: "HTTP response headers exceeded safety limit".to_string(),
+                            });
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(AiError::Timeout {
+                                provider,
+                                timeout_secs: timeout_secs_label,
+                            });
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        if Instant::now() < deadline {
+                            #[cfg(test)]
+                            thread::yield_now();
+                            continue;
+                        }
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    Err(e) => return Err(map_io("read", e)),
+                }
+            };
+
+            let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+            let mut lines = hdr_text.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| AiError::BadResponse {
+                    provider,
+                    message: "malformed HTTP status line".to_string(),
+                })?;
+            if (300..400).contains(&status) {
+                return Err(AiError::Http {
+                    provider,
+                    message: format!("HTTP redirect {status} refused (redirects disabled)"),
+                });
+            }
+
+            let mut content_length: Option<usize> = None;
+            let mut is_chunked = false;
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim();
+                    let vl = v.trim();
+                    if kl.eq_ignore_ascii_case("content-length") {
+                        content_length = vl.parse::<usize>().ok();
+                    } else if kl.eq_ignore_ascii_case("transfer-encoding")
+                        && vl.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                }
+            }
+
+            let effective_cap = if status >= 400 {
+                max_bytes.min(4096)
+            } else {
+                max_bytes
+            };
+            let body = if status == 204 || req.method.eq_ignore_ascii_case("HEAD") {
+                Vec::new()
+            } else if is_chunked {
+                decode_chunked_body(
+                    &mut stream,
+                    &raw[hdr_end..],
+                    max_bytes,
+                    deadline,
+                    provider,
+                    timeout_secs_label,
+                    key_owned.as_deref(),
+                )?
+            } else {
+                if let Some(cl) = content_length {
+                    if status < 400 && cl > max_bytes {
+                        return Err(AiError::BadResponse {
+                            provider,
+                            message: format!(
+                                "HTTP response exceeded {max_bytes} byte safety limit"
+                            ),
+                        });
+                    }
+                }
+                let mut b = raw[hdr_end..].to_vec();
+                if status >= 400 && b.len() > effective_cap {
+                    b.truncate(effective_cap);
+                }
+                loop {
+                    if let Some(cl) = content_length {
+                        if b.len() >= cl {
+                            b.truncate(cl);
+                            break;
+                        }
+                    }
+                    if status >= 400 && b.len() >= effective_cap {
+                        b.truncate(effective_cap);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    let read_res = {
+                        #[cfg(test)]
+                        let _io_read = test_http_spawn_rwlock()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        stream.read(&mut chunk)
+                    };
+                    match read_res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if status < 400 && b.len().saturating_add(n) > max_bytes {
+                                return Err(AiError::BadResponse {
+                                    provider,
+                                    message: format!(
+                                        "HTTP response exceeded {max_bytes} byte safety limit"
+                                    ),
+                                });
+                            }
+                            b.extend_from_slice(&chunk[..n]);
+                            if let Some(cl) = content_length {
+                                if b.len() >= cl {
+                                    b.truncate(cl);
+                                    break;
+                                }
+                            }
+                            if status >= 400 && b.len() >= effective_cap {
+                                b.truncate(effective_cap);
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if Instant::now() < deadline {
+                                #[cfg(test)]
+                                thread::yield_now();
+                                continue;
+                            }
+                            return Err(AiError::Timeout {
+                                provider,
+                                timeout_secs: timeout_secs_label,
+                            });
+                        }
+                        Err(e) => return Err(map_io("read", e)),
+                    }
+                }
+                b
+            };
+
+            if status >= 400 {
+                let raw_body = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+                let context_overflow = status == 400 && is_context_overflow_raw(&raw_body);
+                let scrubbed = match key_owned.as_deref() {
+                    Some(k) => scrub_key(&raw_body, k),
+                    None => raw_body.into_owned(),
+                };
+                let msg = redact_secrets(&scrubbed)
+                    .text
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                return Err(AiError::HttpStatus {
+                    provider,
+                    status,
+                    message: msg,
+                    context_overflow,
+                });
+            }
+            Ok(body)
+        })();
+        let _ = tx.send(outcome);
+    });
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(_) => Err(AiError::Timeout {
+            provider,
+            timeout_secs: timeout_secs_label,
+        }),
+    }
+}
+
+/// Strictly enforce whole-request wall-clock deadlines WITHOUT `ureq`'s `DeadlineStream`
+/// (which can trigger macOS `EINVAL` on loopback sockets, S-H7). Uses a worker thread with
+/// `timeout_connect`/`timeout_read`/`timeout_write` + chunked body reading checking
+/// `Instant::now() >= deadline` on every read + `mpsc::sync_channel(1)` `recv_timeout`.
+pub(crate) fn execute_http_with_deadline<F>(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    send_fn: F,
+) -> Result<Vec<u8>, AiError>
+where
+    F: FnOnce(ureq::Agent) -> Result<ureq::Response, ureq::Error> + Send + 'static,
+{
+    let effective = timeout.max(Duration::from_millis(100));
+    let timeout_secs_label = effective.as_secs().max(1);
+    let deadline = Instant::now() + effective;
+    let key_owned = key.map(str::to_string);
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, AiError>>(1);
+    thread::spawn(move || {
+        let per_io = effective.min(Duration::from_secs(5));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(per_io)
+            .timeout_read(per_io)
+            .timeout_write(per_io)
+            .max_idle_connections(0)
+            .redirects(0)
+            .build();
+        let outcome = match send_fn(agent) {
+            Ok(resp) => {
+                let mut reader = resp.into_reader();
+                let mut body = Vec::new();
+                let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
+                loop {
+                    if Instant::now() >= deadline {
+                        break Err(AiError::Timeout {
+                            provider,
+                            timeout_secs: timeout_secs_label,
+                        });
+                    }
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break Ok(body),
+                        Ok(n) => {
+                            if body.len().saturating_add(n) > max_bytes {
+                                break Err(AiError::BadResponse {
+                                    provider,
+                                    message: format!(
+                                        "HTTP response exceeded {max_bytes} byte safety limit"
+                                    ),
+                                });
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                            if Instant::now() >= deadline {
+                                break Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            let raw = e.to_string();
+                            let lower = raw.to_ascii_lowercase();
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::WouldBlock
+                                || lower.contains("timed out")
+                                || lower.contains("timeout")
+                                || Instant::now() >= deadline
+                            {
+                                break Err(AiError::Timeout {
+                                    provider,
+                                    timeout_secs: timeout_secs_label,
+                                });
+                            }
+                            let scrubbed = match key_owned.as_deref() {
+                                Some(k) => scrub_key(&raw, k),
+                                None => raw,
+                            };
+                            break Err(AiError::Http {
+                                provider,
+                                message: redact_secrets(&scrubbed).text,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(map_ureq_err(
+                provider,
+                e,
+                key_owned.as_deref(),
+                Some(timeout_secs_label),
+            )),
+        };
+        let _ = tx.send(outcome);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(_) => Err(AiError::Timeout {
+            provider,
+            timeout_secs: timeout_secs_label,
+        }),
+    }
+}
+
+pub(crate) fn parse_openai_usage(parsed: &serde_json::Value) -> Option<TokenUsage> {
+    let u = parsed.get("usage")?.as_object()?;
+    let input = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())?;
+    let output = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())?;
+    let total = u
+        .get("total_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| input.saturating_add(output));
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+    })
+}
+
+pub(crate) fn parse_anthropic_usage(parsed: &serde_json::Value) -> Option<TokenUsage> {
+    let u = parsed.get("usage")?.as_object()?;
+    let input = u.get("input_tokens").and_then(|v| v.as_u64())?;
+    let output = u.get("output_tokens").and_then(|v| v.as_u64())?;
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: input.saturating_add(output),
+    })
+}
+
+pub(crate) fn parse_gemini_usage(parsed: &serde_json::Value) -> Option<TokenUsage> {
+    let u = parsed.get("usageMetadata")?.as_object()?;
+    let input = u.get("promptTokenCount").and_then(|v| v.as_u64())?;
+    let output = u.get("candidatesTokenCount").and_then(|v| v.as_u64())?;
+    let total = u
+        .get("totalTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| input.saturating_add(output));
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+    })
+}
+
+/// Probe an OpenAI-compatible endpoint's `/v1/models` with SSRF validation, runtime DNS
+/// rebinding check for non-loopback hosts (S-M10), and whole-request wall-clock deadline (S-H7).
 /// When `api_key_opt` is `Some`, the caller MUST have already verified strict origin binding.
 pub fn probe_openai_compat_models(
+    provider_label: &'static str,
     base_url: &str,
     api_key_opt: Option<&str>,
+    allow_local: bool,
     timeout_ms: u64,
 ) -> Result<Vec<String>, AiError> {
+    validate_provider_base_url_with_local_opt_in(provider_label, base_url, allow_local)
+        .map_err(|e| AiError::Router(e.to_string()))?;
+    let is_loop = parse_http_url_host(base_url).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
+    if !is_loop {
+        verify_runtime_dns_not_private(base_url).map_err(AiError::Router)?;
+    }
     let trimmed = base_url.trim_end_matches('/');
     let url = if trimmed.ends_with("/v1") || trimmed.ends_with("/api/v1") {
         format!("{trimmed}/models")
@@ -878,24 +1734,31 @@ pub fn probe_openai_compat_models(
         format!("{trimmed}/v1/models")
     };
     let timeout = Duration::from_millis(timeout_ms.max(100));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .max_idle_connections(0)
-        .redirects(0)
-        .build();
-    let mut req = agent.get(&url);
-    if let Some(key) = api_key_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.set("authorization", &format!("Bearer {key}"));
+    let key_owned = api_key_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut headers = Vec::new();
+    if let Some(ref key) = key_owned {
+        headers.push(("authorization".to_string(), format!("Bearer {key}")));
     }
-    let resp = req
-        .call()
-        .map_err(|e| map_ureq_err("openai-compat", e, api_key_opt, Some(1)))?;
-    let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-        provider: "openai-compat",
-        message: redact_secrets(&e.to_string()).text,
-    })?;
+    let raw_bytes = execute_http_request_with_deadline(
+        provider_label,
+        timeout,
+        2 * 1024 * 1024,
+        key_owned.as_deref(),
+        HttpRequestSpec {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+        },
+    )?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+            provider: provider_label,
+            message: redact_secrets(&e.to_string()).text,
+        })?;
     let mut out = Vec::new();
     if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
         for item in arr {
@@ -1132,19 +1995,28 @@ impl AiRouter {
                         }
                     })
             })
-            .or(env_base)
+            .or(env_base.clone())
             .unwrap_or_else(|| api_provider_default_base_url(provider).to_string());
 
         let key = if provider == "ollama" {
             None
         } else {
-            // 1. Explicit route api_key_env
+            let env_origin_ok = env_key_origin_matches(
+                provider,
+                cred_entry.as_ref(),
+                &base_url,
+                env_base.as_deref(),
+            );
+            // 1. Explicit route api_key_env (caller deliberately bound it to the route)
             explicit_api_key_env
                 .and_then(|env_name| self.read_env(env_name))
                 // 2. Secure local credentials.json stored key (STRICT origin-binding!)
                 .or_else(|| {
                     cred_entry.as_ref().and_then(|entry| {
                         origin_bound_stored_key(provider, entry, &base_url).or_else(|| {
+                            if !env_origin_ok {
+                                return None;
+                            }
                             entry
                                 .api_key_env
                                 .as_deref()
@@ -1152,13 +2024,16 @@ impl AiRouter {
                         })
                     })
                 })
-                // 3. Standard default env var
+                // 3. Standard default env var (strictly origin-bound, S-L3)
                 .or_else(|| {
+                    if !env_origin_ok {
+                        return None;
+                    }
                     default_api_key_env_for_provider(provider)
                         .and_then(|env_name| self.read_env(env_name))
                 })
                 .or_else(|| {
-                    if provider == "gemini" {
+                    if env_origin_ok && provider == "gemini" {
                         self.read_env("GOOGLE_API_KEY")
                     } else {
                         None
@@ -1455,11 +2330,7 @@ impl AiRouter {
         }
         let provider = self.resolve_provider_for_request(req)?;
         if req.requires_tools_or_images()
-            && (provider.cli_agent().is_some()
-                || matches!(
-                    provider,
-                    ProviderKind::Mock | ProviderKind::Gemini | ProviderKind::Ollama
-                ))
+            && !api_provider_spec(provider.as_str()).is_some_and(|s| s.supports_tools_and_images)
         {
             return Err(AiError::UnsupportedCapability {
                 provider: provider.as_str(),
@@ -1560,7 +2431,7 @@ impl AiRouter {
 
     pub(crate) fn complete_openai_compat_with_target(
         &self,
-        agent: &ureq::Agent,
+        _agent: &ureq::Agent,
         req: &ChatRequest,
         provider_kind: ProviderKind,
         provider_label: &'static str,
@@ -1597,14 +2468,36 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        let mut http_req = agent.post(&url).set("content-type", "application/json");
-        if let Some(key) = key_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            http_req = http_req.set("authorization", &format!("Bearer {key}"));
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let key_owned = key_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(ref key) = key_owned {
+            headers.push(("authorization".to_string(), format!("Bearer {key}")));
         }
-        let resp = http_req
-            .send_json(body)
-            .map_err(|e| map_ureq_err(provider_label, e, key_opt, req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| {
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
+            provider: provider_label,
+            message: redact_secrets(&e.to_string()).text,
+        })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            provider_label,
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            key_owned.as_deref(),
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers,
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
             let msg = match key_opt {
                 Some(k) => redact_secrets(&scrub_key(&e.to_string(), k)).text,
                 None => redact_secrets(&e.to_string()).text,
@@ -1614,6 +2507,7 @@ impl AiRouter {
                 message: msg,
             }
         })?;
+        let usage = parse_openai_usage(&parsed);
         let (text, tool_calls, stop_reason) =
             parse_openai_choice_response(provider_label, &parsed)?;
         Ok(ChatResponse {
@@ -1628,6 +2522,8 @@ impl AiRouter {
             tool_calls,
             stop_reason,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 
@@ -1661,6 +2557,8 @@ impl AiRouter {
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage: None,
+            review_status: None,
         }
     }
 
@@ -1782,17 +2680,37 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        let resp = agent
-            .post(&url)
-            .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01")
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("anthropic", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
             provider: "anthropic",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            "anthropic",
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            Some(key),
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![
+                    ("x-api-key".to_string(), key.to_string()),
+                    ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+                provider: "anthropic",
+                message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
+            })?;
+        let usage = parse_anthropic_usage(&parsed);
         let mut text_parts: Vec<&str> = Vec::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         if let Some(blocks) = parsed["content"].as_array() {
@@ -1827,6 +2745,7 @@ impl AiRouter {
         }
         let text = text_parts.join("\n");
         let stop_reason = parsed["stop_reason"].as_str().map(str::to_string);
+        let _ = agent;
         Ok(ChatResponse {
             provider: ProviderKind::Anthropic,
             model,
@@ -1839,6 +2758,8 @@ impl AiRouter {
             tool_calls,
             stop_reason,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 
@@ -2082,6 +3003,8 @@ impl AiRouter {
                 tool_calls: Vec::new(),
                 stop_reason: None,
                 account_rotation: None,
+                usage: None,
+                review_status: None,
             });
         }
 
@@ -2104,6 +3027,8 @@ impl AiRouter {
                 tool_calls: Vec::new(),
                 stop_reason: None,
                 account_rotation: None,
+                usage: None,
+                review_status: None,
             });
         }
 
@@ -2213,17 +3138,38 @@ impl AiRouter {
                 ));
             }
         }
-        let resp = agent
-            .post(&url)
-            .set("authorization", &format!("Bearer {key}"))
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("openai", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
             provider: "openai",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            "openai",
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            Some(key),
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![
+                    ("authorization".to_string(), format!("Bearer {key}")),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+                provider: "openai",
+                message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
+            })?;
+        let usage = parse_openai_usage(&parsed);
         let (text, tool_calls, stop_reason) = parse_openai_choice_response("openai", &parsed)?;
+        let _ = agent;
         Ok(ChatResponse {
             provider: ProviderKind::OpenAi,
             model,
@@ -2236,6 +3182,8 @@ impl AiRouter {
             tool_calls,
             stop_reason,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 
@@ -2288,18 +3236,41 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        let resp = agent
-            .post(&url)
-            .set("authorization", &format!("Bearer {key}"))
-            .set("http-referer", "https://github.com/akillness/jeo-bot")
-            .set("x-title", "jeo-bot")
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("openrouter", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
             provider: "openrouter",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            "openrouter",
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            Some(key),
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![
+                    ("authorization".to_string(), format!("Bearer {key}")),
+                    (
+                        "http-referer".to_string(),
+                        "https://github.com/akillness/jeo-bot".to_string(),
+                    ),
+                    ("x-title".to_string(), "jeo-bot".to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+                provider: "openrouter",
+                message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
+            })?;
+        let usage = parse_openai_usage(&parsed);
         let (text, tool_calls, stop_reason) = parse_openai_choice_response("openrouter", &parsed)?;
         let thinking_note = match req.thinking {
             Some(
@@ -2314,6 +3285,7 @@ impl AiRouter {
             ),
             Some(ThinkingLevel::Auto) | None => None,
         };
+        let _ = agent;
         Ok(ChatResponse {
             provider: ProviderKind::OpenRouter,
             model,
@@ -2326,6 +3298,8 @@ impl AiRouter {
             tool_calls,
             stop_reason,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 
@@ -2409,16 +3383,36 @@ impl AiRouter {
                 body["generationConfig"] = serde_json::Value::Object(gen_cfg);
             }
         }
-        let resp = agent
-            .post(&url)
-            .set("x-goog-api-key", key)
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("gemini", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
             provider: "gemini",
             message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
         })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            "gemini",
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            Some(key),
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![
+                    ("x-goog-api-key".to_string(), key.to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+                provider: "gemini",
+                message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
+            })?;
+        let usage = parse_gemini_usage(&parsed);
         let text_parts: Vec<&str> = parsed["candidates"][0]["content"]["parts"]
             .as_array()
             .map(|parts| {
@@ -2436,6 +3430,7 @@ impl AiRouter {
             });
         }
         let text = text_parts.join("\n");
+        let _ = agent;
         Ok(ChatResponse {
             provider: ProviderKind::Gemini,
             model,
@@ -2448,6 +3443,8 @@ impl AiRouter {
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 
@@ -2503,15 +3500,33 @@ impl AiRouter {
                 )),
             )
         };
-        let resp = agent
-            .post(&url)
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("ollama", e, None, req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
+        let timeout = Duration::from_secs(
+            req.timeout_secs
+                .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+        );
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| AiError::BadResponse {
             provider: "ollama",
             message: redact_secrets(&e.to_string()).text,
         })?;
+        let raw_bytes = execute_http_request_with_deadline(
+            "ollama",
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES,
+            None,
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![("content-type".to_string(), "application/json".to_string())],
+                body: Some(body_bytes),
+            },
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw_bytes).map_err(|e| AiError::BadResponse {
+                provider: "ollama",
+                message: redact_secrets(&e.to_string()).text,
+            })?;
+        let usage = parse_openai_usage(&parsed);
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| AiError::BadResponse {
@@ -2519,6 +3534,7 @@ impl AiRouter {
                 message: "missing choices[0].message.content".to_string(),
             })?
             .to_string();
+        let _ = agent;
         Ok(ChatResponse {
             provider: ProviderKind::Ollama,
             model,
@@ -2531,6 +3547,8 @@ impl AiRouter {
             tool_calls: Vec::new(),
             stop_reason: None,
             account_rotation: None,
+            usage,
+            review_status: None,
         })
     }
 }
@@ -2564,6 +3582,9 @@ fn apply_openai_tools_and_choice(body: &mut serde_json::Value, req: &ChatRequest
             }),
         };
     }
+    if let Some(parallel) = req.parallel_tool_calls {
+        body["parallel_tool_calls"] = json!(parallel);
+    }
 }
 
 fn apply_anthropic_tools_and_choice(body: &mut serde_json::Value, req: &ChatRequest) {
@@ -2591,6 +3612,22 @@ fn apply_anthropic_tools_and_choice(body: &mut serde_json::Value, req: &ChatRequ
             ToolChoice::Required => json!({ "type": "any" }),
             ToolChoice::Function { name } => json!({ "type": "tool", "name": name }),
         };
+    }
+    if req.parallel_tool_calls == Some(false) {
+        if !body
+            .get("tool_choice")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            body["tool_choice"] = json!({ "type": "auto" });
+        }
+        if let Some(obj) = body
+            .get_mut("tool_choice")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if obj.get("type").and_then(serde_json::Value::as_str) != Some("none") {
+                obj.insert("disable_parallel_tool_use".to_string(), json!(true));
+            }
+        }
     }
 }
 
@@ -2637,6 +3674,35 @@ fn parse_openai_choice_response(
     Ok((text, tool_calls, stop_reason))
 }
 
+fn image_source_to_openai_url(source: &ImageSource) -> String {
+    match source {
+        ImageSource::Base64 { media_type, data } => {
+            format!("data:{media_type};base64,{data}")
+        }
+        ImageSource::Url { url } => url.clone(),
+    }
+}
+
+fn image_source_to_anthropic_block(source: &ImageSource) -> serde_json::Value {
+    match source {
+        ImageSource::Base64 { media_type, data } => json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        }),
+        ImageSource::Url { url } => json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url,
+            }
+        }),
+    }
+}
+
 fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
     let mut msgs = Vec::new();
     if !req.system_prompt.trim().is_empty() {
@@ -2670,59 +3736,123 @@ fn build_openai_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
                 }
                 msgs.push(obj);
             } else if let Some(ref call_id) = m.tool_call_id {
-                msgs.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": m.content,
-                }));
+                let has_images = m
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Image { .. }));
+                if has_images {
+                    let mut content_arr = Vec::new();
+                    for p in &m.parts {
+                        match p {
+                            ContentPart::Text { text } => {
+                                content_arr.push(json!({ "type": "text", "text": text }));
+                            }
+                            ContentPart::Image { source } => {
+                                content_arr.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": image_source_to_openai_url(source) }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": content_arr,
+                    }));
+                } else {
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": m.content,
+                    }));
+                }
             } else if !m.parts.is_empty() {
-                let mut content_arr = Vec::new();
+                let mut assistant_text_parts: Vec<&str> = Vec::new();
+                let mut assistant_tool_calls: Vec<serde_json::Value> = Vec::new();
+                let mut tool_result_msgs: Vec<serde_json::Value> = Vec::new();
+                let mut user_content_arr: Vec<serde_json::Value> = Vec::new();
+                let has_tool_use = m
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::ToolUse { .. }));
+
                 for part in &m.parts {
                     match part {
                         ContentPart::Text { text } => {
-                            content_arr.push(json!({ "type": "text", "text": text }));
+                            if has_tool_use && m.role == "assistant" {
+                                assistant_text_parts.push(text.as_str());
+                            } else {
+                                user_content_arr.push(json!({ "type": "text", "text": text }));
+                            }
                         }
                         ContentPart::Image { source } => {
-                            let url = match source {
-                                ImageSource::Base64 { media_type, data } => {
-                                    format!("data:{media_type};base64,{data}")
-                                }
-                                ImageSource::Url { url } => url.clone(),
-                            };
-                            content_arr.push(json!({
+                            user_content_arr.push(json!({
                                 "type": "image_url",
-                                "image_url": { "url": url }
+                                "image_url": { "url": image_source_to_openai_url(source) }
                             }));
                         }
                         ContentPart::ToolResult {
                             tool_use_id,
                             content,
+                            images,
                             ..
                         } => {
-                            msgs.push(json!({
-                                "role": "tool",
-                                "tool_call_id": tool_use_id,
-                                "content": content,
-                            }));
+                            if images.is_empty() {
+                                tool_result_msgs.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tool_use_id,
+                                    "content": content,
+                                }));
+                            } else {
+                                let mut arr = Vec::with_capacity(images.len() + 1);
+                                if !content.is_empty() {
+                                    arr.push(json!({ "type": "text", "text": content }));
+                                }
+                                for img in images {
+                                    arr.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": image_source_to_openai_url(img) }
+                                    }));
+                                }
+                                tool_result_msgs.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tool_use_id,
+                                    "content": arr,
+                                }));
+                            }
                         }
                         ContentPart::ToolUse { id, name, input } => {
-                            msgs.push(json!({
-                                "role": "assistant",
-                                "content": serde_json::Value::Null,
-                                "tool_calls": [{
-                                    "id": id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
-                                    }
-                                }]
+                            assistant_tool_calls.push(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
+                                }
                             }));
                         }
                     }
                 }
-                if !content_arr.is_empty() {
-                    msgs.push(json!({ "role": m.role, "content": content_arr }));
+                // S-H6: Emit ONE single assistant message containing both combined text AND all
+                // parallel tool_calls directly before matching tool_result messages.
+                if !assistant_tool_calls.is_empty() {
+                    let joined = assistant_text_parts.join("\n");
+                    let content_val = if joined.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        json!(joined)
+                    };
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": assistant_tool_calls,
+                    }));
+                }
+                msgs.extend(tool_result_msgs);
+                if !user_content_arr.is_empty() {
+                    msgs.push(json!({ "role": m.role, "content": user_content_arr }));
                 }
             } else {
                 msgs.push(json!({ "role": m.role, "content": m.content }));
@@ -2756,12 +3886,33 @@ fn build_anthropic_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
                 }
                 out.push(json!({ "role": "assistant", "content": blocks }));
             } else if let Some(ref call_id) = m.tool_call_id {
+                let has_images = m
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Image { .. }));
+                let tr_content = if has_images {
+                    let mut arr = Vec::new();
+                    for p in &m.parts {
+                        match p {
+                            ContentPart::Text { text } => {
+                                arr.push(json!({ "type": "text", "text": text }));
+                            }
+                            ContentPart::Image { source } => {
+                                arr.push(image_source_to_anthropic_block(source));
+                            }
+                            _ => {}
+                        }
+                    }
+                    serde_json::Value::Array(arr)
+                } else {
+                    json!(m.content)
+                };
                 out.push(json!({
                     "role": "user",
                     "content": [{
                         "type": "tool_result",
                         "tool_use_id": call_id,
-                        "content": m.content,
+                        "content": tr_content,
                     }]
                 }));
             } else if !m.parts.is_empty() {
@@ -2775,23 +3926,7 @@ fn build_anthropic_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
                     .iter()
                     .map(|p| match p {
                         ContentPart::Text { text } => json!({ "type": "text", "text": text }),
-                        ContentPart::Image { source } => match source {
-                            ImageSource::Base64 { media_type, data } => json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type,
-                                    "data": data,
-                                }
-                            }),
-                            ImageSource::Url { url } => json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "url",
-                                    "url": url,
-                                }
-                            }),
-                        },
+                        ContentPart::Image { source } => image_source_to_anthropic_block(source),
                         ContentPart::ToolUse { id, name, input } => json!({
                             "type": "tool_use",
                             "id": id,
@@ -2801,13 +3936,28 @@ fn build_anthropic_messages(req: &ChatRequest) -> Vec<serde_json::Value> {
                         ContentPart::ToolResult {
                             tool_use_id,
                             content,
+                            images,
                             is_error,
-                        } => json!({
-                            "type": "tool_result",
-                            "tool_use_id": tool_use_id,
-                            "content": content,
-                            "is_error": is_error,
-                        }),
+                        } => {
+                            let tr_content = if images.is_empty() {
+                                json!(content)
+                            } else {
+                                let mut arr = Vec::with_capacity(images.len() + 1);
+                                if !content.is_empty() {
+                                    arr.push(json!({ "type": "text", "text": content }));
+                                }
+                                for img in images {
+                                    arr.push(image_source_to_anthropic_block(img));
+                                }
+                                serde_json::Value::Array(arr)
+                            };
+                            json!({
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": tr_content,
+                                "is_error": is_error,
+                            })
+                        }
                     })
                     .collect();
                 out.push(json!({ "role": role, "content": blocks }));
@@ -2941,6 +4091,80 @@ pub(crate) fn is_context_overflow_raw(raw: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Single shared classifier for managed-account cooldown rotation (STD-L1, S-M4).
+/// Requires real HTTP/rate-limit/quota/auth context — NEVER matches source line numbers
+/// like `compile error at src/main.rs:429`.
+pub fn classify_cooldown_trigger_error(err: &AiError) -> Option<&'static str> {
+    match err {
+        AiError::HttpStatus { status: 429, .. } => Some("http_429"),
+        AiError::NotAuthenticated { .. } => Some("not_authenticated"),
+        AiError::Cli { message, .. } => {
+            let lower = message
+                .replace(['\u{2019}', '\u{2018}'], "'")
+                .to_ascii_lowercase();
+            let is_auth = [
+                "not authenticated",
+                "not logged in",
+                "not signed in",
+                "login required",
+                "please sign in",
+                "unauthenticated",
+                "401 unauthorized",
+                "http 401",
+                "status 401",
+                "authentication failed",
+                "invalid api key",
+                "unauthorized",
+            ]
+            .iter()
+            .any(|p| lower.contains(p));
+            if is_auth {
+                return Some("not_authenticated");
+            }
+            let is_rate_or_quota = [
+                "http 429",
+                "http/1.1 429",
+                "http/2 429",
+                "status 429",
+                "status: 429",
+                "status_code: 429",
+                "status_code=429",
+                "error 429",
+                "code 429",
+                "code: 429",
+                "429 too many",
+                "too many requests",
+                "rate limit",
+                "rate_limit",
+                "ratelimit",
+                "quota exceeded",
+                "insufficient_quota",
+                "you've hit your limit",
+                "hit your limit",
+                "hit your session limit",
+                "session limit",
+                "usage limit",
+                "monthly spend limit",
+                "spend limit",
+                "out of usage credits",
+                "limit reached",
+                "5-hour limit",
+                "credit balance too low",
+                "credit balance is too low",
+                "credit balance exhausted",
+            ]
+            .iter()
+            .any(|p| lower.contains(p));
+            if is_rate_or_quota {
+                Some("rate_limit")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
@@ -3163,7 +4387,7 @@ fn is_esrch_stderr(stderr: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process_group(pgid: u32, signal: &str) -> bool {
     if pgid == 0 {
         return false;
     }
@@ -3212,12 +4436,33 @@ fn signal_process_group(pgid: u32, signal: &str) -> bool {
     sh_status.map(|s| s.success()).unwrap_or(false)
 }
 
-fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+#[cfg(test)]
+pub(crate) fn test_http_spawn_rwlock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
+pub(crate) struct SpawnGuard {
+    _mutex: std::sync::MutexGuard<'static, ()>,
+    #[cfg(test)]
+    _io_write: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+pub(crate) fn spawn_lock() -> SpawnGuard {
     static SPAWN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    SPAWN_LOCK
+    let mutex = SPAWN_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    let io_write = test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    SpawnGuard {
+        _mutex: mutex,
+        #[cfg(test)]
+        _io_write: io_write,
+    }
 }
 
 #[cfg(unix)]
@@ -5179,5 +6424,210 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         assert_eq!(resp_slow.provider, ProviderKind::Ollama);
         assert_eq!(resp_slow.text, "slow-ollama-real-reply");
         assert!(!resp_slow.dry_run);
+    }
+
+    #[test]
+    fn wave2_s_h7_slow_drip_chat_and_probe_abort_at_wall_deadline() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        fn spawn_slow_drip() -> (String, thread::JoinHandle<()>) {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = srv.local_addr().unwrap();
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let h = thread::spawn(move || {
+                let _ = tx.send(());
+                if let Ok((mut stream, _)) = srv.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                        let _ = stream.flush();
+                        for _ in 0..40 {
+                            thread::sleep(Duration::from_millis(350));
+                            if stream.write_all(b" ").is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+            });
+            let _ = rx.recv();
+            (format!("http://{addr}/v1"), h)
+        }
+
+        let (chat_url, h_chat) = spawn_slow_drip();
+        let router = AiRouter::with_timeout(2).with_test_loopback(true);
+        let t0 = Instant::now();
+        let err = router
+            .complete_openai_compat_with_target(
+                &router.agent,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hi".into(),
+                    timeout_secs: Some(2),
+                    ..Default::default()
+                },
+                ProviderKind::LmStudio,
+                "lmstudio",
+                &chat_url,
+                None,
+            )
+            .unwrap_err();
+        let chat_elapsed = t0.elapsed();
+        assert!(
+            matches!(err, AiError::Timeout { .. }),
+            "expected Timeout on slow-drip chat, got {err:?}"
+        );
+        assert!(
+            chat_elapsed < Duration::from_secs(4),
+            "slow-drip chat took {chat_elapsed:?}"
+        );
+        let _ = h_chat.join();
+
+        let (probe_url, h_probe) = spawn_slow_drip();
+        let t1 = Instant::now();
+        let probe_err =
+            probe_openai_compat_models("lmstudio", &probe_url, None, true, 1500).unwrap_err();
+        let probe_elapsed = t1.elapsed();
+        assert!(
+            matches!(probe_err, AiError::Timeout { .. }),
+            "expected Timeout on slow-drip probe, got {probe_err:?}"
+        );
+        assert!(
+            probe_elapsed < Duration::from_secs(4),
+            "slow-drip probe took {probe_elapsed:?}"
+        );
+        let _ = h_probe.join();
+    }
+
+    #[test]
+    fn wave2_s_h6_s_l7_single_assistant_turn_tool_result_images_parallel_and_usage() {
+        let req = ChatRequest {
+            bot_slug: "sec".into(),
+            user_prompt: "check".into(),
+            parallel_tool_calls: Some(false),
+            messages: Some(vec![
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    parts: vec![
+                        ContentPart::Text {
+                            text: "Thinking".into(),
+                        },
+                        ContentPart::ToolUse {
+                            id: "call_1".into(),
+                            name: "get_a".into(),
+                            input: json!({"x": 1}),
+                        },
+                        ContentPart::ToolUse {
+                            id: "call_2".into(),
+                            name: "get_b".into(),
+                            input: json!({"y": 2}),
+                        },
+                    ],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: String::new(),
+                    parts: vec![ContentPart::ToolResult {
+                        tool_use_id: "call_1".into(),
+                        content: "img attached".into(),
+                        images: vec![ImageSource::Base64 {
+                            media_type: "image/png".into(),
+                            data: "iVBORw0KGgo=".into(),
+                        }],
+                        is_error: true,
+                    }],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ]),
+            ..Default::default()
+        };
+        let oa = build_openai_messages(&req);
+        assert_eq!(
+            oa.len(),
+            2,
+            "expected single assistant + single tool: {oa:?}"
+        );
+        assert_eq!(oa[0]["role"], "assistant");
+        assert_eq!(oa[0]["content"], "Thinking");
+        assert_eq!(oa[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(oa[1]["role"], "tool");
+        assert!(oa[1]["content"].is_array(), "tool image must be preserved");
+        assert_eq!(oa[1]["content"][1]["type"], "image_url");
+
+        let ant = build_anthropic_messages(&req);
+        assert_eq!(ant[1]["content"][0]["is_error"], true);
+        assert_eq!(ant[1]["content"][0]["content"][1]["type"], "image");
+
+        let mut oa_body = json!({});
+        apply_openai_tools_and_choice(&mut oa_body, &req);
+        assert_eq!(oa_body["parallel_tool_calls"], false);
+
+        let mut ant_body = json!({});
+        apply_anthropic_tools_and_choice(&mut ant_body, &req);
+        assert_eq!(ant_body["tool_choice"]["disable_parallel_tool_use"], true);
+
+        let u_oa = parse_openai_usage(
+            &json!({"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}}),
+        )
+        .unwrap();
+        assert_eq!(u_oa.total_tokens, 46);
+        let u_ant =
+            parse_anthropic_usage(&json!({"usage":{"input_tokens":5,"output_tokens":9}})).unwrap();
+        assert_eq!(u_ant.total_tokens, 14);
+    }
+
+    #[test]
+    fn wave2_s_m4_s_m10_s_l3_cooldown_dns_probe_and_env_origin_binding() {
+        let src_err = AiError::Cli {
+            provider: "claude-cli",
+            message: "compile error at src/main.rs:429: expected `;`".into(),
+            retryable: false,
+        };
+        assert!(classify_cooldown_trigger_error(&src_err).is_none());
+        let rl_err = AiError::Cli {
+            provider: "claude-cli",
+            message: "HTTP 429 Too Many Requests: rate limit exceeded".into(),
+            retryable: true,
+        };
+        assert_eq!(classify_cooldown_trigger_error(&rl_err), Some("rate_limit"));
+        let err_401 = AiError::NotAuthenticated {
+            provider: "codex-cli",
+            message: "not logged in".into(),
+        };
+        assert_eq!(
+            classify_cooldown_trigger_error(&err_401),
+            Some("not_authenticated")
+        );
+
+        // S-M10: non-loopback hostname resolving to loopback refused before dialing
+        let dns_err = probe_openai_compat_models(
+            "openai-compat",
+            "https://127-0-0-1.traefik.me/v1",
+            None,
+            false,
+            1000,
+        );
+        assert!(dns_err.is_err(), "expected SSRF/DNS block: {dns_err:?}");
+
+        // S-L3: env key for vllm must NOT be sent to a retargeted different origin
+        let mut env = BTreeMap::new();
+        env.insert("VLLM_API_KEY".into(), "secret-vllm-key".into());
+        let ai = AiRouter::new().with_test_loopback(true).with_test_env(env);
+        let (same_k, _, _) = ai
+            .resolve_api_provider_runtime("vllm", None, Some("http://127.0.0.1:8000/v1"))
+            .unwrap();
+        assert_eq!(same_k.as_deref(), Some("secret-vllm-key"));
+        let (other_k, _, _) = ai
+            .resolve_api_provider_runtime("vllm", None, Some("http://127.0.0.1:9999/v1"))
+            .unwrap();
+        assert!(other_k.is_none(), "env key leaked to retargeted origin");
     }
 }

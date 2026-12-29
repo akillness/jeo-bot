@@ -36,6 +36,38 @@ impl JevBackendKind {
         }
     }
 
+    pub fn is_decision_backend(self) -> bool {
+        !matches!(self, Self::LocalBgeEmbed | Self::LocalBgeReranker)
+    }
+
+    pub const fn default_url(self) -> &'static str {
+        match self {
+            Self::Api => "https://api.typesafe.ai/v1/systemone",
+            Self::LocalQevGateway => "http://127.0.0.1:8017/v1/systemone",
+            Self::LocalDirectLlama => "http://127.0.0.1:8080/v1/systemone",
+            Self::GeminiDecision => "https://generativelanguage.googleapis.com/v1beta",
+            Self::Ollama => "http://127.0.0.1:11434/api/chat",
+            Self::LmStudio => "http://127.0.0.1:1234/v1/chat/completions",
+            Self::LocalBgeEmbed => "http://127.0.0.1:18018/v1/embeddings",
+            Self::LocalBgeReranker => "http://127.0.0.1:18019/v1/rerank",
+            Self::HarnessSubprocess | Self::OfflineFallback => "",
+        }
+    }
+
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::Api => "jev-1",
+            Self::LocalQevGateway => "qev-0.8b",
+            Self::LocalDirectLlama => "qev-0.8b",
+            Self::GeminiDecision => "gemini-2.5-flash",
+            Self::Ollama => "llama3.2",
+            Self::LmStudio => "default",
+            Self::LocalBgeEmbed => "bge-m3",
+            Self::LocalBgeReranker => "bge-reranker-v2-m3",
+            Self::HarnessSubprocess | Self::OfflineFallback => "offline",
+        }
+    }
+
     pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "api" | "typesafe" | "typesafe_api" => Some(Self::Api),
@@ -313,6 +345,10 @@ pub struct JevRawResponse {
     pub served_model: Option<String>,
     pub tier: JevAttestationTier,
     pub answers: BTreeMap<String, JevAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_extra_answer_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_extra_answers: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub usage: JevUsage,
     pub latency_ms: u64,
@@ -572,6 +608,16 @@ impl Default for CuaConfigFile {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevBackendEndpointConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevConfigFile {
     #[serde(default = "default_jev_config_version")]
@@ -600,6 +646,8 @@ pub struct JevConfigFile {
     pub backend_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backend_configs: BTreeMap<JevBackendKind, JevBackendEndpointConfig>,
     #[serde(default)]
     pub review_on_error: JevReviewOnError,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -640,6 +688,7 @@ impl Default for JevConfigFile {
             backend_url: None,
             backend_model: None,
             api_key_env: None,
+            backend_configs: BTreeMap::new(),
             review_on_error: JevReviewOnError::Pass,
             fallback_backends: Vec::new(),
             cua: CuaConfigFile::default(),
@@ -650,6 +699,40 @@ impl Default for JevConfigFile {
 impl JevConfigFile {
     pub fn mode_for_op(&self, op: JevOperation) -> JevRuntimeMode {
         self.op_modes.get(op.as_str()).copied().unwrap_or(self.mode)
+    }
+
+    /// Return the isolated endpoint configuration for `kind`.
+    /// Never leaks another backend's URL, model, or API key env var across switches or fallbacks (S-M8).
+    pub fn endpoint_config_for(&self, kind: JevBackendKind) -> JevBackendEndpointConfig {
+        let mut out = if let Some(cfg) = self.backend_configs.get(&kind) {
+            cfg.clone()
+        } else if self.backend == Some(kind) {
+            JevBackendEndpointConfig {
+                url: self.backend_url.clone(),
+                model: self.backend_model.clone(),
+                api_key_env: self.api_key_env.clone(),
+            }
+        } else {
+            JevBackendEndpointConfig::default()
+        };
+        if out.url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            out.url = match kind {
+                JevBackendKind::LocalQevGateway => Some(self.qev_gateway_url.clone()),
+                JevBackendKind::LocalBgeEmbed => Some(self.bge_embed_url.clone()),
+                JevBackendKind::LocalBgeReranker => Some(self.bge_reranker_url.clone()),
+                other => {
+                    let d = other.default_url();
+                    (!d.is_empty()).then(|| d.to_string())
+                }
+            };
+        }
+        if out.model.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            let d = kind.default_model();
+            if !d.is_empty() && d != "offline" {
+                out.model = Some(d.to_string());
+            }
+        }
+        out
     }
 }
 

@@ -449,41 +449,76 @@ impl BotHome {
     where
         F: FnOnce() -> Result<T, StoreError>,
     {
+        self.with_private_nonce_lock(&self.credentials_lock_path(), "credentials vault", op)
+    }
+
+    pub fn accounts_lock_path(&self) -> PathBuf {
+        self.root.join("accounts.json.lock")
+    }
+
+    /// Execute an atomic locked read-modify-write on `accounts.json` (`0600` nonce lockfile +
+    /// atomic `0600` temp-file rename) so concurrent cooldown/add/select/rm never lose updates (S-H4).
+    pub fn mutate_accounts_file<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut ManagedAccountsFile) -> Result<(bool, T), StoreError>,
+    {
+        self.with_private_nonce_lock(&self.accounts_lock_path(), "accounts store", || {
+            let mut file = self.load_accounts_file()?;
+            let (dirty, out) = f(&mut file)?;
+            if dirty {
+                let _ = self.save_accounts_file(&file)?;
+            }
+            Ok(out)
+        })
+    }
+
+    fn with_private_nonce_lock<T, F>(
+        &self,
+        lock_path: &Path,
+        label: &str,
+        op: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
         use std::io::Write;
         use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-        const CREDENTIALS_LOCK_WAIT_SECS: u64 = 15;
-        const CREDENTIALS_LOCK_STALE_SECS: u64 = 30;
+        const LOCK_WAIT_SECS: u64 = 15;
+        const LOCK_STALE_SECS: u64 = 30;
 
-        struct CredentialsLockGuard {
+        struct NonceLockGuard {
             path: PathBuf,
             nonce: String,
         }
-        impl Drop for CredentialsLockGuard {
+        impl Drop for NonceLockGuard {
             fn drop(&mut self) {
                 remove_lock_if_nonce_matches(&self.path, Some(&self.nonce), "");
             }
         }
 
+        let lock_name = lock_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("store.lock");
+
         if let Ok(root_meta) = fs::symlink_metadata(&self.root) {
             if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-                return Err(StoreError::CorruptVault(
-                    "jeo-bot home root must be a regular directory (refusing credentials.lock)"
-                        .to_string(),
-                ));
+                return Err(StoreError::CorruptVault(format!(
+                    "jeo-bot home root must be a regular directory (refusing {lock_name})"
+                )));
             }
         }
         ensure_private_dir(&self.root)?;
-        let lock_path = self.credentials_lock_path();
-        let deadline = Instant::now() + Duration::from_secs(CREDENTIALS_LOCK_WAIT_SECS);
+        let deadline = Instant::now() + Duration::from_secs(LOCK_WAIT_SECS);
         let mut attempt = 0u64;
 
         loop {
-            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if let Ok(meta) = fs::symlink_metadata(lock_path) {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(StoreError::CorruptVault(
-                        "credentials.lock must be a regular file (symlinks rejected)".to_string(),
-                    ));
+                    return Err(StoreError::CorruptVault(format!(
+                        "{lock_name} must be a regular file (symlinks rejected)"
+                    )));
                 }
             }
             let mut opts = fs::OpenOptions::new();
@@ -493,7 +528,7 @@ impl BotHome {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            match opts.open(&lock_path) {
+            match opts.open(lock_path) {
                 Ok(mut f) => {
                     let nonce = random_hex(12).unwrap_or_else(|_| {
                         format!(
@@ -516,25 +551,25 @@ impl BotHome {
                     );
                     let _ = f.flush();
                     drop(f);
-                    let _guard = CredentialsLockGuard {
-                        path: lock_path,
+                    let _guard = NonceLockGuard {
+                        path: lock_path.to_path_buf(),
                         nonce,
                     };
                     return op();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                    if let Ok(meta) = fs::symlink_metadata(lock_path) {
                         if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-                            let inspected_raw = fs::read_to_string(&lock_path).unwrap_or_default();
+                            let inspected_raw = fs::read_to_string(lock_path).unwrap_or_default();
                             let inspected = parse_credentials_lock(&inspected_raw);
                             if is_credentials_lock_stale(
                                 &meta,
                                 &inspected,
                                 SystemTime::now(),
-                                CREDENTIALS_LOCK_STALE_SECS,
+                                LOCK_STALE_SECS,
                             ) {
                                 let _ = remove_lock_if_nonce_matches(
-                                    &lock_path,
+                                    lock_path,
                                     inspected.nonce.as_deref(),
                                     &inspected_raw,
                                 );
@@ -543,10 +578,9 @@ impl BotHome {
                         }
                     }
                     if Instant::now() >= deadline {
-                        return Err(StoreError::Conflict(
-                            "credentials vault is busy (timed out acquiring credentials.lock)"
-                                .to_string(),
-                        ));
+                        return Err(StoreError::Conflict(format!(
+                            "{label} is busy (timed out acquiring {lock_name})"
+                        )));
                     }
                     attempt = attempt.wrapping_add(1);
                     let tid_hash = {
@@ -804,29 +838,29 @@ impl BotHome {
         error_kind: &str,
         retry_after_hint_secs: Option<u64>,
     ) -> Result<Option<(u32, u64, String)>, StoreError> {
-        let mut file = self.load_accounts_file()?;
-        let Some(entry) = file
-            .accounts
-            .iter_mut()
-            .find(|a| a.agent == agent && a.id == account_id)
-        else {
-            return Ok(None);
-        };
-        let next_failures = entry.consecutive_failures.saturating_add(1);
-        let secs =
-            jeo_bot_policy::compute_account_cooldown_secs(next_failures, retry_after_hint_secs);
-        let until = (Utc::now() + chrono::Duration::seconds(secs as i64))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let safe_kind: String = error_kind
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            .take(48)
-            .collect();
-        entry.consecutive_failures = next_failures;
-        entry.last_error_kind = (!safe_kind.is_empty()).then_some(safe_kind);
-        entry.cooldown_until = Some(until.clone());
-        self.save_accounts_file(&file)?;
-        Ok(Some((next_failures, secs, until)))
+        self.mutate_accounts_file(|file| {
+            let Some(entry) = file
+                .accounts
+                .iter_mut()
+                .find(|a| a.agent == agent && a.id == account_id)
+            else {
+                return Ok((false, None));
+            };
+            let next_failures = entry.consecutive_failures.saturating_add(1);
+            let secs =
+                jeo_bot_policy::compute_account_cooldown_secs(next_failures, retry_after_hint_secs);
+            let until = (Utc::now() + chrono::Duration::seconds(secs as i64))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let safe_kind: String = error_kind
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(48)
+                .collect();
+            entry.consecutive_failures = next_failures;
+            entry.last_error_kind = (!safe_kind.is_empty()).then_some(safe_kind);
+            entry.cooldown_until = Some(until.clone());
+            Ok((true, Some((next_failures, secs, until))))
+        })
     }
 
     /// Clear cooldown state for one managed account (or all managed accounts of `agent`).
@@ -835,31 +869,29 @@ impl BotHome {
         agent: CliAgentKind,
         account_id: Option<&str>,
     ) -> Result<usize, StoreError> {
-        let mut file = self.load_accounts_file()?;
-        let mut cleared = 0usize;
-        for entry in &mut file.accounts {
-            if entry.agent != agent {
-                continue;
-            }
-            if let Some(target) = account_id {
-                if entry.id != target && !entry.label.eq_ignore_ascii_case(target) {
+        self.mutate_accounts_file(|file| {
+            let mut cleared = 0usize;
+            for entry in &mut file.accounts {
+                if entry.agent != agent {
                     continue;
                 }
+                if let Some(target) = account_id {
+                    if entry.id != target && !entry.label.eq_ignore_ascii_case(target) {
+                        continue;
+                    }
+                }
+                if entry.cooldown_until.is_some()
+                    || entry.last_error_kind.is_some()
+                    || entry.consecutive_failures > 0
+                {
+                    entry.cooldown_until = None;
+                    entry.last_error_kind = None;
+                    entry.consecutive_failures = 0;
+                    cleared += 1;
+                }
             }
-            if entry.cooldown_until.is_some()
-                || entry.last_error_kind.is_some()
-                || entry.consecutive_failures > 0
-            {
-                entry.cooldown_until = None;
-                entry.last_error_kind = None;
-                entry.consecutive_failures = 0;
-                cleared += 1;
-            }
-        }
-        if cleared > 0 {
-            self.save_accounts_file(&file)?;
-        }
-        Ok(cleared)
+            Ok((cleared > 0, cleared))
+        })
     }
 
     /// Reset failure counters and cooldown after a successful turn on a managed account.
@@ -9709,6 +9741,90 @@ mod tests {
             assert!(!lock_path.exists());
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_s_h4_accounts_json_concurrent_lock_zero_lost_updates() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-store-accts-lock-{}",
+            random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let mut file = ManagedAccountsFile::default();
+        for i in 0..8 {
+            file.accounts.push(jeo_bot_types::ManagedAccountEntry {
+                id: format!("acct_{i}"),
+                agent: CliAgentKind::Claude,
+                label: format!("work-{i}"),
+                jeo_provider: None,
+                active: i == 0,
+                created_at_ms: i as i64,
+                last_verified_at_ms: None,
+                last_logged_in: true,
+                last_model_count: 1,
+                cooldown_until: Some("2099-01-01T00:00:00Z".to_string()),
+                last_error_kind: Some("rate_limit".to_string()),
+                consecutive_failures: 1,
+                auto_switch_eligible: None,
+            });
+        }
+        home.save_accounts_file(&file).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let h = home.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                h.clear_account_cooldown(CliAgentKind::Claude, Some(&format!("acct_{i}")))
+                    .unwrap()
+            }));
+        }
+        for i in 0..4 {
+            let h = home.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                h.mutate_accounts_file(|f| {
+                    f.accounts.push(jeo_bot_types::ManagedAccountEntry {
+                        id: format!("added_{i}"),
+                        agent: CliAgentKind::Codex,
+                        label: format!("codex-{i}"),
+                        jeo_provider: None,
+                        active: false,
+                        created_at_ms: 100 + i as i64,
+                        last_verified_at_ms: None,
+                        last_logged_in: false,
+                        last_model_count: 0,
+                        cooldown_until: None,
+                        last_error_kind: None,
+                        consecutive_failures: 0,
+                        auto_switch_eligible: None,
+                    });
+                    Ok((true, 1))
+                })
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), 1);
+        }
+        let after = home.load_accounts_file().unwrap();
+        assert_eq!(after.accounts.len(), 12, "lost concurrent add!");
+        for i in 0..8 {
+            let a = after
+                .accounts
+                .iter()
+                .find(|x| x.id == format!("acct_{i}"))
+                .unwrap();
+            assert!(
+                a.cooldown_until.is_none(),
+                "lost concurrent clear-cooldown on acct_{i}"
+            );
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1137,6 +1137,8 @@ impl BotOrchestrator {
                 tool_calls: Vec::new(),
                 stop_reason: None,
                 account_rotation: res.account_rotation,
+                usage: None,
+                review_status: None,
             });
         }
         let provider = match opts.provider {
@@ -1230,51 +1232,125 @@ impl BotOrchestrator {
             router_profile: opts.router_profile,
             tools: Vec::new(),
             tool_choice: None,
+            parallel_tool_calls: None,
+            managed_account_override: opts
+                .managed_account
+                .clone()
+                .or_else(|| bot.managed_account.clone()),
             progress_tx: opts.progress_tx.clone(),
         };
         let turn_start = std::time::Instant::now();
-        let mut resp = match self.complete_chat(&req) {
-            Ok(r) => {
-                if let Some(kind) = direct_cli_kind {
-                    if let Ok(accounts) = self.home.load_accounts_file() {
-                        if let Some(active) = accounts
+        // S-M1 / S-M2: On unpinned auto-switch CLI/ACP agents, skip an already-cooling active
+        // managed account BEFORE calling complete_chat so we never inflate cooldown 60->120->240s,
+        // and track `executed_account_id` so success only clears the account that actually ran.
+        let mut initial_account_id: Option<String> = None;
+        let mut pre_skipped_rotation: Option<jeo_bot_types::AccountRotationTrace> = None;
+        let mut initial_req = req.clone();
+        if let Some(kind) = direct_cli_kind {
+            if let Ok(accounts) = self.home.load_accounts_file() {
+                if let Some(pinned) = pinned_managed_account {
+                    if !pinned.eq_ignore_ascii_case("system") {
+                        initial_account_id = accounts
                             .accounts
                             .iter()
-                            .find(|a| a.agent == kind && a.active)
-                        {
-                            let _ = self.home.record_account_success(kind, &active.id);
-                        }
+                            .find(|a| {
+                                a.agent == kind
+                                    && (a.id == pinned || a.label.eq_ignore_ascii_case(pinned))
+                            })
+                            .map(|a| a.id.clone());
                     }
+                } else if let Some(active) = accounts
+                    .accounts
+                    .iter()
+                    .find(|a| a.agent == kind && a.active)
+                {
+                    let now = chrono::Utc::now();
+                    let active_cooling = active
+                        .cooldown_until
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now);
+                    if !opts.dry_run && kind.supports_auto_switch() && active_cooling {
+                        let accounts_root = self.home.accounts_dir();
+                        let mut picked: Option<(String, Option<PathBuf>)> = None;
+                        for alt in accounts.accounts.iter().filter(|a| {
+                            a.agent == kind
+                                && a.id != active.id
+                                && a.last_logged_in
+                                && a.is_auto_switch_eligible()
+                        }) {
+                            let alt_cooling = alt
+                                .cooldown_until
+                                .as_deref()
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now);
+                            if alt_cooling {
+                                continue;
+                            }
+                            if let Ok(alt_prof) = self.home.account_profile_dir(kind, &alt.id) {
+                                if let Ok(canon) =
+                                    jeo_bot_policy::validate_managed_profile_dir_containment(
+                                        &accounts_root,
+                                        &alt_prof,
+                                    )
+                                {
+                                    picked = Some((alt.id.clone(), Some(canon)));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((alt_id, alt_prof)) = picked {
+                            initial_req.profile_dir = alt_prof;
+                            initial_account_id = Some(alt_id.clone());
+                            pre_skipped_rotation = Some(jeo_bot_types::AccountRotationTrace {
+                                agent: kind,
+                                from_account: active.id.clone(),
+                                to_account: alt_id,
+                                reason: active
+                                    .last_error_kind
+                                    .clone()
+                                    .unwrap_or_else(|| "cooldown_skip".to_string()),
+                                cooldown_secs: 0,
+                                cooldown_until: active.cooldown_until.clone().unwrap_or_default(),
+                            });
+                        } else {
+                            // No healthy managed alternate -> fall back to system without retrying cooling active.
+                            initial_req.profile_dir = None;
+                            initial_account_id = None;
+                            pre_skipped_rotation = Some(jeo_bot_types::AccountRotationTrace {
+                                agent: kind,
+                                from_account: active.id.clone(),
+                                to_account: "system".to_string(),
+                                reason: active
+                                    .last_error_kind
+                                    .clone()
+                                    .unwrap_or_else(|| "cooldown_skip".to_string()),
+                                cooldown_secs: 0,
+                                cooldown_until: active.cooldown_until.clone().unwrap_or_default(),
+                            });
+                        }
+                    } else {
+                        initial_account_id = Some(active.id.clone());
+                    }
+                }
+            }
+        }
+        let mut resp = match self.complete_chat(&initial_req) {
+            Ok(mut r) => {
+                // S-M2: Credit success strictly to the account that actually executed.
+                if let (Some(kind), Some(ref exec_id)) = (direct_cli_kind, &initial_account_id) {
+                    let _ = self.home.record_account_success(kind, exec_id);
+                }
+                if r.account_rotation.is_none() {
+                    r.account_rotation = pre_skipped_rotation.take();
                 }
                 r
             }
             Err(first_err) => {
-                // Cooldown-aware multi-account rotation: when an unpinned auto-switch CLI/ACP agent
-                // hits 429/quota/rate-limit/NotAuthenticated, mark cooldown and rotate to the next
-                // healthy eligible managed account.
+                // Cooldown-aware multi-account rotation: use shared classifier (STD-L1, S-M4).
                 let mut recovered: Option<ChatResponse> = None;
                 let rot_reason: Option<&'static str> = match &first_err {
-                    BotsError::Ai(AiError::NotAuthenticated { .. }) => Some("not_authenticated"),
-                    BotsError::Ai(AiError::HttpStatus { status: 429, .. }) => Some("http_429"),
-                    BotsError::Ai(AiError::Cli {
-                        message, retryable, ..
-                    }) => {
-                        let lower = message.to_ascii_lowercase();
-                        if *retryable
-                            || lower.contains("429")
-                            || lower.contains("rate limit")
-                            || lower.contains("quota")
-                            || lower.contains("hit your limit")
-                            || lower.contains("limit reached")
-                            || lower.contains("not authenticated")
-                            || lower.contains("not logged in")
-                            || lower.contains("unauthorized")
-                        {
-                            Some("rate_limit_or_auth")
-                        } else {
-                            None
-                        }
-                    }
+                    BotsError::Ai(ai_err) => jeo_bot_ai::classify_cooldown_trigger_error(ai_err),
                     _ => None,
                 };
                 let can_failover =
@@ -1285,28 +1361,30 @@ impl BotOrchestrator {
                             let accounts = self.home.load_accounts_file()?;
                             let accounts_root = self.home.accounts_dir();
                             let now = chrono::Utc::now();
-                            let active_id = accounts
-                                .accounts
-                                .iter()
-                                .find(|a| a.agent == kind && a.active)
-                                .map(|a| a.id.clone());
+                            let failed_id = initial_account_id.clone();
                             let mut rot_meta: Option<(String, u64, String)> = None;
-                            if let Some(ref aid) = active_id {
+                            if let Some(ref fid) = failed_id {
                                 if let Ok(Some((_f, secs, until))) =
                                     self.home.mark_account_cooldown(
                                         kind,
-                                        aid,
+                                        fid,
                                         rot_reason.unwrap_or("rate_limit"),
                                         None,
                                     )
                                 {
-                                    rot_meta = Some((aid.clone(), secs, until));
+                                    rot_meta = Some((fid.clone(), secs, until));
                                 }
+                            } else if let Some(ref pre) = pre_skipped_rotation {
+                                rot_meta = Some((
+                                    pre.from_account.clone(),
+                                    pre.cooldown_secs,
+                                    pre.cooldown_until.clone(),
+                                ));
                             }
                             for alt in accounts.accounts.iter().filter(|a| {
                                 a.agent == kind && a.last_logged_in && a.is_auto_switch_eligible()
                             }) {
-                                if active_id.as_deref() == Some(alt.id.as_str()) {
+                                if failed_id.as_deref() == Some(alt.id.as_str()) {
                                     continue;
                                 }
                                 let cooling = alt
@@ -1328,47 +1406,59 @@ impl BotOrchestrator {
                                     };
                                     let mut alt_req = req.clone();
                                     alt_req.profile_dir = Some(canon_prof);
-                                    if let Ok(mut r) = self.complete_chat(&alt_req) {
-                                        let _ = self.home.record_account_success(kind, &alt.id);
-                                        if let Some((from_id, secs, until)) = rot_meta.take() {
-                                            r.account_rotation =
-                                                Some(jeo_bot_types::AccountRotationTrace {
-                                                    agent: kind,
-                                                    from_account: from_id.clone(),
-                                                    to_account: alt.id.clone(),
-                                                    reason: rot_reason
-                                                        .unwrap_or("rate_limit")
-                                                        .to_string(),
-                                                    cooldown_secs: secs,
-                                                    cooldown_until: until,
-                                                });
-                                            let _ = db.append_audit_event(
-                                                "account",
-                                                "account_rotation",
-                                                Some(&bot.slug),
-                                                None,
-                                                json!({
-                                                    "agent": kind.as_str(),
-                                                    "from_account": from_id,
-                                                    "to_account": alt.id,
-                                                    "reason": rot_reason.unwrap_or("rate_limit"),
-                                                    "cooldown_secs": secs,
-                                                }),
-                                            );
+                                    match self.complete_chat(&alt_req) {
+                                        Ok(mut r) => {
+                                            let _ = self.home.record_account_success(kind, &alt.id);
+                                            if let Some((from_id, secs, until)) = rot_meta.take() {
+                                                r.account_rotation =
+                                                    Some(jeo_bot_types::AccountRotationTrace {
+                                                        agent: kind,
+                                                        from_account: from_id.clone(),
+                                                        to_account: alt.id.clone(),
+                                                        reason: rot_reason
+                                                            .unwrap_or("rate_limit")
+                                                            .to_string(),
+                                                        cooldown_secs: secs,
+                                                        cooldown_until: until,
+                                                    });
+                                                let _ = db.append_audit_event(
+                                                    "account",
+                                                    "account_rotation",
+                                                    Some(&bot.slug),
+                                                    None,
+                                                    json!({
+                                                        "agent": kind.as_str(),
+                                                        "from_account": from_id,
+                                                        "to_account": alt.id,
+                                                        "reason": rot_reason.unwrap_or("rate_limit"),
+                                                        "cooldown_secs": secs,
+                                                    }),
+                                                );
+                                            }
+                                            recovered = Some(r);
+                                            break;
                                         }
-                                        recovered = Some(r);
-                                        break;
-                                    } else {
-                                        let _ = self.home.mark_account_cooldown(
-                                            kind,
-                                            &alt.id,
-                                            "rate_limit",
-                                            None,
-                                        );
+                                        Err(alt_err) => {
+                                            // S-L2: Record the actual error kind and only cool on
+                                            // genuine cooldown-trigger errors (never rate_limit for a crash).
+                                            if let BotsError::Ai(ref ai_err) = alt_err {
+                                                if let Some(alt_kind) =
+                                                    jeo_bot_ai::classify_cooldown_trigger_error(
+                                                        ai_err,
+                                                    )
+                                                {
+                                                    let _ = self.home.mark_account_cooldown(
+                                                        kind, &alt.id, alt_kind, None,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            if recovered.is_none() && active_id.is_some() {
+                            if recovered.is_none()
+                                && (failed_id.is_some() || pre_skipped_rotation.is_some())
+                            {
                                 let mut sys_req = req.clone();
                                 sys_req.profile_dir = None;
                                 if let Ok(mut r) = self.complete_chat(&sys_req) {
@@ -1450,14 +1540,34 @@ impl BotOrchestrator {
                         "fallback_used": rev.fallback_used,
                         "shed": rev.shed,
                         "latency_ms": rev.latency_ms,
+                        "reviewed_chars": rev.reviewed_chars,
+                        "total_chars": rev.total_chars,
+                        "chunks_reviewed": rev.chunks_reviewed,
                         "reason": rev.reason,
                     }),
                 );
-                if rev_enforce && rev.verdict == jeo_bot_types::JevGateVerdict::Reject {
-                    return Err(BotsError::InvalidArg(format!(
-                        "JEV review rejected output: {}",
-                        rev.reason
-                    )));
+                if rev_enforce {
+                    match rev.verdict {
+                        jeo_bot_types::JevGateVerdict::Reject => {
+                            return Err(BotsError::InvalidArg(format!(
+                                "JEV review rejected output: {}",
+                                rev.reason
+                            )));
+                        }
+                        jeo_bot_types::JevGateVerdict::NeedsConfirm
+                        | jeo_bot_types::JevGateVerdict::ProposalOnly => {
+                            // S-M6: Never deliver NeedsConfirm / ProposalOnly unmarked in Enforce mode.
+                            resp.review_status = Some(rev.verdict.as_str().to_string());
+                            resp.text =
+                                format!("[JEV review: {}]\n{}", rev.verdict.as_str(), resp.text);
+                        }
+                        jeo_bot_types::JevGateVerdict::Permit => {
+                            resp.review_status = Some("permit".to_string());
+                        }
+                        jeo_bot_types::JevGateVerdict::Unavailable => {
+                            resp.review_status = Some("unavailable".to_string());
+                        }
+                    }
                 }
             }
         }
@@ -1672,30 +1782,17 @@ impl BotOrchestrator {
                             DEFAULT_RECALL_TOP_K as usize,
                         )
                         .unwrap_or_default();
-                    let sys = match self.blocked_skills_for_prompt(&bot.slug) {
-                        Err(e) => Err(e.to_string()),
-                        Ok(blocked_skills) => assemble_secretary_prompt_with_kg_and_blocked_skills(
-                            &self.home,
+                    let sys = self
+                        .assemble_prompt_with_jev_for_surface(
                             &bot,
-                            PromptAssemblyContext {
-                                user_prompt: &trigger_text,
-                                extra_skills_dirs: &opts.skills_dirs,
-                                recall_hits: &recall_hits,
-                                room_context: Some((
-                                    &room.id,
-                                    &room.name,
-                                    handoff.hop,
-                                    room.max_hops,
-                                    &history,
-                                )),
-                                room_total_messages: total_messages,
-                                jev: None,
-                            },
-                            None,
-                            Some(&blocked_skills),
+                            &trigger_text,
+                            &opts.skills_dirs,
+                            &recall_hits,
+                            Some((&room.id, &room.name, handoff.hop, room.max_hops, &history)),
+                            total_messages,
+                            &format!("room:{room_id}"),
                         )
-                        .map_err(|e| e.to_string()),
-                    };
+                        .map_err(|e| e.to_string());
                     match sys {
                         Err(e) => Err(e.to_string()),
                         Ok(assembled) => {
@@ -1770,11 +1867,29 @@ impl BotOrchestrator {
                                                     router_profile: opts.router_profile,
                                                     tools: Vec::new(),
                                                     tool_choice: None,
+                                                    parallel_tool_calls: None,
+                                                    managed_account_override: bot
+                                                        .managed_account
+                                                        .clone(),
                                                     progress_tx: opts.progress_tx.clone(),
                                                 };
+                                                let room_trigger_copy = req.user_prompt.clone();
                                                 self.complete_chat(&req)
-                                                    .map(|r| (r.text, r.router_trace))
                                                     .map_err(|e| e.to_string())
+                                                    .and_then(|r| {
+                                                        if opts.dry_run {
+                                                            Ok((r.text, r.router_trace))
+                                                        } else {
+                                                            self.jev_review_output_and_audit(
+                                                                &bot.slug,
+                                                                &format!("room:{room_id}"),
+                                                                &room_trigger_copy,
+                                                                &r.text,
+                                                            )
+                                                            .map(|(txt, _)| (txt, r.router_trace))
+                                                            .map_err(|e| e.to_string())
+                                                        }
+                                                    })
                                             }
                                         }
                                     }
@@ -2272,6 +2387,178 @@ impl BotOrchestrator {
 
     /// R3-L6: Return non-`active` skill names for prompt exclusion. Fails closed if an
     /// existing `kg.db` cannot be opened or queried (never silently allowing drafted skills).
+    /// Shared JEV-aware prompt assembly for Rooms, Proxy `bot:` targets, and other non-`ask`
+    /// surfaces (S-M7). Persists Receipt v2 audit events for `route-skills` and `prune-context`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_prompt_with_jev_for_surface(
+        &self,
+        bot: &BotConfig,
+        user_prompt: &str,
+        extra_skills_dirs: &[PathBuf],
+        recall_hits: &[jeo_bot_types::MemoryEntry],
+        room_context: Option<(&str, &str, u32, u32, &[jeo_bot_types::RoomMessage])>,
+        room_total_messages: Option<usize>,
+        session_id: &str,
+    ) -> Result<jeo_bot_agent::AssembledPrompt, BotsError> {
+        let blocked_skills = self.blocked_skills_for_prompt(&bot.slug)?;
+        let jev_cfg = self.load_jev_config().unwrap_or_default();
+        let route_skills_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::RouteSkills);
+        let prune_context_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::PruneContext);
+        let prompt_jev_router = if route_skills_mode != jeo_bot_types::JevRuntimeMode::Off
+            || prune_context_mode != jeo_bot_types::JevRuntimeMode::Off
+        {
+            self.shared_jev_router(&jev_cfg)
+        } else {
+            None
+        };
+        let route_reranker = if route_skills_mode != jeo_bot_types::JevRuntimeMode::Off {
+            LocalBgeRerankerClient::new(
+                jev_cfg.bge_reranker_url.clone(),
+                jeo_bot_jev::DEFAULT_BGE_RERANKER_MODEL,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let pinned_constraints: Vec<String> = vec![format!(
+            "bot={} access={} role={}",
+            bot.slug,
+            bot.access_mode.as_str(),
+            bot.role.map(|r| r.as_str()).unwrap_or("chat")
+        )];
+        let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
+            &self.home,
+            bot,
+            PromptAssemblyContext {
+                user_prompt,
+                extra_skills_dirs,
+                recall_hits,
+                room_context,
+                room_total_messages,
+                jev: prompt_jev_router
+                    .as_deref()
+                    .map(|r| jeo_bot_agent::JevPromptConfig {
+                        router: r,
+                        reranker: route_reranker
+                            .as_ref()
+                            .map(|rr| rr as &dyn jeo_bot_types::RerankClient),
+                        route_skills_mode,
+                        prune_context_mode,
+                        session_id: Some(session_id),
+                        pinned_constraints: &pinned_constraints,
+                        prune_budget_chars: None,
+                    }),
+            },
+            None,
+            Some(&blocked_skills),
+        )?;
+        if !assembled.jev_traces.is_empty() {
+            if let Ok(db) = self.home.open_db() {
+                for tr in &assembled.jev_traces {
+                    let _ = db.append_audit_event(
+                        "jev_receipt",
+                        tr.op,
+                        Some(&bot.slug),
+                        None,
+                        json!({
+                            "op": tr.op,
+                            "lane": "P1",
+                            "surface": session_id,
+                            "verdict": tr.verdict,
+                            "receipt_sha256": tr.receipt_sha256,
+                            "backend": tr.backend.as_str(),
+                            "model": tr.model,
+                            "tier": tr.tier.as_str(),
+                            "fallback_used": tr.fallback_used,
+                            "rejected_unsafe_prune": tr.rejected_unsafe_prune,
+                            "latency_ms": tr.latency_ms,
+                            "reason": tr.reason,
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(assembled)
+    }
+
+    /// Shared JEV `Review` runner for Rooms, Coding runs, and Proxy `bot:` targets (S-M6, S-M7).
+    /// Returns `(possibly_annotated_text, review_status)`. Rejects in `Enforce` mode on `Reject`,
+    /// and visibly prefixes `NeedsConfirm`/`ProposalOnly` so they are never delivered unmarked.
+    pub fn jev_review_output_and_audit(
+        &self,
+        bot_slug: &str,
+        session_id: &str,
+        prompt: &str,
+        output: &str,
+    ) -> Result<(String, Option<String>), BotsError> {
+        let jev_cfg = self.load_jev_config().unwrap_or_default();
+        let review_mode = jev_cfg.mode_for_op(jeo_bot_types::JevOperation::Review);
+        if review_mode == jeo_bot_types::JevRuntimeMode::Off {
+            return Ok((output.to_string(), None));
+        }
+        let Some(rev_router) = self.shared_jev_router(&jev_cfg) else {
+            return Ok((output.to_string(), None));
+        };
+        let rev_enforce = review_mode == jeo_bot_types::JevRuntimeMode::Enforce;
+        let rev = jeo_bot_agent::review_output_with_jev(
+            &rev_router,
+            prompt,
+            output,
+            session_id,
+            rev_enforce,
+            jev_cfg.review_on_error,
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(jeo_bot_policy::JEV_PRE_LLM_BUDGET_MS),
+        );
+        if let Ok(db) = self.home.open_db() {
+            let _ = db.append_audit_event(
+                "jev_receipt",
+                "review",
+                Some(bot_slug),
+                None,
+                json!({
+                    "op": "review",
+                    "lane": "P0",
+                    "surface": session_id,
+                    "verdict": rev.verdict.as_str(),
+                    "on_error_applied": rev.on_error_applied,
+                    "receipt_sha256": rev.receipt_sha256,
+                    "backend": rev.backend.as_str(),
+                    "model": rev.model,
+                    "tier": rev.tier.as_str(),
+                    "fallback_used": rev.fallback_used,
+                    "shed": rev.shed,
+                    "latency_ms": rev.latency_ms,
+                    "reviewed_chars": rev.reviewed_chars,
+                    "total_chars": rev.total_chars,
+                    "chunks_reviewed": rev.chunks_reviewed,
+                    "reason": rev.reason,
+                }),
+            );
+        }
+        if rev_enforce {
+            match rev.verdict {
+                jeo_bot_types::JevGateVerdict::Reject => Err(BotsError::InvalidArg(format!(
+                    "JEV review rejected output: {}",
+                    rev.reason
+                ))),
+                jeo_bot_types::JevGateVerdict::NeedsConfirm
+                | jeo_bot_types::JevGateVerdict::ProposalOnly => Ok((
+                    format!("[JEV review: {}]\n{}", rev.verdict.as_str(), output),
+                    Some(rev.verdict.as_str().to_string()),
+                )),
+                jeo_bot_types::JevGateVerdict::Permit => {
+                    Ok((output.to_string(), Some("permit".to_string())))
+                }
+                jeo_bot_types::JevGateVerdict::Unavailable => {
+                    Ok((output.to_string(), Some("unavailable".to_string())))
+                }
+            }
+        } else {
+            Ok((output.to_string(), Some(rev.verdict.as_str().to_string())))
+        }
+    }
+
     pub fn blocked_skills_for_prompt(&self, slug: &str) -> Result<BTreeSet<String>, BotsError> {
         if !self.home.kg_db_path().exists() {
             return Ok(BTreeSet::new());
