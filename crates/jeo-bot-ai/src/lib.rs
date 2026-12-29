@@ -938,6 +938,26 @@ pub struct RawHttpResponse {
     pub body: Vec<u8>,
 }
 
+const HTTPS_CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpsUreqTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) read: Duration,
+    pub(crate) write: Duration,
+}
+
+/// Compute per-phase `ureq` timeouts for an HTTPS call without artificially capping
+/// `timeout_read` below the caller's remaining wall-clock deadline (Q1).
+pub(crate) fn compute_https_ureq_timeouts(remaining: Duration) -> HttpsUreqTimeouts {
+    let full = remaining.max(Duration::from_millis(1));
+    HttpsUreqTimeouts {
+        connect: full.min(HTTPS_CONNECT_TIMEOUT_CAP),
+        read: full,
+        write: full,
+    }
+}
+
 /// Strictly enforce whole-request wall-clock deadlines for HTTP(S) requests, returning
 /// raw HTTP status, optional `Retry-After` header, and bounded body bytes (N10).
 /// Plain `http://` uses a dependency-free `TcpStream` HTTP/1.1 client (avoiding `ureq 2.12.1`'s
@@ -952,17 +972,32 @@ pub fn execute_raw_http_with_deadline(
     if req.url.len() >= 7 && req.url[..7].eq_ignore_ascii_case("http://") {
         return execute_plain_http1_raw_with_deadline(provider, timeout, max_bytes, key, req);
     }
+    execute_raw_http_ureq_with_deadline(provider, timeout, max_bytes, key, req)
+}
+
+/// Execute a raw HTTP request via `ureq` inside a deadline-guarded worker thread.
+/// Separated from `execute_raw_http_with_deadline` so `#[cfg(test)]` can verify `ureq`'s
+/// read/connect timeout behavior directly against a local mock server without any env backdoor.
+pub(crate) fn execute_raw_http_ureq_with_deadline(
+    provider: &'static str,
+    timeout: Duration,
+    max_bytes: usize,
+    key: Option<&str>,
+    req: HttpRequestSpec,
+) -> Result<RawHttpResponse, AiError> {
     let effective = timeout.max(Duration::from_millis(100));
     let timeout_secs_label = effective.as_secs().max(1);
-    let deadline = Instant::now() + effective;
+    let started_at = Instant::now();
+    let deadline = started_at + effective;
     let key_owned = key.map(str::to_string);
     let (tx, rx) = mpsc::sync_channel::<Result<RawHttpResponse, AiError>>(1);
     thread::spawn(move || {
-        let per_io = effective.min(Duration::from_secs(5));
+        let timeouts =
+            compute_https_ureq_timeouts(deadline.saturating_duration_since(Instant::now()));
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(per_io)
-            .timeout_read(per_io)
-            .timeout_write(per_io)
+            .timeout_connect(timeouts.connect)
+            .timeout_read(timeouts.read)
+            .timeout_write(timeouts.write)
             .max_idle_connections(0)
             .redirects(0)
             .build();
@@ -978,11 +1013,13 @@ pub fn execute_raw_http_with_deadline(
             Ok(resp) => (resp.status(), resp),
             Err(ureq::Error::Status(code, resp)) => (code, resp),
             Err(e) => {
-                let _ = tx.send(Err(map_ureq_err(
+                let _ = tx.send(Err(map_ureq_err_with_deadline(
                     provider,
                     e,
                     key_owned.as_deref(),
-                    Some(timeout_secs_label),
+                    started_at,
+                    deadline,
+                    timeout_secs_label,
                 )));
                 return;
             }
@@ -1042,27 +1079,14 @@ pub fn execute_raw_http_with_deadline(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    let raw = e.to_string();
-                    let lower = raw.to_ascii_lowercase();
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock
-                        || lower.contains("timed out")
-                        || lower.contains("timeout")
-                        || Instant::now() >= deadline
-                    {
-                        break Err(AiError::Timeout {
-                            provider,
-                            timeout_secs: timeout_secs_label,
-                        });
-                    }
-                    let scrubbed = match key_owned.as_deref() {
-                        Some(k) => scrub_key(&raw, k),
-                        None => raw,
-                    };
-                    break Err(AiError::Http {
+                    break Err(map_ureq_read_io_err(
                         provider,
-                        message: redact_secrets(&scrubbed).text,
-                    });
+                        e,
+                        key_owned.as_deref(),
+                        started_at,
+                        deadline,
+                        timeout_secs_label,
+                    ));
                 }
             }
         };
@@ -2013,15 +2037,17 @@ where
 {
     let effective = timeout.max(Duration::from_millis(100));
     let timeout_secs_label = effective.as_secs().max(1);
-    let deadline = Instant::now() + effective;
+    let started_at = Instant::now();
+    let deadline = started_at + effective;
     let key_owned = key.map(str::to_string);
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, AiError>>(1);
     thread::spawn(move || {
-        let per_io = effective.min(Duration::from_secs(5));
+        let timeouts =
+            compute_https_ureq_timeouts(deadline.saturating_duration_since(Instant::now()));
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(per_io)
-            .timeout_read(per_io)
-            .timeout_write(per_io)
+            .timeout_connect(timeouts.connect)
+            .timeout_read(timeouts.read)
+            .timeout_write(timeouts.write)
             .max_idle_connections(0)
             .redirects(0)
             .build();
@@ -2058,36 +2084,25 @@ where
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            let raw = e.to_string();
-                            let lower = raw.to_ascii_lowercase();
-                            if e.kind() == std::io::ErrorKind::TimedOut
-                                || e.kind() == std::io::ErrorKind::WouldBlock
-                                || lower.contains("timed out")
-                                || lower.contains("timeout")
-                                || Instant::now() >= deadline
-                            {
-                                break Err(AiError::Timeout {
-                                    provider,
-                                    timeout_secs: timeout_secs_label,
-                                });
-                            }
-                            let scrubbed = match key_owned.as_deref() {
-                                Some(k) => scrub_key(&raw, k),
-                                None => raw,
-                            };
-                            break Err(AiError::Http {
+                            break Err(map_ureq_read_io_err(
                                 provider,
-                                message: redact_secrets(&scrubbed).text,
-                            });
+                                e,
+                                key_owned.as_deref(),
+                                started_at,
+                                deadline,
+                                timeout_secs_label,
+                            ));
                         }
                     }
                 }
             }
-            Err(e) => Err(map_ureq_err(
+            Err(e) => Err(map_ureq_err_with_deadline(
                 provider,
                 e,
                 key_owned.as_deref(),
-                Some(timeout_secs_label),
+                started_at,
+                deadline,
+                timeout_secs_label,
             )),
         };
         let _ = tx.send(outcome);
@@ -4726,6 +4741,97 @@ pub(crate) fn is_retryable_cli_error_raw(raw: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+fn map_ureq_err_with_deadline(
+    provider: &'static str,
+    err: ureq::Error,
+    key: Option<&str>,
+    started_at: Instant,
+    deadline: Instant,
+    timeout_secs_label: u64,
+) -> AiError {
+    match err {
+        ureq::Error::Status(_, _) => map_ureq_err(provider, err, key, Some(timeout_secs_label)),
+        ureq::Error::Transport(tr) => {
+            let raw = tr.to_string();
+            let lower = raw.to_ascii_lowercase();
+            let scrubbed = match key {
+                Some(k) => scrub_key(&raw, k),
+                None => raw,
+            };
+            let is_timeout = lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("deadline");
+            let now = Instant::now();
+            if is_timeout && deadline.saturating_duration_since(now) <= Duration::from_millis(500) {
+                AiError::Timeout {
+                    provider,
+                    timeout_secs: timeout_secs_label,
+                }
+            } else if is_timeout {
+                let elapsed_ms = now.saturating_duration_since(started_at).as_millis();
+                AiError::Http {
+                    provider,
+                    message: format!(
+                        "transport timed out before {timeout_secs_label}s deadline (elapsed {elapsed_ms}ms): {}",
+                        redact_secrets(&scrubbed).text
+                    ),
+                }
+            } else {
+                AiError::Http {
+                    provider,
+                    message: redact_secrets(&scrubbed).text,
+                }
+            }
+        }
+    }
+}
+
+fn map_ureq_read_io_err(
+    provider: &'static str,
+    err: std::io::Error,
+    key: Option<&str>,
+    started_at: Instant,
+    deadline: Instant,
+    timeout_secs_label: u64,
+) -> AiError {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let now = Instant::now();
+    let is_timeout = err.kind() == std::io::ErrorKind::TimedOut
+        || err.kind() == std::io::ErrorKind::WouldBlock
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || now >= deadline;
+    if is_timeout && deadline.saturating_duration_since(now) <= Duration::from_millis(500) {
+        AiError::Timeout {
+            provider,
+            timeout_secs: timeout_secs_label,
+        }
+    } else if is_timeout {
+        let elapsed_ms = now.saturating_duration_since(started_at).as_millis();
+        let scrubbed = match key {
+            Some(k) => scrub_key(&raw, k),
+            None => raw,
+        };
+        AiError::Http {
+            provider,
+            message: format!(
+                "read timed out before {timeout_secs_label}s deadline (elapsed {elapsed_ms}ms): {}",
+                redact_secrets(&scrubbed).text
+            ),
+        }
+    } else {
+        let scrubbed = match key {
+            Some(k) => scrub_key(&raw, k),
+            None => raw,
+        };
+        AiError::Http {
+            provider,
+            message: redact_secrets(&scrubbed).text,
+        }
+    }
 }
 
 fn map_ureq_err(
@@ -7468,5 +7574,157 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         );
         assert!(!e3.to_string().to_ascii_lowercase().contains("redirect"));
         let _ = h3.join();
+    }
+
+    #[test]
+    fn q1_https_ureq_timeouts_preserve_full_read_duration_and_bound_connect() {
+        let t30 = compute_https_ureq_timeouts(Duration::from_secs(30));
+        assert_eq!(t30.read, Duration::from_secs(30));
+        assert_eq!(t30.write, Duration::from_secs(30));
+        assert_eq!(t30.connect, Duration::from_secs(10));
+
+        let t2 = compute_https_ureq_timeouts(Duration::from_secs(2));
+        assert_eq!(t2.read, Duration::from_secs(2));
+        assert_eq!(t2.write, Duration::from_secs(2));
+        assert_eq!(t2.connect, Duration::from_secs(2));
+
+        let t0 = compute_https_ureq_timeouts(Duration::ZERO);
+        assert_eq!(t0.read, Duration::from_millis(1));
+        assert_eq!(t0.write, Duration::from_millis(1));
+        assert_eq!(t0.connect, Duration::from_millis(1));
+
+        // Verify an early transport timeout well before the 30s deadline never claims `after 30s`.
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(30);
+        let early_err = map_ureq_read_io_err(
+            "q1-early",
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Resource temporarily unavailable",
+            ),
+            None,
+            started_at,
+            deadline,
+            30,
+        );
+        match early_err {
+            AiError::Http { message, .. } => {
+                assert!(
+                    message.contains("before 30s deadline"),
+                    "unexpected early timeout message: {message}"
+                );
+                assert!(!message.contains("after 30s"));
+            }
+            other => panic!("expected AiError::Http for early read timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn q1_ureq_helpers_allow_6s_first_byte_and_abort_promptly_at_short_deadline() {
+        use std::net::TcpListener;
+
+        let spawn_delayed_ok = |delay: Duration| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    thread::sleep(delay);
+                    let body = b"{\"ok\":true}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(body);
+                    let _ = s.flush();
+                    // Keep the loopback socket open until ureq sets SO_RCVTIMEO and closes it
+                    // (avoids ureq 2.12.1 response.rs:364 Darwin EINVAL race on closed sockets).
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = s.read(&mut buf);
+                }
+            });
+            (addr, h)
+        };
+
+        // Both ureq wrappers must survive a 6s (>5s) first-byte delay under a 15s deadline.
+        let (a1, h1) = spawn_delayed_ok(Duration::from_secs(6));
+        let (a2, h2) = spawn_delayed_ok(Duration::from_secs(6));
+        let url1 = format!("http://{a1}/slow-raw");
+        let url2 = format!("http://{a2}/slow-chat");
+        let t1 = thread::spawn(move || {
+            execute_raw_http_ureq_with_deadline(
+                "q1-raw",
+                Duration::from_secs(15),
+                4096,
+                None,
+                HttpRequestSpec {
+                    method: "GET",
+                    url: url1,
+                    headers: Vec::new(),
+                    body: None,
+                },
+            )
+        });
+        let t2 = thread::spawn(move || {
+            execute_http_with_deadline(
+                "q1-http",
+                Duration::from_secs(15),
+                4096,
+                None,
+                move |agent| agent.get(&url2).call(),
+            )
+        });
+        let r1 = t1
+            .join()
+            .unwrap()
+            .expect("raw ureq >5s first byte must succeed");
+        let r2 = t2
+            .join()
+            .unwrap()
+            .expect("http ureq >5s first byte must succeed");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"{\"ok\":true}");
+        assert_eq!(r2, b"{\"ok\":true}");
+        let _ = h1.join();
+        let _ = h2.join();
+
+        // Silent/slow-drip mock under 1.5s deadline must abort promptly.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ad = listener.local_addr().unwrap();
+        let hd = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let t0 = Instant::now();
+        let err = execute_raw_http_ureq_with_deadline(
+            "q1-abort",
+            Duration::from_millis(1500),
+            4096,
+            None,
+            HttpRequestSpec {
+                method: "GET",
+                url: format!("http://{ad}/silent"),
+                headers: Vec::new(),
+                body: None,
+            },
+        )
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, AiError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "abort took too long: {elapsed:?}"
+        );
+        let _ = done_tx.send(());
+        let _ = hd.join();
     }
 }

@@ -2003,6 +2003,98 @@ fn decode_jev_chunked_body(
     Ok(out)
 }
 
+const JEV_HTTPS_CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+
+fn compute_jev_https_ureq_timeouts(remaining: Duration) -> (Duration, Duration, Duration) {
+    let full = remaining.max(Duration::from_millis(1));
+    let connect = full.min(JEV_HTTPS_CONNECT_TIMEOUT_CAP);
+    (connect, full, full)
+}
+
+fn execute_jev_ureq_with_deadline(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    max_bytes: u64,
+    deadline: Instant,
+    api_key: Option<&str>,
+) -> Result<(u16, Vec<u8>), JevError> {
+    let started_at = Instant::now();
+    let timeout_ms = deadline_ms_left(deadline);
+    if timeout_ms == 0 {
+        return Err(JevError::DeadlineExceeded { timeout_ms: 0 });
+    }
+    let method_owned = method.to_string();
+    let url_owned = url.to_string();
+    let headers_owned = headers.to_vec();
+    let body_owned = body.map(|b| b.to_vec());
+    let key_owned = api_key.map(str::to_string);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u16, Vec<u8>), JevError>>(1);
+    std::thread::spawn(move || {
+        let (connect_t, read_t, write_t) =
+            compute_jev_https_ureq_timeouts(deadline.saturating_duration_since(Instant::now()));
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections(0)
+            .timeout_connect(connect_t)
+            .timeout_read(read_t)
+            .timeout_write(write_t)
+            .build();
+        let mut req = agent.request(&method_owned, &url_owned);
+        for (k, v) in &headers_owned {
+            req = req.set(k, v);
+        }
+        let call_res = match body_owned {
+            Some(ref b) => req.send_bytes(b),
+            None => req.call(),
+        };
+        let (status, resp) = match call_res {
+            Ok(r) => (r.status(), r),
+            Err(ureq::Error::Status(code, r)) => (code, r),
+            Err(ureq::Error::Transport(tr)) => {
+                let raw = tr.to_string();
+                let scrubbed = match key_owned.as_deref() {
+                    Some(k) if !k.is_empty() => raw.replace(k, "[REDACTED_KEY]"),
+                    _ => raw,
+                };
+                let lower = scrubbed.to_ascii_lowercase();
+                let now = Instant::now();
+                let is_timeout = lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("deadline");
+                let err = if is_timeout
+                    && deadline.saturating_duration_since(now) <= Duration::from_millis(500)
+                {
+                    JevError::DeadlineExceeded { timeout_ms }
+                } else if is_timeout {
+                    let elapsed_ms = now.saturating_duration_since(started_at).as_millis();
+                    JevError::Transport(format!(
+                        "transport timed out before {timeout_ms}ms deadline (elapsed {elapsed_ms}ms): {}",
+                        redact_secrets(&scrubbed).text
+                    ))
+                } else {
+                    JevError::Transport(redact_secrets(&scrubbed).text)
+                };
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+        let cap = if status >= 400 {
+            MAX_ERROR_BODY_BYTES
+        } else {
+            max_bytes
+        };
+        let res = read_bounded_body(resp.into_reader(), cap, deadline).map(|b| (status, b));
+        let _ = tx.send(res);
+    });
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem) {
+        Ok(res) => res,
+        Err(_) => Err(JevError::DeadlineExceeded { timeout_ms }),
+    }
+}
+
 /// Whole-request wall-clock deadline HTTP executor for JEV/BGE without `ureq::AgentBuilder::timeout()`
 /// (avoids Darwin `DeadlineStream` EINVAL while bounding connect, write, headers, and body strictly).
 fn execute_jev_http_with_deadline(
@@ -2025,23 +2117,40 @@ fn execute_jev_http_with_deadline(
             .to_socket_addrs()
             .map_err(|e| JevError::Transport(format!("DNS resolve failed: {e}")))?
             .collect();
-        let addr = *addrs
-            .first()
-            .ok_or_else(|| JevError::Transport("DNS returned no addresses".into()))?;
-        let conn_timeout = deadline.saturating_duration_since(Instant::now());
-        if conn_timeout.is_zero() {
-            return Err(JevError::DeadlineExceeded { timeout_ms });
+        if addrs.is_empty() {
+            return Err(JevError::Transport("DNS returned no addresses".into()));
         }
-        let mut stream = TcpStream::connect_timeout(&addr, conn_timeout).map_err(|e| {
-            if Instant::now() >= deadline
-                || matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                )
-            {
-                JevError::DeadlineExceeded { timeout_ms }
+        let mut last_err: Option<std::io::Error> = None;
+        let mut connected: Option<TcpStream> = None;
+        for addr in &addrs {
+            let conn_timeout = deadline.saturating_duration_since(Instant::now());
+            if conn_timeout.is_zero() {
+                return Err(JevError::DeadlineExceeded { timeout_ms });
+            }
+            match TcpStream::connect_timeout(addr, conn_timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let mut stream = connected.ok_or_else(|| {
+            if let Some(e) = last_err {
+                if Instant::now() >= deadline
+                    || matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+                {
+                    JevError::DeadlineExceeded { timeout_ms }
+                } else {
+                    JevError::Transport(format!("connect failed: {e}"))
+                }
             } else {
-                JevError::Transport(format!("connect failed: {e}"))
+                JevError::Transport("DNS returned no addresses".into())
             }
         })?;
         let _ = stream.set_nodelay(true);
@@ -2189,69 +2298,7 @@ fn execute_jev_http_with_deadline(
         return Ok((status, out));
     }
 
-    // HTTPS path: run ureq without `.timeout()` inside a worker thread guarded by caller `recv_timeout(remaining)`.
-    let method_owned = method.to_string();
-    let url_owned = url.to_string();
-    let headers_owned = headers.to_vec();
-    let body_owned = body.map(|b| b.to_vec());
-    let key_owned = api_key.map(str::to_string);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u16, Vec<u8>), JevError>>(1);
-    std::thread::spawn(move || {
-        let per_io = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(5))
-            .max(Duration::from_millis(1));
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .max_idle_connections(0)
-            .timeout_connect(per_io)
-            .timeout_read(per_io)
-            .timeout_write(per_io)
-            .build();
-        let mut req = agent.request(&method_owned, &url_owned);
-        for (k, v) in &headers_owned {
-            req = req.set(k, v);
-        }
-        let call_res = match body_owned {
-            Some(ref b) => req.send_bytes(b),
-            None => req.call(),
-        };
-        let (status, resp) = match call_res {
-            Ok(r) => (r.status(), r),
-            Err(ureq::Error::Status(code, r)) => (code, r),
-            Err(ureq::Error::Transport(tr)) => {
-                let raw = tr.to_string();
-                let scrubbed = match key_owned.as_deref() {
-                    Some(k) if !k.is_empty() => raw.replace(k, "[REDACTED_KEY]"),
-                    _ => raw,
-                };
-                let lower = scrubbed.to_ascii_lowercase();
-                let err = if Instant::now() >= deadline
-                    || lower.contains("timed out")
-                    || lower.contains("timeout")
-                    || lower.contains("deadline")
-                {
-                    JevError::DeadlineExceeded { timeout_ms }
-                } else {
-                    JevError::Transport(redact_secrets(&scrubbed).text)
-                };
-                let _ = tx.send(Err(err));
-                return;
-            }
-        };
-        let cap = if status >= 400 {
-            MAX_ERROR_BODY_BYTES
-        } else {
-            max_bytes
-        };
-        let res = read_bounded_body(resp.into_reader(), cap, deadline).map(|b| (status, b));
-        let _ = tx.send(res);
-    });
-    let rem = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(rem) {
-        Ok(res) => res,
-        Err(_) => Err(JevError::DeadlineExceeded { timeout_ms }),
-    }
+    execute_jev_ureq_with_deadline(method, url, headers, body, max_bytes, deadline, api_key)
 }
 
 fn sanitize_header_value(raw: &str, max_chars: usize) -> String {
@@ -3065,5 +3112,119 @@ mod tests {
         assert_eq!(scores.len(), 2);
         assert!(scores[0].probability > scores[1].probability);
         println!("live rerank ok: {scores:?}");
+    }
+
+    #[test]
+    fn q1_jev_https_ureq_timeouts_and_6s_first_byte_and_deadline_abort() {
+        let (c30, r30, w30) = compute_jev_https_ureq_timeouts(Duration::from_secs(30));
+        assert_eq!(c30, Duration::from_secs(10));
+        assert_eq!(r30, Duration::from_secs(30));
+        assert_eq!(w30, Duration::from_secs(30));
+
+        let (c2, r2, w2) = compute_jev_https_ureq_timeouts(Duration::from_secs(2));
+        assert_eq!(c2, Duration::from_secs(2));
+        assert_eq!(r2, Duration::from_secs(2));
+        assert_eq!(w2, Duration::from_secs(2));
+
+        let (c0, r0, w0) = compute_jev_https_ureq_timeouts(Duration::ZERO);
+        assert_eq!(c0, Duration::from_millis(1));
+        assert_eq!(r0, Duration::from_millis(1));
+        assert_eq!(w0, Duration::from_millis(1));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(6));
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                // Keep the loopback socket open until ureq sets SO_RCVTIMEO and closes it
+                // (avoids ureq 2.12.1 response.rs:364 Darwin EINVAL race on closed sockets).
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.read(&mut buf);
+            }
+        });
+        let (status, body) = execute_jev_ureq_with_deadline(
+            "POST",
+            &format!("http://{addr}/v1/decide"),
+            &[("content-type".into(), "application/json".into())],
+            Some(br#"{}"#),
+            4096,
+            Instant::now() + Duration::from_secs(15),
+            None,
+        )
+        .expect("Jev ureq >5s first byte must succeed");
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"ok":true}"#);
+        let _ = srv.join();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let saddr = silent.local_addr().unwrap();
+        let ssrv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = silent.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let t0 = Instant::now();
+        let err = execute_jev_ureq_with_deadline(
+            "POST",
+            &format!("http://{saddr}/v1/decide"),
+            &[("content-type".into(), "application/json".into())],
+            Some(br#"{}"#),
+            4096,
+            Instant::now() + Duration::from_millis(1500),
+            None,
+        )
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, JevError::DeadlineExceeded { .. }),
+            "expected DeadlineExceeded, got {err:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "abort took {elapsed:?}");
+        let _ = done_tx.send(());
+        let _ = ssrv.join();
+    }
+
+    #[test]
+    fn q2_jev_localhost_connects_to_ipv4_only_listener() {
+        let l4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l4.local_addr().unwrap().port();
+        let h4 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l4.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"family":"v4"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let (status, body) = execute_jev_http_with_deadline(
+            "POST",
+            &format!("http://localhost:{port}/v1/systemone"),
+            &[("content-type".into(), "application/json".into())],
+            Some(br#"{}"#),
+            4096,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+        .expect("Jev http://localhost must connect to IPv4-only listener");
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"family":"v4"}"#);
+        let _ = h4.join();
     }
 }

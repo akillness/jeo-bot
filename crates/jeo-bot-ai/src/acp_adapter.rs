@@ -338,11 +338,194 @@ pub fn build_acp_jsonrpc_stdin(
     format!("{init}\n{session_new}\n{session_prompt}\n").into_bytes()
 }
 
-const MAX_ACP_PARSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ACP_PARSE_LINE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_ACP_HARD_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ACP_DISCARD_PREFIX_BYTES: usize = 64 * 1024;
 const MAX_ACP_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_STDERR_BYTES: usize = 65_536;
 const MAX_ACP_ERROR_SNIPPET_CHARS: usize = 2048;
+
+const DISCARDABLE_ACP_SESSION_UPDATES: &[&str] = &[
+    "agent_thought_chunk",
+    "tool_call",
+    "tool_call_update",
+    "plan",
+    "available_commands_update",
+    "current_mode_update",
+];
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let hex_end = i.checked_add(5)?;
+                    let hex_slice = bytes.get(i + 1..hex_end)?;
+                    let hex_str = std::str::from_utf8(hex_slice).ok()?;
+                    let code = u32::from_str_radix(hex_str, 16).ok()?;
+                    if let Some(ch) = char::from_u32(code) {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    i += 4;
+                }
+                other => out.push(other),
+            }
+            i += 1;
+        } else if b == b'"' {
+            return Some((String::from_utf8_lossy(&out).into_owned(), i + 1));
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// String-aware JSON prefix inspector for oversized ACP lines (`5 MiB..=8 MiB`, Q4).
+/// Fails closed: returns `true` ONLY when the buffered prefix proves the line is a known
+/// non-critical `session/update` notification with no top-level `id`/`result`/`error`
+/// and no `agent_message_chunk` or `session/request_permission`.
+fn is_safe_discardable_acp_prefix(prefix: &[u8]) -> bool {
+    let mut i = skip_json_ws(prefix, 0);
+    if prefix.get(i) != Some(&b'{') {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut expect_key: Vec<bool> = Vec::new();
+    let mut pending_key: Vec<Option<String>> = Vec::new();
+    let mut has_top_level_id = false;
+    let mut has_top_level_result = false;
+    let mut has_top_level_error = false;
+    let mut top_level_method: Option<String> = None;
+    let mut session_update_kind: Option<String> = None;
+    let mut saw_forbidden = false;
+
+    while i < prefix.len() {
+        i = skip_json_ws(prefix, i);
+        if i >= prefix.len() {
+            break;
+        }
+        let b = prefix[i];
+        match b {
+            b'{' => {
+                stack.push(b'{');
+                expect_key.push(true);
+                pending_key.push(None);
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b'[');
+                expect_key.push(false);
+                pending_key.push(None);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key.pop();
+                pending_key.pop();
+                if let Some(pk) = pending_key.last_mut() {
+                    *pk = None;
+                }
+                i += 1;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+            b',' => {
+                if stack.last() == Some(&b'{') {
+                    if let Some(ek) = expect_key.last_mut() {
+                        *ek = true;
+                    }
+                    if let Some(pk) = pending_key.last_mut() {
+                        *pk = None;
+                    }
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(ek) = expect_key.last_mut() {
+                    *ek = false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let Some((s, next_i)) = scan_json_string(prefix, i) else {
+                    break;
+                };
+                i = next_i;
+                if stack.last() == Some(&b'{') && expect_key.last() == Some(&true) {
+                    if stack.len() == 1 {
+                        match s.as_str() {
+                            "id" => has_top_level_id = true,
+                            "result" => has_top_level_result = true,
+                            "error" => has_top_level_error = true,
+                            _ => {}
+                        }
+                    }
+                    if let Some(pk) = pending_key.last_mut() {
+                        *pk = Some(s);
+                    }
+                } else {
+                    let key_here = pending_key.last().and_then(|o| o.as_deref());
+                    if stack.len() == 1 && key_here == Some("method") {
+                        if s == "session/request_permission" {
+                            saw_forbidden = true;
+                        }
+                        top_level_method = Some(s);
+                    } else if (2..=3).contains(&stack.len())
+                        && matches!(key_here, Some("sessionUpdate") | Some("session_update"))
+                    {
+                        if s == "agent_message_chunk" || s == "session/request_permission" {
+                            saw_forbidden = true;
+                        }
+                        if session_update_kind.is_none() {
+                            session_update_kind = Some(s);
+                        }
+                    }
+                    if let Some(pk) = pending_key.last_mut() {
+                        *pk = None;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    !has_top_level_id
+        && !has_top_level_result
+        && !has_top_level_error
+        && !saw_forbidden
+        && top_level_method.as_deref() == Some("session/update")
+        && session_update_kind
+            .as_deref()
+            .is_some_and(|k| DISCARDABLE_ACP_SESSION_UPDATES.contains(&k))
+}
 
 fn extract_agent_message_chunk<'a>(
     val: &'a Value,
@@ -782,9 +965,13 @@ fn read_bounded_acp_line(
             }
             if !discarding {
                 if line.len().saturating_add(nl_pos) > max_parse_line {
+                    let keep = MAX_ACP_DISCARD_PREFIX_BYTES.saturating_sub(line.len());
+                    if keep > 0 {
+                        line.extend_from_slice(&buf[..nl_pos.min(keep)]);
+                    }
+                    line.truncate(MAX_ACP_DISCARD_PREFIX_BYTES);
+                    line.shrink_to_fit();
                     discarding = true;
-                    line.clear();
-                    line.shrink_to(0);
                 } else {
                     line.extend_from_slice(&buf[..nl_pos]);
                 }
@@ -802,9 +989,13 @@ fn read_bounded_acp_line(
             }
             if !discarding {
                 if line.len().saturating_add(avail) > max_parse_line {
+                    let keep = MAX_ACP_DISCARD_PREFIX_BYTES.saturating_sub(line.len());
+                    if keep > 0 {
+                        line.extend_from_slice(&buf[..avail.min(keep)]);
+                    }
+                    line.truncate(MAX_ACP_DISCARD_PREFIX_BYTES);
+                    line.shrink_to_fit();
                     discarding = true;
-                    line.clear();
-                    line.shrink_to(0);
                 } else {
                     line.extend_from_slice(buf);
                 }
@@ -813,7 +1004,12 @@ fn read_bounded_acp_line(
         }
     }
     if discarding {
-        return Ok(Some(String::new()));
+        if is_safe_discardable_acp_prefix(&line) {
+            return Ok(Some(String::new()));
+        }
+        return Err(format!(
+            "ACP critical or unverified message line exceeded {max_parse_line} byte parse limit ({seen_bytes} bytes)"
+        ));
     }
     if line.last() == Some(&b'\r') {
         line.pop();
@@ -2655,5 +2851,207 @@ for line in sys.stdin:
             "P5 expected permission denied error, got: {err}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q4_prefix_inspector_fails_closed_for_critical_or_unverified_lines() {
+        for kind in DISCARDABLE_ACP_SESSION_UPDATES {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"{kind}","content":{{"text":"contains \"error\" \"result\" agent_message_chunk session/request_permission"}}}}}}}}"#
+            );
+            assert!(
+                is_safe_discardable_acp_prefix(line.as_bytes()),
+                "expected discardable for {kind}"
+            );
+        }
+        // Truncated inside diff body after sessionUpdate is still safe.
+        let truncated_diff = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","content":{"text":"+++++"#;
+        assert!(is_safe_discardable_acp_prefix(truncated_diff.as_bytes()));
+
+        // Critical / unverified lines MUST be rejected.
+        for bad in [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"hi"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"content":{"text":"x"},"sessionUpdate":"agent_message_chunk"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"tool":"write"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"boom"}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"content":{"text":"x"}}"#,
+            r#"not-json-at-all"#,
+        ] {
+            assert!(
+                !is_safe_discardable_acp_prefix(bad.as_bytes()),
+                "expected reject for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4_acp_large_answer_and_oversized_critical_line_handling() {
+        let adapter = GenericAcpAdapter::new(CliAgentKind::Grok).unwrap();
+
+        // 1) Single 3 MiB agent_message_chunk returns full 3 MiB answer.
+        let py_3m = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-3m"}}), flush=True)
+    elif method == "session/prompt":
+        big = "A" * (3 * 1024 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-3m","update":{"sessionUpdate":"agent_message_chunk","content":{"text":big}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (d1, b1) = make_mock_acp_script("grok-q4-3m", py_3m);
+        let r1 = adapter
+            .chat(
+                &b1,
+                &ChatRequest {
+                    bot_slug: "q4-3m".into(),
+                    user_prompt: "big".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .expect("3 MiB answer chunk must succeed");
+        assert_eq!(r1.text.len(), 3 * 1024 * 1024);
+        assert!(r1.text.bytes().all(|b| b == b'A'));
+        let _ = fs::remove_dir_all(&d1);
+
+        // 2) 3 MiB agent_message_chunk + TAIL returns full 3 MiB + TAIL.
+        let py_3m_tail = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-3mt"}}), flush=True)
+    elif method == "session/prompt":
+        big = "B" * (3 * 1024 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-3mt","update":{"sessionUpdate":"agent_message_chunk","content":{"text":big}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-3mt","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"TAIL"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (d2, b2) = make_mock_acp_script("grok-q4-3mt", py_3m_tail);
+        let r2 = adapter
+            .chat(
+                &b2,
+                &ChatRequest {
+                    bot_slug: "q4-3mt".into(),
+                    user_prompt: "big tail".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .expect("3 MiB + TAIL must succeed");
+        assert_eq!(r2.text.len(), 3 * 1024 * 1024 + 4);
+        assert!(r2.text.ends_with("TAIL"));
+        let _ = fs::remove_dir_all(&d2);
+
+        // 3) 6 MiB agent_message_chunk errors cleanly (never empty exit 0).
+        let py_6m_ans = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-6ma"}}), flush=True)
+    elif method == "session/prompt":
+        big = "C" * (6 * 1024 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-6ma","update":{"sessionUpdate":"agent_message_chunk","content":{"text":big}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (d3, b3) = make_mock_acp_script("grok-q4-6ma", py_6m_ans);
+        let e3 = adapter
+            .chat(
+                &b3,
+                &ChatRequest {
+                    bot_slug: "q4-6ma".into(),
+                    user_prompt: "6m ans".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            e3.to_string().contains("exceeded") && e3.to_string().contains("parse limit"),
+            "expected oversized critical message error, got: {e3}"
+        );
+        let _ = fs::remove_dir_all(&d3);
+
+        // 4) 6 MiB session/request_permission errors cleanly (never silent drop/hang).
+        let py_6m_perm = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-6mp"}}), flush=True)
+    elif method == "session/prompt":
+        big = "D" * (6 * 1024 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"tool":"write","detail":big}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (d4, b4) = make_mock_acp_script("grok-q4-6mp", py_6m_perm);
+        let e4 = adapter
+            .chat(
+                &b4,
+                &ChatRequest {
+                    bot_slug: "q4-6mp".into(),
+                    user_prompt: "6m perm".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            e4.to_string().contains("exceeded") && e4.to_string().contains("parse limit"),
+            "expected oversized permission error, got: {e4}"
+        );
+        let _ = fs::remove_dir_all(&d4);
+
+        // 5) 6 MiB tool_call_update + short answer succeeds!
+        let py_6m_tool = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-6mt"}}), flush=True)
+    elif method == "session/prompt":
+        big = "+" * (6 * 1024 * 1024)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-6mt","update":{"sessionUpdate":"tool_call_update","content":{"text":big}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-6mt","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Q4_TOOL_OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+"#;
+        let (d5, b5) = make_mock_acp_script("grok-q4-6mt", py_6m_tool);
+        let r5 = adapter
+            .chat(
+                &b5,
+                &ChatRequest {
+                    bot_slug: "q4-6mt".into(),
+                    user_prompt: "6m tool".into(),
+                    timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            )
+            .expect("6 MiB tool_call_update must be discarded cleanly");
+        assert_eq!(r5.text, "Q4_TOOL_OK");
+        let _ = fs::remove_dir_all(&d5);
     }
 }
