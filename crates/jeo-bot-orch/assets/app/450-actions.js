@@ -1,0 +1,655 @@
+  function switchBot(slug, keepSession) {
+    if (!slug) return;
+    if (!keepSession) {
+      const activeS = getActiveSession();
+      if (activeS && activeS.kind !== "room" && activeS.bot_slug !== slug) {
+        state.selectedSessionId = null;
+        leaveRoom();
+      } else if (!activeS) {
+        leaveRoom();
+      }
+    }
+    if (slug === state.selectedBot) {
+      syncSelectors();
+      syncCodingWorkspaceDefault();
+      if (window.innerWidth < 1024) closeDrawer();
+      scheduleRender({ chat: true, forceScrollThread: true });
+      return;
+    }
+    state.selectedBot = slug;
+    state.evolveFetchSeq += 1;
+    state.evolveInFlight = null;
+    state.evolveInFlightBot = "";
+    state.lastEvolveAt = 0;
+    state.evolve = null;
+    state.replyParentId = null;
+    state.parentCleared = false;
+    state.parentClearedAfterId = 0;
+    state.pendingRollbackConfirmKey = null;
+    closeCustomPinned();
+    state.modeSelectSig = "";
+    state.thinkingSelectSig = "";
+    syncSelectors();
+    syncCodingWorkspaceDefault();
+    markDirty({
+      sidebar: true,
+      topbar: true,
+      chat: true,
+      forceScrollThread: true,
+      tasks: true,
+      jev: true,
+      skills: true,
+      ontology: true,
+      cua: true
+    });
+    flushRender();
+    if (window.innerWidth < 1024) closeDrawer();
+    if (state.authenticated) {
+      connectSse();
+    }
+  }
+
+  /* A room without a session. */
+  function openRoomInChat(roomId) {
+    state.selectedSessionId = null;
+    setActiveView("chat");
+    loadRoomDetail(roomId);
+  }
+
+  function openSessionInChat(sessionId) {
+    const sess = getSessionById(sessionId);
+    if (!sess) return;
+    state.selectedSessionId = sess.id;
+    leaveRoom();
+    closeCustomPinned();
+    state.replyParentId = null;
+    state.parentCleared = false;
+    state.parentClearedAfterId = 0;
+    if (sess.kind === "room") {
+      state.composerRole = "chat";
+      markDirty({
+        sidebar: true,
+        topbar: true,
+        sessions: true,
+        channels: true,
+        chat: true,
+        forceScrollThread: true,
+        tasks: true,
+        jev: true,
+        skills: true,
+        ontology: true,
+        cua: true
+      });
+      setActiveView("chat");
+    } else {
+      if (sess.bot_slug && state.bots.some(function (b) { return b.slug === sess.bot_slug; })) {
+        if (state.selectedBot !== sess.bot_slug) {
+          state.selectedBot = sess.bot_slug;
+          state.evolveFetchSeq += 1;
+          state.evolveInFlight = null;
+          state.evolveInFlightBot = "";
+          state.lastEvolveAt = 0;
+          state.evolve = null;
+          connectSse();
+        }
+      }
+      markDirty({
+        sidebar: true,
+        topbar: true,
+        sessions: true,
+        channels: true,
+        chat: true,
+        forceScrollThread: true,
+        tasks: true,
+        jev: true,
+        skills: true,
+        ontology: true,
+        cua: true
+      });
+      setActiveView("chat");
+      syncSelectors();
+      syncCodingWorkspaceDefault();
+    }
+  }
+
+  /* Take the text of a channel session to the chat, where only the owner sees the answer. */
+  function askInSession(sessionId, text) {
+    openSessionInChat(sessionId);
+    if (state.composerRole !== "chat") dom.roleChatBtn.click();
+    if (text) {
+      dom.promptInput.value = text;
+      const draft = state.sessionDrafts[String(sessionId)];
+      if (draft) delete draft.dispatch;
+    }
+    dom.promptInput.focus();
+  }
+
+  /* Orch API Calls */
+  async function loadArchivedSessions(opts) {
+    const force = Boolean(opts && opts.force);
+    if (!force) {
+      if (state.archivedInFlight) return state.archivedInFlight;
+      if (state.archivedSessionsLoaded && state.lastArchivedAt > 0 && Date.now() - state.lastArchivedAt < STALE_AFTER_MS) {
+        return;
+      }
+    }
+    const seq = ++state.archivedFetchSeq;
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/sessions?include_archived=1");
+      if (seq !== state.archivedFetchSeq) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      const all = (res.data && Array.isArray(res.data.sessions)) ? res.data.sessions : [];
+      state.archivedSessions = all.filter(function (s) { return s.status === "archived"; });
+      state.archivedSessionsLoaded = true;
+      state.lastArchivedAt = Date.now();
+      scheduleRender({ sessions: true });
+    })();
+    state.archivedInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (seq === state.archivedFetchSeq) state.archivedInFlight = null;
+    }
+  }
+
+  async function loadOrch(opts) {
+    const force = Boolean(opts && opts.force);
+    if (!force) {
+      if (state.orchInFlight) return state.orchInFlight;
+      if (state.lastOrchAt > 0 && Date.now() - state.lastOrchAt < STALE_AFTER_MS) {
+        return;
+      }
+    }
+    const seq = ++state.orchFetchSeq;
+    const p = (async function () {
+      const res = await apiFetch("/api/ui/orch");
+      if (seq !== state.orchFetchSeq) return;
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      state.lastOrchAt = Date.now();
+      applyOrchPayload(res.data);
+      syncSelectors();
+      syncFormOptions();
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
+      if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
+    })();
+    state.orchInFlight = p;
+    try {
+      await p;
+    } finally {
+      if (seq === state.orchFetchSeq) state.orchInFlight = null;
+    }
+  }
+
+  async function createBot(e) {
+    e.preventDefault();
+    const name = dom.botCreateName.value.trim();
+    if (!name) return;
+    const payload = {
+      name: name,
+      access_mode: dom.botCreateAccess.value || "readonly"
+    };
+    const slug = dom.botCreateSlug.value.trim();
+    const desc = dom.botCreateDesc.value.trim();
+    const prov = dom.botCreateProvider.value.trim();
+    const model = dom.botCreateModel.value.trim();
+    const thinking = dom.botCreateThinking.value;
+    if (slug) payload.slug = slug;
+    if (desc) payload.description = desc;
+    if (prov) payload.provider = prov;
+    if (model) payload.model = model;
+    if (thinking) payload.thinking = thinking;
+
+    dom.botCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/bots", { method: "POST", body: payload });
+    dom.botCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      const why = res.data && res.data.field === "slug" ? "botSlugErr_" + res.data.reason : "";
+      if (!I18N.en[why]) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      clearMark(dom.botCreateSlug);
+      markField(dom.botCreateForm, dom.botCreateSlug, t(why));
+      dom.botCreateSlug.focus();
+      return;
+    }
+    clearMark(dom.botCreateSlug);
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
+    const created = res.data && res.data.bot ? res.data.bot : null;
+    dom.botCreateForm.reset();
+    dom.botCreateForm.hidden = true;
+    dom.botCreateToggle.setAttribute("aria-expanded", "false");
+    if (created && created.slug) {
+      // No session or room can belong to a bot that was just created.
+      state.selectedSessionId = null;
+      switchBot(created.slug, false);
+      showToast(t("botToastCreated") + created.slug, "success");
+    }
+    syncFormOptions();
+    syncSelectors();
+    renderAll(false);
+    loadOrch({ force: true });
+    // It may change files, so show the owner in which folder.
+    if (created && created.access_mode === "worktree-write") openBotEditor(created.slug, "coding_workspace", true);
+  }
+
+  async function toggleBotPause(slug, paused) {
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/pause", {
+      method: "POST",
+      body: { paused: paused }
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
+    showToast(t(paused ? "botToastPaused" : "botToastResumed") + slug, "success");
+    renderAll(false);
+  }
+
+  /* What the team loses with a bot: its host, and the runs the bot led, whoever is host now. */
+  function teamLossText(slug) {
+    const live = teamUi.live || {};
+    const runs = (live.led_runs || {})[slug];
+    const out = live.enabled && live.host_slug === slug ? [t("botRemoveHost")] : [];
+    if (runs > 0) out.push(tf(runs === 1 ? "botRemoveRun" : "botRemoveRuns", { n: runs }));
+    return out.join(" ");
+  }
+
+  async function removeBot(slug) {
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
+    state.pendingConfirmKey = null;
+    if (state.selectedBot === slug) {
+      if (state.bots.length > 0) {
+        switchBot(state.bots[0].slug, false);
+      } else {
+        state.selectedBot = "";
+        state.selectedSessionId = null;
+        leaveRoom();
+        state.evolveFetchSeq += 1;
+        state.evolve = null;
+        connectSse();
+      }
+    }
+    showToast(t("botToastRemoved") + slug, "success");
+    syncFormOptions();
+    syncSelectors();
+    renderAll(false);
+    loadOrch({ force: true });
+  }
+
+  async function createSession(e) {
+    e.preventDefault();
+    const title = dom.scTitle.value.trim();
+    const kind = dom.scKind.value;
+    if (!title) return;
+    const payload = { title: title, kind: kind };
+    if (kind === "room") {
+      const selRoom = dom.scRoomSelect.value;
+      if (selRoom && selRoom !== "__new__") {
+        payload.room_id = selRoom;
+        const roomObj = state.rooms.find(function (r) { return r && r.id === selRoom; });
+        const roomLead = (roomObj && Array.isArray(roomObj.members) && roomObj.members.length > 0) ? roomObj.members[0] : "";
+        const fallbackBot = roomLead || state.selectedBot || (state.bots.length > 0 ? state.bots[0].slug : "");
+        if (fallbackBot) payload.bot_slug = fallbackBot;
+      } else {
+        const checked = [];
+        const boxes = dom.scMembersChecks.querySelectorAll("input[type='checkbox']:checked");
+        for (let i = 0; i < boxes.length; i += 1) checked.push(boxes[i].value);
+        if (checked.length === 0) {
+          showToast(t("sessionRoomMembersErr"), "warn");
+          return;
+        }
+        payload.members = checked;
+        payload.bot_slug = checked[0];
+        payload.max_hops = Number(dom.scMaxHops.value || 4);
+        payload.max_turns = Number(dom.scMaxTurns.value || 12);
+      }
+    } else {
+      payload.bot_slug = dom.scBot.value || state.selectedBot;
+    }
+    if (kind === "discord" || kind === "slack") {
+      if (dom.scChannel.value) payload.channel_name = dom.scChannel.value;
+      const threadId = dom.scThread.value.trim();
+      if (threadId) payload.external_thread_id = threadId;
+    }
+    if (dom.scMode.value.trim()) payload.mode = dom.scMode.value.trim();
+    if (dom.scThinking.value) payload.thinking = dom.scThinking.value;
+    if (dom.scWorkspace.value.trim()) payload.workspace = dom.scWorkspace.value.trim();
+
+    dom.sessionCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/sessions", { method: "POST", body: payload });
+    dom.sessionCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    dom.sessionCreateForm.reset();
+    syncSessionCreateKindFields();
+    dom.sessionCreateCard.hidden = true;
+    dom.sessionCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t("sessionToastCreated") + title, "success");
+    await loadOrch({ force: true });
+  }
+
+  async function updateSession(sessionId, patch) {
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/update", {
+      method: "POST",
+      body: patch
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    const sid = String(sessionId);
+    if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
+      state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
+    } else {
+      delete state.sessionDrafts[sid];
+    }
+    showToast(t("sessionToastUpdated"), "success");
+    await loadOrch({ force: true });
+    return true;
+  }
+
+  async function deleteSession(sessionId) {
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/delete", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.pendingConfirmKey = null;
+    delete state.sessionDrafts[String(sessionId)];
+    if (String(state.selectedSessionId) === String(sessionId)) {
+      state.selectedSessionId = null;
+      leaveRoom();
+    }
+    showToast(t("sessionToastDeleted"), "success");
+    await loadOrch({ force: true });
+  }
+
+  async function dispatchSession(sessionId, prompt, action) {
+    const body = {
+      prompt: prompt,
+      action: action || "send",
+      dry_run: state.executor.dry_run ? true : false
+    };
+    const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/dispatch", {
+      method: "POST",
+      body: body
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    if (res.data && res.data.run) {
+      keepRun(res.data.run);
+      showToast(t("teamRunStarted"), "success");
+    } else if (res.data && res.data.task) {
+      upsertTask(res.data.task);
+      applyCounts(null);
+      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
+    } else if (action === "poll_once") {
+      const report = (res.data && res.data.report) || {};
+      const done = tf("sessionToastPolled", { done: Number(report.messages_processed || 0), skipped: Number(report.messages_skipped || 0) });
+      // A test run does not keep the place where to start.
+      if (report.dry_run) showToast(t("channelToastDry") + (report.first_poll ? "" : " " + done), "warn");
+      else showToast(report.first_poll ? t("sessionToastFirstPoll") : done, "success");
+    } else if (res.data && res.data.room_id) {
+      toastRoomPosted(res.data.room_id, res.data);
+    } else {
+      const dry = Boolean(res.data && res.data.result && res.data.result.dry_run);
+      showToast(t(dry ? "channelToastDry" : "sessionToastDispatched"), dry ? "warn" : "success");
+    }
+    await loadOrch({ force: true });
+    scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, tasks: true });
+    return true;
+  }
+
+  async function createRoom(e) {
+    e.preventDefault();
+    const name = dom.rcName.value.trim();
+    if (!name) return;
+    const members = [];
+    const boxes = dom.rcMembersChecks.querySelectorAll("input[type='checkbox']:checked");
+    for (let i = 0; i < boxes.length; i += 1) members.push(boxes[i].value);
+    if (members.length === 0) {
+      showToast(t("sessionRoomMembersErr"), "warn");
+      return;
+    }
+    dom.roomCreateSubmit.disabled = true;
+    const res = await apiFetch("/api/ui/rooms", {
+      method: "POST",
+      body: {
+        name: name,
+        members: members,
+        max_hops: Number(dom.rcMaxHops.value || 4),
+        max_turns: Number(dom.rcMaxTurns.value || 12)
+      }
+    });
+    dom.roomCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    dom.roomCreateForm.reset();
+    dom.roomCreateCard.hidden = true;
+    dom.roomCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t("roomToastCreated") + name, "success");
+    await loadOrch({ force: true });
+  }
+
+  async function loadRoomDetail(roomId) {
+    const seq = ++state.roomFetchSeq;
+    state.roomDetailLoadingId = String(roomId);
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)));
+    if (seq !== state.roomFetchSeq) return;
+    state.roomDetailLoadingId = null;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.activeRoomDetail = res.data;
+    if (state.activeView === "chat") renderThread(false);
+  }
+
+  function toastRoomPosted(roomId, data) {
+    const nobody = Array.isArray(data.called) && data.called.length === 0;
+    if (nobody) showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
+    else showToast(t("roomToastPosted"), "success");
+  }
+
+  async function postRoomMessage(roomId, text) {
+    const sess = getActiveSession();
+    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    if (sess && sess.thinking) body.thinking = sess.thinking;
+    if (sess && sess.mode) body.mode = sess.mode;
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
+      method: "POST",
+      body: body
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    toastRoomPosted(roomId, res.data);
+    await reloadActiveRoom();
+    loadOrch({ force: true });
+    return true;
+  }
+
+  async function stopRoom(roomId) {
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/stop", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    showToast(t("roomToastStopped"), "success");
+    if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
+      await loadRoomDetail(roomId);
+    }
+    await loadOrch({ force: true });
+  }
+
+  async function removeRoom(roomId) {
+    const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/remove", {
+      method: "POST",
+      body: {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.pendingConfirmKey = null;
+    if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
+      leaveRoom();
+      state.selectedSessionId = null;
+    }
+    showToast(t("roomToastRemoved"), "success");
+    await loadOrch({ force: true });
+  }
+
+  function openChannelCreateForm(existingChannel) {
+    dom.channelCreateCard.hidden = false;
+    dom.channelCreateToggle.setAttribute("aria-expanded", "true");
+    syncFormOptions();
+    if (existingChannel) {
+      state.editingChannelName = existingChannel.name;
+      state.channelCreateKind = existingChannel.kind === "slack" ? "slack" : "discord";
+      dom.channelCreateTitle.textContent = t("channelEditTitle") + ": " + existingChannel.name;
+      dom.ccName.value = existingChannel.name;
+      dom.ccName.disabled = true;
+      dom.ccBot.value = existingChannel.bot_slug || state.selectedBot;
+      dom.ccRoom.value = existingChannel.room_id || "";
+      dom.ccChannelId.value = safeStr(existingChannel.channel_id);
+      dom.ccWebhookEnv.value = safeStr(existingChannel.webhook_env);
+      dom.ccTokenEnv.value = safeStr(existingChannel.token_env);
+      dom.ccPubkeyEnv.value = safeStr(existingChannel.public_key_env);
+      dom.ccSigningEnv.value = safeStr(existingChannel.signing_secret_env);
+      dom.ccAllowedChannels.value = toCsv(existingChannel.allowed_channels);
+      dom.ccAllowedUsers.value = toCsv(existingChannel.allowed_users);
+      dom.ccRequireMention.checked = Boolean(existingChannel.require_mention);
+    } else {
+      state.editingChannelName = null;
+      dom.channelCreateTitle.textContent = t("channelCreateTitle");
+      dom.channelCreateForm.reset();
+      dom.ccName.disabled = false;
+      if (state.selectedBot) dom.ccBot.value = state.selectedBot;
+    }
+    syncChannelCreateKindFields();
+    dom.channelCreateCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function saveChannel(e) {
+    e.preventDefault();
+    const editingName = state.editingChannelName;
+    const isSlack = state.channelCreateKind === "slack";
+    const chIdVal = dom.ccChannelId.value.trim();
+    const whVal = dom.ccWebhookEnv.value.trim();
+    const tokVal = dom.ccTokenEnv.value.trim();
+    const signVal = dom.ccSigningEnv.value.trim();
+    const pubVal = dom.ccPubkeyEnv.value.trim();
+    const payload = {
+      kind: isSlack ? "slack" : "discord",
+      bot_slug: dom.ccBot.value || state.selectedBot,
+      allowed_channels: parseCsv(dom.ccAllowedChannels.value),
+      allowed_users: parseCsv(dom.ccAllowedUsers.value),
+      require_mention: Boolean(dom.ccRequireMention.checked)
+    };
+    if (editingName) {
+      payload.room_id = dom.ccRoom.value || null;
+      payload.channel_id = chIdVal || null;
+      payload.webhook_env = whVal || null;
+      payload.token_env = tokVal || null;
+      if (isSlack) payload.signing_secret_env = signVal || null;
+      else payload.public_key_env = pubVal || null;
+    } else {
+      if (dom.ccRoom.value) payload.room_id = dom.ccRoom.value;
+      if (chIdVal) payload.channel_id = chIdVal;
+      if (whVal) payload.webhook_env = whVal;
+      if (tokVal) payload.token_env = tokVal;
+      if (isSlack && signVal) payload.signing_secret_env = signVal;
+      if (!isSlack && pubVal) payload.public_key_env = pubVal;
+    }
+    let path = "/api/ui/channels";
+    let label = dom.ccName.value.trim();
+    if (editingName) {
+      path = "/api/ui/channels/" + encodeURIComponent(editingName) + "/update";
+      label = editingName;
+    } else {
+      if (!label) return;
+      payload.name = label;
+    }
+    dom.channelCreateSubmit.disabled = true;
+    const res = await apiFetch(path, { method: "POST", body: payload });
+    dom.channelCreateSubmit.disabled = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.editingChannelName = null;
+    dom.ccName.disabled = false;
+    dom.channelCreateForm.reset();
+    dom.channelCreateCard.hidden = true;
+    dom.channelCreateToggle.setAttribute("aria-expanded", "false");
+    showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
+    warnAboutChannel(label, res.data && res.data.problems);
+    await loadOrch({ force: true });
+  }
+
+  /* The bot itself has to be changed. Otherwise an AI has to be connected first. */
+  function isFixedInBot(problem) {
+    return problem.ready.length > 0 || ["no_provider", "routes_not_allowed"].indexOf(problem.code) < 0;
+  }
+
+  /* Why bots of a channel cannot answer strangers, and what to do. The first one is explained. */
+  function channelProblemText(problems) {
+    const first = problems[0];
+    const out = [tf("channelProblem_" + first.code, { bot: botName(first.bot), agents: first.agents.join(", ") })];
+    if (isFixedInBot(first)) out.push(tf("channelChoose", { ais: first.ready.join(", ") || t("channelAllowedAis") }));
+    else out.push(t("channelConnect"));
+    if (problems.length > 1) out.push(tf("channelProblemAlso", { bots: problems.slice(1).map(function (p) { return botName(p.bot); }).join(", ") }));
+    return out.join(" ");
+  }
+
+  function warnAboutChannel(name, problems) {
+    if (problems && problems.length > 0) showToast(name + ": " + channelProblemText(problems), "warn");
+  }
+
+  /* A bot got another model: the channels it answers in may have stopped or started working. */
+  async function checkChannelsOf(slug) {
+    const answers = function (ch) {
+      const room = getRoomById(ch.room_id);
+      return ch.bot_slug === slug || Boolean(room && room.members.indexOf(slug) >= 0);
+    };
+    if (!state.channels.some(answers)) return;
+    await loadOrch({ force: true });
+    state.channels.filter(answers).forEach(function (ch) {
+      const own = ch.problems.filter(function (p) { return p.bot === slug; });
+      warnAboutChannel(ch.name, own.concat(ch.problems.filter(function (p) { return p.bot !== slug; })));
+    });
+  }
+
+  async function channelAction(name, suffix, body, okMsg) {
+    const res = await apiFetch("/api/ui/channels/" + encodeURIComponent(name) + suffix, {
+      method: "POST",
+      body: body || {}
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    const dry = (suffix === "/send" || suffix === "/test") && Boolean(res.data && res.data.result && res.data.result.dry_run);
+    showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
+    if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problems);
+    await loadOrch({ force: true });
+    return true;
+  }
+
+  async function setJevMode(mode) {
+    if (state.jevModeBusy) return;
+    state.jevModeBusy = true;
+    renderJevView(state.evolve);
+    const res = await apiFetch("/api/ui/evolve/jev/mode", {
+      method: "POST",
+      body: { mode: mode }
+    });
+    state.jevModeBusy = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      renderJevView(state.evolve);
+      return;
+    }
+    if (!state.evolve) state.evolve = {};
+    if (res.data && res.data.jev) state.evolve.jev = res.data.jev;
+    else if (state.evolve.jev) state.evolve.jev.mode = mode;
+    showToast(t("jevModeToastUpdated") + mode.toUpperCase(), "success");
+    scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
+  }
+

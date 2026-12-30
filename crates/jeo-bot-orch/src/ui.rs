@@ -15,6 +15,7 @@
 //! - All JSON and SSE payloads pass through `redact_secrets` and ANSI/OSC 52 stripping.
 //! - Short WAL reads only: `StateDb` is dropped before writing to sockets or sleeping.
 
+use self::page_files::{UI_APP_CSS, UI_APP_JS};
 use self::reader::UiStream;
 use crate::{
     list_backends_for_tmux, orch_status_with_counts, parse_content_length, probe_tmux,
@@ -63,6 +64,7 @@ mod bot_folders;
 mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
+mod page_files;
 pub(crate) mod reader;
 pub(crate) mod static_assets;
 pub(crate) mod team;
@@ -91,8 +93,6 @@ const EVOLVE_HASH_FIELDS: &[&str] = &[
 ];
 
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
-const UI_APP_CSS: &str = include_str!("../assets/app.css");
-const UI_APP_JS: &str = include_str!("../assets/app.js");
 const UI_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 const FORBIDDEN_QUERY_TOKEN_KEYS: &[&str] = &[

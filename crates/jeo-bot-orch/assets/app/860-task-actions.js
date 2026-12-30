@@ -1,0 +1,76 @@
+  /* Task Actions */
+  async function selectTask(taskId) {
+    state.selectedTaskId = taskId;
+    const seq = ++state.taskDetailFetchSeq;
+    markDirty({ detail: state.inspectorOpen, tasks: true, chat: true });
+    flushRender();
+    const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
+    if (seq !== state.taskDetailFetchSeq || state.selectedTaskId !== taskId) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) { dropTask(taskId); renderAll(false); }
+      return;
+    }
+    if (res.data && res.data.task) upsertTask(res.data.task);
+    if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
+    scheduleRender({ detail: state.inspectorOpen, tasks: true, chat: true });
+  }
+
+  async function confirmTask(taskId, choiceIndex) {
+    if (state.pendingConfirm.has(taskId)) return;
+    state.pendingConfirm.add(taskId);
+    renderThread(false);
+    renderTaskList();
+    renderDetail();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/confirm", {
+        method: "POST",
+        body: { choice_index: choiceIndex }
+      });
+    } finally {
+      state.pendingConfirm.delete(taskId);
+    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
+    if (res.data && res.data.task) upsertTask(res.data.task);
+    applyCounts(null);
+    showToast(t("toastConfirmSent") + taskId, "success");
+    renderAll(false);
+    if (state.selectedTaskId === taskId) selectTask(taskId);
+  }
+
+  async function cancelTask(taskId) {
+    if (state.pendingCancel.has(taskId)) return;
+    state.pendingCancel.add(taskId);
+    renderThread(false);
+    renderTaskList();
+    renderDetail();
+    let res = null;
+    try {
+      res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {
+        method: "POST",
+        body: { reason: t("reasonCancelledUi") }
+      });
+    } finally {
+      state.pendingCancel.delete(taskId);
+    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
+    if (res.data && res.data.task) upsertTask(res.data.task);
+    applyCounts(null);
+    showToast(t("toastTaskCancelled") + taskId, "success");
+    renderAll(false);
+  }
+
