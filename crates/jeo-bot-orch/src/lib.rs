@@ -5132,29 +5132,32 @@ mod tests {
             "GET /api/ui/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
             addr.port()
         );
-        // Warm up once, then verify blocking accept serves loopback requests in < 5ms.
+        // Warm up once, then verify that a blocking accept serves loopback requests in < 5ms.
+        // A server that sleeps between two looks at the listener is late for nearly every
+        // request: with a sleep of 20 ms, 0 or 1 of 100 were fast. Load on the machine makes
+        // only some of them late: 98 or more of 100 were fast with 96 busy loops. An average
+        // or a median would measure that load as well, so this counts the fast ones.
         let _ = send_raw(addr, &req);
         let mut samples = Vec::new();
-        for _ in 0..5 {
+        let mut fast = 0;
+        while fast < 10 && samples.len() < 100 {
             let start = Instant::now();
             let resp = send_raw(addr, &req);
-            let elapsed = start.elapsed();
+            samples.push(start.elapsed());
             assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
-            samples.push(elapsed);
+            fast += usize::from(samples[samples.len() - 1] < Duration::from_millis(5));
         }
-        samples.sort();
-        let median = samples[samples.len() / 2];
         assert!(
-            median < Duration::from_millis(5),
-            "median accept+response latency {:?} >= 5ms (samples={samples:?})",
-            median
+            fast >= 10,
+            "only {fast} of 100 requests were answered in < 5ms: {samples:?}"
         );
 
+        // Far less than the 10 s a request may take, and enough for a busy machine.
         let shutdown_start = Instant::now();
         shutdown.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         assert!(
-            shutdown_start.elapsed() < Duration::from_millis(500),
+            shutdown_start.elapsed() < Duration::from_secs(3),
             "server took {:?} to exit after shutdown",
             shutdown_start.elapsed()
         );

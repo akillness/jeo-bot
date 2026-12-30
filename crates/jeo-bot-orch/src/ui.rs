@@ -13197,56 +13197,71 @@ mod tests {
 
     #[test]
     fn r2_linear_performance_60k_short_lines_and_30x400_sse_snapshots() {
-        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
-        let mut short_lines = String::with_capacity(180_000);
-        const SHORT_PATTERNS: [&str; 4] = ["k:\n", "v:\n", "t:\n", "p:\n"];
-        for idx in 0..60_000usize {
-            short_lines.push_str(SHORT_PATTERNS[idx % SHORT_PATTERNS.len()]);
+        // What must not come back is work that grows with the square of the text. A limit in
+        // seconds says more about the load of the machine than about that, so this compares
+        // two sizes: four times the text takes about 4 times as long when it is linear, and 16
+        // times when it is quadratic. Other programs only ever make a run slower, so the
+        // fastest of several runs is the honest one, and one good comparison is enough.
+        fn assert_linear(what: &str, small: &dyn Fn(), four_times: &dyn Fn()) {
+            let fastest = |run: &dyn Fn()| {
+                let runs = (0..3).map(|_| {
+                    let start = Instant::now();
+                    run();
+                    start.elapsed()
+                });
+                runs.min().unwrap().as_secs_f64()
+            };
+            let mut seen = Vec::new();
+            for _ in 0..5 {
+                let growth = fastest(four_times) / fastest(small);
+                if growth < 8.0 {
+                    return;
+                }
+                seen.push(growth);
+            }
+            panic!("{what}: 4 times the text took {seen:.1?} times as long");
         }
-        let t0 = Instant::now();
-        let short_out = sanitize_and_redact_text(&short_lines, Some(active_tok));
-        let short_elapsed = t0.elapsed();
-        assert_eq!(short_out, short_lines, "benign 60k lines must be untouched");
-        eprintln!(
-            "r2_perf 60k short lines ({} bytes): {:.2} ms",
-            short_lines.len(),
-            short_elapsed.as_secs_f64() * 1000.0
-        );
-        assert!(
-            short_elapsed < Duration::from_secs(2),
-            "60k short lines exceeded 2s budget: {short_elapsed:?}"
+
+        let active_tok = "ACTIVEUISESSIONTOKEN9876543210ABCDEF";
+        const SHORT_PATTERNS: [&str; 4] = ["k:\n", "v:\n", "t:\n", "p:\n"];
+        let short_lines = |count: usize| {
+            let lines = SHORT_PATTERNS.repeat(count / SHORT_PATTERNS.len()).concat();
+            move || {
+                let out = sanitize_and_redact_text(&lines, Some(active_tok));
+                assert_eq!(out, lines, "benign lines must be untouched");
+            }
+        };
+        assert_linear(
+            "60k short lines",
+            &short_lines(15_000),
+            &short_lines(60_000),
         );
 
-        let mut body_400 = String::new();
-        for idx in 0..400usize {
-            match idx % 4 {
-                0 => body_400.push_str("token:\n"),
-                1 => body_400.push_str("password:\n"),
-                2 => body_400.push_str("Authorization:\n"),
-                _ => body_400.push_str("안내 문구 일반 텍스트 line ok\n"),
+        let snapshots = |lines: usize| {
+            let mut body = String::new();
+            for idx in 0..lines {
+                match idx % 4 {
+                    0 => body.push_str("token:\n"),
+                    1 => body.push_str("password:\n"),
+                    2 => body.push_str("Authorization:\n"),
+                    _ => body.push_str("안내 문구 일반 텍스트 line ok\n"),
+                }
             }
-        }
-        let snapshot = json!({
-            "tasks": [{
-                "id": 1,
-                "prompt": body_400,
-                "result_text": "normal reply\nnext line",
-            }]
-        });
-        let t1 = Instant::now();
-        for _ in 0..30 {
-            let out = sanitize_and_redact_json(&snapshot, Some(active_tok));
-            assert_eq!(out["tasks"][0]["prompt"].as_str(), Some(body_400.as_str()));
-        }
-        let snap_elapsed = t1.elapsed();
-        eprintln!(
-            "r2_perf 30x400-line SSE snapshots: {:.2} ms",
-            snap_elapsed.as_secs_f64() * 1000.0
-        );
-        assert!(
-            snap_elapsed < Duration::from_secs(2),
-            "30x400-line SSE snapshots exceeded 2s budget: {snap_elapsed:?}"
-        );
+            let snapshot = json!({
+                "tasks": [{
+                    "id": 1,
+                    "prompt": body,
+                    "result_text": "normal reply\nnext line",
+                }]
+            });
+            move || {
+                for _ in 0..30 {
+                    let out = sanitize_and_redact_json(&snapshot, Some(active_tok));
+                    assert_eq!(out["tasks"][0]["prompt"].as_str(), Some(body.as_str()));
+                }
+            }
+        };
+        assert_linear("30 SSE snapshots", &snapshots(400), &snapshots(1_600));
     }
 
     #[test]
