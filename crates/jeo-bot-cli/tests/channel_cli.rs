@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Jbs(PathBuf);
 
@@ -16,10 +15,8 @@ impl Drop for Jbs {
 
 impl Jbs {
     fn new() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let base = std::env::temp_dir().join(format!("jbs-ch-{}-{nanos}", std::process::id()));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let base = std::env::temp_dir().join(format!("jbs-ch-{id}"));
         fs::create_dir_all(base.join("project")).unwrap();
         Self(base)
     }
