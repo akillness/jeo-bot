@@ -356,6 +356,54 @@ fn schedule_is_due(rule: &AutomationRule, now: DateTime<Utc>) -> bool {
     false
 }
 
+/// Computes the next scheduled UTC RFC3339 timestamp for an active automation rule.
+/// Returns `None` for paused/completed rules and pure event-triggered rules without a deadline.
+pub fn compute_next_run_at(rule: &AutomationRule, now: DateTime<Utc>) -> Option<String> {
+    if rule.status != AutomationStatus::Active {
+        return None;
+    }
+    if rule.kind == AutomationKind::Wait || rule.once {
+        return rule.deadline_at.clone();
+    }
+    if let Some(ref cron_raw) = rule.cron_expr {
+        let expr = CronExpr::parse(cron_raw).ok()?;
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let last_dt = rule
+            .last_run_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let last_ms = last_dt.map_or(0, |d| d.timestamp_millis().max(0) as u64);
+        let cursor = if is_minute_bucket_fresh(now_ms, last_ms) {
+            now
+        } else {
+            let base = last_dt.map_or(now, |l| l.max(now));
+            base + chrono::Duration::minutes(1)
+        };
+        return expr
+            .next_after(cursor)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    if let Some(every_ms) = rule.every_ms {
+        let step = every_ms.max(MIN_INTERVAL_MS) as i64;
+        let next = match rule
+            .last_run_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+        {
+            Some(last) => (last + chrono::Duration::milliseconds(step)).max(now),
+            None => now,
+        };
+        return Some(next.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    None
+}
+
+pub fn compute_next_run_at_now(rule: &AutomationRule) -> Option<String> {
+    compute_next_run_at(rule, Utc::now())
+}
+
 impl BotOrchestrator {
     pub fn automation_create(
         &self,
@@ -1593,5 +1641,72 @@ mod tests {
         assert!(runs_after.iter().all(|r| r.status != "running"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compute_next_run_at_handles_cron_interval_wait_paused_and_event() {
+        let now = DateTime::parse_from_rfc3339("2026-06-15T08:30:20Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let base_rule = AutomationRule {
+            id: "a1".into(),
+            bot_slug: "alpha".into(),
+            name: "test".into(),
+            kind: AutomationKind::Schedule,
+            status: AutomationStatus::Active,
+            cron_expr: Some("0 9 * * *".into()),
+            every_ms: None,
+            precheck_cmd: None,
+            precheck_timeout_secs: 15,
+            event_trigger: None,
+            once: false,
+            deadline_at: None,
+            prompt: "hi".into(),
+            item_id: None,
+            worktree_id: None,
+            last_run_at: None,
+            run_count: 0,
+            consecutive_failures: 0,
+            max_failures: 5,
+            pause_reason: None,
+            created_at: "2026-06-15T08:00:00Z".into(),
+            updated_at: "2026-06-15T08:00:00Z".into(),
+        };
+        assert_eq!(
+            compute_next_run_at(&base_rule, now).as_deref(),
+            Some("2026-06-15T09:00:00Z")
+        );
+
+        let mut paused = base_rule.clone();
+        paused.status = AutomationStatus::Paused;
+        assert_eq!(compute_next_run_at(&paused, now), None);
+
+        let mut interval_fresh = base_rule.clone();
+        interval_fresh.cron_expr = None;
+        interval_fresh.every_ms = Some(60_000);
+        assert_eq!(
+            compute_next_run_at(&interval_fresh, now).as_deref(),
+            Some("2026-06-15T08:30:20Z")
+        );
+        interval_fresh.last_run_at = Some("2026-06-15T08:30:00Z".into());
+        assert_eq!(
+            compute_next_run_at(&interval_fresh, now).as_deref(),
+            Some("2026-06-15T08:31:00Z")
+        );
+
+        let mut wait_rule = base_rule.clone();
+        wait_rule.kind = AutomationKind::Wait;
+        wait_rule.once = true;
+        wait_rule.cron_expr = None;
+        wait_rule.deadline_at = Some("2026-06-22T08:30:20Z".into());
+        assert_eq!(
+            compute_next_run_at(&wait_rule, now).as_deref(),
+            Some("2026-06-22T08:30:20Z")
+        );
+
+        let mut event_rule = base_rule;
+        event_rule.kind = AutomationKind::Event;
+        event_rule.cron_expr = None;
+        assert_eq!(compute_next_run_at(&event_rule, now), None);
     }
 }

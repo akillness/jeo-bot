@@ -1426,6 +1426,14 @@ html, body {
   top: calc(100% + 6px);
   bottom: auto;
 }
+[data-tip][data-tip-pos="bottom-end"]::after {
+  left: auto;
+  right: 0;
+  top: calc(100% + 6px);
+  bottom: auto;
+  transform: none;
+  max-width: 210px;
+}
 [data-tip]:hover::after,
 [data-tip]:focus-visible::after {
   opacity: 1;
@@ -1850,6 +1858,17 @@ kbd.kbd {
     flex: 0 0 auto;
   }
   .cell-actions { justify-content: flex-end; flex-wrap: wrap; }
+}
+
+.confirm-question-text {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--status-warn);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: pre-wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

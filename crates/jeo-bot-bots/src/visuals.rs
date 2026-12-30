@@ -8,6 +8,7 @@ use jeo_bot_policy::{
 use jeo_bot_store::ensure_private_dir;
 use jeo_bot_types::RenderedInlineVisual;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 impl BotOrchestrator {
@@ -15,19 +16,80 @@ impl BotOrchestrator {
         self.home.bot_dir(bot_slug).join("visuals")
     }
 
+    /// Validates `bot_slug`, ensures the bot directory and `visuals` directory are real
+    /// non-symlink directories, and verifies canonical containment under `<home>/bots/<slug>/`.
+    fn validate_visuals_dir(
+        &self,
+        bot_slug: &str,
+        create_if_missing: bool,
+    ) -> Result<Option<PathBuf>, BotsError> {
+        validate_bot_slug(bot_slug).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let bot_dir = self.home.bot_dir(bot_slug);
+        let bot_meta = fs::symlink_metadata(&bot_dir)
+            .map_err(|e| BotsError::InvalidArg(format!("bot directory not found: {e}")))?;
+        if bot_meta.file_type().is_symlink() || !bot_meta.is_dir() {
+            return Err(BotsError::InvalidArg(
+                "bot directory must be a real directory (symlinks rejected)".into(),
+            ));
+        }
+        let canon_bot_dir = fs::canonicalize(&bot_dir)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid bot directory: {e}")))?;
+        let dir = bot_dir.join("visuals");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(BotsError::InvalidArg(
+                        "visuals directory must be a real directory (symlinks rejected)".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if !create_if_missing {
+                    return Ok(None);
+                }
+                ensure_private_dir(&dir)?;
+                let meta = fs::symlink_metadata(&dir).map_err(|e| {
+                    BotsError::InvalidArg(format!("visuals directory not found: {e}"))
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(BotsError::InvalidArg(
+                        "visuals directory must be a real directory (symlinks rejected)".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(BotsError::InvalidArg(format!(
+                    "visuals directory not accessible: {e}"
+                )));
+            }
+        }
+        let canon_dir = fs::canonicalize(&dir)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid visuals directory: {e}")))?;
+        if !canon_dir.starts_with(&canon_bot_dir) {
+            return Err(BotsError::InvalidArg(
+                "visuals path escapes bot directory".into(),
+            ));
+        }
+        Ok(Some(canon_dir))
+    }
+
     pub fn list_inline_visuals(&self, bot_slug: &str) -> Result<Vec<String>, BotsError> {
         let _ = self.show_bot(bot_slug)?;
-        let dir = self.bot_visuals_dir(bot_slug);
-        if !dir.is_dir() {
+        let Some(canon_dir) = self.validate_visuals_dir(bot_slug, false)? else {
             return Ok(Vec::new());
-        }
+        };
         let mut names = Vec::new();
-        for entry in fs::read_dir(&dir)?.flatten() {
+        for entry in fs::read_dir(&canon_dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if validate_visual_filename(&name).is_ok() {
-                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
                     if meta.is_file() && !meta.file_type().is_symlink() {
-                        names.push(name);
+                        if let Ok(canon_file) = fs::canonicalize(&p) {
+                            if canon_file.starts_with(&canon_dir) {
+                                names.push(name);
+                            }
+                        }
                     }
                 }
             }
@@ -46,9 +108,24 @@ impl BotOrchestrator {
         validate_visual_filename(filename).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let srcdoc = sanitize_inline_visual_html(raw_html)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let dir = self.bot_visuals_dir(bot_slug);
-        ensure_private_dir(&dir)?;
-        let path = dir.join(filename);
+        let canon_dir = self
+            .validate_visuals_dir(bot_slug, true)?
+            .ok_or_else(|| BotsError::InvalidArg("visuals directory unavailable".into()))?;
+        let path = canon_dir.join(filename);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(BotsError::InvalidArg(
+                    "visual file must be a regular file (symlinks rejected)".into(),
+                ));
+            }
+            let canon_file = fs::canonicalize(&path)
+                .map_err(|e| BotsError::InvalidArg(format!("invalid visual path: {e}")))?;
+            if !canon_file.starts_with(&canon_dir) {
+                return Err(BotsError::InvalidArg(
+                    "visual path escapes bot visuals directory".into(),
+                ));
+            }
+        }
         jeo_bot_store::write_private_file(&path, raw_html.as_bytes())?;
         Ok(RenderedInlineVisual {
             file: filename.to_string(),
@@ -66,15 +143,10 @@ impl BotOrchestrator {
     ) -> Result<RenderedInlineVisual, BotsError> {
         validate_bot_slug(bot_slug).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         validate_visual_filename(filename).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let dir = self.bot_visuals_dir(bot_slug);
-        let dir_meta = fs::symlink_metadata(&dir)
-            .map_err(|e| BotsError::InvalidArg(format!("visuals directory not found: {e}")))?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return Err(BotsError::InvalidArg(
-                "visuals directory must be a real directory (symlinks rejected)".into(),
-            ));
-        }
-        let path = dir.join(filename);
+        let canon_dir = self
+            .validate_visuals_dir(bot_slug, false)?
+            .ok_or_else(|| BotsError::InvalidArg("visuals directory not found".into()))?;
+        let path = canon_dir.join(filename);
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| BotsError::InvalidArg(format!("visual '{filename}' not found: {e}")))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -82,8 +154,6 @@ impl BotOrchestrator {
                 "visual file must be a regular file (symlinks rejected)".into(),
             ));
         }
-        let canon_dir = fs::canonicalize(&dir)
-            .map_err(|e| BotsError::InvalidArg(format!("invalid visuals directory: {e}")))?;
         let canon_file = fs::canonicalize(&path)
             .map_err(|e| BotsError::InvalidArg(format!("invalid visual path: {e}")))?;
         if !canon_file.starts_with(&canon_dir) {
@@ -184,6 +254,25 @@ mod tests {
             std::os::unix::fs::symlink(evil_vis.join("x.html"), vdir.join("link.html")).unwrap();
             assert!(orch
                 .render_inline_visual_file("visbot", "link.html", None)
+                .is_err());
+            assert!(orch
+                .save_inline_visual("visbot", "link.html", "<p>pwn</p>")
+                .is_err());
+            assert_eq!(
+                fs::read_to_string(evil_vis.join("x.html")).unwrap(),
+                "<h1>secret</h1>"
+            );
+
+            // L-3: pre-existing symlinked visuals directory MUST fail closed on save, list, and render
+            fs::remove_dir_all(&vdir).unwrap();
+            std::os::unix::fs::symlink(&evil_vis, &vdir).unwrap();
+            assert!(orch.list_inline_visuals("visbot").is_err());
+            assert!(orch
+                .save_inline_visual("visbot", "escape.html", "<p>escaped</p>")
+                .is_err());
+            assert!(!evil_vis.join("escape.html").exists());
+            assert!(orch
+                .render_inline_visual_file("visbot", "x.html", None)
                 .is_err());
         }
 

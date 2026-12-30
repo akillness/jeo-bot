@@ -29,11 +29,74 @@ const JEV_BACKENDS = [
   "gemini_decision",
   "ollama",
   "lm_studio",
-  "local_bge_embed",
-  "local_bge_reranker",
   "harness_subprocess",
   "offline_fallback",
 ];
+
+function localizeSecurityControl(c) {
+  const name = String((c && c.control) || "");
+  const layerRaw = String((c && c.layer) || "");
+  const layerMap = {
+    compiler: t("secLayerCompiler"),
+    "policy + sqlite": t("secLayerPolicySqlite"),
+    "vault.enc 0600": t("secLayerVaultFile"),
+    "sqlite v9 + activity-head.json": t("secLayerSqliteHead"),
+    "process env": t("secLayerProcessEnv"),
+    "policy + proxy": t("secLayerPolicyProxy"),
+    "system prompt": t("secLayerSystemPrompt"),
+    "skill/prompt": t("secLayerSkillPrompt"),
+    "ci script": t("secLayerCiScript"),
+    none: t("secLayerSandboxNone"),
+  };
+  const layer = layerMap[layerRaw] || layerRaw;
+  if (name === "Rust memory safety") return { title: t("secCtrlRustTitle"), detail: t("secCtrlRustDetail"), layer };
+  if (name === "OS child sandbox") {
+    const det = layerRaw === "seatbelt"
+      ? t("secCtrlSandboxSeatbelt")
+      : layerRaw === "bubblewrap"
+        ? t("secCtrlSandboxBwrap")
+        : t("secCtrlSandboxNone");
+    return { title: t("secCtrlSandboxTitle"), detail: det, layer };
+  }
+  if (name === "hatch-safety Layer 1 + Sentinel Approvals") return { title: t("secCtrlSafetyTitle"), detail: t("secCtrlSafetyDetail"), layer };
+  if (name === "Encrypted credential vault") return { title: t("secCtrlVaultTitle"), detail: t("secCtrlVaultDetail"), layer };
+  if (name === "HMAC-chained activity log + external head") return { title: t("secCtrlActivityTitle"), detail: t("secCtrlActivityDetail"), layer };
+  if (name === "Look-Around read-only git isolation") return { title: t("secCtrlLookAroundTitle"), detail: t("secCtrlLookAroundDetail"), layer };
+  if (name === "Browser SSRF proxy & credential handoff") return { title: t("secCtrlBrowserTitle"), detail: t("secCtrlBrowserDetail"), layer };
+  if (name === "SOUL.md ## Never rules") return { title: t("secCtrlSoulTitle"), detail: t("secCtrlSoulDetail"), layer };
+  if (name === "Google draft-first etiquette") return { title: t("secCtrlGoogleTitle"), detail: t("secCtrlGoogleDetail"), layer };
+  if (name === "Formal Rattle proofs") return { title: t("secCtrlRattleTitle"), detail: t("secCtrlRattleDetail"), layer };
+  return { title: name, detail: (c && c.detail) || "", layer };
+}
+
+export function localizeFsmInvariant(f) {
+  const name = String((f && f.name) || "");
+  if (name === "policy_gate") return t("fsmInvPolicyGate");
+  if (name === "room_fsm") return t("fsmInvRoom");
+  if (name === "env_filter") return t("fsmInvEnvFilter");
+  if (name === "scheduler_fsm") return t("fsmInvScheduler");
+  if (name === "task_fsm") return t("fsmInvTask");
+  if (name === "items_fsm") return t("fsmInvItems");
+  if (name === "skill_lifecycle_fsm") return t("fsmInvSkillLifecycle");
+  if (name === "plugin_lifecycle_fsm") return t("fsmInvPluginLifecycle");
+  if (name === "webhook_ledger_fsm") return t("fsmInvWebhookLedger");
+  return (f && f.invariant) || "";
+}
+
+function localizeMcpToolDesc(r) {
+  const name = String((r && r.name) || "");
+  if (name === "jeo_items_list") return t("mcpToolItemsList");
+  if (name === "jeo_item_show") return t("mcpToolItemShow");
+  if (name === "jeo_item_comment") return t("mcpToolItemComment");
+  if (name === "jeo_kg_search") return t("mcpToolKgSearch");
+  if (name === "jeo_kg_timeline") return t("mcpToolKgTimeline");
+  if (name === "jeo_memory_search") return t("mcpToolMemorySearch");
+  if (name === "jeo_skills_list") return t("mcpToolSkillsList");
+  if (name === "jeo_skill_get") return t("mcpToolSkillGet");
+  if (name === "jeo_orch_status") return t("mcpToolOrchStatus");
+  if (name === "jeo_sessions_list") return t("mcpToolSessionsList");
+  return (r && r.description) || "";
+}
 
 function kv(pairs) {
   const dl = el("dl", { class: "kv-list" });
@@ -66,9 +129,12 @@ function subtabs(items, active, onSelect) {
   ));
 }
 
-function dryRunControl(defaultChecked = false) {
+function dryRunControl(defaultChecked = false, onChange = null, labelText = null) {
   const chk = el("input", { type: "checkbox", checked: defaultChecked });
-  const label = el("label", { class: "form-row" }, [chk, el("span", { class: "field-hint", text: t("dryRun") })]);
+  if (typeof onChange === "function") {
+    chk.addEventListener("change", () => onChange(chk.checked));
+  }
+  const label = el("label", { class: "form-row" }, [chk, el("span", { class: "field-hint", text: labelText || t("dryRun") })]);
   return { chk, label };
 }
 
@@ -250,10 +316,13 @@ async function renderActivitySub(root, ctx) {
   if (!ok && chain.first_bad_seq !== undefined && chain.first_bad_seq !== null) {
     detailParts.push(`${t("chainBadSeqLabel")}=${chain.first_bad_seq}`);
   }
+  const chipExtra = ok
+    ? t("chainValid")
+    : (chain.first_bad_seq !== undefined && chain.first_bad_seq !== null ? `seq ${chain.first_bad_seq}` : "");
   root.appendChild(el("div", { class: "alert-banner", dataset: { tone: ok ? "verified" : "deny" } }, [
     el("div", { class: "view-stack" }, [
       el("div", { class: "form-row-wrap" }, [
-        createStateChip(ok ? "valid" : "tampered", ok ? t("chainValid") : t("chainTampered")),
+        createStateChip(ok ? "valid" : "tampered", chipExtra),
         el("span", { class: "mono", text: detailParts.join(" · ") }),
       ]),
       !ok && chain.reason ? el("span", { class: "mono", text: chain.reason }) : null,
@@ -512,22 +581,36 @@ export async function renderStudioDomain(root, ctx) {
     if (vr && vr.visual) previewVisual = vr.visual;
   }
 
-  const thinkingSel = el("select", { class: "select select-sm" }, ["auto", "off", "low", "medium", "high", "max"].map((lv) => el("option", { value: lv, text: `think:${lv}` })));
-  // M-10: Remove invalid "mock" mode
-  const modeSel = el("select", { class: "select select-sm" }, ["auto", "router:default", "router:coding", "router:fast"].map((m) => el("option", { value: m, text: m })));
+  const thinkingSel = el("select", {
+    class: "select select-sm",
+    onChange: (e) => { ctx.state.studioThinking = e.target.value; },
+  }, ["auto", "off", "low", "medium", "high", "max"].map((lv) => {
+    const o = el("option", { value: lv, text: `think:${lv}` });
+    if ((ctx.state.studioThinking || "auto") === lv) o.selected = true;
+    return o;
+  }));
+  // M-10: Remove invalid "mock" mode; L-4: preserve mode & dry-run across SSE refreshes
+  const modeSel = el("select", {
+    class: "select select-sm",
+    onChange: (e) => { ctx.state.studioMode = e.target.value; },
+  }, ["auto", "router:default", "router:coding", "router:fast"].map((m) => {
+    const o = el("option", { value: m, text: m });
+    if ((ctx.state.studioMode || "auto") === m) o.selected = true;
+    return o;
+  }));
   const roleSeg = el("div", { class: "seg-group" }, [
     el("button", { class: ctx.state.studioRole === "chat" ? "seg-btn is-active" : "seg-btn", type: "button", text: t("studioRoleChat"), onClick: () => { ctx.state.studioRole = "chat"; ctx.refreshView(); } }),
     el("button", { class: ctx.state.studioRole === "coding" ? "seg-btn is-active" : "seg-btn", type: "button", text: t("studioRoleCoding"), onClick: () => { ctx.state.studioRole = "coding"; ctx.refreshView(); } }),
   ]);
 
-  // L-8: Preserve typed draft across Chat <-> Coding toggle
+  // L-8 + L-4: Preserve typed draft across Chat <-> Coding toggle and SSE refreshes
   const promptInput = el("textarea", {
     class: "textarea",
     value: ctx.state.studioDraft || "",
     placeholder: t("studioPromptPlaceholder"),
     onInput: (e) => { ctx.state.studioDraft = e.target.value; },
   });
-  const dry = dryRunControl(true);
+  const dry = dryRunControl(ctx.state.studioDryRun !== false, (v) => { ctx.state.studioDryRun = v; });
 
   root.appendChild(el("div", { class: "section-bar", id: "studio-coding-bar" }, [
     el("div", { class: "form-row" }, [roleSeg, modeSel, thinkingSel]),
@@ -904,14 +987,23 @@ async function renderRoomsSub(root, ctx) {
 
 async function renderVisualsSub(root, ctx) {
   const botSlug = ctx.state.selectedBot || "secretary";
-  const fileIn = el("input", { class: "input mono", value: "overview.html" });
-  const htmlIn = el("textarea", { class: "textarea", value: "<h3>Foundry Metrics</h3><p>Sandboxed visual inheriting active theme tokens.</p>" });
+  const fileIn = el("input", {
+    class: "input mono",
+    value: ctx.state.visualFileDraft || "overview.html",
+    onInput: (e) => { ctx.state.visualFileDraft = e.target.value; },
+  });
+  const htmlIn = el("textarea", {
+    class: "textarea",
+    value: ctx.state.visualHtmlDraft ?? "<h3>Foundry Metrics</h3><p>Sandboxed visual inheriting active theme tokens.</p>",
+    onInput: (e) => { ctx.state.visualHtmlDraft = e.target.value; },
+  });
   const previewWrap = el("div", { class: "view-stack" });
 
-  // M-10: Use valid Slack card block type "text" (not unsupported "markdown")
+  // M-10 + L-4: Use valid Slack card block type "text" and preserve draft across SSE refreshes
   const slackIn = el("textarea", {
     class: "textarea",
-    value: JSON.stringify({ title: "Deploy Ready", subtitle: "Wave 4.5B", blocks: [{ type: "text", text: "All 10 gates green." }] }, null, 2),
+    value: ctx.state.slackCardDraft ?? JSON.stringify({ title: "Deploy Ready", subtitle: "Wave 4.5B", blocks: [{ type: "text", text: "All 10 gates green." }] }, null, 2),
+    onInput: (e) => { ctx.state.slackCardDraft = e.target.value; },
   });
   const slackOut = el("div");
 
@@ -974,12 +1066,14 @@ export async function renderOrchestratorDomain(root, ctx) {
   if (sub === "worktrees") return renderWorktreesSub(root, ctx);
   if (sub === "tasks") return renderTasksSub(root, ctx);
 
-  const [runsRes, workersRes] = await Promise.all([
+  const [runsRes, workersRes, wtsRes] = await Promise.all([
     fetchOrBanner(ctx, "/v1/orchestration/runs", root),
     fetchOrBanner(ctx, "/v1/orchestration/workers", root),
+    ctx.api("GET", "/v1/worktrees").catch(() => ({ worktrees: [] })),
   ]);
   const runs = (runsRes && runsRes.runs) || [];
   const workers = (workersRes && workersRes.workers) || [];
+  const managedWts = ((wtsRes && wtsRes.worktrees) || []).filter((w) => w && w.managed && w.managed.id);
 
   root.appendChild(kpiStrip([
     { label: t("orchRunsKpi"), value: runs.length },
@@ -1020,13 +1114,30 @@ export async function renderOrchestratorDomain(root, ctx) {
         text: t("orchStartWorker"),
         onClick: () => {
           const cmdIn = el("input", { class: "input mono", placeholder: "echo ok" });
-          const wtIn = el("input", { class: "input mono", placeholder: "wt_id (optional)" });
-          const runIn = el("input", { class: "input mono", value: (runs[0] && runs[0].id) || "", placeholder: "run_id (optional)" });
+          const wtSel = el("select", { class: "select" }, [
+            ...managedWts.map((w) => el("option", { value: w.managed.id, text: `${w.managed.name || w.managed.id} (${w.managed.id})` })),
+            el("option", { value: "__path__", text: t("orchExplicitPathOpt") }),
+          ]);
+          const wtPathIn = el("input", { class: "input mono", placeholder: "/abs/path/to/worktree" });
+          const wtPathField = el("div", { class: "field" }, [
+            el("label", { class: "field-label", text: t("orchWorktreePathLabel") }),
+            wtPathIn,
+          ]);
+          const syncWtMode = () => { wtPathField.hidden = wtSel.value !== "__path__"; };
+          wtSel.addEventListener("change", syncWtMode);
+          if (managedWts.length === 0) wtSel.value = "__path__";
+          syncWtMode();
+          const runIn = el("input", { class: "input mono", value: (runs[0] && runs[0].id) || "", placeholder: "run_id" });
           const prIn = el("textarea", { class: "textarea", placeholder: t("promptLabel") });
           const dry = dryRunControl(true);
           ctx.openInspector(t("orchStartWorker"), [
             el("div", { class: "field" }, [el("label", { class: "field-label", text: t("commandLabel") }), cmdIn]),
-            el("div", { class: "field" }, [el("label", { class: "field-label", text: t("orchWorktreeCol") }), wtIn]),
+            el("div", { class: "field" }, [
+              el("label", { class: "field-label", text: t("orchWorktreeCol") }),
+              wtSel,
+              managedWts.length === 0 ? el("span", { class: "field-hint", text: t("orchNoManagedWtHint") }) : null,
+            ]),
+            wtPathField,
             el("div", { class: "field" }, [el("label", { class: "field-label", text: t("orchRunsKpi") }), runIn]),
             el("div", { class: "field" }, [el("label", { class: "field-label", text: t("promptLabel") }), prIn]),
             dry.label,
@@ -1036,14 +1147,16 @@ export async function renderOrchestratorDomain(root, ctx) {
             text: t("orchStartWorker"),
             onClick: async () => {
               try {
-                await ctx.api("POST", "/v1/orchestration/workers/start", {
+                const body = {
                   bot: ctx.state.selectedBot || "secretary",
                   command: cmdIn.value.trim() || undefined,
-                  worktree_id: wtIn.value.trim() || undefined,
                   run_id: runIn.value.trim() || undefined,
                   prompt: prIn.value.trim() || undefined,
                   dry_run: dry.chk.checked,
-                });
+                };
+                if (wtSel.value && wtSel.value !== "__path__") body.worktree_id = wtSel.value;
+                else body.worktree_path = wtPathIn.value.trim() || undefined;
+                await ctx.api("POST", "/v1/orchestration/workers/start", body);
                 showToast(t("actionOk"), "verified");
                 ctx.closeInspector();
                 ctx.refreshView();
@@ -1254,39 +1367,47 @@ async function renderWorktreesSub(root, ctx) {
     ]),
   ]));
   root.appendChild(createDataTable([
-    { label: t("nameLabel"), render: (r) => el("span", { class: "mono", text: r.name || r.id || "—" }) },
-    { label: t("branchLabel"), render: (r) => el("span", { class: "mono", text: r.branch || "—" }) },
+    { label: t("nameLabel"), render: (r) => el("span", { class: "mono", text: (r.managed && r.managed.name) || r.name || "—" }) },
+    { label: t("idLabel"), render: (r) => el("span", { class: "mono muted", text: (r.managed && r.managed.id) || r.id || "—" }) },
+    { label: t("branchLabel"), render: (r) => el("span", { class: "mono", text: r.branch || (r.managed && r.managed.branch) || "—" }) },
     { label: t("orchDirtyCol"), render: (r) => createStateChip(r.dirty ? "stale" : "verified", r.dirty ? t("orchDirtyLabel") : t("orchCleanLabel")) },
-    { label: t("pathLabel"), render: (r) => el("span", { class: "mono muted", text: r.path || r.worktree_path || "—" }) },
+    { label: t("pathLabel"), render: (r) => el("span", { class: "mono muted", text: r.path || (r.managed && r.managed.worktree_path) || r.worktree_path || "—" }) },
     {
       label: t("opsLabel"),
-      render: (r) => el("button", {
-        class: "btn btn-sm btn-danger",
-        type: "button",
-        text: t("remove"),
-        onClick: (e) => {
-          e.stopPropagation();
-          const delBranchChk = el("input", { type: "checkbox" });
-          const forceChk = el("input", { type: "checkbox" });
-          ctx.openInspector(`${t("remove")} · ${r.name || r.id}`, [
-            el("p", { text: t("orchConfirmRemoveWt") }),
-            el("label", { class: "form-row" }, [forceChk, el("span", { class: "field-hint", text: t("forceLabel") })]),
-            el("label", { class: "form-row" }, [delBranchChk, el("span", { class: "field-hint", text: t("orchDeleteBranchLabel") })]),
-          ], [el("button", {
-            class: "btn btn-sm btn-danger",
-            type: "button",
-            text: t("remove"),
-            onClick: async () => {
-              try {
-                await ctx.api("POST", `/v1/worktrees/${encodeURIComponent(r.id || r.name)}/rm`, { force: forceChk.checked, delete_branch: delBranchChk.checked });
-                showToast(t("actionOk"), "verified");
-                ctx.closeInspector();
-                ctx.refreshView();
-              } catch (err) { showToast(err.message, "deny"); }
-            },
-          })]);
-        },
-      }),
+      render: (r) => {
+        const managedId = (r.managed && r.managed.id) || r.id || "";
+        const managedName = (r.managed && r.managed.name) || r.name || "";
+        if (!managedId) {
+          return el("span", { class: "muted mono", text: "—" });
+        }
+        return el("button", {
+          class: "btn btn-sm btn-danger",
+          type: "button",
+          text: t("remove"),
+          onClick: (e) => {
+            e.stopPropagation();
+            const delBranchChk = el("input", { type: "checkbox" });
+            const forceChk = el("input", { type: "checkbox" });
+            ctx.openInspector(`${t("remove")} · ${managedName || managedId}`, [
+              el("p", { text: t("orchConfirmRemoveWt") }),
+              el("label", { class: "form-row" }, [forceChk, el("span", { class: "field-hint", text: t("forceLabel") })]),
+              el("label", { class: "form-row" }, [delBranchChk, el("span", { class: "field-hint", text: t("orchDeleteBranchLabel") })]),
+            ], [el("button", {
+              class: "btn btn-sm btn-danger",
+              type: "button",
+              text: t("remove"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", `/v1/worktrees/${encodeURIComponent(managedId)}/rm`, { force: forceChk.checked, delete_branch: delBranchChk.checked });
+                  showToast(t("actionOk"), "verified");
+                  ctx.closeInspector();
+                  ctx.refreshView();
+                } catch (err) { showToast(err.message, "deny"); }
+              },
+            })]);
+          },
+        });
+      },
     },
   ], wts));
 }
@@ -1322,31 +1443,63 @@ async function renderTasksSub(root, ctx) {
       },
     }),
   ]));
+  const confirmTaskChoice = async (taskId, choiceIndex) => {
+    try {
+      await ctx.api("POST", `/api/ui/tasks/${encodeURIComponent(taskId)}/confirm`, { choice_index: choiceIndex });
+      showToast(t("actionOk"), "verified");
+      ctx.closeInspector();
+      await ctx.reloadState();
+      ctx.refreshView();
+    } catch (err) { showToast(err.message, "deny"); }
+  };
   root.appendChild(createDataTable([
     { label: t("idLabel"), render: (r) => el("span", { class: "mono", text: `#${r.id}` }) },
     { label: t("stateLabel"), render: (r) => createStateChip(r.state) },
     { label: t("botLabel"), render: (r) => el("span", { class: "mono", text: r.bot_slug || "—" }) },
-    { label: t("promptLabel"), render: (r) => el("span", { text: (r.prompt || r.title || "").slice(0, 72) }) },
+    {
+      label: t("promptLabel"),
+      render: (r) => {
+        const st = String(r.state || "").toLowerCase();
+        const wrap = el("div", { class: "view-stack" }, [
+          el("span", { text: (r.prompt || r.title || "").slice(0, 120) }),
+        ]);
+        if (st === "needs_confirm" && r.confirm_question) {
+          wrap.appendChild(el("div", { class: "confirm-question-text" }, [
+            el("strong", { text: `${t("orchConfirmQuestionLabel")}: ` }),
+            el("span", { text: String(r.confirm_question) }),
+          ]));
+        }
+        return wrap;
+      },
+    },
     { label: t("updatedLabel"), render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.updated_at) }) },
     {
       label: t("opsLabel"),
       render: (r) => {
         const st = String(r.state || "").toLowerCase();
+        const opts = Array.isArray(r.confirm_options) ? r.confirm_options : [];
         return el("div", { class: "cell-actions" }, [
-          st === "needs_confirm" ? el("button", {
-            class: "btn btn-sm btn-primary",
-            type: "button",
-            text: t("orchConfirmTask"),
-            onClick: async (e) => {
-              e.stopPropagation();
-              try {
-                await ctx.api("POST", `/api/ui/tasks/${encodeURIComponent(r.id)}/confirm`, { choice_index: 0 });
-                showToast(t("actionOk"), "verified");
-                await ctx.reloadState();
-                ctx.refreshView();
-              } catch (err) { showToast(err.message, "deny"); }
-            },
-          }) : null,
+          ...(st === "needs_confirm"
+            ? (opts.length > 0
+              ? opts.map((opt, idx) => el("button", {
+                class: idx === 0 ? "btn btn-sm btn-primary" : "btn btn-sm",
+                type: "button",
+                text: String(opt),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  confirmTaskChoice(r.id, idx);
+                },
+              }))
+              : [el("button", {
+                class: "btn btn-sm btn-primary",
+                type: "button",
+                text: t("orchConfirmTask"),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  confirmTaskChoice(r.id, 0);
+                },
+              })])
+            : []),
           !["done", "completed", "failed", "canceled", "cancelled"].includes(st) ? el("button", {
             class: "btn btn-sm btn-danger",
             type: "button",
@@ -1364,7 +1517,36 @@ async function renderTasksSub(root, ctx) {
         ]);
       },
     },
-  ], tasks));
+  ], tasks, (r) => {
+    const st = String(r.state || "").toLowerCase();
+    const opts = Array.isArray(r.confirm_options) ? r.confirm_options : [];
+    const body = [
+      createStateChip(r.state),
+      kv([
+        ["id", `#${r.id}`],
+        ["bot", r.bot_slug || "—"],
+        ["updated_at", formatShortTime(r.updated_at)],
+      ]),
+      el("pre", { class: "code-block", text: r.prompt || r.title || "—" }),
+    ];
+    if (st === "needs_confirm" && r.confirm_question) {
+      body.push(el("div", { class: "confirm-question-text" }, [
+        el("strong", { text: `${t("orchConfirmQuestionLabel")}: ` }),
+        el("span", { text: String(r.confirm_question) }),
+      ]));
+    }
+    const footer = st === "needs_confirm"
+      ? (opts.length > 0
+        ? [el("span", { class: "field-hint", text: t("orchConfirmOptionsLabel") }), ...opts.map((opt, idx) => el("button", {
+          class: idx === 0 ? "btn btn-sm btn-primary" : "btn btn-sm",
+          type: "button",
+          text: String(opt),
+          onClick: () => confirmTaskChoice(r.id, idx),
+        }))]
+        : [el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("orchConfirmTask"), onClick: () => confirmTaskChoice(r.id, 0) })])
+      : [];
+    ctx.openInspector(`#${r.id}`, body, footer);
+  }));
 }
 
 // ---------- Domain 4: Automations ----------
@@ -1380,7 +1562,7 @@ export async function renderAutomationsDomain(root, ctx) {
   const data = await fetchOrBanner(ctx, "/v1/automations", root);
   if (!data) return;
   const autos = data.automations || [];
-  const tickDry = dryRunControl(false);
+  const tickDry = dryRunControl(Boolean(ctx.state.dryRuns && ctx.state.dryRuns.autoTick), (v) => { ctx.state.dryRuns.autoTick = v; });
   root.appendChild(el("div", { class: "section-bar" }, [
     el("h3", { class: "panel-title", text: t("autoTitle") }),
     el("div", { class: "form-row-wrap" }, [
@@ -1508,9 +1690,9 @@ export async function renderAutomationsDomain(root, ctx) {
   root.appendChild(createDataTable([
     { label: t("nameLabel"), render: (r) => el("span", { class: "mono", text: r.name || r.id }) },
     { label: t("kindLabel"), render: (r) => el("span", { class: "tag mono", text: r.kind || r.trigger_kind || "cron" }) },
-    // M-6: Read `status`
-    { label: t("stateLabel"), render: (r) => createStateChip(r.status || r.state || "active", `f${r.failure_streak || 0}`) },
-    { label: t("autoNextCol"), render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.next_run_at) }) },
+    // M-6 + L-5: Read `status`, `consecutive_failures`, and computed `next_run_at`
+    { label: t("stateLabel"), render: (r) => createStateChip(r.status || r.state || "active", `f${r.consecutive_failures ?? r.failure_streak ?? 0}`) },
+    { label: t("autoNextCol"), render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.next_run_at || r.deadline_at) }) },
     {
       label: t("opsLabel"),
       render: (r) => {
@@ -1598,7 +1780,7 @@ async function renderLookAroundSub(root, ctx) {
     return o;
   }));
   const focusIn = el("input", { class: "input", value: cfg.focus || "", placeholder: t("lookAroundFocusPlaceholder") });
-  const dry = dryRunControl(false);
+  const dry = dryRunControl(Boolean(ctx.state.dryRuns && ctx.state.dryRuns.lookAround), (v) => { ctx.state.dryRuns.lookAround = v; });
 
   root.appendChild(el("section", { class: "panel-card view-stack" }, [
     el("div", { class: "panel-head" }, [
@@ -2341,7 +2523,8 @@ export async function renderConnectorsDomain(root, ctx) {
   ]);
   const bindings = (cRes && cRes.bindings) || [];
   const outbox = (outRes && outRes.outbox) || [];
-  const drainDry = dryRunControl(false);
+  const drainDry = dryRunControl(Boolean(ctx.state.dryRuns && ctx.state.dryRuns.connectorsDrain), (v) => { ctx.state.dryRuns.connectorsDrain = v; });
+  const testDry = dryRunControl(ctx.state.dryRuns ? ctx.state.dryRuns.connectorsTest !== false : true, (v) => { ctx.state.dryRuns.connectorsTest = v; }, t("connectorsTestDryRun"));
   const addBtn = el("button", {
     class: "btn btn-sm btn-primary",
     type: "button",
@@ -2352,13 +2535,14 @@ export async function renderConnectorsDomain(root, ctx) {
   root.appendChild(el("div", { class: "identity-diagram" }, [
     createIcon("connectors", "ico-sm"),
     el("span", { text: t("connectorsIdentitySplit") }),
-    createEnforcementBadge(true, "Who can ask ACL"),
+    createEnforcementBadge(true, t("connectorsWhoCanAskAcl")),
   ]));
 
   root.appendChild(el("div", { class: "section-bar" }, [
     el("h3", { class: "panel-title", text: t("connectorsTitle") }),
     el("div", { class: "form-row-wrap" }, [
       el("button", { class: "btn btn-sm", type: "button", text: t("connectorsSyncSkills"), onClick: async () => { try { await ctx.api("POST", "/api/ui/connectors/sync-skills", {}); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+      testDry.label,
       drainDry.label,
       el("button", { class: "btn btn-sm", type: "button", text: `${t("connectorsDrainOutbox")} (${outbox.length})`, onClick: async () => { try { await ctx.api("POST", "/api/ui/connectors/drain-outbox", { dry_run: drainDry.chk.checked }); showToast(t("actionOk"), "verified"); ctx.refreshView(); } catch (e) { showToast(e.message, "deny"); } } }),
       addBtn,
@@ -2380,7 +2564,7 @@ export async function renderConnectorsDomain(root, ctx) {
           onClick: async (e) => {
             e.stopPropagation();
             try {
-              const res = await ctx.api("POST", "/api/ui/connectors/test", { bot_slug: r.bot_slug, kind: r.kind, workspace_id: r.workspace_id, dry_run: true });
+              const res = await ctx.api("POST", "/api/ui/connectors/test", { bot_slug: r.bot_slug, kind: r.kind, workspace_id: r.workspace_id, dry_run: testDry.chk.checked });
               ctx.openInspector(`${t("testBtn")} · ${r.kind}`, [el("pre", { class: "code-block", text: JSON.stringify(res, null, 2) })]);
             } catch (err) { showToast(err.message, "deny"); }
           },
@@ -2442,7 +2626,7 @@ async function renderWebhooksSub(root, ctx) {
   const res = await fetchOrBanner(ctx, "/api/ui/webhooks", root);
   if (!res) return;
   const hooks = res.hooks || [];
-  const drainDry = dryRunControl(false);
+  const drainDry = dryRunControl(Boolean(ctx.state.dryRuns && ctx.state.dryRuns.webhooksDrain), (v) => { ctx.state.dryRuns.webhooksDrain = v; });
   const createBtn = el("button", {
     class: "btn btn-sm btn-primary",
     type: "button",
@@ -2775,10 +2959,10 @@ async function renderMcpServerSub(root, ctx) {
         el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("save"), onClick: async () => { try { await ctx.api("POST", "/api/ui/mcp/server", { allow_writes: awChk.checked }); showToast(t("saveOk"), "verified"); ctx.refreshView(); } catch (e) { showToast(e.message, "deny"); } } }),
       ]),
     ]),
-    el("pre", { class: "code-block", text: res.stdio_snippet || "jeo-bot mcp serve" }),
+    el("pre", { class: "code-block", text: res.stdio_snippet || "jeo-bot mcp serve --stdio --read-only" }),
     createDataTable([
       { label: t("mcpToolCol"), render: (r) => el("span", { class: "mono", text: r.name }) },
-      { label: t("mcpDescCol"), key: "description" },
+      { label: t("mcpDescCol"), render: (r) => el("span", { text: localizeMcpToolDesc(r) }) },
     ], res.tools || []),
   ]));
 }
@@ -2808,28 +2992,30 @@ export async function renderGovernanceDomain(root, ctx) {
   root.appendChild(el("div", { class: "alert-banner" }, [
     el("div", { class: "form-row-wrap" }, [
       createStateChip("stale", "rattleCompilerExecuted: false"),
-      el("span", { text: (rattle && rattle.rattle_note) || t("rattleHonestNote") }),
+      el("span", { text: t("rattleHonestNote") }),
     ]),
   ]));
 
   root.appendChild(el("div", { class: "split-2" }, [
     el("section", { class: "panel-card view-stack" }, [
       el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("securityEnforcedCol") }), createEnforcementBadge(true)]),
-      el("div", { class: "posture-list" }, (posture.enforced_controls || []).map((c) =>
-        el("div", { class: "posture-item" }, [
-          el("div", { class: "form-row" }, [el("strong", { text: c.control }), el("span", { class: "tag mono", text: c.layer })]),
-          el("span", { class: "field-hint", text: c.detail }),
-        ])
-      )),
+      el("div", { class: "posture-list" }, (posture.enforced_controls || []).map((c) => {
+        const loc = localizeSecurityControl(c);
+        return el("div", { class: "posture-item" }, [
+          el("div", { class: "form-row" }, [el("strong", { text: loc.title }), el("span", { class: "tag mono", text: loc.layer })]),
+          el("span", { class: "field-hint", text: loc.detail }),
+        ]);
+      })),
     ]),
     el("section", { class: "panel-card view-stack" }, [
       el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("securityPromptCol") }), createEnforcementBadge(false)]),
-      el("div", { class: "posture-list" }, (posture.prompt_instructed_controls || []).map((c) =>
-        el("div", { class: "posture-item" }, [
-          el("div", { class: "form-row" }, [el("strong", { text: c.control }), el("span", { class: "tag mono", text: c.layer })]),
-          el("span", { class: "field-hint", text: c.detail }),
-        ])
-      )),
+      el("div", { class: "posture-list" }, (posture.prompt_instructed_controls || []).map((c) => {
+        const loc = localizeSecurityControl(c);
+        return el("div", { class: "posture-item" }, [
+          el("div", { class: "form-row" }, [el("strong", { text: loc.title }), el("span", { class: "tag mono", text: loc.layer })]),
+          el("span", { class: "field-hint", text: loc.detail }),
+        ]);
+      })),
     ]),
   ]));
 
@@ -2841,7 +3027,7 @@ export async function renderGovernanceDomain(root, ctx) {
         el("span", { class: "tag mono", text: `${f.states} ${t("statesUnit")}` }),
       ]),
       el("div", { class: "pill-list" }, (f.state_names || []).map((sn) => el("span", { class: "tag mono", text: sn }))),
-      el("p", { class: "field-hint", text: f.invariant || "" }),
+      el("p", { class: "field-hint", text: localizeFsmInvariant(f) }),
     ])
   )));
 
@@ -2973,8 +3159,8 @@ async function renderCloudSub(root, ctx) {
       { label: t("cloudTtlCol"), render: (r) => el("span", { class: "mono", text: String(r.remaining_ttl_secs) }) },
     ], p5a.active_ui_sessions || []),
     el("div", { class: "split-2" }, [
-      el("div", { class: "posture-item" }, [el("strong", { text: t("cloudRelayTitle") }), el("span", { class: "field-hint", text: (res.phase_5b_relay && res.phase_5b_relay.note) || "Wave 5 preview." })]),
-      el("div", { class: "posture-item" }, [el("strong", { text: t("cloudVmTitle") }), el("span", { class: "field-hint", text: (res.phase_5c_managed_vm && res.phase_5c_managed_vm.policy_note) || "BYOK/API-only." })]),
+      el("div", { class: "posture-item" }, [el("strong", { text: t("cloudRelayTitle") }), el("span", { class: "field-hint", text: t("cloudRelayNote") })]),
+      el("div", { class: "posture-item" }, [el("strong", { text: t("cloudVmTitle") }), el("span", { class: "field-hint", text: t("cloudVmNote") })]),
     ]),
   ]));
 }

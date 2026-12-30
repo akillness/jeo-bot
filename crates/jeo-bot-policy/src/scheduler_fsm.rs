@@ -2,7 +2,7 @@
 
 use crate::room_fsm::is_quiet_reply;
 use crate::sha256::sha256_hex;
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
 use jeo_bot_types::{DeliveryMode, ScheduleKind};
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -69,6 +69,63 @@ impl CronExpr {
             dom_ok && dow_ok
         };
         min_ok && hour_ok && month_ok && day_ok
+    }
+
+    /// Computes the earliest UTC instant >= `start` (rounded up to a whole minute boundary)
+    /// matching this cron expression within the next 4 years.
+    pub fn next_after(&self, start: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let mut dt = Utc
+            .with_ymd_and_hms(
+                start.year(),
+                start.month(),
+                start.day(),
+                start.hour(),
+                start.minute(),
+                0,
+            )
+            .single()?;
+        if start.second() > 0 || start.nanosecond() > 0 {
+            dt += Duration::minutes(1);
+        }
+        let max_year = dt.year() + 4;
+        while dt.year() <= max_year {
+            if !self.months.contains(&dt.month()) {
+                let (ny, nm) = if dt.month() == 12 {
+                    (dt.year() + 1, 1)
+                } else {
+                    (dt.year(), dt.month() + 1)
+                };
+                dt = Utc.with_ymd_and_hms(ny, nm, 1, 0, 0, 0).single()?;
+                continue;
+            }
+            let dom_ok = self.doms.contains(&dt.day());
+            let dow_ok = self.dows.contains(&dt.weekday().num_days_from_sunday());
+            let day_ok = if !self.dom_wild && !self.dow_wild {
+                dom_ok || dow_ok
+            } else {
+                dom_ok && dow_ok
+            };
+            if !day_ok {
+                let next_day = dt.date_naive().succ_opt()?;
+                dt = Utc
+                    .with_ymd_and_hms(next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)
+                    .single()?;
+                continue;
+            }
+            if !self.hours.contains(&dt.hour()) {
+                dt = Utc
+                    .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), dt.hour(), 0, 0)
+                    .single()?
+                    + Duration::hours(1);
+                continue;
+            }
+            if !self.minutes.contains(&dt.minute()) {
+                dt += Duration::minutes(1);
+                continue;
+            }
+            return Some(dt);
+        }
+        None
     }
 }
 

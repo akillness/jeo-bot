@@ -974,10 +974,41 @@ pub(crate) fn handle_wave45_request(
                         }
                         None => None,
                     };
-                    let agent = s_opt(&v, "agent").and_then(|s| CliAgentKind::from_str(s).ok());
-                    let role = s_opt(&v, "role").and_then(|s| AgentRole::from_str(s).ok());
-                    let thinking =
-                        s_opt(&v, "thinking").and_then(|s| ThinkingLevel::from_str(s).ok());
+                    let agent = match v.get("agent") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if s.trim().is_empty() => None,
+                        Some(Value::String(s)) => match CliAgentKind::from_str(s.trim()) {
+                            Ok(a) => Some(a),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        Some(_) => {
+                            return (400, "Bad Request", json!({ "error": "invalid_agent" }))
+                        }
+                    };
+                    let role = match v.get("role") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if s.trim().is_empty() => None,
+                        Some(Value::String(s)) => match AgentRole::from_str(s.trim()) {
+                            Ok(r) => Some(r),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        Some(_) => return (400, "Bad Request", json!({ "error": "invalid_role" })),
+                    };
+                    let thinking = match v.get("thinking") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if s.trim().is_empty() || s.trim() == "auto" => None,
+                        Some(Value::String(s)) => match ThinkingLevel::from_str(s.trim()) {
+                            Ok(t) => Some(t),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        Some(_) => {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": "invalid_thinking_level" }),
+                            )
+                        }
+                    };
                     match orch.create_bot(CreateBotParams {
                         name: name.to_string(),
                         slug: s_opt(&v, "slug").map(str::to_string),
@@ -1013,10 +1044,73 @@ pub(crate) fn handle_wave45_request(
                 }
                 "import" => {
                     let source = s_opt(&v, "source").map(PathBuf::from);
+                    if let Some(ref p) = source {
+                        let meta = match std::fs::symlink_metadata(p) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({
+                                        "error": format!(
+                                            "import source path not found or unreadable: {e}"
+                                        )
+                                    }),
+                                );
+                            }
+                        };
+                        if meta.file_type().is_symlink() {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({
+                                    "error": format!("refusing symlink import source '{}'", p.display())
+                                }),
+                            );
+                        }
+                        if !meta.is_dir() {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({
+                                    "error": format!("import source is not a directory '{}'", p.display())
+                                }),
+                            );
+                        }
+                        if let Err(e) = std::fs::read_dir(p) {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({
+                                    "error": format!("import source unreadable: {e}")
+                                }),
+                            );
+                        }
+                    }
                     let dry =
                         ctx.dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
                     match orch.import_bots(source.as_deref(), dry) {
                         Ok(rep) => {
+                            if rep.sources.is_empty() {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({
+                                        "error": "no importable bots found at the specified source path",
+                                        "report": rep
+                                    }),
+                                );
+                            }
+                            if !dry && rep.imported.is_empty() {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({
+                                        "error": "no bots were imported (already exist or skipped)",
+                                        "report": rep
+                                    }),
+                                );
+                            }
                             if !dry {
                                 if let Some(st) = ctx.ui_state {
                                     st.bot_state_version.fetch_add(1, Ordering::SeqCst);
@@ -1475,9 +1569,9 @@ pub(crate) fn handle_wave45_request(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let stdio_snippet = if allow_writes {
-                "jeo-bot mcp serve --allow-writes"
+                "jeo-bot mcp serve --stdio --allow-writes\n# or HTTP: jeo-bot mcp serve --http 127.0.0.1:8788 --token-env JEO_MCP_TOKEN --allow-writes"
             } else {
-                "jeo-bot mcp serve"
+                "jeo-bot mcp serve --stdio --read-only\n# or HTTP: jeo-bot mcp serve --http 127.0.0.1:8788 --token-env JEO_MCP_TOKEN --read-only"
             };
             (
                 200,
@@ -2134,6 +2228,83 @@ mod tests {
                 "L-3 symlink soul: {r_sym}"
             );
             assert_eq!(home.load_bot("safebot").unwrap().name, "SafeBot");
+        }
+
+        // 9. L-2: MCP server snippet includes valid transport flag (--stdio / --http)
+        let r_mcp = raw_http(
+            addr,
+            &format!(
+                "GET /api/ui/mcp/server HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        );
+        assert!(r_mcp.starts_with("HTTP/1.1 200"));
+        let mcp_v: Value = serde_json::from_str(r_mcp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let snip = mcp_v["stdio_snippet"].as_str().unwrap_or("");
+        assert!(
+            snip.contains("--stdio") && snip.contains("--http"),
+            "L-2 snippet: {snip}"
+        );
+
+        // 10. L-6: Missing and empty import paths return 400
+        let missing_imp = json!({
+            "action": "import",
+            "source": dir.join("does-not-exist").to_string_lossy(),
+            "dry_run": true
+        })
+        .to_string();
+        let r_mimp = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{missing_imp}",
+                addr.port(),
+                missing_imp.len()
+            ),
+        );
+        assert!(
+            r_mimp.starts_with("HTTP/1.1 400"),
+            "L-6 missing import: {r_mimp}"
+        );
+        let empty_dir = dir.join("empty-import");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_imp = json!({
+            "action": "import",
+            "source": empty_dir.to_string_lossy(),
+            "dry_run": true
+        })
+        .to_string();
+        let r_eimp = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_imp}",
+                addr.port(),
+                empty_imp.len()
+            ),
+        );
+        assert!(
+            r_eimp.starts_with("HTTP/1.1 400"),
+            "L-6 empty import: {r_eimp}"
+        );
+
+        // 11. L-7: Invalid agent, role, or thinking on bot create return 400
+        for bad_field in [
+            json!({"action": "create", "name": "BadAgent", "workspace": ws_ok.to_string_lossy(), "agent": "nonexistent_cli"}),
+            json!({"action": "create", "name": "BadRole", "workspace": ws_ok.to_string_lossy(), "role": "wizard"}),
+            json!({"action": "create", "name": "BadThink", "workspace": ws_ok.to_string_lossy(), "thinking": "galaxy"}),
+        ] {
+            let body_s = bad_field.to_string();
+            let r_bad = raw_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                    addr.port(),
+                    body_s.len()
+                ),
+            );
+            assert!(
+                r_bad.starts_with("HTTP/1.1 400"),
+                "L-7 bad create {body_s}: {r_bad}"
+            );
         }
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

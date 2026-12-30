@@ -4556,7 +4556,7 @@ COMMANDS:
   item add|list|show|set|comment|link|answer|done|cancel [--json] 6-state Items FSM & Needs-you decision cards
   automation create|list|show|pause|resume|remove|trigger-options|watch-pr|watch-workflow|tick [--json] Daemon automations & waits
   plugin list|install|inspect|enable|disable|revoke|remove|doctor|hook [--json] Plugins v2 engine & SHA-256 lockfile
-  mcp serve (--stdio | --http 127.0.0.1:<port> --token|--token-env) [--allow-writes] MCP JSON-RPC 2.0 server mode
+  mcp serve (--stdio | --http 127.0.0.1:<port> --token|--token-env) [--allow-writes | --read-only] MCP JSON-RPC 2.0 server mode
   bot tools list|add|rm|connect|revoke [--bot <slug>] [--json] Dynamic per-bot MCP tools & keychain secret relay
   bot set-provider <bot> --provider <p> [--model <m>] [--account <a>] [--json] Independent per-bot provider targeting
   skills list|get|sync|unsync [--targets ...] [--mode symlink|copy] Standalone skills registry & managed fan-out

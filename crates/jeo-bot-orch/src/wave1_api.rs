@@ -884,7 +884,20 @@ pub(crate) fn handle_wave1_v1_request(
                     .get("kind")
                     .and_then(|s| AutomationKind::from_str(s).ok());
                 match orch.automation_list(bot, kind) {
-                    Ok(automations) => (200, "OK", json!({ "automations": automations })),
+                    Ok(automations) => {
+                        let enriched: Vec<Value> = automations
+                            .into_iter()
+                            .map(|rule| {
+                                let next_run_at = jeo_bot_bots::compute_next_run_at_now(&rule);
+                                let mut obj = json!(rule);
+                                if let Some(map) = obj.as_object_mut() {
+                                    map.insert("next_run_at".to_string(), json!(next_run_at));
+                                }
+                                obj
+                            })
+                            .collect();
+                        (200, "OK", json!({ "automations": enriched }))
+                    }
                     Err(e) => bots_err_response(e),
                 }
             }
@@ -981,7 +994,14 @@ pub(crate) fn handle_wave1_v1_request(
         }
         return match method {
             "GET" => match orch.automation_show(rest) {
-                Ok((rule, runs)) => (200, "OK", json!({ "automation": rule, "runs": runs })),
+                Ok((rule, runs)) => {
+                    let next_run_at = jeo_bot_bots::compute_next_run_at_now(&rule);
+                    let mut obj = json!(rule);
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("next_run_at".to_string(), json!(next_run_at));
+                    }
+                    (200, "OK", json!({ "automation": obj, "runs": runs }))
+                }
                 Err(e) => bots_err_response(e),
             },
             "DELETE" => match orch.automation_remove(rest) {

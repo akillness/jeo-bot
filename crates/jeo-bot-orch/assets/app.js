@@ -25,6 +25,7 @@ import {
   renderProvidersDomain,
   renderConnectorsDomain,
   renderGovernanceDomain,
+  localizeFsmInvariant,
 } from "./views.js";
 
 const DOMAINS = [
@@ -66,10 +67,24 @@ const FALLBACK_TEMPLATES = [
 ];
 
 const state = {
+  authed: false,
   domain: "approvals",
   subView: "queue",
   studioRole: "chat",
   studioDraft: "",
+  studioMode: "auto",
+  studioThinking: "auto",
+  studioDryRun: true,
+  visualFileDraft: "overview.html",
+  visualHtmlDraft: "<h3>Foundry Metrics</h3><p>Sandboxed visual inheriting active theme tokens.</p>",
+  slackCardDraft: JSON.stringify({ title: "Deploy Ready", subtitle: "Wave 4.5B", blocks: [{ type: "text", text: "All 10 gates green." }] }, null, 2),
+  dryRuns: {
+    autoTick: false,
+    lookAround: false,
+    connectorsDrain: false,
+    connectorsTest: true,
+    webhooksDrain: false,
+  },
   theme: "light-paper",
   csrfToken: "",
   bots: [],
@@ -139,6 +154,7 @@ async function api(method, path, body, opts = {}) {
     throw new Error(t("networkError"));
   }
   if (resp.status === 401) {
+    state.authed = false;
     showAuthModal();
     throw new Error(t("authFailed"));
   }
@@ -174,11 +190,25 @@ function clearClientStateOnLogout() {
     state.liveRefreshTimer = null;
   }
   renderSeq += 1;
+  state.authed = false;
   state.csrfToken = "";
   state.bots = [];
   state.tasks = [];
   state.selectedBot = null;
   state.studioDraft = "";
+  state.studioMode = "auto";
+  state.studioThinking = "auto";
+  state.studioDryRun = true;
+  state.visualFileDraft = "overview.html";
+  state.visualHtmlDraft = "<h3>Foundry Metrics</h3><p>Sandboxed visual inheriting active theme tokens.</p>";
+  state.slackCardDraft = JSON.stringify({ title: "Deploy Ready", subtitle: "Wave 4.5B", blocks: [{ type: "text", text: "All 10 gates green." }] }, null, 2);
+  state.dryRuns = {
+    autoTick: false,
+    lookAround: false,
+    connectorsDrain: false,
+    connectorsTest: true,
+    webhooksDrain: false,
+  };
   state.pendingApprovalsCount = 0;
   state.jevModeLabel = "off";
   state.kgBytesLabel = "—";
@@ -207,6 +237,7 @@ async function performLogout(allSessions = false) {
 
 async function reloadState() {
   const data = await api("GET", "/api/ui/state");
+  state.authed = true;
   state.csrfToken = data.csrf_token || state.csrfToken;
   state.bots = data.bots || [];
   state.schemaVersion = data.schema_version || 9;
@@ -620,11 +651,11 @@ async function openRattleModal() {
   try {
     const data = await api("GET", "/api/ui/security/rattle");
     clearEl(body);
-    body.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: data.rattle_note || t("rattleHonestNote") })]));
+    body.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: t("rattleHonestNote") })]));
     body.appendChild(el("div", { class: "rattle-grid" }, (data.fsms || []).map((f) =>
       el("div", { class: "posture-item" }, [
         el("div", { class: "form-row" }, [el("strong", { class: "mono", text: f.name }), el("span", { class: "tag mono", text: `${f.states} ${t("statesUnit")}` })]),
-        el("span", { class: "field-hint", text: f.invariant }),
+        el("span", { class: "field-hint", text: localizeFsmInvariant(f) }),
       ])
     )));
   } catch (e) {
@@ -664,8 +695,23 @@ async function openBotConfigDrawer() {
     if (bot.access_mode === m) o.selected = true;
     return o;
   }));
-  const provIn = el("input", { class: "input mono", value: bot.provider || "", placeholder: "openai / anthropic / auto" });
-  const modelIn = el("input", { class: "input mono", value: bot.model || "", placeholder: "model id" });
+  const origProv = (bot.provider || "").trim();
+  const origModel = (bot.model || "").trim();
+  const provIn = el("input", { class: "input mono", value: origProv, placeholder: "openai / anthropic / auto" });
+  const modelIn = el("input", { class: "input mono", value: origModel, placeholder: "model id" });
+  const applyProviderTarget = async (provVal, modelVal) => {
+    if (!provVal || provVal === "auto") {
+      await api("POST", "/api/ui/bots/set-provider", { bot: bot.slug || slug, mode: "auto" });
+    } else if (provVal.startsWith("router:")) {
+      await api("POST", "/api/ui/bots/set-provider", { bot: bot.slug || slug, mode: provVal });
+    } else {
+      await api("POST", "/api/ui/bots/set-provider", {
+        bot: bot.slug || slug,
+        provider: provVal,
+        model: modelVal || undefined,
+      });
+    }
+  };
   openInspector(`${t("studioBotConfig")} · @${bot.slug || slug}`, [
     el("div", { class: "alert-banner" }, [createEnforcementBadge(false), el("span", { text: t("soulPromptNotice") })]),
     data.soul_redacted
@@ -683,11 +729,7 @@ async function openBotConfigDrawer() {
         text: t("setProviderBtn"),
         onClick: async () => {
           try {
-            await api("POST", "/api/ui/bots/set-provider", {
-              bot: bot.slug || slug,
-              provider: provIn.value.trim(),
-              model: modelIn.value.trim() || undefined,
-            });
+            await applyProviderTarget(provIn.value.trim(), modelIn.value.trim());
             showToast(t("saveOk"), "verified");
             await reloadState();
           } catch (e) { showToast(e.message, "deny"); }
@@ -714,10 +756,17 @@ async function openBotConfigDrawer() {
       text: t("save"),
       onClick: async () => {
         try {
+          const provVal = provIn.value.trim();
+          const modelVal = modelIn.value.trim();
           const payload = { action: "edit", bot_slug: bot.slug, access_mode: amSel.value };
           // M-3: send soul ONLY when user actually edited the textarea so redacted previews never clobber SOUL.md!
           if (soulDirty) payload.soul = soulIn.value;
+          // L-8: persist model via edit when provider stays unset; otherwise apply via set-provider after atomic edit succeeds
+          if (!provVal && !origProv && modelVal !== origModel) payload.model = modelVal;
           await api("POST", "/api/ui/bots/config", payload);
+          if ((provVal !== origProv || modelVal !== origModel) && (provVal !== "" || origProv !== "")) {
+            await applyProviderTarget(provVal, modelVal);
+          }
           showToast(t("saveOk"), "verified");
           await reloadState();
           closeInspector();
@@ -744,6 +793,33 @@ async function openCreateBotDrawer() {
   const tplSel = el("select", { class: "select" }, templates.map(([id, label]) => el("option", { value: id, text: `${id} — ${label}` })));
   const importPathIn = el("input", { class: "input mono", placeholder: t("studioImportPlaceholder") });
   const importDryChk = el("input", { type: "checkbox", checked: true });
+  const importReportBox = el("div", { class: "view-stack", id: "import-report-box" });
+  const renderImportReport = (rep) => {
+    clearEl(importReportBox);
+    const sources = (rep && rep.sources) || [];
+    const imported = (rep && rep.imported) || [];
+    const modeLabel = rep && rep.dry_run ? t("dryRun") : t("apply");
+    importReportBox.appendChild(el("div", { class: "alert-banner", dataset: { tone: imported.length > 0 || (rep && rep.dry_run && sources.length > 0) ? "verified" : "warn" } }, [
+      el("span", {
+        class: "mono",
+        text: `${t("importReportMode")}=${modeLabel} · ${t("importReportDiscovered")}=${sources.length} · ${t("importReportImported")}=${imported.length}`,
+      }),
+    ]));
+    for (const s of sources) {
+      const skippedCount = Array.isArray(s.skipped_files) ? s.skipped_files.length : 0;
+      const riskCount = Array.isArray(s.risk_findings) ? s.risk_findings.length : 0;
+      importReportBox.appendChild(el("div", { class: "posture-item" }, [
+        el("div", { class: "form-row-wrap" }, [
+          el("strong", { class: "mono", text: s.bot_slug || s.path || "—" }),
+          el("span", { class: "tag mono", text: s.vendor || "custom" }),
+        ]),
+        el("span", {
+          class: "field-hint mono",
+          text: `${t("importReportRedacted")}=${s.redacted_lines || 0} · ${t("importReportSkipped")}=${skippedCount} · ${t("importReportRisks")}=${riskCount}`,
+        }),
+      ]));
+    }
+  };
   openInspector(t("studioCreateBot"), [
     el("div", { class: "field" }, [el("label", { class: "field-label", text: t("nameLabel") }), nameIn]),
     el("div", { class: "field" }, [el("label", { class: "field-label", text: t("workspaceLabel") }), wsIn]),
@@ -760,18 +836,28 @@ async function openCreateBotDrawer() {
         type: "button",
         text: t("studioImportBot"),
         onClick: async () => {
+          clearEl(importReportBox);
           try {
-            await api("POST", "/api/ui/bots/config", {
+            const res = await api("POST", "/api/ui/bots/config", {
               action: "import",
               source: importPathIn.value.trim() || undefined,
               dry_run: importDryChk.checked,
             });
-            showToast(t("actionOk"), "verified");
+            const rep = res.report || {};
+            renderImportReport(rep);
+            const count = ((rep.dry_run ? rep.sources : rep.imported) || []).length;
+            if (count > 0) {
+              showToast(t("actionOk"), "verified");
+            }
             await reloadState();
-          } catch (e) { showToast(e.message, "deny"); }
+          } catch (e) {
+            importReportBox.appendChild(el("div", { class: "alert-banner", dataset: { tone: "deny" }, text: e.message }));
+            showToast(e.message, "deny");
+          }
         },
       }),
     ]),
+    importReportBox,
   ], [el("button", {
     class: "btn btn-sm btn-primary",
     type: "button",
@@ -1048,9 +1134,17 @@ function bindEvents() {
     if (errEl) errEl.hidden = true;
   });
 
-  // L-2: Prevent Esc from dismissing the auth dialog while logged out
+  // L-1 + L-2: Prevent Escape from dismissing auth dialog while logged out, including repeated Esc closes
   on("auth-dialog", "cancel", (e) => {
-    e.preventDefault();
+    if (!state.authed) e.preventDefault();
+  });
+  on("auth-dialog", "close", () => {
+    if (!state.authed) {
+      queueMicrotask(() => {
+        const d = document.getElementById("auth-dialog");
+        if (d && !d.open && !state.authed) d.showModal();
+      });
+    }
   });
 
   const peek = document.getElementById("vault-peek-btn");
@@ -1081,6 +1175,7 @@ function bindEvents() {
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.error || t("authFailed"));
       state.csrfToken = data.csrf_token || "";
+      state.authed = true;
       document.getElementById("auth-token-input").value = "";
       closeAuthModal();
       await reloadState();
