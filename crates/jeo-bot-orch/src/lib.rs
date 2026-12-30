@@ -2,6 +2,8 @@
 
 mod proxy;
 mod proxy_key;
+#[doc(hidden)]
+pub mod qr;
 pub mod service;
 mod ui;
 
