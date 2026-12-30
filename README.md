@@ -190,8 +190,8 @@ jbs auth login claude
 
 # Interactive wizard. It finds signed-in CLI agents, Orca accounts and API keys in the environment.
 # With a signed-in CLI agent you need no API key. Secret values are never printed.
-# Run it in a project directory. When it asks for a bot name, type `secretary`:
-# the examples below use that bot.
+# Press Enter to take what it suggests: a bot `secretary`, which the examples below use.
+# A bot needs a project folder, so run this in one or type its path when you are asked.
 jbs setup
 
 # The same without questions. Creates a `secretary` bot that uses the router.
@@ -206,7 +206,7 @@ jbs doctor
 jbs doctor --json
 ```
 
-> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **Run `setup --default-bot ...` in a project directory, not in `$HOME`**: `$HOME` contains `~/.jeo-bot`, so creating the bot fails with `overlaps protected config root` after `router.json` has already been written, and the next try needs `--force`.
+> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **A new bot needs a project folder, and `$HOME` cannot be one**, because it contains `~/.jeo-bot`. Run setup in a project directory or pass `--workspace <dir>`. If the folder cannot be used, setup says so and saves nothing.
 
 > Without a connected AI, bots do not answer. You get the error "no AI is connected". Run `jbs login` to sign in, add an API key or use a local model. `jbs provider list` shows what is ready. Only `--dry-run`, and bots whose provider is set to `mock`, give sample text that starts with `[dry-run:`.
 

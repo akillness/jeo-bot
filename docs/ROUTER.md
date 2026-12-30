@@ -34,9 +34,9 @@ The wizard performs safe boolean-only local detection (`claude auth status`, pre
 
 1. Initializing `$JEO_BOT_HOME` (`~/.jeo-bot`).
 2. Selecting routing strategy (`task_auto`, `priority`, `cost`, `local_first`) and primary/fallback providers.
-3. Optionally creating a default `router`-backed readonly secretary bot.
+3. Choosing the bot to talk to. It suggests the host of your team, else `secretary`. A new name creates a readonly bot that uses the router, and asks for its project folder. `none` skips this step.
 4. Optionally binding a Discord or Slack channel using env-var names only.
-5. Writing atomic `0600` `$JEO_BOT_HOME/router.json` and printing ready-to-run `ask` and `serve` export snippets.
+5. Writing atomic `0600` `$JEO_BOT_HOME/router.json` and printing the next steps, with the exports for `jbs serve`. This file is written last, so after a failed step you can simply run `jbs setup` again.
 
 ### Non-Interactive & Read-Only Dry-Run
 

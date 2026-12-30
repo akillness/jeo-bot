@@ -34,9 +34,9 @@ jbs setup
 
 1. `$JEO_BOT_HOME` (`~/.jeo-bot`) 초기화
 2. 라우팅 전략(`task_auto`, `priority`, `cost`, `local_first`) 및 기본/폴백 프로바이더 선택
-3. 선택적으로 `router` 기반 기본 읽기 전용 비서 봇 생성
+3. 대화할 봇 선택. 팀의 대표 봇을, 없으면 `secretary`를 추천합니다. 새 이름을 입력하면 라우터를 사용하는 읽기 전용 봇을 만들고 프로젝트 폴더를 묻습니다. `none`을 입력하면 건너뜁니다
 4. 선택적으로 환경 변수 이름만으로 Discord/Slack 채널 연결
-5. 원자적 `0600` `$JEO_BOT_HOME/router.json` 저장 및 즉시 실행 가능한 `ask` / `serve` 예제 출력
+5. 원자적 `0600` `$JEO_BOT_HOME/router.json` 저장 후 다음 단계와 `jbs serve`용 export 출력. 이 파일은 마지막에 쓰므로 중간에 실패하면 `jbs setup`을 그대로 다시 실행하면 됩니다
 
 ### 비대화형 및 읽기 전용 드라이런
 

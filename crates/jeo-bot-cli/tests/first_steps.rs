@@ -64,6 +64,22 @@ fn typed(jbs: &Jbs, args: &[&str], lines: &str) -> String {
 }
 
 #[test]
+fn init_says_what_to_do_next() {
+    let jbs = Jbs::new("init");
+    let said = jbs.ok(&["init"]);
+    for step in ["jbs login", "jbs team templates install --all", "jbs ui"] {
+        assert!(said.contains(step), "{step}: {said}");
+    }
+    let json = jbs.json(&["init", "--json"]);
+    assert_eq!(json["ok"], true);
+    // The commands work in this order; without an AI the wizard asks nothing.
+    jbs.ok(&["team", "templates", "install", "--all"]);
+    jbs.ok(&["team", "enable"]);
+    let err = jbs.fails(&["setup", "--yes", "--skip-ollama-probe"]);
+    assert!(err.contains("jbs auth login"), "{err}");
+}
+
+#[test]
 fn every_command_has_help() {
     let jbs = Jbs::new("help");
     let all = jbs.ok(&["--help"]);

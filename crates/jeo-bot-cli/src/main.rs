@@ -32,10 +32,16 @@ use jeo_bot_types::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What to do after `jbs init`.
+const NEXT_STEPS: &str = "Next steps:
+  1. Connect an AI:         jbs login
+  2. Add the starter team:  jbs team templates install --all
+                            jbs team enable
+  3. Open the page:         jbs ui";
 /// What to do when there is no bot to talk to.
 const NO_BOT_YET: &str = "There is no bot yet. Run `jbs setup` in your project folder to create one, or `jbs team templates install --all` for the starter team.";
 /// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
@@ -398,7 +404,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!("Initialized JeoBts home at {}", home.root.display());
+                println!("JeoBts is ready in {}\n\n{NEXT_STEPS}", home.root.display());
             }
             Ok(())
         }
@@ -4107,6 +4113,49 @@ fn prompt_line_io<R: BufRead, W: Write>(
     }
 }
 
+/// `path` as the project folder of a new bot, or why it cannot be that.
+fn project_folder(orch: &BotOrchestrator, path: &Path) -> Result<PathBuf, String> {
+    let roots = orch.home.forbidden_roots();
+    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    jeo_bot_policy::validate_workspace_path(path, &roots).map_err(|e| {
+        format!(
+            "a bot needs a project folder, and {} cannot be one: {e}",
+            path.display()
+        )
+    })
+}
+
+/// Ask for the project folder of a new bot until it can be used.
+fn ask_project_folder<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    reader: &mut R,
+    writer: &mut W,
+    here: &Path,
+) -> Result<PathBuf, String> {
+    let default = match project_folder(orch, here) {
+        Ok(_) => here.display().to_string(),
+        Err(_) => String::new(),
+    };
+    loop {
+        let label =
+            "Project folder of the bot, not your home folder (the bot reads the files there)";
+        let typed = prompt_line_io(reader, writer, label, &default)?;
+        if typed.is_empty() {
+            return Err(format!("a bot needs a project folder. {FOLDER_HINT}"));
+        }
+        let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => Path::new(&home).join(rest),
+            _ => PathBuf::from(&typed),
+        };
+        match project_folder(orch, &path) {
+            Ok(dir) => return Ok(dir),
+            Err(e) => writeln!(writer, "  {e}").map_err(|e| e.to_string())?,
+        }
+    }
+}
+
+const FOLDER_HINT: &str = "Go to the folder of a project and run `jbs setup` again, or add --workspace <dir>. Nothing was saved.";
+
 fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
@@ -4179,9 +4228,14 @@ fn handle_setup_io<R: BufRead, W: Write>(
         })
         .unwrap_or_default();
     let mut default_bot = flag_value(args, "--default-bot");
-    let workspace = flag_value(args, "--workspace")
-        .map(PathBuf::from)
+    let named_folder = flag_value(args, "--workspace").map(PathBuf::from);
+    let mut workspace = named_folder
+        .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let is_new = |slug: &Option<String>| {
+        let slug = slug.as_deref();
+        slug.is_some_and(|slug| orch.show_bot(slug).is_err())
+    };
 
     if providers.is_empty() && !detection.suggested_providers.is_empty() {
         providers = detection.suggested_providers.clone();
@@ -4232,6 +4286,9 @@ fn handle_setup_io<R: BufRead, W: Write>(
             )
             .map_err(|e| e.to_string())?;
         }
+        if providers.is_empty() {
+            return Err(neutral_guidance.to_string());
+        }
         let strat_in = prompt_line_io(
             reader,
             writer,
@@ -4261,18 +4318,19 @@ fn handle_setup_io<R: BufRead, W: Write>(
             .filter(|p| !p.is_empty())
             .collect();
 
-        let bot_default = default_bot.clone().unwrap_or_default();
+        let suggested = default_bot
+            .or_else(|| orch.default_bot())
+            .unwrap_or_else(|| DEFAULT_BOT.to_string());
         let bot_in = prompt_line_io(
             reader,
             writer,
-            "Create default router-backed bot slug (e.g. secretary, leave blank to skip)",
-            &bot_default,
+            "Bot to talk to (a new name creates the bot, `none` skips this)",
+            &suggested,
         )?;
-        default_bot = if bot_in.trim().is_empty() {
-            None
-        } else {
-            Some(bot_in.trim().to_string())
-        };
+        default_bot = (!bot_in.eq_ignore_ascii_case("none")).then_some(bot_in);
+        if is_new(&default_bot) && named_folder.is_none() {
+            workspace = ask_project_folder(orch, reader, writer, &workspace)?;
+        }
 
         let ch_kind_in = prompt_line_io(
             reader,
@@ -4303,10 +4361,25 @@ fn handle_setup_io<R: BufRead, W: Write>(
             let bind_bot = if let Some(ref b) = default_bot {
                 b.clone()
             } else {
-                prompt_line_io(reader, writer, "Bot slug for channel binding", "secretary")?
+                let suggested = orch.default_bot().unwrap_or_default();
+                prompt_line_io(
+                    reader,
+                    writer,
+                    "Bot that answers in the channel",
+                    &suggested,
+                )?
             };
+            if default_bot.is_none() && orch.show_bot(&bind_bot).is_err() {
+                return Err(format!(
+                    "there is no bot '{bind_bot}' for the channel. Nothing was saved."
+                ));
+            }
             channel_to_bind = Some((ch_name, kind, webhook_env, bind_bot));
         }
+    }
+
+    if is_new(&default_bot) {
+        workspace = project_folder(orch, &workspace).map_err(|e| format!("{e}. {FOLDER_HINT}"))?;
     }
 
     if providers.is_empty() {
@@ -4382,10 +4455,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         return Ok(());
     }
 
-    let saved_cfg = orch
-        .router_init_with_thinking(strategy, &providers, default_thinking, force)
-        .map_err(|e| e.to_string())?;
-
+    // router.json comes last: if a step before it fails, the next try needs no --force.
     let mut bot_summary: Option<(String, String, bool)> = None;
     if let Some(ref slug) = default_bot {
         match orch.show_bot(slug) {
@@ -4452,6 +4522,10 @@ fn handle_setup_io<R: BufRead, W: Write>(
         }
     }
 
+    let saved_cfg = orch
+        .router_init_with_thinking(strategy, &providers, default_thinking, force)
+        .map_err(|e| e.to_string())?;
+
     let default_bot_slug = bot_summary.as_ref().map(|(s, _, _)| s.as_str());
     let default_bot_provider = bot_summary.as_ref().map(|(_, p, _)| p.as_str());
     let default_bot_created = bot_summary.as_ref().map(|(_, _, c)| *c);
@@ -4496,13 +4570,21 @@ fn handle_setup_io<R: BufRead, W: Write>(
             writeln!(writer, "  Channel bound: {c}").map_err(|e| e.to_string())?;
         }
         writeln!(writer, "\nNext steps:").map_err(|e| e.to_string())?;
-        let ask_target = default_bot_slug.unwrap_or("secretary");
+        match default_bot_slug {
+            Some(bot) => writeln!(writer, "  jbs ask {bot} \"What can you do for me?\""),
+            None => writeln!(writer, "  jbs create <name> --provider router"),
+        }
+        .map_err(|e| e.to_string())?;
         writeln!(
             writer,
-            "  jbs ask {ask_target} \"Summarize today's tasks\" --provider router --profile coding --dry-run"
+            "  jbs team templates install --all, then jbs team enable   (the starter team)\n  jbs ui   (the web page)"
         )
         .map_err(|e| e.to_string())?;
-        writeln!(writer, "  jbs serve --host 127.0.0.1 --port 7878").map_err(|e| e.to_string())?;
+        writeln!(
+            writer,
+            "\nTo use the router from other programs:\n  jbs serve --host 127.0.0.1 --port 7878"
+        )
+        .map_err(|e| e.to_string())?;
         writeln!(writer, "  export OPENAI_BASE_URL=http://127.0.0.1:7878/v1")
             .map_err(|e| e.to_string())?;
         writeln!(
@@ -5105,7 +5187,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_interactive_blank_skips_bot_and_reports_existing_provider() {
+    fn setup_suggests_a_bot_and_reports_an_existing_provider() {
         let dir = std::env::temp_dir().join(format!(
             "jeo-bot-cli-setup-l6-{}",
             jeo_bot_store::random_hex(6).unwrap()
@@ -5116,7 +5198,7 @@ mod tests {
         let orch = BotOrchestrator::new(home);
         let ws_s = ws.to_string_lossy().to_string();
 
-        // Interactive answers: default strategy, default thinking, default providers, blank bot (skip!), blank channel (skip!)
+        // Interactive answers: strategy, thinking and providers as suggested, no bot, no channel
         let args: Vec<String> = [
             "--skip-ollama-probe",
             "--providers",
@@ -5132,14 +5214,14 @@ mod tests {
             &orch,
             &args,
             true,
-            &mut io::Cursor::new("\n\n\n\n\n"),
+            &mut io::Cursor::new("\n\n\nnone\n\n"),
             &mut out,
         )
         .unwrap();
-        assert!(
-            orch.list_bots().unwrap().is_empty(),
-            "blank bot slug must skip default bot creation"
-        );
+        assert!(orch.list_bots().unwrap().is_empty(), "no bot was wanted");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("`none` skips this) [secretary]:"), "{text}");
+        let mut out = Vec::new();
 
         // Pre-existing openai bot reported accurately as provider=openai (not provider=router)
         orch.create_bot(CreateBotParams {
@@ -5194,6 +5276,62 @@ mod tests {
             "{text}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_saves_nothing_until_the_bot_has_a_project_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-cli-setup-folder-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        let setup = |bot: &str, folder: &Path, answers: Option<&str>| {
+            let mut args = [
+                "--skip-ollama-probe",
+                "--providers",
+                "openai",
+                "--workspace",
+            ]
+            .map(String::from)
+            .to_vec();
+            args.push(folder.display().to_string());
+            if answers.is_none() {
+                args.extend(["--yes", "--default-bot", bot].map(String::from));
+            }
+            let mut out = Vec::new();
+            let mut typed = io::Cursor::new(answers.unwrap_or_default());
+            handle_setup_io(&orch, &args, answers.is_some(), &mut typed, &mut out)
+                .map(|()| String::from_utf8(out).unwrap())
+        };
+        // This folder holds the home of JeoBts, as `$HOME` does.
+        let err = setup("secretary", &dir, None).unwrap_err();
+        assert!(err.starts_with("a bot needs a project folder"), "{err}");
+        assert!(err.ends_with("Nothing was saved."), "{err}");
+        setup("Not a name!", &ws, None).unwrap_err();
+        assert!(!orch.home.router_config_path().exists());
+        let text = setup("secretary", &ws, None).expect("the next try needs no --force");
+        assert!(text.contains("  jbs ask secretary "), "{text}");
+
+        // The wizard asks again until the folder can be used.
+        let mut out = Vec::new();
+        let answers = format!("{}\n{}\n", dir.display(), ws.display());
+        let mut typed = io::Cursor::new(answers);
+        let folder = ask_project_folder(&orch, &mut typed, &mut out, &dir).unwrap();
+        assert_eq!(folder, ws.canonicalize().unwrap());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("a bot needs a project folder"), "{text}");
+        let err = ask_project_folder(&orch, &mut io::empty(), &mut Vec::new(), &dir);
+        assert!(err.unwrap_err().ends_with("Nothing was saved."));
+
+        // The host of the team is the bot to talk to.
+        orch.install_team_templates(&["jeo".to_string()]).unwrap();
+        std::fs::remove_file(orch.home.router_config_path()).unwrap();
+        let text = setup("", &ws, Some("\n\n\n\n\n")).unwrap();
+        assert!(text.contains("[jeo]:"), "{text}");
+        assert!(text.contains("Existing bot kept: jeo"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

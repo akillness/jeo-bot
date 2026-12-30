@@ -28,6 +28,7 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 
 ### Fixed
 
+- **Easier first steps**: `jbs init` lists what to do next. `jbs setup` suggests a bot (the host of your team, else `secretary`), asks for its project folder and explains why a folder cannot be used. It writes `router.json` last, so a failed setup leaves nothing behind that needs `--force`.
 - **Help for every command**: `jbs <command> --help` works everywhere. A request may start with a dash, such as a pasted list, and `--` ends the options.
 - **Honest texts**: `jbs team` says how often JEV was asked in the last 30 days, `jbs service logs` says how to start the service when there is no log yet, and the help no longer calls the policy rules verified. They mirror Rattle specs; no proofs were run.
 - **No made-up answers without an AI**: If nothing is signed in and there is no API key or local model, `jbs ask`, chat, tasks and team runs now fail and say how to connect an AI. Before, they answered with sample text and counted the work as done. `jbs team` and the Team page show it too, and the API of `jbs serve` answers `503`. Sample text from test runs is no longer kept in a bot's memory.
