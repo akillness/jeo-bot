@@ -4305,7 +4305,7 @@ esac"#,
   echo 'error: -p took "--output-format" as its prompt' >&2
   exit 2
 fi
-ESC=$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g')
+ESC=$(printf '%s' "$*" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g')
 printf '{"status":"SUCCESS","response":"AGY:%s","model":"gemini-4-neon-high"}\n' "$ESC""#,
         );
         let codex_bin = write_exec(

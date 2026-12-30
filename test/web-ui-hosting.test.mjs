@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
+// Git on Windows may check the files out with CRLF.
 const asset = (name) =>
-  readFileSync(new URL(`../crates/jeo-bot-orch/assets/${name}`, import.meta.url), "utf8");
+  readFileSync(new URL(`../crates/jeo-bot-orch/assets/${name}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 function loadQrMatrix() {
   const source = asset("app.js").split("/* --- QR code: begin")[1].split("/* --- QR code: end")[0];
